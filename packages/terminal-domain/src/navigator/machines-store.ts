@@ -44,6 +44,12 @@ export type MachinesState =
     readonly directories: Readonly<Record<string, string | null>>
     /** Each live kernel of a listed machine, with the protocol it registered with at the relay: null when it registered none. */
     readonly protocols: ReadonlyMap<KernelId, number | null>
+    /** Each reported machine's display name (online and offline), keyed by machine id. */
+    readonly names: Readonly<Record<string, string>>
+    /** Previous display names observed for a machine before it changed in a later list. */
+    readonly renamedFrom: Readonly<Record<string, readonly string[]>>
+    /** Each online kernel's machine display name from the latest remote-machine inventory. */
+    readonly kernelNames: ReadonlyMap<KernelId, string>
     /**
      * The machines whose live kernels the list names: online, with their kernels. A reconnecting machine has none listed (the
      * kernel lost it a moment ago), so its list says nothing of which of its kernels run.
@@ -70,7 +76,7 @@ export const listMachinesRequest = (): KernelRequest => ({ ListRemoteMachines: n
 export const forgetMachineRequest = (machineId: string): KernelRequest => ({ ForgetRemoteMachine: { machine_ref: machineId } })
 
 export interface MachinesPayload {
-  readonly machines: readonly { readonly machine_id: string; readonly presence: ListedMachinePresence; readonly kernels?: readonly { readonly kernel_id: string; readonly local_protocol?: number | null }[]; readonly directory?: string | null }[]
+  readonly machines: readonly { readonly machine_id: string; readonly display_name?: string | null; readonly machine_alias?: string | null; readonly presence: ListedMachinePresence; readonly kernels?: readonly { readonly kernel_id: string; readonly local_protocol?: number | null }[]; readonly directory?: string | null }[]
   readonly offline_machines: readonly { readonly machine_id: string; readonly display_name: string; readonly last_seen_ms: number; readonly directory?: string | null }[]
   /** Only a `ListRemoteMachines` answer says it; an event is always the renewed list. */
   readonly renewing?: boolean
@@ -110,6 +116,32 @@ export function applyMachines(from: KernelId, payload: MachinesPayload, previous
   const earlier: Record<string, CarriedMachine> = previous.phase !== "known" ? {}
     : { ...previous.from === from ? {} : Object.fromEntries(Object.keys(previous.listed).map(id => [id, { since: now, directory: previous.directories[id] ?? null }])), ...previous.carried }
   const carried = Object.fromEntries(Object.entries(earlier).filter(([id]) => !settled.has(id)))
+  const names: Record<string, string> = {}
+  const kernelNames = new Map<KernelId, string>()
+  for (const machine of payload.offline_machines) {
+    const label = machine.display_name.trim()
+    if (label) names[machine.machine_id] = label
+  }
+  for (const machine of payload.machines) {
+    const label = (typeof machine.machine_alias === "string" && machine.machine_alias.trim())
+      || (typeof machine.display_name === "string" && machine.display_name.trim())
+      || ""
+    if (!label) continue
+    names[machine.machine_id] = label
+    for (const kernel of machine.kernels ?? []) kernelNames.set(kernel.kernel_id as KernelId, label)
+  }
+  const previousNames = previous.phase === "known" ? previous.names : {}
+  const previousRenamedFrom = previous.phase === "known" ? previous.renamedFrom : {}
+  const renamedFrom: Record<string, readonly string[]> = { ...previousRenamedFrom }
+  for (const [machineId, label] of Object.entries(names)) {
+    const prior = previousNames[machineId]
+    if (prior && prior !== label) {
+      const seen = new Set<string>(renamedFrom[machineId] ?? [])
+      seen.add(prior)
+      seen.delete(label)
+      renamedFrom[machineId] = [...seen]
+    }
+  }
   return {
     phase: "known",
     from,
@@ -121,9 +153,18 @@ export function applyMachines(from: KernelId, payload: MachinesPayload, previous
     directories: { ...Object.fromEntries(Object.entries(carried).map(([id, machine]) => [id, machine.directory])), ...Object.fromEntries(payload.machines.map(machine => [machine.machine_id, machine.directory ?? null])) },
     offline: payload.offline_machines.map(machine => ({ machineId: machine.machine_id, name: machine.display_name, lastSeenMs: machine.last_seen_ms, directory: machine.directory ?? null })),
     protocols: new Map(payload.machines.flatMap(machine => machine.kernels ?? []).map(kernel => [kernel.kernel_id as KernelId, typeof kernel.local_protocol === "number" ? kernel.local_protocol : null])),
+    names,
+    renamedFrom,
+    kernelNames,
     inventoried: new Set(payload.machines.filter(machine => machine.presence === "online" && machine.kernels?.length).map(machine => machine.machine_id)),
     renewing: payload.renewing === true,
   }
+}
+
+/** The display name reported in the machine list for one kernel or its physical machine; null when unreported. */
+export function machineDisplayName(state: MachinesState, kernelId: KernelId, machineId?: string | null): string | null {
+  if (state.phase !== "known") return null
+  return state.kernelNames.get(kernelId) ?? (machineId ? state.names[machineId] ?? null : null)
 }
 
 /** The protocol of each live kernel the answering kernel lists; empty until one has answered. */
@@ -170,6 +211,8 @@ export function withoutMachine(state: MachinesState, machineId: string): Machine
     ...state,
     listed: others(state.listed),
     directories: others(state.directories),
+    names: others(state.names),
+    renamedFrom: others(state.renamedFrom),
     carried: others(state.carried),
     offline: state.offline.filter(machine => machine.machineId !== machineId),
     carriedOffline: state.carriedOffline.filter(machine => machine.machineId !== machineId),

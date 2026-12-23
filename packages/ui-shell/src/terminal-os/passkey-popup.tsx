@@ -255,9 +255,9 @@ const PasskeyPopupActive = memo(function PasskeyPopupActive({
       : runtimeCardCopy.app_install.install_heading
   const installHeading = fillCardCopy(installHeadingTemplate, { name: installDisplayName })
   const installIconUrl = storeMatch?.iconDataUrl ?? null
-  const installMachineName = entryOrigin && kernelsView.state === "data"
+  const installMachineName = targetMachine ?? (entryOrigin && kernelsView.state === "data"
     ? kernelsView.data.find(candidate => candidate.kernelId === entryOrigin)?.displayName ?? null
-    : null
+    : null)
   const installMachineSubtitle = installMachineName
     ? fillCardCopy(runtimeCardCopy.app_install.machine_subtitle, { machine: installMachineName })
     : null

@@ -46,7 +46,7 @@ import { applyAssistantResult as applyAssistantStateResult, applyAssistantResult
 import type { AssistantView } from "../assistants/assistants.js"
 import type { AssistantsResult } from "../requests/assistants.js"
 import { agentStatusOnKernel } from "../agent-status.js"
-import { advanceConnectivity, applyDirectory, applyLinkStatus, applyMachinePresence, applyRemoteProtocols, kernelCameBack, kernelConnectivity, kernelPresenceValue, lostRecently, noKernels, rememberedPresence, withRememberedStops, type KernelsState } from "./kernels-store.js"
+import { advanceConnectivity, applyDirectory, applyLinkStatus, applyMachineNames, applyMachinePresence, applyObservedMachineName, applyRemoteProtocols, kernelCameBack, kernelConnectivity, kernelPresenceValue, lostRecently, noKernels, rememberedPresence, withRememberedStops, type KernelsState } from "./kernels-store.js"
 import { startMachinesReader, type MachinesReader } from "./machines-reader.js"
 import { applyMachines, carryMachine, expireCarried, forgetMachineRequest, listMachinesRequest, machineKernelProtocols, nextCarriedExpiry, noMachines, offlineMachines, onlineMachineIds, readMachines, withoutMachine, type MachinesPayload, type MachinesState } from "./machines-store.js"
 import { applySnapshot as applyRooms, forgetKernelRooms, markRoomListFailed, noRooms, pinnedOf, roomsOf, withPinned, type StarTarget, type RoomsState } from "./rooms-store.js"
@@ -306,7 +306,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   /** Kernels that refused the machine list: they are not asked again. */
   const machinesRefused = new Set<KernelId>()
   /** Every change of the kernels also records what the machine list says of each machine. */
-  const updateKernels = (change: (state: KernelsState) => KernelsState) => kernels.update(state => applyRemoteProtocols(applyMachinePresence(change(state), machines.get(), now()), machineKernelProtocols(machines.get())))
+  const updateKernels = (change: (state: KernelsState) => KernelsState) => kernels.update(state => applyRemoteProtocols(applyMachinePresence(applyMachineNames(change(state), machines.get()), machines.get(), now()), machineKernelProtocols(machines.get())))
   const retryDelay = (kernelId: KernelId) => automaticKernelRetryDelay(kernels.get().byId[kernelId])
   const dormant = (kernelId: KernelId) => { const item = kernels.get().byId[kernelId]; return !item || kernelIsDormant(item) }
   /** Remembered Room lists not yet consumed by a kernel's first link open; cleared on first open, removal, owner retirement or close. */
@@ -584,7 +584,22 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       }
     }
     const cached = data?.view(kernelsResource, null, undefined)
-    if (changed && cached?.state === "data") data?.put(kernelsResource, null, undefined, cached.data.map(withPresenceMemory))
+    if (cached?.state === "data") {
+      const live = kernels.get().byId
+      let namesChanged = false
+      const nextEntries = cached.data.map(entry => {
+        const item = live[entry.kernelId]
+        const withPresence = withPresenceMemory(entry)
+        if (!item) return withPresence
+        const nextMachineName = item.machineName ?? withPresence.machineName ?? null
+        if (withPresence.displayName !== item.name || (withPresence.machineName ?? null) !== nextMachineName) {
+          namesChanged = true
+          return { ...withPresence, displayName: item.name, machineName: nextMachineName }
+        }
+        return withPresence
+      })
+      if (changed || namesChanged) data?.put(kernelsResource, null, undefined, nextEntries)
+    }
   }
   /** The kernel's own heartbeat proves it is up now: a link that stays connected keeps its remembered "online" fresh, so a reload finds it inside the window. */
   const confirmOnline = (kernelId: KernelId) => {
@@ -800,9 +815,21 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   }
 
   // Only changes of the rows the lists show are heard: the Room list reads no relay, machine, terminal or account data.
+  const lastRelayMachineName = new Map<KernelId, string>()
   const onEvent = (kernelId: KernelId, connection: KernelConnection, event: KernelEventRecord) => {
     connection.launch.hear(event)
     if (machinesFrom === kernelId) connection.machines.hear(event)
+    if (event.event === "relay_status_changed") {
+      const status = (event as { readonly status?: { readonly machine_alias?: unknown; readonly os_machine_name?: unknown } }).status
+      const name = [status?.machine_alias, status?.os_machine_name].find((value): value is string => typeof value === "string" && Boolean(value.trim()))?.trim()
+      if (name) {
+        const prior = lastRelayMachineName.get(kernelId)
+        lastRelayMachineName.set(kernelId, name)
+        const priors = prior && prior !== name ? [prior] : []
+        updateKernels(state => applyObservedMachineName(state, kernelId, name, priors))
+      }
+      return
+    }
     if (event.event === "client_catalog_changed" || event.event === "room_list_changed") { connection.inventory.revalidate("changed"); return }
     if (announcesMissedEvents(event)) {
       connection.staleSnapshot = connection.staleSnapshot ?? connection.snapshot
@@ -1019,7 +1046,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     for (const mine of stars.values()) { mine.cancelRead?.(); for (const done of mine.waiting.splice(0)) done({ changed: false, reason: "This account changed." }) }
     for (const timer of [directoryRetry, statusTimer]) timer?.()
     directoryRetry = null; statusTimer = null
-    retries.clear(); failures.clear(); notBefore.clear(); observedLinks.clear(); stars.clear(); created.clear()
+    retries.clear(); failures.clear(); notBefore.clear(); observedLinks.clear(); stars.clear(); created.clear(); lastRelayMachineName.clear()
     launchWanted.clear(); launchWorkspaces.clear(); launchScopes.clear()
     directoryPolls = 0
     machinesFrom = null

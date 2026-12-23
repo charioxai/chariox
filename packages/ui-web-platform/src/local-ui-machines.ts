@@ -50,10 +50,22 @@ export function localUiMachines(ownKernelId: KernelId, cloud: boolean, wait: (ms
     }).filter(entry => entry.kernelId !== ownKernelId)
     const live = new Set(listed.map(entry => entry.kernelId))
     // A machine that dropped names no kernels any more: those this page already knows stay listed, offline, until the account drops it.
+    const offlineNames = new Map<string, string>()
+    for (const machine of payload.offline_machines) {
+      const label = machine.display_name.trim()
+      if (label) offlineNames.set(machine.machine_id, label)
+    }
     const known = new Set([...payload.machines, ...payload.offline_machines].map(machine => machine.machine_id))
     const inventoried = new Set(listed.map(entry => entry.machineId))
     const dropped = others.filter(entry => !live.has(entry.kernelId) && known.has(entry.machineId ?? "") && !inventoried.has(entry.machineId))
-      .map((entry): KernelEntry => ({ ...entry, presence: "offline" }))
+      .map((entry): KernelEntry => {
+        const offlineName = entry.machineId ? offlineNames.get(entry.machineId) : undefined
+        return {
+          ...entry,
+          ...(offlineName ? { displayName: offlineName, machineName: offlineName } : {}),
+          presence: "offline",
+        }
+      })
     const next = [...listed, ...dropped]
     if (JSON.stringify(next) === JSON.stringify(others)) return
     others = next
@@ -96,6 +108,17 @@ export function localUiMachines(ownKernelId: KernelId, cloud: boolean, wait: (ms
     /** Reads the machines over the page's link to its own kernel, whenever that link is ready and when the kernel says they changed. */
     useOwnLink<Link extends KernelLink>(link: Link): Link {
       ownLink = link
+      link.onEvent(event => {
+        if (event.event === "relay_status_changed") {
+          const status = (event as { readonly status?: { readonly machine_alias?: unknown; readonly os_machine_name?: unknown } }).status
+          const name = [status?.machine_alias, status?.os_machine_name].find((value): value is string => typeof value === "string" && Boolean(value.trim()))?.trim()
+          if (name && name !== ownName) { ownName = name; changed() }
+          return
+        }
+        if (cloud && event.event === "remote_machines_changed") { read++; apply(event) }
+      })
+      const close = link.close.bind(link)
+      link.close = async () => { if (ownLink === link) ownLink = null; await close() }
       if (!cloud) return link
       const refresh = async () => {
         const mine = ++read
@@ -114,9 +137,6 @@ export function localUiMachines(ownKernelId: KernelId, cloud: boolean, wait: (ms
       }
       link.onStatus(status => { if (status.state === "ready") void start() })
       if (link.status().state === "ready") void start()
-      link.onEvent(event => { if (event.event === "remote_machines_changed") { read++; apply(event) } })
-      const close = link.close.bind(link)
-      link.close = async () => { if (ownLink === link) ownLink = null; await close() }
       return link
     },
   }

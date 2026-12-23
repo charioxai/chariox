@@ -3,8 +3,13 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import { createDataStore } from "../data/store.js"
+import { kernelsResource } from "../data/resources.js"
 import { applyDirectory, applyKernelRenamed, noKernels } from "./kernels-store.js"
-import { entry, kernelId } from "./test-support.js"
+import { startNavigator } from "./navigator.js"
+import { entry, FakeDirectory, FakeLink, kernelId, manualTimers, reply, snapshot } from "./test-support.js"
+
+const settle = () => new Promise(resolve => setImmediate(resolve))
 
 test("row 1032: a renamed machine shows its new name at once; the directory's older name does not bring the old one back, and its new name ends the override", () => {
   const first = applyDirectory(noKernels, [entry("mac", { displayName: "Mac" })])
@@ -17,4 +22,118 @@ test("row 1032: a renamed machine shows its new name at once; the directory's ol
   assert.ok(caughtUp.byId["mac"]?.renamed === undefined, "once the directory agrees the override is gone")
   const elsewhere = applyDirectory(caughtUp, [entry("mac", { displayName: "Renamed elsewhere" })])
   assert.equal(elsewhere.byId["mac"]?.name, "Renamed elsewhere", "a later change by someone else shows")
+})
+
+test("row 1625: applyKernelRenamed updates machineName and siblings, and survives two renames in a row against stale directory reads", () => {
+  const initial = applyDirectory(noKernels, [
+    entry("mac-1", { displayName: "Mac", machineId: "m-mac", machineName: "Mac" }),
+    entry("mac-2", { displayName: "Mac", machineId: "m-mac", machineName: "Mac" }),
+    entry("mac-custom", { displayName: "Reviewer", machineId: "m-mac", machineName: "Mac" }),
+  ])
+  const first = applyKernelRenamed(initial, kernelId("mac-1"), "Studio")
+  assert.equal(first.byId["mac-1"]?.name, "Studio")
+  assert.equal(first.byId["mac-1"]?.machineName, "Studio")
+  assert.equal(first.byId["mac-2"]?.name, "Studio")
+  assert.equal(first.byId["mac-2"]?.machineName, "Studio")
+  assert.equal(first.byId["mac-custom"]?.name, "Reviewer", "distinct kernel alias stays")
+  assert.equal(first.byId["mac-custom"]?.machineName, "Studio", "shared physical machine name updates")
+
+  const second = applyKernelRenamed(first, kernelId("mac-1"), "Lab")
+  assert.equal(second.byId["mac-1"]?.name, "Lab")
+  assert.equal(second.byId["mac-1"]?.machineName, "Lab")
+
+  // Stale directory reporting either the original name OR the intermediate first rename must not revert the second rename.
+  const staleOriginal = applyDirectory(second, [entry("mac-1", { displayName: "Mac", machineId: "m-mac", machineName: "Mac" })])
+  assert.equal(staleOriginal.byId["mac-1"]?.name, "Lab")
+  assert.equal(staleOriginal.byId["mac-1"]?.machineName, "Lab")
+
+  const staleIntermediate = applyDirectory(staleOriginal, [entry("mac-1", { displayName: "Studio", machineId: "m-mac", machineName: "Studio" })])
+  assert.equal(staleIntermediate.byId["mac-1"]?.name, "Lab")
+  assert.equal(staleIntermediate.byId["mac-1"]?.machineName, "Lab")
+
+  // Renaming back to an earlier name works cleanly.
+  const backToOriginal = applyKernelRenamed(staleIntermediate, kernelId("mac-1"), "Mac")
+  assert.equal(backToOriginal.byId["mac-1"]?.name, "Mac")
+  assert.equal(backToOriginal.byId["mac-1"]?.machineName, "Mac")
+})
+
+test("row 1625: live Navigator propagates machine renames without polling across same machine, another machine, offline-during-rename, and two renames in a row", async () => {
+  const directory = new FakeDirectory()
+  directory.entries = [
+    entry("host", { displayName: "Host", machineId: "m-host", machineName: "Host" }),
+    entry("peer", { displayName: "Peer", machineId: "m-peer", machineName: "Peer" }),
+  ]
+  const links = new Map<string, FakeLink>()
+  const timers = manualTimers()
+  const data = createDataStore({ principal: "owner", persistence: null })
+  const navigator = startNavigator({
+    directory,
+    data,
+    schedule: timers.schedule,
+    openKernelLink(id) {
+      const link = new FakeLink(id)
+      link.answer = request => "GetRoomListSnapshot" in request ? reply(snapshot([])) : {}
+      links.set(id, link)
+      return link
+    },
+  })
+  try {
+    await settle()
+    const host = links.get("host")!
+    const peer = links.get("peer")!
+    host.setStatus({ state: "ready", protocol: 1051 })
+    peer.setStatus({ state: "ready", protocol: 1051 })
+    await settle()
+
+    // 1. Page open on the same machine: relay_status_changed renames host and updates remembered kernelsResource.
+    host.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "host", machine_id: "m-host", machine_alias: "Desk Mac", os_machine_name: "host-os", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["host"]?.name, "Desk Mac")
+    assert.equal(navigator.kernels.get().byId["host"]?.machineName, "Desk Mac")
+    const remembered = data.view(kernelsResource, null, undefined)
+    assert.equal(remembered.state, "data")
+    assert.equal(remembered.data.find(item => item.kernelId === "host")?.displayName, "Desk Mac")
+
+    // 2. Two renames in a row: Desk Mac -> Studio Mac, then stale directory carrying Host or Desk Mac must not revert.
+    host.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "host", machine_id: "m-host", machine_alias: "Studio Mac", os_machine_name: "host-os", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["host"]?.name, "Studio Mac")
+    directory.entries = [
+      entry("host", { displayName: "Desk Mac", machineId: "m-host", machineName: "Desk Mac" }),
+      entry("peer", { displayName: "Peer", machineId: "m-peer", machineName: "Peer" }),
+    ]
+    directory.changed()
+    await settle()
+    assert.equal(navigator.kernels.get().byId["host"]?.name, "Studio Mac", "stale intermediate directory name does not revert second rename")
+
+    // 3. Page open on another machine: remote_machines_changed from host renames peer even without peer emitting relay_status_changed.
+    host.emit({
+      event: "remote_machines_changed",
+      machines: [{ machine_id: "m-peer", machine_alias: "Build Box", display_name: "Build Box", presence: "online", kernels: [{ kernel_id: "peer", local_protocol: 1051 }] }],
+      offline_machines: [],
+    } as never)
+    assert.equal(navigator.kernels.get().byId["peer"]?.name, "Build Box")
+    assert.equal(navigator.kernels.get().byId["peer"]?.machineName, "Build Box")
+
+    // 4. Machine offline during the rename: peer drops offline, gets renamed while offline, and returns online with the new name.
+    peer.setStatus({ state: "unreachable", reason: "offline" })
+    host.emit({
+      event: "remote_machines_changed",
+      machines: [],
+      offline_machines: [{ machine_id: "m-peer", display_name: "Build Box 2", last_seen_ms: 500 }],
+    } as never)
+    assert.equal(navigator.kernels.get().byId["peer"]?.name, "Build Box 2")
+    assert.equal(navigator.kernels.get().byId["peer"]?.machineName, "Build Box 2")
+
+    // When peer reconnects and its ready link reports an even newer machineName from RelayStatus discovery, it updates at once.
+    peer.setStatus({ state: "ready", protocol: 1051, machineName: "Build Box 3" } as never)
+    assert.equal(navigator.kernels.get().byId["peer"]?.name, "Build Box 3")
+    assert.equal(navigator.kernels.get().byId["peer"]?.machineName, "Build Box 3")
+  } finally {
+    await navigator.close()
+  }
 })

@@ -7,6 +7,8 @@ import type { KernelEventContext } from "@chariox/kernel-transport/browser-kerne
 /** The part of `BrowserKernelClient` a link uses; tests stand in for the transport with it. */
 export interface KernelLinkClient {
   readonly localDaemonProtocolVersion: number | undefined
+  /** The kernel's machine display name, known once protocol discovery answers `RelayStatus`. */
+  readonly machineName?: string | null
   /** The kernel's relay public key, known once the control connection is open. */
   readonly relayPublicKey?: string | null
   connect(): Promise<void>
@@ -164,7 +166,7 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
     if (closed || attempting) return
     attempting = true
     connect(transport).then(
-      () => { attempting = false; failedReconnects = 0; setStatus({ state: "ready", protocol: transport.localDaemonProtocolVersion ?? null }) },
+      () => { attempting = false; failedReconnects = 0; setStatus({ state: "ready", protocol: transport.localDaemonProtocolVersion ?? null, ...(transport.machineName ? { machineName: transport.machineName } : {}) }) },
       error => {
         attempting = false
         if (closed) return
@@ -200,7 +202,7 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
   })()
   void client.catch(refuseOpen)
   client.then(
-    connected => setStatus({ state: "ready", protocol: connected.localDaemonProtocolVersion ?? null }),
+    connected => setStatus({ state: "ready", protocol: connected.localDaemonProtocolVersion ?? null, ...(connected.machineName ? { machineName: connected.machineName } : {}) }),
     error => {
       setStatus(lost(error))
       const transport = created

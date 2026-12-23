@@ -109,3 +109,26 @@ test("another machine's connection comes from this device's kernel, bound to the
   await page.link.close()
   await assert.rejects(machines.relayAccess.grant({ targetDaemonId: "kernel-studio", publicKeyThumbprint: "key" }), /not connected/)
 })
+
+test("row 1625: relay_status_changed updates this device's name live (with or without Cloud) and remote_machines_changed updates offline machine names", async () => {
+  for (const cloud of [true, false]) {
+    const machines = localUiMachines(own, cloud, never)
+    let changes = 0
+    machines.directory.onChanged(() => { changes++ })
+    const page = ownLink(() => ({ RemoteMachinesListed: { machines: [machine(["kernel-studio"])], offline_machines: [] } }))
+    machines.useOwnLink(page.link)
+    await page.ready()
+    const before = changes
+    page.event({ event: "relay_status_changed", status: { machine_alias: "Desk Phone", os_machine_name: "mobian" } })
+    assert.equal((await machines.directory.list())[0]?.displayName, "Desk Phone", `cloud=${cloud} updates own name on first rename`)
+    assert.equal(changes, before + 1)
+    page.event({ event: "relay_status_changed", status: { machine_alias: "Pocket Phone", os_machine_name: "mobian" } })
+    assert.equal((await machines.directory.list())[0]?.displayName, "Pocket Phone", `cloud=${cloud} updates own name on second rename`)
+    if (cloud) {
+      page.event({ event: "remote_machines_changed", machines: [], offline_machines: [{ machine_id: "machine-studio", display_name: "Studio Renamed Offline", last_seen_ms: 2 }] })
+      const studio = (await machines.directory.list()).find(entry => entry.kernelId === "kernel-studio")
+      assert.equal(studio?.displayName, "Studio Renamed Offline")
+      assert.equal(studio?.machineName, "Studio Renamed Offline")
+    }
+  }
+})

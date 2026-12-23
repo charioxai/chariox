@@ -20,7 +20,7 @@ export type RelayTokenIssuer = "cloud" | "kernel" | "pasted"
 export type KernelLinkStatus =
   | { readonly state: "connecting" }
   /** `protocol` is null when nothing reported it (a self-hosted relay); features then ask the kernel. */
-  | { readonly state: "ready"; readonly protocol: number | null }
+  | { readonly state: "ready"; readonly protocol: number | null; readonly machineName?: string | null }
   /**
    * `since` is the last known good time. `transportReady` marks a late health probe on an unchanged transport.
    * `networkOffline`: this device itself reports no network, so the link is certainly down but the kernel is not known to be gone.
