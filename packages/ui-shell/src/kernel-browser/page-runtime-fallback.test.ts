@@ -218,8 +218,13 @@ test("MP-08/MP-10 transient byte_budget recovery probes in background, drains vi
     )
 
     // Partial prefix on mirror #3 must keep live video visible and accepting input.
-    handlers[2].packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: false, css_width: 910, css_height: 460, device_scale_factor: 1 })
+    const prefix = { wire: 2, sequence: 1, reset: true, snapshot_complete: false, document_id: "d2", css_width: 910, css_height: 460, device_scale_factor: 1 }
+    // Row 1448: the real attach asks this before every reset. The live video already shows the page and hides the copy: a held
+    // copy never counts as painted and could not take over, a transition would open a second video.
+    assert.equal(handlers[2].prepareReset(prefix), false, "a background copy is not held back")
+    handlers[2].packet(prefix)
     await tick()
+    assert.equal(displays, 1, "a background probe must not open a second video of the same tab")
     assert.equal(canvas.hidden, false, "partial mirror must not hide live video")
     runtime.input({ kind: "text", text: "x" })
     await tick()
@@ -236,6 +241,7 @@ test("MP-08/MP-10 transient byte_budget recovery probes in background, drains vi
     for (let i = 0; i < 60 && !events.includes("display_close"); i++) {
       await new Promise(resolve => setTimeout(resolve, 5))
     }
+    assert.equal(displays, 1, "taking over needs no second video either")
     assert.equal(mirrors, 3, "promoted background probe must become active mirror without a 4th subscribe")
     assert.equal(canvas.hidden, true)
     assert.equal((container.style as any).opacity, "")
@@ -443,4 +449,60 @@ test("Row 1448: a display that answers at once without a frame never keeps the p
     assert.ok(reads > 1, `asks again before the first frame, got ${reads}`)
     assert.ok(reads <= 12, `asks with growing pauses, got ${reads}`)
   } finally { await runtime.close() }
+})
+
+test("Row 1448: a navigation during a background probe asks for the new document's mirror without a second video", async () => {
+  const { container, canvas } = fakeSurface()
+  let displays = 0
+  const handlers: any[] = [], closed: number[] = [], modes: string[] = []
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container,
+      canvas,
+      transientFallbackRetryMs: 25,
+      onMode: mode => modes.push(mode),
+      onError: assert.fail,
+      onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        const index = handlers.push(h)
+        return { renderer: { frame: { id: `m${index}` }, painted: true }, close: async () => { closed.push(index) } }
+      }) as any,
+      display: async () => {
+        displays++
+        let done = false
+        return {
+          viewport: { width: 910, height: 460 },
+          documentId: "d1",
+          next: async () => { await new Promise(resolve => setTimeout(resolve, 10)); return !done },
+          input: async () => {},
+          close: async () => { done = true },
+        }
+      },
+    },
+  )
+  const until = async (what: () => boolean) => { for (let i = 0; i < 80 && !what(); i++) await new Promise(resolve => setTimeout(resolve, 10)) }
+  const packet = { wire: 2, sequence: 1, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, device_scale_factor: 1 }
+  try {
+    await tick()
+    handlers[0].packet(packet)
+    handlers[0].packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+    await until(() => handlers.length === 2)
+    handlers[1].preparing({ wire: 2, sequence: 1, fallback: "navigation_preview", document_id: "d2" })
+    await until(() => handlers.length === 3)
+    assert.equal(handlers.length, 3, "the probe starts again for the new document")
+    assert.ok(closed.includes(2), "the overtaken probe is closed")
+    assert.equal(displays, 1, "the live video stays the only one")
+    assert.equal(handlers[2].prepareReset({ ...packet, document_id: "d2" }), false)
+    handlers[2].packet({ ...packet, document_id: "d2" })
+    await until(() => modes.filter(mode => mode === "mirror").length === 2)
+    assert.deepEqual(modes, ["mirror", "video", "mirror"])
+    assert.equal(displays, 1)
+  } finally {
+    await runtime.close()
+  }
 })

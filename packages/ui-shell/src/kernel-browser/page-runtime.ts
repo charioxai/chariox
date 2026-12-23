@@ -470,6 +470,9 @@ export function startBrowserPage(options: {
     previewHistoryEpoch=()=>active&&current?(transition?.historyEpoch??0):undefined
     const prepareNavigation=(packet:Mirror2Packet)=>{
       if(!active||!current)return
+      // Row 1448: behind live video the page is on screen already. A transition here would open a second video of the same
+      // Tab and wait for a mirror that is not the shown one yet: ask again for the new document's copy instead.
+      if(bgMode){options.onNavigation?.("committed",packet.document_id);advanceProbe?.();stopBgProbe();return}
       const nav=ensureTransition()
       regions?.update([]);mirrorSelection=undefined
       nav.begin(packet);options.onNavigation?.("committed",packet.document_id)
@@ -493,6 +496,8 @@ export function startBrowserPage(options: {
         ...(options.videoFallback !== false ? {preparing:prepareNavigation} : {}),
         prepareReset:(packet:Mirror2Packet)=>{
           if(!active||!current)return false
+          // Built out of sight behind the live video, so it is not held: present() takes over as soon as it has painted.
+          if(bgMode)return false
           if(heldMirror&&!videoPainted&&!transition?.active)return true
           if(options.videoFallback===false||!videoPainted&&!transition?.active)return false
           prepareNavigation(packet);return true
