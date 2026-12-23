@@ -11,6 +11,7 @@ import { windowIcon, windowTitle } from "./window-title.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { leaveMoving } from "./phone-leave.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import { afterPicture } from "./after-picture.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { isDeliberateSwipeUp, isUpwardSwipeLock, SWIPE_CANCEL_X_PX, useOverviewSwipeClose } from "./use-overview-swipe-close.js"
 
@@ -109,22 +110,9 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk: cur
       onChoose(winId, tabId)
       return
     }
-    let done = false
-    const finish = () => {
-      if (done) return
-      done = true
-      closeCleanupRef.current?.()
-      closeCleanupRef.current = null
-      onChoose(winId, tabId)
-    }
     const ZOOM_MS = 115
-    const onEnd = (event: TransitionEvent) => { if (event.target === layer && event.propertyName === "opacity") finish() }
-    layer.addEventListener("transitionend", onEnd)
-    const timer = setTimeout(finish, ZOOM_MS + 25)
-    closeCleanupRef.current = () => {
-      layer.removeEventListener("transitionend", onEnd)
-      clearTimeout(timer)
-    }
+    // From its first picture on the zoom runs by itself: the window is built meanwhile and comes in below it.
+    closeCleanupRef.current = afterPicture(view ?? null, () => onChoose(winId, tabId))
     cardEl.style.transition = `transform ${ZOOM_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`
     cardEl.style.transform = "scale(1.22)"
     layer.style.transition = `opacity ${ZOOM_MS}ms ease-out`

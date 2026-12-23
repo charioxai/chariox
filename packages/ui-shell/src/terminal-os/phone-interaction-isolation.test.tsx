@@ -1385,7 +1385,7 @@ test("1394 Wave 24: PhoneWindowSwitcher isolates .desktop, animates zoom on card
   assert.equal(promptBar.getAttribute("data-phone-switcher"), "true")
   assert.equal(dock.getAttribute("data-phone-switcher"), null, ".dock is already content-visibility:hidden under an open phone window")
 
-  // Card tap starts compositor zoom immediately and commits onChoose on opacity transitionend.
+  // Card tap starts compositor zoom immediately and commits onChoose after its first picture (here without pictures: after 120 ms).
   const layer = host.querySelector<HTMLElement>(".phone-switcher-layer")!
   const card = host.querySelector<HTMLElement>("[data-phone-card='w1']")!
   const openBtn = host.querySelector<HTMLButtonElement>(".phone-card-open")!
@@ -1394,11 +1394,7 @@ test("1394 Wave 24: PhoneWindowSwitcher isolates .desktop, animates zoom on card
   assert.equal(card.style.transform, "scale(1.22)")
   assert.equal(layer.style.opacity, "0")
   assert.equal(chosen.length, 0)
-  await act(async () => {
-    const ev = new window.Event("transitionend", { bubbles: true })
-    Object.assign(ev, { propertyName: "opacity" })
-    layer.dispatchEvent(ev)
-  })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 130)) })
   assert.deepEqual(chosen, [["w1", "w1"]])
 
   // useFastTouchTap fires click synchronously on clean touchend and cancels on drag >= 10px.
@@ -2955,11 +2951,7 @@ test("1394 Wave 45: PhoneWindowSwitcher skips offsetHeight on tap, coalesces scr
   assert.equal(offsetHeightReads1, 0, "chooseCard must not force layout via layer.offsetHeight")
   assert.equal(card1.style.transform, "scale(1.22)", "chooseCard still starts compositor zoom without offsetHeight")
   assert.equal(layer1.style.opacity, "0")
-  await act(async () => {
-    const ev = new window.Event("transitionend", { bubbles: true })
-    Object.assign(ev, { propertyName: "opacity" })
-    layer1.dispatchEvent(ev)
-  })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 130)) })
   assert.deepEqual(chosen, [["w1", "w1"]])
 
   // 2) Two-card switcher: multiple scroll events coalesce into one rAF and cancel cleanly on unmount.

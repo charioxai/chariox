@@ -37,8 +37,10 @@ for (const early of [false, true]) test(`row 1394: a list whose window was chose
       assert.equal(copy(), "changed", "an open list follows its windows")
     }
     await act(async () => { before[1]!.querySelector<HTMLButtonElement>(".phone-card-open")!.click() })
-    await act(async () => { t.mock.timers.tick(140) })
-    assert.deepEqual(chosen, ["b"])
+    assert.deepEqual([chosen, layer.style.opacity], [[], "0"], "the list begins to go in a picture of its own")
+    await act(async () => { t.mock.timers.tick(16) })
+    await act(async () => { t.mock.timers.tick(0) })
+    assert.deepEqual(chosen, ["b"], "the window is built from the list's first picture on, not after its movement")
     await show({ id: "d", name: "Desk", focusedWindowId: "b", windows: [{ ...windows[1], minimized: false }], splits: [] }, true)
     assert.deepEqual(cards(), before, "it stays as it was")
     const field = document.createElement("textarea"), escape = new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })

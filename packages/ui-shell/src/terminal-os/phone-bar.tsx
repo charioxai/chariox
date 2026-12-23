@@ -30,8 +30,8 @@ const noopSubscribe = () => () => {}
 
 /** `leaving`: a window was chosen. The list is not seen any more and stays until the window has come in. */
 type SwitcherPhase = "closed" | "prewarm" | "open" | "leaving"
-/** Taking the list with its copied pages away is long work: it waits until the chosen window stands still (ms). */
-const SWITCHER_LEFT_MS = 400
+/** Taking the list with its copied pages away is long work: it waits until the chosen window and, as a rule, its page are there (ms). */
+const SWITCHER_LEFT_MS = 1200
 
 const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cameraIndicator, agentPresence, audioIndicator, totals, onDesk, onDesks, onChoose, onStart, onClose, onCloseTab, shortcuts, fullscreen, toggleFullscreen, outline, rooms, roomsStore, startOrigin, topBarRight, topBarSlotContext }: {
   desk: Desk | null; name: string; frame?: WindowFrame; usage: ReactNode; /** The machine chip, the one place that picks the machine. */ machine: ReactNode; cameraIndicator?: ReactNode; agentPresence?: ReactNode; audioIndicator?: ReactNode; totals: PersonAgentTotals

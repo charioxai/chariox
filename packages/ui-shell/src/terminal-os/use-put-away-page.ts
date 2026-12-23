@@ -1,20 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { afterPicture } from "./after-picture.js"
 
 // As long as a Tab that is not shown keeps its stream (page-runtime hideGraceMs).
 const PUT_AWAY_GRACE_MS = 60_000
-// A page that draws nothing (a hidden one) gets no frames: then this long is enough.
-const DRAWN_LATEST_MS = 120
-
-/** Runs `then` right after the next picture. A movement that has begun in it goes on by itself, so longer work holds nothing up. The answer calls it off. */
-function afterPicture(view: Window | null, then: () => void): () => void {
-  let frame = 0
-  const run = () => { view?.cancelAnimationFrame?.(frame); clearTimeout(timer); then() }
-  let timer = setTimeout(run, DRAWN_LATEST_MS)
-  if (typeof view?.requestAnimationFrame === "function") frame = view.requestAnimationFrame(() => { clearTimeout(timer); timer = setTimeout(run, 0) })
-  return () => { view?.cancelAnimationFrame?.(frame); clearTimeout(timer) }
-}
 
 /** Lets go of the one page that is kept. A phone keeps the page put away last, never one for each window. */
 let letGo: (() => void) | null = null
