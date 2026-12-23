@@ -1766,6 +1766,11 @@ impl RuntimeSession {
             self.focused_agent_id = None;
             self.clear_attachments();
             self.prompt_runtime.clear();
+            for agent in Arc::make_mut(&mut self.agents) {
+                if agent.state() == crate::agent::AgentState::Working {
+                    agent.set_state(crate::agent::AgentState::Idle);
+                }
+            }
         }
 
         true
