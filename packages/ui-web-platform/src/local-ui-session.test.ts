@@ -350,6 +350,35 @@ test("the local connection supplies one direct machine and no hosted identity", 
   assert.deepEqual(requests, [location.origin + "/v1/local-ui/session"])
 })
 
+test("the page works on over the connection that named its account, and later links get their own", async t => {
+  const location = new URL("http://127.0.0.1:44123/terminal?local_ui=1")
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    kernel_id: "local-machine", daemon_public_key: "test-public-key", endpoint_epoch: "first", ws_url: "ws://127.0.0.1:44123/v1/browser", cloud_origin: null,
+  }))
+  const opened: { asked: number; closed: boolean }[] = []
+  const openLink = (() => {
+    const state = { asked: 0, closed: false }
+    opened.push(state)
+    return {
+      send: async () => { state.asked++; return { CloudRelayStatus: { profile: { user_id: "person-1" } } } },
+      status: () => ({ state: "ready" }), onStatus: () => () => {}, onEvent: () => () => {},
+      close: async () => { state.closed = true },
+    }
+  }) as unknown as NonNullable<Parameters<typeof connectLocalUi>[1]>
+  const connection = await connectLocalUi({ defaultView: { location } } as unknown as Document, openLink)
+  await connection.identity.principal()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(opened, [{ asked: 1, closed: false }], "one connection asks whose page it is and stays open")
+  const working = connection.openKernelLink(connection.localKernelId)
+  assert.equal(opened.length, 1, "the page works on over the same connection")
+  connection.openKernelLink(connection.localKernelId)
+  assert.equal(opened.length, 2, "a further link is a connection of its own")
+  await working.close()
+  assert.deepEqual(opened.map(link => link.closed), [true, false])
+  connection.openKernelLink(connection.localKernelId)
+  assert.equal(opened.length, 3, "a closed first connection is not handed out again")
+})
+
 test("row 1374: the local page's Browser connects straight to this device's kernel and asks no other site", async t => {
   const kernelKeys = await createRelayKeypair()
   const location = new URL("http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1")

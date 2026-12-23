@@ -335,13 +335,17 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
     localLease: async () => ({ relayToken: "local-ui" }),
   }
 
-  /** The account this device is signed in to, asked over a connection of its own: the page opens its others for a person. */
+  /**
+   * The page's first link to its own kernel. It names the account while the shell still loads, and the first part of the page that
+   * asks for this kernel then works on over it: a second connection would open only after the shell and keep an incoming call from the screen that long.
+   */
+  let firstLink: ReturnType<typeof openOwnLink> | null = null
+  let firstLinkTaken = false
+  /** The account this device is signed in to. */
   const signedInAccount = async () => {
-    const link = openOwnLink()
-    try {
-      const answer = await link.send<{ readonly CloudRelayStatus?: { readonly profile?: CloudRelayProfile | null } }>(cloudRelayStatusRequest())
-      return answer.CloudRelayStatus?.profile?.user_id ?? null
-    } finally { void link.close() }
+    firstLink ??= openOwnLink()
+    const answer = await firstLink.send<{ readonly CloudRelayStatus?: { readonly profile?: CloudRelayProfile | null } }>(cloudRelayStatusRequest())
+    return answer.CloudRelayStatus?.profile?.user_id ?? null
   }
   let principal: string | null = null
   let person: Promise<string> | null = null
@@ -381,7 +385,12 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
     }),
   })
 
-  const openKernelLink = (kernelId: KernelId) => kernelId === session.kernelId ? machines.useOwnLink(openOwnLink()) : links.open(kernelId)
+  const openKernelLink = (kernelId: KernelId) => {
+    if (kernelId !== session.kernelId) return links.open(kernelId)
+    const link = firstLinkTaken ? openOwnLink() : firstLink ??= openOwnLink()
+    firstLinkTaken = true
+    return machines.useOwnLink(link)
+  }
 
   const callScreenDrawn = (card: string, agoMs: number) => { void reportCallScreenDrawn(win.location.origin, card, agoMs) }
 
