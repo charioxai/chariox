@@ -265,6 +265,7 @@ jobs:
           --step "Test Chromium launch and sandbox probing"
           --kind node-test --
           node --test --test-concurrency=1
+          apps/kernel/slice-linux-docker/browser-controller-packaging.test.mjs
           apps/kernel/slice-linux-docker/chromium-sandbox.test.mjs
           apps/kernel/slice-linux-docker/provision-desktop-audio.test.mjs
           apps/kernel/slice-linux-docker/docker/chromium-sandbox-probe.test.mjs
