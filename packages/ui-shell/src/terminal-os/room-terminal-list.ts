@@ -90,6 +90,8 @@ function sameTerminalSummary(left: RoomTerminalSummary, right: RoomTerminalSumma
   )
 }
 
+const runsProgram = (terminal: RoomTerminalSummary) => terminal.status.state === "running" && terminal.driver.state === "busy"
+
 /**
  * The terminals the kernel holds for a Room. While a shown terminal streams, its stream carries them when they change;
  * otherwise the list is read again every few seconds while a view shows it and the tab is shown. A hidden tab asks
@@ -102,6 +104,8 @@ export class RoomTerminalList {
   private readonly listeners = new Set<() => void>()
   private stopPolling: (() => void) | null = null
   private stopped = false
+  /** Terminals the person closed: never shown again unless the kernel refuses. */
+  private readonly closing = new Set<string>()
   private notices: readonly string[] = []
   /** Streams that keep the list current now. */
   private streams = 0
@@ -190,22 +194,35 @@ export class RoomTerminalList {
     return terminal
   }
 
-  async close(terminalId: string): Promise<void> {
+  /**
+   * Closes a terminal. It leaves with the press, and stands in its place again when the kernel does not close it.
+   * With `unlessBusy` a terminal whose program runs stays and the answer is "busy": the person is asked first.
+   */
+  async close(terminalId: string, unlessBusy = false): Promise<"closed" | "busy"> {
     const client = this.deps.client()
-    if (!client) return
-    // The kernel routes by `host_agent`: a terminal on a worker is closed through that worker.
-    let hostAgent: string | undefined
-    for (let i = 0; i < this.current.terminals.length; i++) {
-      const known = this.current.terminals[i]!
-      if (known.terminal_id === terminalId) { hostAgent = known.host_agent; break }
+    if (!client) throw new Error("No link to the machine.")
+    const at = this.current.terminals.findIndex(known => known.terminal_id === terminalId), closed = this.current.terminals[at]
+    if (unlessBusy && closed && runsProgram(closed)) return "busy"
+    this.closing.add(terminalId)
+    this.put(this.current.terminals.filter(known => known.terminal_id !== terminalId))
+    const back = (terminal = closed) => {
+      this.closing.delete(terminalId)
+      if (terminal && !this.stopped) this.put([...this.current.terminals.slice(0, at), terminal, ...this.current.terminals.slice(at)])
     }
-    expectRoomTerminalResult(await client.send(closeRoomTerminalRequest(hostAgent ? { ...this.deps.target, hostAgent } : this.deps.target, terminalId)), "closed")
-    const remaining: RoomTerminalSummary[] = []
-    for (let i = 0; i < this.current.terminals.length; i++) {
-      const known = this.current.terminals[i]!
-      if (known.terminal_id !== terminalId) remaining.push(known)
+    try {
+      if (unlessBusy) {
+        // The list is up to three seconds old; a program started since then still counts. A list that does not come leaves what was known.
+        const now = await client.send(listRoomTerminalsRequest(this.deps.target)).then(answer => expectRoomTerminalResult(answer, "listed").terminals.find(known => known.terminal_id === terminalId), () => undefined)
+        if (now && runsProgram(now)) { back(now); return "busy" }
+      }
+      // The kernel routes by `host_agent`: a terminal on a worker is closed through that worker.
+      const hostAgent = closed?.host_agent
+      expectRoomTerminalResult(await client.send(closeRoomTerminalRequest(hostAgent ? { ...this.deps.target, hostAgent } : this.deps.target, terminalId)), "closed")
+      return "closed"
+    } catch (error) {
+      back()
+      throw error
     }
-    this.set(remaining)
   }
 
   /** Only a view that has not loaded says so: once terminals are remembered, a read that fails stays silent and the next one retries. */
@@ -221,7 +238,15 @@ export class RoomTerminalList {
     for (const listener of this.listeners) listener()
   }
 
-  private set(listed: readonly RoomTerminalSummary[]): void {
+  private put(terminals: readonly RoomTerminalSummary[]): void {
+    this.current = { ...this.current, terminals }
+    this.deps.onTerminals?.(terminals)
+    for (const listener of this.listeners) listener()
+  }
+
+  private set(all: readonly RoomTerminalSummary[]): void {
+    // A list read before the kernel closed one still names it; an id is never given twice.
+    const listed = this.closing.size === 0 ? all : all.filter(terminal => !this.closing.has(terminal.terminal_id))
     const byId = new Map<string, RoomTerminalSummary>()
     for (let i = 0; i < listed.length; i++) {
       const terminal = listed[i]!

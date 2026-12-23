@@ -47,6 +47,8 @@ const maxTerminals = 16
 /** A failure goes to the log; a refusal also goes to the pane, in the kernel's own words (see `refusalText`). */
 const logFailure = (what: string) => (error: unknown) => console.warn(`The kernel did not ${what}`, error instanceof Error ? error.message : String(error))
 
+const closeRefusal = (error: unknown): string => refusalText(error) ?? "Could not close this terminal. Try again."
+
 /** Why a terminal ended, in one or two words. */
 const endedWord = (status: RoomTerminalSummary["status"]) => {
   if (status.state !== "ended") return ""
@@ -128,12 +130,11 @@ const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, cl
   }, [active?.terminal_id, terminals.length])
   const dismiss = useCallback(() => setAsking(null), [])
   useMenuKeys(!phone && asking ? tabStrip.current?.querySelector<HTMLElement>(`[data-terminal-close="${asking}"]`) ?? null : null, confirmation, dismiss, false)
-  const closeTerminal = async (id: string) => {
-    // The list is up to three seconds old; a program started since then still counts.
-    await list.refresh()
-    const current = list.state.terminals.find(terminal => terminal.terminal_id === id)
-    if (current?.status.state === "running" && current.driver.state === "busy") setAsking(id)
-    else await list.close(id)
+  const closeTerminal = async (id: string, unlessBusy = true) => {
+    try {
+      if (await list.close(id, unlessBusy) === "busy") setAsking(id)
+      else setOpenRefusal(null)
+    } catch (error) { setOpenRefusal(closeRefusal(error)); logFailure("close a Room terminal")(error) }
   }
   const asked = terminals.find(terminal => terminal.terminal_id === asking)
   // A new terminal opens on the machine of the agent selected in the Room; an agent without a machine of its own leaves it on the Room's kernel.
@@ -162,8 +163,8 @@ const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, cl
         const match = command.terminal === undefined ? active : named(command.terminal)
         if (!match) return notFound(command.terminal ?? "shown")
         if (terminals.length <= 1) return { done: false, code: "last_terminal", message: "The Room's last terminal stays open; open another one first" }
-        if (command.force) { setAsking(null); void list.close(match.terminal_id).catch(logFailure("close a Room terminal")) }
-        else void closeTerminal(match.terminal_id).catch(logFailure("close a Room terminal"))
+        if (command.force) { setAsking(null); void closeTerminal(match.terminal_id, false) }
+        else void closeTerminal(match.terminal_id)
         return { done: true }
       }
       case "retry":
@@ -190,7 +191,7 @@ const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, cl
             <ActionControl action="room.terminal"><button type="button" className="window-tab-main" role="tab" aria-selected={id === active?.terminal_id} data-terminal-tab={id} data-tooltip={machine ? `${terminal.title} · ${machine.name}` : terminal.title} data-tooltip-placement="bottom" data-tooltip-overflow="span" onClick={() => { setChosen(id); setChoosing(false) }}>
               <Icon name="code" /><TabText label={terminal.title} agent={drivingAgent(terminal, agents)} agentLine={agentLine} />{machine ? <RoomRoute machine={machine} /> : null}
             </button></ActionControl>
-            {terminals.length > 1 ? <ActionControl action="room.terminal"><button type="button" className="window-tab-action window-tab-close" data-terminal-close={id} aria-label={`Close ${terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeTerminal(id).catch(logFailure("close a Room terminal")) }}><Icon name="close" /></button></ActionControl> : null}
+            {terminals.length > 1 ? <ActionControl action="room.terminal"><button type="button" className="window-tab-action window-tab-close" data-terminal-close={id} aria-label={`Close ${terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeTerminal(id) }}><Icon name="close" /></button></ActionControl> : null}
           </div>
         })}
       </div>
@@ -200,7 +201,7 @@ const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, cl
         <span><strong>Close {asked.title}?</strong><small>A program is still running.</small></span>
         <span className="dialog-actions">
           <ActionControl action="room.terminal"><button type="button" className="button-secondary" onClick={() => setAsking(null)}>Cancel</button></ActionControl>
-          <ActionControl action="room.terminal"><button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void list.close(asked.terminal_id).catch(logFailure("close a Room terminal")) }}>Close</button></ActionControl>
+          <ActionControl action="room.terminal"><button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void closeTerminal(asked.terminal_id, false) }}>Close</button></ActionControl>
         </span>
       </div> : null
   return <section ref={root} className="workspace-surface workspace-terminal" data-room-terminal aria-label="Room terminal">
@@ -495,12 +496,12 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
 
   const dismiss = useCallback(() => setAsking(null), [])
   useMenuKeys(!phone && asking ? tabStrip.current?.querySelector<HTMLElement>(`[data-terminal-close="${asking}"]`) ?? null : null, confirmation, dismiss, false)
-  const closeEntry = async (entry: (typeof entries)[number]) => {
+  const closeEntry = async (entry: (typeof entries)[number], unlessBusy = true) => {
     if (!entry.pool) return
-    await entry.pool.list.refresh()
-    const current = entry.pool.list.state.terminals.find(t => t.terminal_id === entry.terminal.terminal_id)
-    if (current?.status.state === "running" && current.driver.state === "busy") setAsking(entry.key)
-    else await entry.pool.list.close(entry.terminal.terminal_id)
+    try {
+      if (await entry.pool.list.close(entry.terminal.terminal_id, unlessBusy) === "busy") setAsking(entry.key)
+      else setOpenRefusal(null)
+    } catch (error) { setOpenRefusal(closeRefusal(error)); logFailure("close a kernel terminal")(error) }
   }
   const asked = entries.find(entry => entry.key === asking)
   const refusals = [openRefusal, ...kernels.flatMap(k => { const st = pools.current.get(k.id)?.list.state; return st ? [st.refusal, ...st.notices] : [] })].filter((text): text is string => text !== null)
@@ -516,7 +517,7 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
             onClick={() => { setChosen(entry.key); setChoosing(false) }}>
             <Icon name="code" /><TabText label={entry.terminal.title} agent={undefined} agentLine={undefined} />
           </button>
-          {entries.length > 1 ? <button type="button" className="window-tab-action window-tab-close" data-terminal-close={entry.key} aria-label={`Close ${entry.terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeEntry(entry).catch(logFailure("close a kernel terminal")) }}><Icon name="close" /></button> : null}
+          {entries.length > 1 ? <button type="button" className="window-tab-action window-tab-close" data-terminal-close={entry.key} aria-label={`Close ${entry.terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeEntry(entry) }}><Icon name="close" /></button> : null}
         </div>
       })}
     </div>
@@ -529,7 +530,7 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
     <span><strong>Close {asked.terminal.title}?</strong><small>A program is still running.</small></span>
     <span className="dialog-actions">
       <button type="button" className="button-secondary" onClick={() => setAsking(null)}>Cancel</button>
-      <button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void asked.pool?.list.close(asked.terminal.terminal_id).catch(logFailure("close a kernel terminal")) }}>Close</button>
+      <button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void closeEntry(asked, false) }}>Close</button>
     </span>
   </div> : null
 
