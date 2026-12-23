@@ -946,7 +946,8 @@ impl VoiceService {
         tokio::spawn(async move {
             tokio::time::sleep(RELEASE_MODEL_AFTER).await;
             if model_use.load(Ordering::SeqCst) == latest {
-                engine.release();
+                // Stopping the voice waits for its process, so it never holds up other work.
+                let _ = tokio::task::spawn_blocking(move || engine.release()).await;
             }
         });
     }
