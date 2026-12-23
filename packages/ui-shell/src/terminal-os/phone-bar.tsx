@@ -143,7 +143,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     {agentPresence ? <div className="phone-agent-presence">{agentPresence}</div> : null}
     <PhoneConnectivityPill selected={selectedMachine} outline={outline} chipVisible={!(frame && folded)} />
     {localBack && <WindowPageHistory button={localBack} />}
-    <div className="phone-bar-host" data-has-window-menu={frame && (windowMenu || folded) ? "true" : undefined} style={{ display: "contents" }}>
+    <div className="phone-bar-host" style={{ display: "contents" }}>
     {frame ? <div ref={controlsRef} className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu ? "true" : undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
       {windowMenu && <PhoneLocalButton data-phone-local="window-menu" className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === "tabs"} onClick={e => { if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></PhoneLocalButton>}
       {folded && more(windowMenu ? "more-vertical" : "menu")}
