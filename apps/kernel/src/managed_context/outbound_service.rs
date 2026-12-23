@@ -2812,7 +2812,8 @@ mod tests {
 
     #[test]
     fn mp08_mp11_source_vault_classification_table_in_overlay_and_history() {
-        crate::test_support::isolated_env_test!();
+        // Each case starts about 90 git programs.
+        crate::test_support::isolated_env_test!(std::time::Duration::from_secs(600));
         let _lock = crate::env_lock::lock();
         use crate::managed_context::credential_free::tests::{boundary_cases, InlineShellFixture};
         for history in [false, true] {

@@ -413,6 +413,14 @@ fn row_1568_a_call_that_cuts_mobile_data_says_so_and_is_answered_or_declined_by_
                 .get_call("0", &modem_call)
                 .map_or(choice == "decline", |call| call.state == state)
         });
+        // The modem has the choice before the kernel's own action on the call is over.
+        wait_until(&harness, "the kernel's own record of the choice", || {
+            let open = open_calls(&harness);
+            match choice {
+                "answer" => open.iter().any(|call| call.state == CallState::Active),
+                _ => open.is_empty(),
+            }
+        });
         let _ = modem.remote_hangup("0", &modem_call);
         signal(&harness, ModemSignal::Calls);
         settle(&harness);

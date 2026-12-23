@@ -2156,7 +2156,8 @@ exit 0
 #[cfg(unix)]
 #[test]
 fn backup_restore_replaces_the_slice_in_order_and_leaves_it_stopped() {
-    crate::test_support::isolated_env_test!();
+    // Two whole restores: hundreds of guarded Docker calls, and each reads the process list.
+    crate::test_support::isolated_env_test!(std::time::Duration::from_secs(600));
     use std::os::unix::fs::PermissionsExt;
 
     let root = test_root("backup-restore-order");
