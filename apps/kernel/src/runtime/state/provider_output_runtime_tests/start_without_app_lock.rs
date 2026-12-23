@@ -21,8 +21,12 @@ struct Room {
 impl Room {
     /// `count` idle agents, none of which has a provider process.
     fn new(count: usize) -> Self {
+        Self::with_config(count, crate::config::DaemonConfig::for_tests())
+    }
+
+    fn with_config(count: usize, config: crate::config::DaemonConfig) -> Self {
         let workspace = crate::test_support::TestWorktree::new("start-without-app-lock");
-        let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+        let mut app = DaemonApp::bootstrap(config).unwrap();
         let (session, first) = crate::app::KernelSessionService::new(&mut app)
             .create_session(workspace.session_request().with_agent_defaults(
                 crate::session::SessionAgentDefaults {
@@ -71,7 +75,7 @@ impl Room {
         let prepared = crate::app::KernelPreparedPromptSubmission {
             session_id: self.session.clone(),
             prompt: crate::session::PromptQueueItem::new(
-                text,
+                text.replace(' ', "-"),
                 &self.attachment,
                 agent,
                 text,
@@ -110,6 +114,34 @@ impl Room {
             .filter(|run| run.agent_instance_id() == Some(agent))
             .map(|run| run.state())
             .collect()
+    }
+
+    fn goal(
+        &self,
+        agent: &str,
+    ) -> Option<crate::durable_state::agent_lifecycle::AgentTaskExecution> {
+        let store = &self.runtime.owned.durable_state_store;
+        let tasks = store.agent_tasks(Some(&self.session), Some(agent)).unwrap();
+        tasks.into_iter().find(|task| task.goal.is_some())
+    }
+
+    /// The owner's button on the goal as the page shows it now.
+    async fn press(&self, agent: &str, action: &str) -> Result<(), String> {
+        let task = self.goal(agent).unwrap();
+        let request = crate::local::SubmitPromptRequest {
+            session_id: self.session.clone(),
+            attachment_id: self.attachment.clone(),
+            target_agent_id: Some(agent.into()),
+            prompt: format!("/goal {action} {} {}", task.goal.unwrap().id, task.revision),
+            attachments: vec![],
+        };
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+        let answer = self.runtime.control_goal_prompt(&request, owner);
+        tokio::time::timeout(PROMPT_ANSWER, answer)
+            .await
+            .map_err(|_| format!("{action} waited for the held start"))?
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     async fn app_answers(&self) -> bool {
@@ -276,4 +308,55 @@ async fn row1514_a_queued_prompt_starts_its_provider_once_and_holds_back_no_othe
     assert_eq!(room.active(agent).as_deref(), Some("queued"));
     assert!(room.queued(agent).is_empty());
     assert_eq!(room.run_states(agent), [ProviderRunState::Running]);
+}
+
+/// Row 1649: Pause and Resume while the goal's first message still waits for its agent to start.
+/// A Resume let through there sent the work a second time beside that message, and the goal
+/// blocked for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row1649_resume_is_refused_until_the_goals_first_message_arrived() {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let room = Room::with_config(1, config);
+    let agent = room.agents[0].as_str();
+    let hold = ProviderInitializationHold::install(agent, HOLD_LIMIT);
+    let submission = room.submit(agent, "/goal write the report", false);
+    until("the start is held", || hold.holding()).await;
+
+    let paused = room.press(agent, "pause").await;
+    let early = room.press(agent, "resume").await;
+    let after_early = room.goal(agent).unwrap();
+    let still_held = hold.holding();
+    hold.release();
+    let first = submission.await.unwrap().unwrap();
+
+    assert_eq!(paused, Ok(()));
+    assert!(still_held, "both were pressed while the agent was starting");
+    let refused = early.expect_err("Resume was let through before the first message arrived");
+    assert!(
+        refused.contains("Wait until it has started, then press Resume again"),
+        "the refusal says what to do: {refused}"
+    );
+    assert_eq!(after_early.state, ExecutionState::Blocked);
+    assert!(after_early.goal.unwrap().paused, "the goal stays paused");
+
+    let lanes = room.runtime.provider_runtime_lanes.clone();
+    let dispatch = first.dispatch.expect("the first message has its turn");
+    room.runtime.spawn_prompt_dispatch(dispatch, lanes);
+
+    until("the paused goal's first message is stopped", || {
+        room.active(agent).is_none() && room.queued(agent).is_empty()
+    })
+    .await;
+    assert_eq!(room.press(agent, "resume").await, Ok(()));
+    let resumed = room.goal(agent).unwrap();
+    assert_eq!(resumed.state, ExecutionState::Working);
+    until("the resumed goal runs", || room.active(agent).is_some()).await;
+    assert_ne!(
+        room.active(agent).as_deref(),
+        Some("write the report"),
+        "the first message does not run beside the resumed goal"
+    );
+    assert!(room.queued(agent).is_empty(), "the work is sent once");
 }
