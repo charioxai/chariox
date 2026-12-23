@@ -807,6 +807,61 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(ctrl.on_call_state(False, False, 61.0), "arm_idle")
         self.assertEqual(ctrl.on_idle_timeout(68.0), "blank")
 
+    def _locked_while_it_rings(self, page):
+        ctrl, events, _scheduled, releases = self._make_controller()
+        if page is not None:
+            ctrl.on_page_shows(page, 0.0)
+        ctrl.on_call_state(True, False, 2.0)
+        ctrl.on_lock_changed(True, True, 2.1)
+        self.assertFalse(ctrl.screen_off)
+        return ctrl, events, releases
+
+    def test_row_1884_locking_before_the_ringing_call_is_drawn_hides_the_open_page(self):
+        ctrl, _events, releases = self._locked_while_it_rings((False, False))
+        self.assertTrue(ctrl.cover_visible)
+        # The lock screen alone is not enough: the call belongs on top of it.
+        ctrl.on_page_shows((True, False), 2.3)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_page_shows((True, True), 2.5), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(2.5 + releases[-1][1]), "hide_cover")
+        self.assertFalse(ctrl.screen_off)
+
+    def test_row_1884_a_silent_page_leaves_the_picture_of_a_ringing_call_and_not_black(self):
+        ctrl, _events, _releases = self._locked_while_it_rings((False, False))
+        self.assertEqual(ctrl.on_cover_release_timeout(2.1 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertFalse(ctrl.screen_off)
+        self.assertIsNone(ctrl.on_idle_timeout(60.0))
+
+    def test_row_1884_a_caller_who_gives_up_leaves_the_lock_screen(self):
+        ctrl, _events, releases = self._locked_while_it_rings((False, False))
+        ctrl.on_page_shows((True, False), 2.3)
+        self.assertEqual(ctrl.on_call_state(False, False, 2.6), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(2.6 + releases[-1][1]), "hide_cover")
+        self.assertEqual(ctrl.on_idle_timeout(12.0), "blank")
+
+    def test_row_1884_a_lock_that_comes_after_a_short_ring_hides_the_open_page(self):
+        # Power darkens the phone, a call lights it and is over before the kernel has written that the phone is locked.
+        ctrl, _events, _scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.pin_configured = True
+        ctrl.on_power_key(1, 1.0)
+        self.assertEqual(ctrl.on_power_key(0, 1.1), "blank")
+        ctrl.on_call_state(True, False, 1.2)
+        ctrl.on_cover_release_timeout(3.0)
+        ctrl.on_call_state(False, False, 4.0)
+        self.assertFalse(ctrl.cover_visible)
+        ctrl.on_lock_changed(True, True, 4.1)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_page_shows((True, False), 4.3), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(4.3 + releases[-1][1]), "hide_cover")
+        self.assertEqual(ctrl.on_idle_timeout(12.0), "blank")
+
+    def test_row_1884_a_drawn_call_and_a_page_without_marks_are_never_covered(self):
+        for page in ((False, True), None):
+            ctrl, events, _releases = self._locked_while_it_rings(page)
+            self.assertFalse(ctrl.cover_visible, page)
+            self.assertNotIn("show_cover", events)
+
     def test_row_1880_a_page_without_marks_covers_by_the_clock_when_locking_during_a_call(self):
         ctrl, _events, _scheduled, releases = self._make_controller()
         ctrl.on_call_state(False, True, 2.0)

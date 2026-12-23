@@ -719,18 +719,19 @@ class ScreenController:
                 if not self.screen_off:
                     self._blanked_by_lock_at = now
                 self._request_blank(now)
-            elif not self.in_call and not self.screen_off and not self.cover_visible:
-                self._arm_idle(now)
-            elif self.in_call and not self.screen_off and not self.cover_visible:
-                if self.call_active and self._waits_for_page():
-                    # Locked during a call with something else than the call on the glass: stay lit, but hide it.
+            elif not self.screen_off and not self.cover_visible:
+                if self._waits_for_page():
+                    # Locked during a call, while one rings or right after it, with something else on the glass: stay
+                    # lit, but hide it.
                     self.cover_visible = True
                     self.cover_committed = False
                     self._show_cover()
                     self._cover_release_deadline = now + self.lock_cover_min_age_secs
                     self._schedule_cover_release(self.lock_cover_min_age_secs)
-                else:
+                elif self.in_call:
                     self._uncovered_for_call = not self._lock_paint_confirmed
+                else:
+                    self._arm_idle(now)
             if self.page_reports and self.cover_visible and not self.screen_off:
                 if self._waits_for_page():
                     self._hold_for_page(now)
