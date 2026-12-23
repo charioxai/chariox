@@ -57,7 +57,8 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
         commit()
       }
     }) : null
-    if (observer) observer.observe(element)
+    // The whole box: without it a change of the padding alone (the phone styles arriving late) is never told, and the page keeps the old height.
+    if (observer) observer.observe(element, { box: "border-box" })
     else measure()
     return () => {
       if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
