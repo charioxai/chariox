@@ -14,7 +14,7 @@ import { browserInputInterrupted, browserInputWaiting, browserTabStripInterrupte
 import { bindBrowserCanvasWheel } from "./canvas-wheel-input.js"
 import { supportsBrowserChromePopups, supportsWarmOmniboxList } from "./mirror-policy.js"
 import { bindBandGestures, type UnplacedClick } from "./band-gestures.js"
-import { BandKeyOutbox, inputNotice, interruptionNotice, queueableRefusal } from "./band-key-outbox.js"
+import { BandKeyOutbox, inputNotice, interruptionNotice, queueableRefusal, setsFocus } from "./band-key-outbox.js"
 import { WINDOW_REBIND_HOLD_MS } from "./window-rebind-hold.js"
 import { BandKeyHold, BandWheelHold } from "./band-key-hold.js"
 import { watchElement } from "./watched.js"
@@ -65,8 +65,9 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
 }) {
   // The outbox outlives a re-bind to another Tab: input the old Tab id refused waits for the new band.
   const outbox = useRef(new BandKeyOutbox({ now: () => performance.now(), maxAgeMs: 15_000, max: 256 })).current
-  // So do the input being delivered one at a time, and what was refused before: a new band waits for the answer the old one still owes.
-  const delivery = useRef({ busy: false, next: () => {} }).current, refused = useRef(new WeakSet<KernelBrowserInput>()).current
+  // So does what is still unanswered, with the binding it went to: input held here waits for those answers, so nothing overtakes a refused one.
+  const unanswered = useRef(new Map<KernelBrowserInput, AbortController>()).current, refused = useRef(new WeakSet<KernelBrowserInput>()).current
+  const next = useRef<(() => void) | null>(null)
   const hold = useRef(new BandKeyHold()).current, wheelHold = useRef(new BandWheelHold(() => performance.now())).current, holding = useRef(!!holdKeys), release = useRef(() => {})
   holding.current = !!holdKeys
   useEffect(() => { if (!holdKeys) release.current() }, [holdKeys])
@@ -87,7 +88,7 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
   useEffect(() => {
     // Queued input belongs to one browser epoch. A rebind to another Tab, or to the window a live resize re-bound,
     // keeps it with the band size it was aimed at (the drain re-aims a click at a new width, never at a new height).
-    if (epoch.current !== String(generation)) { epoch.current = String(generation); outbox.clear(); hold.clear(); wheelHold.clear(); lastViewport.current = null }
+    if (epoch.current !== String(generation)) { epoch.current = String(generation); outbox.clear(); unanswered.clear(); hold.clear(); wheelHold.clear(); lastViewport.current = null }
     const screen = canvas.current!
     // A stream runs while a person can see its canvas, and while the mounted view that owns it is hidden (BUX-4).
     const watched = watchElement(screen, { retain: () => true })
@@ -101,7 +102,7 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
     const interruption = interruptionNotice(message => inputError.current(message))
     const started = performance.now()
     // Input taken while the display reconnects, or refused because the band's Tab just closed, waits (bounded) and goes out in order once a frame is observed again.
-    let ready = false, lastDrain = 0, heldAt: number | null = null, flushTimer: ReturnType<typeof setTimeout> | undefined, outlivesTimer: typeof flushTimer
+    let ready = false, refusedAt = -Infinity, heldAt: number | null = null, flushTimer: ReturnType<typeof setTimeout> | undefined, outlivesTimer: typeof flushTimer
     const aimOf = (viewport: BrowserViewport | null) => viewport ? `${viewport.width}x${viewport.height}` : undefined
     const markAway = () => {
       const lost = display
@@ -111,100 +112,72 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
       clearTimeout(outlivesTimer)
       outlivesTimer = setTimeout(() => { if (active && lost && display === lost && !ready) { ready = true; flush() } }, DISPLAY_OUTLIVES_MS)
     }
-    /** Held input goes out as soon as the band can take it, at most once per 250 ms: a bar that stands still paints no further frame to wait for. */
+    /** Held input goes out as soon as the band can take it and has answered what went before, 250 ms after a refusal at the
+     * earliest: a bar that stands still paints no further frame to wait for. */
     const flush = () => {
-      if (!active || !ready || !display || delivery.busy || flushTimer !== undefined || !outbox.pending) return
-      const wait = lastDrain + 250 - performance.now()
-      if (wait > 0) { flushTimer = setTimeout(() => { flushTimer = undefined; flush() }, wait); return }
-      lastDrain = performance.now()
-      deliverBatch(outbox.drain(aimOf(display.viewport ?? lastViewport.current)))
-      if (heldAt !== null) { emitBrowserDiagnostic(screen,{stage:"band_input_released",reason:"drained",elapsed_ms:Math.round(lastDrain-started),duration_ms:Math.round(lastDrain-heldAt)}); heldAt = null }
+      if (!active || !ready || !display || unanswered.size) return
+      const viewport = display.viewport ?? lastViewport.current, held = outbox.pending
+      if (!held && !wheelHold.pending) return
+      clearTimeout(flushTimer)
+      const wait = refusedAt + 250 - performance.now()
+      if (wait > 0) { flushTimer = setTimeout(flush, wait); return }
+      if (held) {
+        for (const input of outbox.drain(aimOf(viewport), needsAnswer)) deliver(input)
+        if (heldAt !== null) { const now = performance.now(); emitBrowserDiagnostic(screen,{stage:"band_input_released",reason:"drained",elapsed_ms:Math.round(now-started),duration_ms:Math.round(now-heldAt)}); heldAt = null }
+      } else {
+        const wheel = wheelHold.drain(viewport)
+        if (wheel) deliver(wheel)
+      }
     }
-    delivery.next = flush
+    next.current = flush
     const unwatchTransport = client.onKernelEvent?.(event => {
       if (active && (event.event === "display_transport_lost" || event.event === "transport_closed")) markAway()
     })
     const unwatchReady = displayReady?.subscribe(ok => { if (active && !ok) markAway() })
-    const deliver = (input: KernelBrowserInput, requeueOnRefusal = true): Promise<"ok" | "requeue" | "failed"> => {
-      const target = display
-      if (!target) {
-        if (active) {
-          markAway()
-          if (requeueOnRefusal) outbox.push(input, aimOf(lastViewport.current))
-        }
-        return Promise.resolve("requeue")
-      }
-      return target.input(input).then(reply => {
-        notice.accepted()
-        if (supportsWarmOmniboxList(client.localDaemonProtocolVersion)) replied.current?.(reply, input)
-        return "ok" as const
-      }).catch(error => {
-        const reason = browserFailureReason(error)
-        if (queueableRefusal(reason, input)) {
-          refused.add(input)
-          if (active) {
+    // Held input that sets the focus, and what was refused before, is answered before the next goes out: nothing typed after it
+    // can overtake it or reach the field that had the focus before.
+    const needsAnswer = (input: KernelBrowserInput) => setsFocus(input) || refused.has(input)
+    const deliver = (input: KernelBrowserInput) => {
+      const aim = aimOf(display!.viewport ?? lastViewport.current) // by the time a click comes back the band can have another size
+      if (input.kind !== "scroll") { outbox.take(input); unanswered.set(input, abort) }
+      void display!.input(input).then(reply => { notice.accepted(); if (supportsWarmOmniboxList(client.localDaemonProtocolVersion)) replied.current?.(reply, input) })
+        .catch(error => {
+          const reason = browserFailureReason(error), current = epoch.current === String(generation)
+          if (current && queueableRefusal(reason, input)) {
+            refusedAt = performance.now()
             if (input.kind === "scroll") {
               const aim = display?.viewport ?? lastViewport.current
-              if (aim) wheelHold.push(input, aim)
-              return "failed" as const
+              if (active && aim) wheelHold.push(input, aim)
+              return
             }
             // The band's Tab closed or its window re-binds: the next picture, normally the new band's, says when it goes on.
-            markAway()
-            if (!requeueOnRefusal || outbox.push(input, aimOf(lastViewport.current))) {
-              setTimeout(() => { if (active && outbox.pending) inputError.current(browserInputWaiting(reason)) }, 3000)
-              return requeueOnRefusal ? "failed" as const : "requeue" as const
+            if (active) markAway()
+            refused.add(input)
+            if (outbox.push(input, aim)) {
+              setTimeout(() => { if (next.current && epoch.current === String(generation) && outbox.pending) inputError.current(browserInputWaiting(reason)) }, 3000)
+              return
             }
-          } else if (!requeueOnRefusal) return "requeue" as const
-        }
-        notice.failed(browserInputInterrupted(reason))
-        return "failed" as const
-      })
-    }
-    // A click, and what was refused before, is answered before the next input goes out: nothing typed after it can overtake it
-    // or reach the field that had the focus before.
-    const needsAnswer = (item: KernelBrowserInput) => item.kind === "click" && !item.button || refused.has(item)
-    // Input that comes back waits for the band that is there then, unless the browser itself is another one by now.
-    const deliverBatch = (initial: KernelBrowserInput[]) => {
-      if (!initial.some(needsAnswer)) { for (const item of initial) void deliver(item); return }
-      const aim = aimOf(lastViewport.current) // the size a click was aimed at, also when a new band has another one by the time it comes back
-      const giveBack = (items: KernelBrowserInput[], lostClick = false) => { if (epoch.current === String(generation)) outbox.prepend(items, aim, lostClick) }
-      delivery.busy = true
-      void (async () => {
-        try {
-          for (let batch = initial; batch.length > 0;) {
-            if (!active || !ready || !display) return giveBack(batch)
-            if (batch.some(needsAnswer)) {
-              const [item, ...rest] = batch as [KernelBrowserInput, ...KernelBrowserInput[]]
-              const outcome = await deliver(item, false)
-              if (outcome === "requeue") return giveBack(batch)
-              if (outcome === "failed") return giveBack(rest, item.kind === "click")
-              batch = rest
-            } else {
-              for (const item of batch) void deliver(item)
-              batch = []
-            }
-            if (batch.length === 0 && active && ready && display && outbox.pending) batch = outbox.drain(aimOf(display.viewport ?? lastViewport.current))
           }
-        } finally {
-          delivery.busy = false
-          delivery.next()
-        }
-      })()
+          if (current) outbox.lose(input)
+          notice.failed(browserInputInterrupted(reason))
+        }).finally(() => { if (unanswered.delete(input)) next.current?.() })
     }
     const send = (input: KernelBrowserInput, notify = true) => {
       if (notify) sent.current?.(input)
-      if (!display || !ready || delivery.busy || outbox.pending) {
+      // What another binding still has to answer goes first: a refused click would come back behind the keys typed after it.
+      const owed = unanswered.size > 0 && [...unanswered.values()].some(binding => binding !== abort)
+      if (!display || !ready || owed || outbox.pending) {
         if (input.kind === "scroll") {
           const aim = display?.viewport ?? lastViewport.current
           if (aim) wheelHold.push(input, aim)
           return
         }
-        if (heldAt === null) { heldAt = performance.now(); emitBrowserDiagnostic(screen,{stage:"band_input_held",reason:!display?"no_display":!ready?"not_ready":delivery.busy?"draining":"pending",elapsed_ms:Math.round(heldAt-started)}) }
+        if (heldAt === null) { heldAt = performance.now(); emitBrowserDiagnostic(screen,{stage:"band_input_held",reason:!display?"no_display":!ready?"not_ready":"pending",elapsed_ms:Math.round(heldAt-started)}) }
         if (!outbox.push(input, aimOf(lastViewport.current))) inputError.current(browserInputWaiting(lastFailure))
         flush()
         return
       }
-      deliverBatch([input])
+      deliver(input)
     }
     // Keys typed while a navigation swaps documents wait here; they go through `send` (in order) once the viewer reports the new document live.
     const route = (input: KernelBrowserInput) => {
@@ -241,10 +214,6 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
           deadline = firstFrameDeadline(watched)
           while (active) { if (await (painted ? display.next() : deadline.within(display.next()))) { painted = true; matchToolbar(screen); lastViewport.current = display.viewport ?? lastViewport.current; ready = true
             flush()
-            if (!delivery.busy && !outbox.pending && wheelHold.pending && display.viewport) {
-              const queuedWheel = wheelHold.drain(display.viewport)
-              if (queuedWheel) deliver(queuedWheel)
-            }
             if (active) interruption.healed() } if (active) onViewport(display.viewport); delay = 250 }
         } catch (error) {
           lastFailure = browserFailureReason(error)
@@ -271,7 +240,7 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
       }
     })()
     // A re-bind (live resize, another Tab) keeps the last band frame on this same canvas until the new binding paints.
-    return () => { active = false; clearTimeout(flushTimer); clearTimeout(outlivesTimer); unwatchTransport?.(); unwatchReady?.(); outbox.away(); abort.abort(); watched.close(); interruption.healed(); releaseKeys(); releaseWheel(); releaseGestures(); void display?.close({ preserveFrame: true }).catch(() => {}) }
+    return () => { active = false; next.current = null; clearTimeout(flushTimer); clearTimeout(outlivesTimer); unwatchTransport?.(); unwatchReady?.(); outbox.away(); abort.abort(); watched.close(); interruption.healed(); releaseKeys(); releaseWheel(); releaseGestures(); void display?.close({ preserveFrame: true }).catch(() => {}) }
   }, [client, tabId, generation, deviceScaleFactor, windowGeneration, unscaled, displayReady, onViewport])
   return <canvas ref={canvas} className="kernel-browser-band" tabIndex={0} role="img" aria-label="Browser tab strip and address bar" />
 })

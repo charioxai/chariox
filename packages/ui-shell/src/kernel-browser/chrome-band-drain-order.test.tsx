@@ -15,6 +15,8 @@ class StubResizeObserver {
   disconnect() {}
 }
 
+const nameOf = (input: KernelBrowserInput) => input.kind === "text" ? input.text : input.kind === "click" && input.button || input.kind
+
 /** A mounted bar with one picture painted, and hands on its frames, its connection and the replies to its input. */
 async function mountBand(t: TestContext) {
   const dom = new JSDOM("<!doctype html><body></body>")
@@ -92,14 +94,14 @@ async function mountBand(t: TestContext) {
   let resolveNextFrame: ((painted: boolean) => void) | null = null
   const accepted: string[] = [] // what the Browser took, in its order, with the Tab it was sent to
   let answers: ("hold" | Error)[] = [] // for the next inputs, in order; anything else is accepted at once
-  const held: { settle(error?: Error): void }[] = []
+  const held: { settle(error?: Error): void }[] = [], errors: string[] = []
 
   const attachDisplay = (async (_client: unknown, target: { tab_id: string }) => ({
     viewport,
     next: () => new Promise<boolean>(resolve => { resolveNextFrame = resolve }),
     input: (input: KernelBrowserInput) => {
       delivered.push(input)
-      const take = () => { accepted.push(`${target.tab_id}:${input.kind === "text" ? input.text : input.kind}`); return {} }
+      const take = () => { accepted.push(`${target.tab_id}:${nameOf(input)}`); return {} }
       const answer = answers.shift()
       if (answer === "hold") return new Promise((resolve, reject) => { held.push({ settle: error => error ? reject(error) : resolve(take()) }) })
       return answer ? Promise.reject(answer) : Promise.resolve(take())
@@ -117,7 +119,7 @@ async function mountBand(t: TestContext) {
         windowGeneration={1}
         onViewport={() => {}}
         onUnavailable={() => {}}
-        onInputError={() => {}}
+        onInputError={message => { if (message) errors.push(message) }}
         attachDisplay={attachDisplay}
       />,
     )
@@ -140,9 +142,16 @@ async function mountBand(t: TestContext) {
     frame,
     lose: () => act(async () => { eventListener?.({ event: "display_transport_lost" }) }),
     click: () => act(async () => { fireTrusted(canvas, "click", { clientX: 520, clientY: 63 }) }),
+    middleClick: () => act(async () => { fireTrusted(canvas, "auxclick", { clientX: 300, clientY: 20, button: 1 }) }),
+    rightClick: () => act(async () => { fireTrusted(canvas, "contextmenu", { clientX: 300, clientY: 20, button: 2 }) }),
+    drag: () => act(async () => {
+      fireTrusted(canvas, "pointerdown", { clientX: 300, clientY: 20, pointerId: 1 })
+      fireTrusted(canvas, "pointerup", { clientX: 500, clientY: 20, pointerId: 1 })
+    }),
+    errors,
     type: (text: string) => act(async () => { for (const data of text) fireTrusted(host.querySelector("textarea")!, "beforeinput", { inputType: "insertText", data }) }),
     wait: (ms: number) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) }),
-    got: () => delivered.map(item => item.kind === "text" ? item.text : item.kind),
+    got: () => delivered.map(nameOf),
     accepted,
     answer: (...next: ("hold" | Error)[]) => { answers = next },
     /** The oldest held input is accepted, or refused with `error`. */
@@ -262,17 +271,75 @@ for (const [then, rebind] of [["the same band takes them later", false], ["the b
     assert.deepEqual(band.accepted, [`${tab}:a`, `${tab}:b`, `${tab}:c`])
   })
 
-test("MP-08/MP-10 Row 1549: keys behind a click that was sent directly and failed are dropped too", async t => {
+test("MP-08/MP-10 Row 1549: keys typed after a click that was sent directly has failed are dropped too", async t => {
   const band = await mountBand(t)
   band.answer("hold")
   await band.click()
-  await band.type("ab")
   await band.settle(new Error("transport closed"))
-  await band.type("c")
+  await band.type("abc")
   await band.wait(300)
   assert.deepEqual(band.accepted, [])
   await band.click()
   await band.type("d")
   await band.wait(300)
   assert.deepEqual(band.accepted, ["tab-1:click", "tab-1:d"])
+})
+
+const gestures = async (band: Awaited<ReturnType<typeof mountBand>>) => { await band.middleClick(); await band.rightClick(); await band.drag() }
+
+test("MP-08/MP-10 Row 1549: other gestures and keys go out at once while a click waits for its answer", async t => {
+  const band = await mountBand(t)
+  band.answer("hold")
+  await band.click()
+  await gestures(band)
+  await band.type("a")
+  assert.deepEqual(band.got(), ["click", "middle", "right", "drag", "a"])
+  await band.settle()
+  assert.deepEqual(band.errors, [])
+})
+
+test("MP-08/MP-10 Row 1549: other gestures made while a held click waits for its answer follow it, and nothing says they wait", async t => {
+  const band = await mountBand(t)
+  await band.lose()
+  await band.click()
+  await band.type("a")
+  band.answer("hold")
+  await band.frame()
+  await gestures(band)
+  await band.type("b")
+  assert.deepEqual(band.got(), ["click"])
+  await band.settle()
+  await band.wait(50)
+  assert.deepEqual(band.accepted, ["click", "a", "middle", "right", "drag", "b"].map(name => `tab-1:${name}`))
+  assert.deepEqual(band.errors, [])
+})
+
+test("MP-08/MP-10 Row 1549: letters typed between refusals keep their place", async t => {
+  const band = await mountBand(t)
+  band.answer("hold", "hold")
+  await band.type("ab")
+  await band.settle(refusal())
+  await band.type("c")
+  await band.frame()
+  await band.wait(300)
+  await band.type("d")
+  assert.deepEqual(band.got(), ["a", "b"], "the band still owes an answer")
+  await band.settle(refusal())
+  await band.frame()
+  await band.wait(300)
+  assert.deepEqual(band.accepted, ["a", "b", "c", "d"].map(name => `tab-1:${name}`))
+})
+
+test("MP-08/MP-10 Row 1549: a letter refused after the band re-bound is not lost", async t => {
+  const band = await mountBand(t)
+  band.answer("hold", "hold")
+  await band.type("ab")
+  await band.settle(refusal())
+  await band.show("tab-2")
+  await band.frame()
+  await band.type("c")
+  await band.settle(refusal())
+  await band.wait(300)
+  assert.deepEqual(band.accepted, ["a", "b", "c"].map(name => `tab-2:${name}`))
+  assert.deepEqual(band.errors, [])
 })
