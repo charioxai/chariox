@@ -9,7 +9,7 @@ import type { RingerState, SoundDevice, SoundTarget } from "@chariox/kernel-clie
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
 import { ChoiceRow } from "../choice-row.js"
-import { useSoundArea, type DeviceSettingsHost } from "../data/use-device-settings.js"
+import { useSoundArea, type DeviceMutationResult, type DeviceSettingsHost } from "../data/use-device-settings.js"
 import { SettingsRow } from "../settings-row.js"
 import { useApplyDeviceSettingToAll } from "./use-apply-device-setting.js"
 
@@ -25,7 +25,7 @@ const VolumeSlider = memo(function VolumeSlider({
   readonly label: string
   readonly value: number
   readonly disabled: boolean
-  readonly onCommit: (percent: number) => void
+  readonly onCommit: (percent: number) => Promise<DeviceMutationResult>
   readonly after?: ReactNode
 }) {
   const [draft, setDraft] = useState<number | null>(null)
@@ -36,10 +36,14 @@ const VolumeSlider = memo(function VolumeSlider({
   }, [value])
 
   const shown = draft ?? value
+  const send = async (next: number) => {
+    const result = await onCommit(next)
+    if (!result.ok) setDraft(null)
+  }
   const commit = (next: number) => {
     dragging.current = false
     setDraft(null)
-    if (next !== value) onCommit(next)
+    if (next !== value) void send(next)
   }
 
   return (
@@ -65,7 +69,7 @@ const VolumeSlider = memo(function VolumeSlider({
         onChange={event => {
           const next = Number(event.currentTarget.value)
           setDraft(next)
-          if (!dragging.current) onCommit(next)
+          if (!dragging.current) void send(next)
         }}
       />
       {after}
@@ -89,7 +93,7 @@ const SoundGroup = memo(function SoundGroup({
   readonly devices: readonly SoundDevice[]
   readonly busy: boolean
   readonly onDevice: (id: number) => void
-  readonly onVolume: (percent: number) => void
+  readonly onVolume: (percent: number) => Promise<DeviceMutationResult>
   readonly onMute: (muted: boolean) => void
   readonly volumeApplyAll: ReactNode
   readonly muteApplyAll: ReactNode
@@ -168,7 +172,7 @@ const RingerGroup = memo(function RingerGroup({
 }: {
   readonly ringer: RingerState
   readonly busy: boolean
-  readonly onVolume: (percent: number) => void
+  readonly onVolume: (percent: number) => Promise<DeviceMutationResult>
   readonly onMute: (muted: boolean) => void
   readonly volumeApplyAll: ReactNode
   readonly muteApplyAll: ReactNode
@@ -254,7 +258,7 @@ export const SoundPanel = memo(function SoundPanel({
             onVolume={percent => {
               levels.current.output = percent
               applyOutputVolume.offer()
-              void sound.setVolume("output", percent)
+              return sound.setVolume("output", percent)
             }}
             onMute={muted => {
               mutes.current.output = muted
@@ -271,7 +275,7 @@ export const SoundPanel = memo(function SoundPanel({
               onVolume={percent => {
                 levels.current.ringer = percent
                 applyRingerVolume.offer()
-                void sound.setVolume("ringer", percent)
+                return sound.setVolume("ringer", percent)
               }}
               onMute={muted => {
                 mutes.current.ringer = muted
@@ -293,7 +297,7 @@ export const SoundPanel = memo(function SoundPanel({
             onVolume={percent => {
               levels.current.input = percent
               applyInputVolume.offer()
-              void sound.setVolume("input", percent)
+              return sound.setVolume("input", percent)
             }}
             onMute={muted => {
               mutes.current.input = muted

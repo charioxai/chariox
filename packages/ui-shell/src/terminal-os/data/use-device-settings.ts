@@ -21,7 +21,8 @@ import { deviceRefusal, kernelSupportsDevice, startKernelDevice } from "@chariox
 import { deviceSectionsForAreas, type DeviceSettingsSection } from "@chariox/terminal-os-model"
 
 import { reportBackgroundReadError, reportUiError } from "../ui-error.js"
-import { useOptionalDataStore } from "./data-context.js"
+import { useActionFailureNotice, useOptionalDataStore } from "./data-context.js"
+import { formatRollbackReason } from "./use-action.js"
 import { useOptionalResource } from "./use-resource.js"
 
 /** Strip trailing country-code suffixes (e.g. "o2 - de" -> "o2") and suppress raw numeric MCC/MNC codes. */
@@ -202,13 +203,18 @@ export function useDeviceSettingsHost(
   }
 }
 
+/**
+ * One change of a device setting. The person reads a refusal in a notice; a change with `inlineCodes` has a form that shows
+ * every refusal itself, and those codes (a wrong PIN) are answers to the person, not errors to report.
+ */
 function useDeviceMutation<A extends readonly unknown[], T>(
   origin: string,
-  fallback: string,
+  failureMessage: string | ((...args: A) => string),
   apply: (value: T) => void,
   action: (...args: A) => Promise<T>,
   options?: { readonly inlineCodes?: readonly string[] },
 ) {
+  const notify = useActionFailureNotice()
   const [busy, setBusy] = useState(false)
   const pending = useRef(false)
   const run = useCallback(async (...args: A): Promise<DeviceMutationResult> => {
@@ -220,16 +226,18 @@ function useDeviceMutation<A extends readonly unknown[], T>(
       apply(value)
       return { ok: true }
     } catch (error) {
-      const refusal = deviceRefusal(error, fallback)
+      const summary = typeof failureMessage === "function" ? failureMessage(...args) : failureMessage
+      const refusal = deviceRefusal(error, summary)
       if (!refusal.code || !options?.inlineCodes?.includes(refusal.code)) {
         reportUiError(origin, refusal.text)
       }
+      if (!options?.inlineCodes) notify?.(formatRollbackReason(summary, error))
       return { ok: false, code: refusal.code, message: refusal.text }
     } finally {
       pending.current = false
       setBusy(false)
     }
-  }, [origin, fallback, apply, action, options?.inlineCodes])
+  }, [origin, failureMessage, apply, action, notify, options?.inlineCodes])
   return { busy, run }
 }
 
@@ -263,11 +271,11 @@ export function useMobileArea(navigator: Navigator, kernelId: KernelId, enabled:
     return () => { current = false }
   }, [enabled, kernelId, device, data, set, store])
 
-  const setDataEnabledAction = useDeviceMutation("device-settings.mobile.data", "Could not change mobile data.", set, (on: boolean) => device.mobile.setDataEnabled(kernelId, on))
-  const setDataRoamingAction = useDeviceMutation("device-settings.mobile.roaming", "Could not change data roaming.", set, (on: boolean) => device.mobile.setDataRoaming(kernelId, on))
-  const unlockSimAction = useDeviceMutation("device-settings.mobile.unlock-sim", "Could not unlock SIM.", set, (pin: string) => device.mobile.unlockSim(kernelId, pin), { inlineCodes: simInlineCodes })
-  const unlockSimPukAction = useDeviceMutation("device-settings.mobile.unlock-sim-puk", "Could not unlock SIM with PUK.", set, (puk: string, newPin: string) => device.mobile.unlockSimPuk(kernelId, puk, newPin), { inlineCodes: simInlineCodes })
-  const refreshAction = useDeviceMutation("device-settings.mobile.status", "Could not read mobile state.", set, () => device.mobile.status(kernelId))
+  const setDataEnabledAction = useDeviceMutation("device-settings.mobile.data", on => on ? "Couldn’t turn on mobile data" : "Couldn’t turn off mobile data", set, (on: boolean) => device.mobile.setDataEnabled(kernelId, on))
+  const setDataRoamingAction = useDeviceMutation("device-settings.mobile.roaming", on => on ? "Couldn’t turn on data roaming" : "Couldn’t turn off data roaming", set, (on: boolean) => device.mobile.setDataRoaming(kernelId, on))
+  const unlockSimAction = useDeviceMutation("device-settings.mobile.unlock-sim", "Couldn’t unlock the SIM", set, (pin: string) => device.mobile.unlockSim(kernelId, pin), { inlineCodes: simInlineCodes })
+  const unlockSimPukAction = useDeviceMutation("device-settings.mobile.unlock-sim-puk", "Couldn’t unlock the SIM with the PUK", set, (puk: string, newPin: string) => device.mobile.unlockSimPuk(kernelId, puk, newPin), { inlineCodes: simInlineCodes })
+  const refreshAction = useDeviceMutation("device-settings.mobile.status", "Couldn’t read the mobile settings", set, () => device.mobile.status(kernelId))
   return {
     view,
     data,
@@ -284,12 +292,12 @@ export function useMobileArea(navigator: Navigator, kernelId: KernelId, enabled:
 export function useBluetoothArea(navigator: Navigator, kernelId: KernelId, enabled: boolean) {
   const device = useMemo(() => startKernelDevice((id, req) => navigator.requestKernel(id, req)), [navigator])
   const { view, data, set } = useWatchedDeviceArea(navigator, deviceBluetoothResource, "bluetooth", kernelId, enabled)
-  const setEnabledAction = useDeviceMutation("device-settings.bluetooth.enabled", "Could not change Bluetooth.", set, (on: boolean) => device.bluetooth.setEnabled(kernelId, on))
-  const pairAction = useDeviceMutation("device-settings.bluetooth.pair", "Could not pair Bluetooth device.", set, (address: string) => device.bluetooth.pair(kernelId, address))
-  const connectAction = useDeviceMutation("device-settings.bluetooth.connect", "Could not connect Bluetooth device.", set, (address: string) => device.bluetooth.connect(kernelId, address))
-  const disconnectAction = useDeviceMutation("device-settings.bluetooth.disconnect", "Could not disconnect Bluetooth device.", set, (address: string) => device.bluetooth.disconnect(kernelId, address))
-  const forgetAction = useDeviceMutation("device-settings.bluetooth.forget", "Could not forget Bluetooth device.", set, (address: string) => device.bluetooth.forget(kernelId, address))
-  const refreshAction = useDeviceMutation("device-settings.bluetooth.status", "Could not read Bluetooth state.", set, () => device.bluetooth.status(kernelId))
+  const setEnabledAction = useDeviceMutation("device-settings.bluetooth.enabled", on => on ? "Couldn’t turn on Bluetooth" : "Couldn’t turn off Bluetooth", set, (on: boolean) => device.bluetooth.setEnabled(kernelId, on))
+  const pairAction = useDeviceMutation("device-settings.bluetooth.pair", "Couldn’t pair the Bluetooth device", set, (address: string) => device.bluetooth.pair(kernelId, address))
+  const connectAction = useDeviceMutation("device-settings.bluetooth.connect", "Couldn’t connect the Bluetooth device", set, (address: string) => device.bluetooth.connect(kernelId, address))
+  const disconnectAction = useDeviceMutation("device-settings.bluetooth.disconnect", "Couldn’t disconnect the Bluetooth device", set, (address: string) => device.bluetooth.disconnect(kernelId, address))
+  const forgetAction = useDeviceMutation("device-settings.bluetooth.forget", "Couldn’t forget the Bluetooth device", set, (address: string) => device.bluetooth.forget(kernelId, address))
+  const refreshAction = useDeviceMutation("device-settings.bluetooth.status", "Couldn’t read the Bluetooth settings", set, () => device.bluetooth.status(kernelId))
 
   // GNOME Mobile behaviour: discover nearby devices while Bluetooth settings is open and powered on,
   // and stop discovery when leaving the panel or switching Bluetooth off.
@@ -317,13 +325,15 @@ export function useBluetoothArea(navigator: Navigator, kernelId: KernelId, enabl
   }
 }
 
+const soundNames: Record<SoundTarget, string> = { output: "speaker", input: "microphone", ringer: "ringer" }
+
 export function useSoundArea(navigator: Navigator, kernelId: KernelId, enabled: boolean) {
   const device = useMemo(() => startKernelDevice((id, req) => navigator.requestKernel(id, req)), [navigator])
   const { view, data, set } = useWatchedDeviceArea(navigator, deviceSoundResource, "sound", kernelId, enabled)
-  const setVolumeAction = useDeviceMutation("device-settings.sound.volume", "Could not change volume.", set, (target: SoundTarget, percent: number) => device.sound.setVolume(kernelId, target, percent))
-  const setMutedAction = useDeviceMutation("device-settings.sound.mute", "Could not change mute.", set, (target: SoundTarget, muted: boolean) => device.sound.setMuted(kernelId, target, muted))
-  const setDefaultAction = useDeviceMutation("device-settings.sound.device", "Could not change audio device.", set, (target: SoundTarget, id: number) => device.sound.setDefault(kernelId, target, id))
-  const refreshAction = useDeviceMutation("device-settings.sound.status", "Could not read sound state.", set, () => device.sound.status(kernelId))
+  const setVolumeAction = useDeviceMutation("device-settings.sound.volume", target => `Couldn’t change the volume of the ${soundNames[target]}`, set, (target: SoundTarget, percent: number) => device.sound.setVolume(kernelId, target, percent))
+  const setMutedAction = useDeviceMutation("device-settings.sound.mute", (target, muted) => `Couldn’t ${muted ? "mute" : "unmute"} the ${soundNames[target]}`, set, (target: SoundTarget, muted: boolean) => device.sound.setMuted(kernelId, target, muted))
+  const setDefaultAction = useDeviceMutation("device-settings.sound.device", target => `Couldn’t switch the ${soundNames[target]}`, set, (target: SoundTarget, id: number) => device.sound.setDefault(kernelId, target, id))
+  const refreshAction = useDeviceMutation("device-settings.sound.status", "Couldn’t read the sound settings", set, () => device.sound.status(kernelId))
   return {
     view,
     data,
@@ -338,8 +348,8 @@ export function useSoundArea(navigator: Navigator, kernelId: KernelId, enabled: 
 export function useDisplayArea(navigator: Navigator, kernelId: KernelId, enabled: boolean) {
   const device = useMemo(() => startKernelDevice((id, req) => navigator.requestKernel(id, req)), [navigator])
   const { view, data, set } = useWatchedDeviceArea(navigator, deviceDisplayResource, "display", kernelId, enabled)
-  const setBrightnessAction = useDeviceMutation("device-settings.display.brightness", "Could not change screen brightness.", set, (percent: number) => device.display.setBrightness(kernelId, percent))
-  const refreshAction = useDeviceMutation("device-settings.display.status", "Could not read display state.", set, () => device.display.status(kernelId))
+  const setBrightnessAction = useDeviceMutation("device-settings.display.brightness", "Couldn’t change the screen brightness", set, (percent: number) => device.display.setBrightness(kernelId, percent))
+  const refreshAction = useDeviceMutation("device-settings.display.status", "Couldn’t read the display settings", set, () => device.display.status(kernelId))
   return {
     view,
     data,
@@ -352,7 +362,7 @@ export function useDisplayArea(navigator: Navigator, kernelId: KernelId, enabled
 export function usePowerArea(navigator: Navigator, kernelId: KernelId, enabled: boolean) {
   const device = useMemo(() => startKernelDevice((id, req) => navigator.requestKernel(id, req)), [navigator])
   const { view, data, set } = useWatchedDeviceArea(navigator, devicePowerResource, "power", kernelId, enabled)
-  const refreshAction = useDeviceMutation("device-settings.power.status", "Could not read power state.", set, () => device.power.status(kernelId))
+  const refreshAction = useDeviceMutation("device-settings.power.status", "Couldn’t read the battery", set, () => device.power.status(kernelId))
   return {
     view,
     data,

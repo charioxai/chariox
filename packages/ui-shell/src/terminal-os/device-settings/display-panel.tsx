@@ -29,15 +29,16 @@ export const DisplayPanel = memo(function DisplayPanel({
   }, [state?.brightness_percent])
 
   const shown = draft ?? state?.brightness_percent ?? 0
-  const applyBrightness = (next: number) => {
+  const applyBrightness = async (next: number) => {
     setChangedBrightness(next)
     applyAll.offer()
-    void display.setBrightness(next)
+    const result = await display.setBrightness(next)
+    if (!result.ok) setDraft(null)
   }
   const commit = (next: number) => {
     dragging.current = false
     setDraft(null)
-    if (state && next !== state.brightness_percent) applyBrightness(next)
+    if (state && next !== state.brightness_percent) void applyBrightness(next)
   }
 
   return (
@@ -71,7 +72,7 @@ export const DisplayPanel = memo(function DisplayPanel({
             onChange={event => {
               const next = Number(event.currentTarget.value)
               setDraft(next)
-              if (!dragging.current) applyBrightness(next)
+              if (!dragging.current) void applyBrightness(next)
             }}
           />
           {applyAll.control}
