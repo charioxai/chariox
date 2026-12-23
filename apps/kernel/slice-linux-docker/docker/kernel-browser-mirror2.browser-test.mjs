@@ -7686,14 +7686,22 @@ test("Row 1835: a scroll kept while the page was being left still counts when th
 // Row 1870: a rebuilt copy numbers its elements anew. A scroll inside the page or a form choice still means the element its viewer saw.
 const listForm = '<div id="list" style="height:80px;width:200px;overflow:auto"><div style="height:2000px">long</div></div><p id="around"><select id="s"><option>one<option>two<option>three</select></p><input id="c" type="date"><input id="d" type="date">';
 const byId = (snapshot, id) => elements(snapshot).find(([, , attrs]) => attrs.id === id)[0];
+const scrollOf = async (next, id) => { for (let i = 0; i < 20; i++) { const op = (await next(200)).ops?.findLast(op => op.op === "scroll" && op.id === id); if (op) return op.scroll; } };
 const chosen = 'JSON.stringify([document.querySelector("#list")?.scrollTop, document.querySelector("#s")?.selectedIndex, document.querySelector("#c")?.value, document.querySelector("#d")?.value])';
 test("Row 1870: a scroll in a list and a form choice from before a rebuilt copy reach the same elements", () => mirrored(listForm, async ({ next, input, evaluate }) => {
   const first = await next(0, true), [list, select, day] = ["list", "s", "c"].map(id => byId(first, id));
   await evaluate("document.body.prepend(...Array.from({ length: 7 }, () => document.createElement('hr')))");
-  const second = await next(0, true); assert.notEqual(byId(second, "list"), list, "the numbers moved");
+  const second = await next(0, true); assert.notEqual(byId(second, "list"), list, "the numbers moved"); const now = byId(second, "list");
   for (const action of [{ kind: "scroll_to", node_id: list, x: 0, y: 500 }, { kind: "set", node_id: select, selected_index: 2 }, { kind: "set", node_id: day, value: "2026-01-02" }]) assert.equal((await timed(input(first.sequence, action))).outcome, "taken", action.kind);
   assert.equal(await evaluate(chosen), '[500,2,"2026-01-02",""]');
   assert.notEqual((await timed(input(first.sequence, { kind: "text", node_id: day, text: "x" }))).outcome, "taken", "typing still needs the copy of now");
+  assert.deepEqual(await scrollOf(next, now), [0, 500], "the rebuilt copy, made before the scroll, is told of it");
+}));
+test("Row 1870: a scroll of the whole page from before a rebuilt copy is shown in that copy too", () => mirrored('<div style="height:4000px">tall</div>', async ({ next, input, evaluate }) => {
+  const first = await next(0, true); await next(0, true);
+  assert.equal((await timed(input(first.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 300 }))).outcome, "taken"); assert.equal(await evaluate("scrollY"), 300);
+  let scroll; for (let i = 0; i < 20 && scroll?.[1] !== 300; i++) scroll = (await next(200)).scroll;
+  assert.deepEqual(scroll, [0, 300]);
 }));
 for (const [what, change] of [["is gone", "document.querySelector('#s').remove()"], ["stands inside other elements", "document.body.append(document.querySelector('#s'))"], ["was replaced by one that looks the same", "document.querySelector('#s').replaceWith(document.querySelector('#s').cloneNode(true))"]])
   test(`Row 1870: a form choice from before a rebuilt copy is refused when its element ${what}`, () => mirrored(listForm, async ({ next, input, evaluate }) => {

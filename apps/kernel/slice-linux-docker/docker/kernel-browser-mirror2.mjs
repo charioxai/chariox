@@ -2389,8 +2389,10 @@ export class Mirror2 {
         const movedAt = Math.max((stream.movedAt ?? 0) + 1, Date.now());
         stream.movedAt = movedAt;
         const posKey = JSON.stringify(pos);
-        stream.ownScrolls.set(action.node_id ?? null, posKey);
-        if (!action.node_id) {
+        // The copy the viewer shows by now was built before this scroll: it still has to hear of it.
+        const shown = input.sequence >= stream.resetAt;
+        if (shown) stream.ownScrolls.set(action.node_id ?? null, posKey);
+        if (!action.node_id && shown) {
           const clamped = Array.isArray(out?.clamped) ? out.clamped : null;
           const target = clamped && (clamped[0] || clamped[1])
             ? [clamped[0] ? action.x : pos[0], clamped[1] ? action.y : pos[1]]
