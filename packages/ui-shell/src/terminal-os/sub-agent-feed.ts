@@ -13,10 +13,10 @@
 import { kernelRetryPolicy, refusedByKernel, type KernelId, type KernelLink, type Navigator } from "@chariox/terminal-domain"
 
 import { holdRoomAttachment, type RoomAttachment } from "./room-attachment.js"
-import { realTimers, type RoomAuditTimers } from "./room-audit-channel.js"
+import { keptMs, realTimers, type RoomAuditTimers } from "./room-audit-channel.js"
 import { reportBackgroundReadError } from "./ui-error.js"
 import { readAgentTree } from "./sub-agent-tree-reader.js"
-import { clearSubAgentTrees, markSubAgentTreesRead, publishSubAgentTree } from "./sub-agent-trees.js"
+import { clearSubAgentTrees, markSubAgentTreesRead, publishSubAgentTree, readSubAgentTrees } from "./sub-agent-trees.js"
 
 /** The first local protocol that answers `ListDescendants`. */
 export const subAgentTreeProtocol = 1000
@@ -38,6 +38,8 @@ interface Shared {
 }
 
 const feeds = new WeakMap<Navigator, Map<string, Shared>>()
+/** The trees of a Room nobody shows stay for a while, so going back to it shows its sub-agents at once; each entry cancels their end. */
+const keptTrees = new Map<string, () => void>()
 
 const readable = (link: KernelLink) => {
   const status = link.status()
@@ -63,6 +65,8 @@ function openShared(navigator: Navigator, kernelId: KernelId, roomId: string, ti
   let stopStatus: (() => void) | null = null
   let stopEvents: (() => void) | null = null
   let recoveries = 0
+  /** The trees kept from the last time a window showed the Room may name agents that left meanwhile. */
+  let kept = readSubAgentTrees(kernelId, roomId).map(tree => tree.root)
 
   const drop = (root: string) => {
     due.delete(root); again.delete(root); failures.delete(root)
@@ -170,11 +174,12 @@ function openShared(navigator: Navigator, kernelId: KernelId, roomId: string, ti
       if (closed) return
       const before = watched
       watched = new Map(agents.map(agent => [agent.id, agent]))
-      for (const root of before.keys()) {
+      for (const root of [...before.keys(), ...kept]) {
         if (watched.has(root)) continue
         drop(root)
         publishSubAgentTree(kernelId, roomId, root, null)
       }
+      kept = []
       for (const agent of agents) {
         const known = before.get(agent.id)
         if (!known || known.status !== agent.status || known.tools !== agent.tools || known.decisions !== agent.decisions) ask(agent.id)
@@ -184,7 +189,8 @@ function openShared(navigator: Navigator, kernelId: KernelId, roomId: string, ti
       closed = true
       for (const root of [...retrying.keys()]) drop(root)
       cancelFlush?.(); cancelRecover?.(); stopStatus?.(); stopEvents?.(); stopRetryPolicy()
-      clearSubAgentTrees(kernelId, roomId)
+      const key = `${kernelId}\u0000${roomId}`
+      keptTrees.set(key, timers.after(() => { keptTrees.delete(key); clearSubAgentTrees(kernelId, roomId) }, keptMs))
       forget()
       const closing = link
       void subscription.release().finally(() => closing.close())
@@ -192,13 +198,14 @@ function openShared(navigator: Navigator, kernelId: KernelId, roomId: string, ti
   }
 }
 
-/** One feed per Room for every window of it; the last window leaving clears the Room's trees and closes the link. */
+/** One feed per Room for every window of it; the last window leaving closes the link, and the Room's trees stay for a while. */
 export function openSubAgentFeed(navigator: Navigator, kernelId: KernelId, roomId: string, timers: RoomAuditTimers = realTimers): SubAgentFeed {
   const key = `${kernelId}\u0000${roomId}`
   let rooms = feeds.get(navigator)
   if (!rooms) { rooms = new Map(); feeds.set(navigator, rooms) }
   const known = rooms
   let shared = known.get(key)
+  keptTrees.get(key)?.(); keptTrees.delete(key)
   if (!shared) { shared = openShared(navigator, kernelId, roomId, timers, () => { known.delete(key) }); known.set(key, shared) }
   const held = shared
   held.holders++
