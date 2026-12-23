@@ -5,7 +5,7 @@ const tab={target_id:'t',document_id:'doc'};
 function fixture({retireDuringEvaluation=false}={}){
  const calls=[];let current=true,native=0;
  const connection={send:async(method)=>{calls.push(method);if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f',loaderId:current?'doc':'next'}}};if(method==='Runtime.evaluate'){if(retireDuringEvaluation)current=false;return {result:{value:true}}}if(method==='Page.createIsolatedWorld')return {executionContextId:7};return {}}};
- const browser={chariox_text_worlds:new Map([['t',{document:'doc',contextId:7}]]),resolvePageTarget:async()=>({connection,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
+ const browser={chariox_window_keys:new Set(['t']),chariox_text_worlds:new Map([['t',{document:'doc',contextId:7}]]),resolvePageTarget:async()=>({connection,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
  return {calls,browser,options:{documentCurrent:()=>current,nativeKey:()=>{native++;return true}},native:()=>native};
 }
 test('MP-08/MP-10/MP-11 warm native page key has only the final live focus evaluation',async()=>{

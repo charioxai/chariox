@@ -99,6 +99,10 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       try { return await evaluate(await textWorld()); }
       catch (error) { if (error?.code === "stale_document_reference") throw error; return await evaluate(await textWorld(true)); }
     };
+    // `document.hasFocus()` cannot tell who holds the window's keyboard: after an address opened a page it is still
+    // Chrome's own address field, and a key pressed on the window there loads the page again. A click pressed on the
+    // window gives it to the page; until then keys go straight to the page.
+    const windowKeys = (browser.chariox_window_keys ??= new Set());
     // A renderer busy with a snapshot answers late. Once a read proved this document holds focus, the next keys go on
     // that proof for as long as Chrome's own UI holds no claim on the keyboard; a late read still refreshes it.
     const pageFocus = () => {
@@ -324,7 +328,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         // after the same document and mirror fences, and only
         // while the page itself has focus (never browser UI); otherwise CDP.
         const keysym = printable ? (/^[\x20-\x7e]$/.test(input.key) ? input.key.charCodeAt(0) : null) : keysyms[name];
-        if (nativeKey && !resolved && !chord && keysym != null) {
+        if (nativeKey && windowKeys.has(tab.target_id) && !resolved && !chord && keysym != null) {
           await check();
           await mirrorGuard?.();
           assertNotCancelled(signal);
@@ -389,7 +393,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           // XTest after the same fences (no renderer acknowledgement wait).
           if (nativeClick && !resolved && input.button === undefined) {
             await check(); await mirrorGuard?.();
-            if (await nativeOnce(() => nativeClick(input.x, input.y))) { clearLastClick(); onDispatch?.(); return; }
+            if (await nativeOnce(() => nativeClick(input.x, input.y))) { windowKeys.add(tab.target_id); clearLastClick(); onDispatch?.(); return; }
           }
           // MP-08/MP-10: CDP pointer coordinates are in the emulated view's
           // space: a DPR1 page on a scale-2 window has view scale 1/2.

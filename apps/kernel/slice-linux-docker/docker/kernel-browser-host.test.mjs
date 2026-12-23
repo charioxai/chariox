@@ -1994,6 +1994,7 @@ test('MP-08/MP-10/MP-11 visible-page wheel reaches its admitted native source',(
 test('MP-08/MP-10/MP-11 warm visible-page keys avoid duplicate loader queries in host and input helper',()=>using(async({host,sent,connection})=>{
  const {inputVisiblePage}=await import('./kernel-browser-page-display.mjs');
  const opened=await host.request({op:'open',url:'https://example.com/'}),tab=host.tabs.get(opened.tab_id),keys=[];
+ host.browser.chariox_window_keys=new Set([tab.target_id]);
  const source={native:true,attested:true,valid:()=>true,key:(...args)=>{keys.push(args);return true},wake(){}};
  const stream={close:async()=>{},subscription_id:'key-crop',regionTarget:{kind:'visible_page'},tab_id:tab.tab_id,generation:host.generation,observed_by:'terminal:a',expires:Date.now()+60000,
   regionLease:{document_id:tab.document_id},regionWindow:{isCurrent:()=>true},regionSource:source,regionCurrent:async()=>true,css_width:1280,css_height:712};
@@ -2013,6 +2014,7 @@ test('MP-08/MP-10/MP-11 warm visible-page keys avoid duplicate loader queries in
 // vidlat r34: a warm native key admits from the event-bound owner snapshot; coordinate input still reads its region live.
 function keyAdmission(host,tab,connection,{cachedActive}={}){
  const keys=[],reads={fresh:0,key:0,active:0};
+ host.browser.chariox_window_keys=new Set([tab.target_id]);
  const source={native:true,attested:true,valid:()=>true,key:(...args)=>{keys.push(args);return true},click:(...args)=>{keys.push(['click',...args]);return true},wheel:(...args)=>{keys.push(['wheel',...args]);return true},wake(){}};
  const stream={close:async()=>{},subscription_id:'key-admit',regionTarget:{kind:'visible_page'},tab_id:tab.tab_id,generation:host.generation,observed_by:'terminal:a',expires:Date.now()+60000,
   regionLease:{document_id:tab.document_id},regionWindow:{isCurrent:()=>true},regionSource:source,css_width:1280,css_height:712,

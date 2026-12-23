@@ -188,7 +188,7 @@ test('MP-08/MP-10 r67 a known page focus does not wait for a busy renderer',asyn
     if(method==='Page.createIsolatedWorld')return {executionContextId:7};
     if(method==='Runtime.evaluate'){await delay(400);return {result:{value:true}};}
     return {};}};
-  const browser={resolvePageTarget:async()=>({connection,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
+  const browser={chariox_window_keys:new Set(['t']),resolvePageTarget:async()=>({connection,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
   const press=async(chromeFocused=()=>false)=>{
     const keys=[],at=performance.now();
     await inputHostTab(browser,{target_id:'t',document_id:state.documentId},{kind:'key',key:'a'},{nativeKey:(...a)=>{keys.push(a);return true},chromeFocused});
@@ -202,6 +202,21 @@ test('MP-08/MP-10 r67 a known page focus does not wait for a busy renderer',asyn
   state.documentId='doc2';
   assert.ok(await press()>=380,'the proof is for one document');
 });
+// Row 1743: after an address opened a page, Chrome's address field still holds the window's keyboard, while the page
+// says that it has the focus: Enter pressed on the window loaded the page again and dropped what was typed.
+test('a key goes straight to the page until a click pressed on the window gave the page its keyboard',async()=>{
+  const {browser,sent}=fixture(),pressed=[];
+  const {connection}=await browser.resolvePageTarget(),send=connection.send;
+  connection.send=async(m,p)=>m==='Runtime.evaluate'&&p.expression==='document.hasFocus()'?{result:{value:true}}:send(m,p);
+  const key=(name,modifiers)=>inputHostTab(browser,tab,{kind:'key',key:name,...(modifiers?{modifiers}:{})},{nativeKey:(...a)=>{pressed.push(a);return true}});
+  const toPage=()=>sent.filter(x=>x.method==='Input.dispatchKeyEvent'&&x.params.type==='keyDown').map(x=>[x.params.key,x.params.modifiers??0]);
+  await key('Enter');await key('Enter',8);await key('ArrowLeft',8);
+  assert.deepEqual([pressed,toPage()],[[],[['Enter',0],['Enter',8],['ArrowLeft',8]]]);
+  await inputHostTab(browser,tab,{kind:'click',x:10,y:20},{nativeClick:()=>false});
+  await key('Enter');assert.equal(pressed.length,0,'a click that did not reach the window changes nothing');
+  await inputHostTab(browser,tab,{kind:'click',x:10,y:20},{nativeClick:()=>true});
+  await key('Enter');assert.deepEqual(pressed,[[0xff0d,false]]);assert.equal(toPage().length,4);
+});
 // MP-08/MP-10: viewer keys on the owned display use XTest after the document,
 // and focus fences; anything else stays on CDP.
 test('MP-08/MP-10 viewer keys route to the owned display only for a focused page',async()=>{
@@ -212,7 +227,7 @@ test('MP-08/MP-10 viewer keys route to the owned display only for a focused page
       if(method==='Page.createIsolatedWorld')return {executionContextId:7};
       if(method==='Runtime.evaluate')return {result:{value:focused}};
       return {};}};
-    const browser={resolvePageTarget:async()=>({connection,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
+    const browser={chariox_window_keys:new Set([tab.target_id]),resolvePageTarget:async()=>({connection,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
     const result=await inputHostTab(browser,tab,{kind:'key',key},{nativeKey:(...a)=>{keys.push(a);return native(...a)},onDispatch:()=>{dispatched++;}}).then(()=>'ok',e=>e.code??e.message);
     return {result,keys,dispatched,cdp:sent.filter(x=>x.method==='Input.dispatchKeyEvent').length,...(raw?{sent}:{})};
   };
@@ -792,6 +807,7 @@ test('mirrored BrowserBack preserves resolved guard, stale revision reads live, 
 test('Row 924: PageUp and PageDown (plain and Shift+) dispatch via native XTest keysym and CDP virtual key codes', async () => {
   const keys = [];
   const { browser, sent } = fixture();
+  browser.chariox_window_keys = new Set([tab.target_id]);
   const { connection } = await browser.resolvePageTarget();
   const origSend = connection.send;
   connection.send = async (m, p) => m === 'Runtime.evaluate' && p.expression === 'document.hasFocus()' ? { result: { value: true } } : origSend(m, p);
@@ -1090,7 +1106,7 @@ test('PageDown and PageUp (including Shift variants) dispatch via CDP keycodes a
   // Native X11 fast path maps PageUp/PageDown to XK_Page_Up (0xff55) and XK_Page_Down (0xff56).
   const nativeCalls = [];
   const conn = { send: async method => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'f', loaderId: 'doc' } } } : method === 'Page.createIsolatedWorld' ? { executionContextId: 7 } : method === 'Runtime.evaluate' ? { result: { value: true } } : {} };
-  const nBrowser = { resolvePageTarget: async () => ({ connection: conn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
+  const nBrowser = { chariox_window_keys: new Set([tab.target_id]), resolvePageTarget: async () => ({ connection: conn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
   const nativeKey = (keysym, shift) => { nativeCalls.push([keysym, shift]); return true; };
   await inputHostTab(nBrowser, tab, { kind: 'key', key: 'PageDown' }, { nativeKey });
   await inputHostTab(nBrowser, tab, { kind: 'key', key: 'PageUp' }, { nativeKey });
