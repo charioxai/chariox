@@ -606,7 +606,7 @@ async fn an_unauthenticated_go_primary_runs_a_plain_turn_on_the_substitute() {
 }
 
 /// An authenticated account whose provider reports every allowance used up until `resets_at_ms`.
-fn exhaust_provider_account(
+pub(super) fn exhaust_provider_account(
     registry: &ProviderAccountProfileRegistry,
     owner_user_id: &str,
     provider: &str,

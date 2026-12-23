@@ -76,8 +76,18 @@ impl KernelRuntimeOwnedState {
         }
     }
 
-    /// The usage stop that just ended the turn of `task` and left the task blocked. A resume the
-    /// provider refuses again is the same stop going on, not a new one.
+    /// Whether the person chose Ask me: only they decide when a stopped agent goes on.
+    pub(super) fn person_decides_usage_stops(&self) -> bool {
+        self.config_projection
+            .snapshot()
+            .user_config
+            .agents
+            .usage_limit_resume
+            == Some(UsageLimitResume::Ask)
+    }
+
+    /// The usage stop that just ended the turn of `task` and left the task blocked, until it goes
+    /// on or is declined. A resume the provider refuses again is the same stop, not a new one.
     pub(super) fn fresh_usage_stop(
         &self,
         task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
@@ -88,7 +98,14 @@ impl KernelRuntimeOwnedState {
         let agent = self.agent_store.get_agent(&task.agent_id).ok()?;
         agent
             .usage_limit_stop()
-            .filter(|stop| stop.prompt_id == task.prompt_id && stop.refused == 0)
+            .filter(|stop| {
+                stop.prompt_id == task.prompt_id
+                    && stop.refused == 0
+                    && matches!(
+                        stop.state,
+                        UsageLimitStopState::Asking | UsageLimitStopState::Armed { .. }
+                    )
+            })
             .cloned()
     }
 
@@ -803,13 +820,7 @@ impl KernelRuntimeState {
             return owned.agent_store.get_agent(agent_id);
         };
         // An agent above may arm unless the person explicitly chose Ask me.
-        let automatic = owned
-            .config_projection
-            .snapshot()
-            .user_config
-            .agents
-            .usage_limit_resume
-            != Some(UsageLimitResume::Ask);
+        let automatic = !owned.person_decides_usage_stops();
         let arms = matches!(
             action,
             UsageLimitAction::ResumeWhenBack | UsageLimitAction::ContinueOn { .. }

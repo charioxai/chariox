@@ -2014,7 +2014,12 @@ impl KernelRuntimeState {
         // A task the usage limit leaves blocked is not finished, and the stop has its own status:
         // without this the agent above would hear nothing until something else ends the task.
         if changed && self.owned.fresh_usage_stop(&task).is_some() {
-            Box::pin(self.announce_blocked_task(&task)).await?;
+            // A parent that cannot start now must not cut short this agent's own settlement: the
+            // stored notice is delivered by the sweep.
+            if let Err(error) = Box::pin(self.announce_blocked_task(&task)).await {
+                tracing::warn!(%error, agent_id=%task.agent_id,
+                    "child_blocked not delivered yet; the sweep delivers it");
+            }
         }
         if let Some((failure, reason)) = &failed {
             Box::pin(self.tell_failed_turn(&task, source, failure, reason, changed)).await?;

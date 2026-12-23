@@ -37,8 +37,7 @@ impl KernelRuntimeOwnedState {
                     "Nothing to do: it goes on by itself at {}.",
                     super::usage_limit_runtime::clock(at_ms)
                 ),
-                _ => "It stopped at the usage limit. Resume it when usage is back, or cancel it."
-                    .to_owned(),
+                _ => "Nothing to do: the person decides when usage is back.".to_owned(),
             }
         } else {
             match self.task_settle_steps(task) {
@@ -249,29 +248,43 @@ impl KernelRuntimeState {
         else {
             return Ok(());
         };
-        let unblock = owned.task_unblock(&child, task);
-        let reason = crate::terminal::public_task_failure_reason(&task.reason);
-        let mut event = ledger::occurrence(
-            parent.session_id(),
-            parent.id(),
-            child.id(),
-            &format!("child-blocked-{}-{}", task.task_id, task.blocked_revision),
-            CHILD_BLOCKED_EVENT,
-            serde_json::json!({
+        let occurrence = format!("child-blocked-{}-{}", task.task_id, task.blocked_revision);
+        // Told once, in the words of that moment: what unblocks the task can read differently
+        // later (a usage stop's time), and that is no second notice.
+        let told = owned
+            .durable_state_store
+            .agent_inbox_occurrence(parent.session_id(), parent.id(), &occurrence)?
+            .iter()
+            .any(|event| event.source_id == child.id());
+        if !told {
+            let unblock = owned.task_unblock(&child, task);
+            let mut payload = serde_json::json!({
                 "child_agent_id": child.id(),
                 "child_alias": child.alias(),
                 "task_id": task.task_id,
-                "reason": reason,
+                "reason": crate::terminal::public_task_failure_reason(&task.reason),
                 "unblock": unblock.steps,
-                "resume_command": unblock.resume_command,
-                "cancel_command": unblock.cancel_command,
                 "needs_answer": false,
-            }),
-        );
-        event.urgent = true;
-        owned
-            .durable_state_store
-            .agent_lifecycle(Operation::Occur(event))?;
+            });
+            // Under Ask me a resume is refused to an agent, and a cancel would take the decision
+            // away from the person.
+            if owned.fresh_usage_stop(task).is_none() || !owned.person_decides_usage_stops() {
+                payload["resume_command"] = unblock.resume_command.into();
+                payload["cancel_command"] = unblock.cancel_command.into();
+            }
+            let mut event = ledger::occurrence(
+                parent.session_id(),
+                parent.id(),
+                child.id(),
+                &occurrence,
+                CHILD_BLOCKED_EVENT,
+                payload,
+            );
+            event.urgent = true;
+            owned
+                .durable_state_store
+                .agent_lifecycle(Operation::Occur(event))?;
+        }
         Box::pin(self.deliver_agent_inbox(parent.session_id(), parent.id())).await
     }
 
