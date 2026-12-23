@@ -1026,26 +1026,37 @@ impl CallService {
                 || ("unaccepted".to_string(), None),
                 |(id, tracked)| (id.clone(), tracked.snapshot.number.clone()),
             );
+        // Whether the modem says that the call is over, and whether it is connected.
+        let look = || async {
+            match self.backend.read_call(modem_id, call_id).await {
+                Ok(call) => (
+                    call.state == ModemCallState::Terminated,
+                    call.state != ModemCallState::Terminated && !call.is_declinable_incoming(),
+                ),
+                Err(error) => (is_call_already_gone_error(&error), false),
+            }
+        };
         let attempt = async {
-            match self
+            let not_ringing = match self
                 .decline_on_modem(modem_id, call_id, &log_id, number.as_deref())
                 .await
             {
                 Ok(()) => return true,
-                Err(DaemonError::RelayTransport { code, .. }) if code == "call_not_ringing" => {
-                    if let Err(error) = self.backend.hangup_call(modem_id, call_id).await {
-                        if is_call_already_gone_error(&error) {
-                            return true;
-                        }
-                    }
+                Err(DaemonError::RelayTransport { code, .. }) => code == "call_not_ringing",
+                Err(_) => false,
+            };
+            // "Not found" says only that nothing rings, which is also so once the call is connected: look, and take
+            // the time for it that a slow phone service needs.
+            let (over, connected) = look().await;
+            if over || !(connected || not_ringing) {
+                return over;
+            }
+            if let Err(error) = self.backend.hangup_call(modem_id, call_id).await {
+                if is_call_already_gone_error(&error) {
+                    return true;
                 }
-                // "Not found" says only that nothing rings, which is also so once the call is connected.
-                Err(_) => {}
             }
-            match self.backend.read_call(modem_id, call_id).await {
-                Ok(call) => call.state == ModemCallState::Terminated,
-                Err(error) => is_call_already_gone_error(&error),
-            }
+            look().await.0
         };
         tokio::time::timeout(UNACCEPTED_END_LIMIT, attempt)
             .await

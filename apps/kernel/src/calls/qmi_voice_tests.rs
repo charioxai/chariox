@@ -1634,6 +1634,17 @@ esac
     }
 }
 
+/// "accept" ends with the phone service's own time-out, after `also`.
+fn accept_times_out(script: &str, also: &str) {
+    let hang_up = "  \"-m 0 -o 7 --hangup\")";
+    let program = std::fs::read_to_string(script).unwrap();
+    assert!(program.contains(hang_up));
+    let accept = format!(
+        "  \"-m 0 -o 7 --accept\") {also}; echo 'error: Timeout was reached' >&2; exit 1 ;;\n{hang_up}"
+    );
+    std::fs::write(script, program.replacen(hang_up, &accept, 1)).unwrap();
+}
+
 /// The agent takes a call and the modem never says whether it accepted it. It still rings: only the network's own
 /// reject ends it. ModemManager's hang-up would call it "terminated" while the caller hears it ring on.
 #[tokio::test]
@@ -1641,17 +1652,7 @@ async fn row_1904_a_call_that_still_rings_is_rejected_on_the_network_before_the_
     let dir = TestTempDir::new("calls-qmi-1904-unaccepted");
     let hung_up = dir.path().join("mm-terminated");
     let script = write_fake_mmcli(dir.path(), Some(r#"["qrtr0 (qmi)"]"#), Some(&hung_up));
-    // "accept" gets no answer in time.
-    let program = std::fs::read_to_string(&script).unwrap();
-    std::fs::write(
-        &script,
-        program.replacen(
-            "  \"-m 0 -o 7 --hangup\")",
-            "  \"-m 0 -o 7 --accept\") exec sleep 30 ;;\n  \"-m 0 -o 7 --hangup\")",
-            1,
-        ),
-    )
-    .unwrap();
+    accept_times_out(&script, "true");
     let qmi = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "+14155550199")]);
     let service = CallService::with_parts(
         dir.path().to_path_buf(),
@@ -1718,4 +1719,48 @@ async fn row_1904_nothing_that_rings_is_no_proof_that_the_call_is_over() {
     let held = service.active_calls();
     assert_eq!(held.len(), 1);
     assert!(held[0].unaccepted && held[0].bridge.is_some());
+}
+
+/// The call is connected and ModemManager needs 400 ms for each look, longer than the short look before a reject: the
+/// call is hung up all the same.
+#[tokio::test]
+async fn row_1904_a_connected_call_is_hung_up_while_the_phone_service_is_slow() {
+    let dir = TestTempDir::new("calls-qmi-1904-slow");
+    let (hung_up, accepted) = (
+        dir.path().join("mm-terminated"),
+        dir.path().join("accepted"),
+    );
+    let script = write_fake_mmcli(dir.path(), Some(r#"["qrtr0 (qmi)"]"#), Some(&hung_up));
+    accept_times_out(&script, &format!("touch '{}'", accepted.display()));
+    let look = "  \"-J -m 0 -o 7\")\n";
+    let program = std::fs::read_to_string(&script).unwrap();
+    assert!(program.contains(look));
+    let slow = format!(
+        "{look}    if [ -f '{accepted}' ]; then\n      sleep 0.4\n      [ -f '{hung_up}' ] || {{ echo '{active}'; exit 0; }}\n    fi\n",
+        accepted = accepted.display(),
+        hung_up = hung_up.display(),
+        active = r#"{"call":{"dbus-path":"/org/freedesktop/ModemManager1/Call/7","properties":{"number":"+14155550199","direction":"incoming","state":"active","state-reason":"accepted","multiparty":"no","audio-port":"--"}}}"#,
+    );
+    std::fs::write(&script, program.replacen(look, &slow, 1)).unwrap();
+    let qmi = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "+14155550199")]);
+    let service = CallService::with_parts(
+        dir.path().to_path_buf(),
+        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+            script,
+            Duration::from_secs(2),
+            qmi.clone(),
+        )),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    service.watch_modem().await;
+    service.reconcile(12 * 60).await.unwrap();
+    qmi.with_server_mut(EP_MODEM0, |server| server.calls[0].state = 0x03);
+
+    service
+        .answer_call("0", "7", CallAudioUse::KernelVoice)
+        .await
+        .expect_err("no answer to accept");
+
+    assert!(hung_up.exists(), "the connected call is hung up");
+    assert!(service.active_calls().is_empty(), "the audio is given back");
 }
