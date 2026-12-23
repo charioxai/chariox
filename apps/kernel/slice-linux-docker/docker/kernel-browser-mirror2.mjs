@@ -141,6 +141,8 @@ const CREDIT_SLACK_MS = 3_000;
 // A hung renderer still ends: the one snapshot in flight is abandoned after this.
 const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
+// A page busy with its own work answers one question per pause: this many sources are asked for at once, not one after another.
+const READS_AT_ONCE = 8;
 const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 export class MirrorInputEpochRefusal extends Error { constructor() { super('MP-11: stale mirror input epoch'); } }
@@ -1775,17 +1777,9 @@ export class Mirror2 {
       moving = Date.now() - stream.movedAt < SETTLE_MS;
     }
     if (!due.length) { if (stamp) stream[stampKey] = stamp; return []; }
-    // A completed response already proves the exact frame/document fetched
-    // its bytes. Ask the renderer only on the existing fallback cache miss.
-    let loaded;
-    const loadedByPage = async () => loaded ??= new Set((await this.evaluate(world, `${world.ref}.loaded()`)).map(key => slot ? `r${slot * 1e6 + Number(key.slice(1))}` : key));
-    let tree = null;
-    const frames = async () => {
-      if (tree) return tree;
-      const { frameTree } = await world.connection.send('Page.getResourceTree', {}, world.sessionId);
-      tree = new Map(); const collect = node => { for (const r of node.resources ?? []) tree.set(r.url, node.frame.id); for (const child of node.childFrames ?? []) collect(child); }; collect(frameTree);
-      return tree;
-    };
+    const page = this.pageSources(world, slot);
+    let characters = null;
+    const textCodePoints = () => characters ??= this.evaluate(world, `${world.ref}.textCodePoints()`);
     const out = [], deferredJumbo = []; let bytes = 0, stale = false;
     const emitSlice = entry => {
       // Within the budget whole; otherwise the next slice (offset/total in base64 characters).
@@ -1802,7 +1796,7 @@ export class Mirror2 {
     const expectedDoc = slot ? stream?.document_id : (world?.frame?.loaderId ?? stream?.document_id);
     const oopifTarget = slot && world?.frame?.oopif ? world.frame.id : null;
     const expectedOopifDoc = oopifTarget ? (world.documentId ?? world.frame.loaderId ?? null) : null;
-    for (const entry of due) {
+    for (const [at, entry] of due.entries()) {
       if (bytes >= budget) break;
       if (targetId && expectedDoc) {
         const live = this.host.browser?.documentIdsByTarget?.get?.(targetId);
@@ -1815,24 +1809,10 @@ export class Mirror2 {
       }
       entry.triedAt = stream?.loadedCount;
       if (entry.state !== 'ok') {
-        let body = null;
-        if (entry.url.startsWith('data:')) body = dataUrlBytes(entry.url);
-        else {
-          const unhashedUrl = entry.url.includes('#') ? entry.url.slice(0, entry.url.indexOf('#')) : entry.url;
-          body = await this.resourceBody(world, entry.url) ?? (unhashedUrl !== entry.url ? await this.resourceBody(world, unhashedUrl) : null);
-          // The response index itself proves this exact frame/document fetched
-          // the URL. A cache miss retains the existing Resource Timing/tree gate.
-          if (!body) {
-            const loadedKeys = await loadedByPage(), frameMap = loadedKeys.has(entry.key) ? null : await frames();
-            if (!loadedKeys.has(entry.key) && !frameMap.has(entry.url) && !frameMap.has(unhashedUrl)) { entry.state = 'waiting'; continue; }
-            const resolvedFrames = frameMap ?? await frames();
-            const frameUrl = resolvedFrames.has(entry.url) ? entry.url : unhashedUrl;
-            const frameId = resolvedFrames.get(frameUrl);
-            if (frameId) try { const reply = await world.connection.send('Page.getResourceContent', { frameId, url: frameUrl }, world.sessionId); body = reply.base64Encoded ? Buffer.from(reply.content, 'base64') : Buffer.from(reply.content, 'utf8'); } catch { body = null; }
-            body ??= await this.cached(world, entry.url).catch(() => null);
-          }
-        }
-        if (body && entry.kind === 'font') { const whole = body; body = await this.subsetFont(world, whole); if (body !== whole) Object.assign(entry, { whole, shown: body }); }
+        for (const next of due.slice(at, at + READS_AT_ONCE)) this.startReading(page, next);
+        let body = await this.readSource(page, entry);
+        if (body === undefined) { entry.state = 'waiting'; continue; }
+        if (body && entry.kind === 'font') { const whole = body; body = await this.subsetFont(world, whole, textCodePoints); if (body !== whole) Object.assign(entry, { whole, shown: body }); }
         let mime_type = body && body.length <= RESOURCE_BYTES ? mirrorResourceType(body, entry.kind === 'sprite' ? 'image' : entry.kind) : null;
         if (!mime_type && entry.kind === 'image' && body && body.length <= RESOURCE_BYTES) {
           const sourceType = transcodableImageType(body);
@@ -1892,7 +1872,54 @@ export class Mirror2 {
       emitSlice(entry);
     }
     if (!stale) for (const entry of deferredJumbo) { if (bytes >= budget) break; emitSlice(entry); }
+    // What was read ahead and did not fit serves the next packet; no more than one round of it is kept.
+    const ahead = [...stream?.resources?.values() ?? []].filter(entry => entry.reading);
+    for (const entry of ahead.slice(0, -READS_AT_ONCE)) entry.reading = null;
     return out;
+  }
+  // The reads of one packet from one document. What the page has loaded is asked at most once for all of them.
+  pageSources(world, slot) {
+    let loaded = null, frames = null;
+    return {
+      world,
+      loaded: () => loaded ??= this.evaluate(world, `${world.ref}.loaded()`).then(keys => new Set(keys.map(key => slot ? `r${slot * 1e6 + Number(key.slice(1))}` : key))),
+      frames: () => frames ??= world.connection.send('Page.getResourceTree', {}, world.sessionId).then(({ frameTree }) => {
+        const tree = new Map(), collect = node => { for (const r of node.resources ?? []) tree.set(r.url, node.frame.id); for (const child of node.childFrames ?? []) collect(child); };
+        collect(frameTree);
+        return tree;
+      }),
+    };
+  }
+  startReading(page, entry) {
+    if (entry.state === 'ok' || entry.reading?.page.world === page.world) return;
+    const body = this.sourceBody(page, entry);
+    body.catch(() => {}); // reported where it is awaited
+    entry.reading = { page, body };
+  }
+  // The source's bytes, null when they cannot be read, undefined while the page has not loaded it.
+  async readSource(page, entry) {
+    const { reading } = entry;
+    entry.reading = null;
+    if (reading.page === page) return reading.body;
+    // Read ahead for an earlier packet: its bytes hold, its miss may be over.
+    return await reading.body.catch(() => null) ?? this.sourceBody(page, entry);
+  }
+  async sourceBody(page, entry) {
+    if (entry.url.startsWith('data:')) return dataUrlBytes(entry.url);
+    const { world } = page, unhashedUrl = entry.url.includes('#') ? entry.url.slice(0, entry.url.indexOf('#')) : entry.url;
+    // A completed response already proves the exact frame/document fetched
+    // its bytes. Ask the renderer only on the existing fallback cache miss.
+    let body = await this.resourceBody(world, entry.url) ?? (unhashedUrl !== entry.url ? await this.resourceBody(world, unhashedUrl) : null);
+    if (body) return body;
+    // The response index itself proves this exact frame/document fetched
+    // the URL. A cache miss retains the existing Resource Timing/tree gate.
+    const loadedKeys = await page.loaded(), frameMap = loadedKeys.has(entry.key) ? null : await page.frames();
+    if (!loadedKeys.has(entry.key) && !frameMap.has(entry.url) && !frameMap.has(unhashedUrl)) return undefined;
+    const resolvedFrames = frameMap ?? await page.frames();
+    const frameUrl = resolvedFrames.has(entry.url) ? entry.url : unhashedUrl;
+    const frameId = resolvedFrames.get(frameUrl);
+    if (frameId) try { const reply = await world.connection.send('Page.getResourceContent', { frameId, url: frameUrl }, world.sessionId); body = reply.base64Encoded ? Buffer.from(reply.content, 'base64') : Buffer.from(reply.content, 'utf8'); } catch { body = null; }
+    return body ?? await this.cached(world, entry.url).catch(() => null);
   }
   // MP-10 first-visit bytes: a large face travels as the glyphs the page can show. A face the subsetter does not read
   // (WOFF 1, a collection) travels whole, and the timing event says so.
