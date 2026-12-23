@@ -1298,6 +1298,10 @@ pub enum LockTalkState {
     NoAgent,
     /// The person has not turned talking while locked on.
     TurnedOff,
+    /// The person has not recorded their voice, so nobody can be told from them.
+    VoiceNotRecorded,
+    /// It did not sound like the person; no agent gets the words.
+    AnotherVoice,
     Failed,
 }
 

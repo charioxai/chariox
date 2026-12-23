@@ -193,10 +193,24 @@ impl KernelRuntimeState {
             device.show_talk(Some(LockTalk::new(LockTalkState::NoAgent)));
             return unlocked.await;
         };
+        // Behind a PIN the phone answers its owner only. Without one, a swipe opens it for anybody.
+        let voice = if device.is_pin_configured() {
+            let calls = &self.owned.calls;
+            let Some(voice) = calls
+                .owner_voice()
+                .and_then(|voice| voice.check_for_microphone(&owner))
+            else {
+                device.show_talk(Some(LockTalk::new(LockTalkState::VoiceNotRecorded)));
+                return unlocked.await;
+            };
+            Some(voice)
+        } else {
+            None
+        };
         let mut unlocked = std::pin::pin!(unlocked);
         let heard = tokio::select! {
             () = &mut unlocked => return,
-            heard = self.listen_on_lock_screen(&agent.name) => heard,
+            heard = self.listen_on_lock_screen(&agent.name, voice) => heard,
         };
         let answer = async {
             if heard.state == LockTalkState::Heard {
@@ -237,7 +251,11 @@ impl KernelRuntimeState {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn listen_on_lock_screen(&self, agent: &str) -> LockTalk {
+    async fn listen_on_lock_screen(
+        &self,
+        agent: &str,
+        voice: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
+    ) -> LockTalk {
         use crate::voice::press_to_talk::{listen, record};
         let device = self.device_services();
         let named = |talk| LockTalk {
@@ -261,7 +279,7 @@ impl KernelRuntimeState {
             ));
         transcriber.warm();
         let show = |talk| device.show_talk(Some(named(talk)));
-        named(listen(recorder, transcriber, show).await)
+        named(listen(recorder, transcriber, voice, show).await)
     }
 
     /// Gives the words to the agent as the person's own turn, shows the answer on the lock screen and says it, both

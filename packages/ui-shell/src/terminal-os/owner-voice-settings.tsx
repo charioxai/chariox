@@ -97,8 +97,8 @@ export const OwnerVoiceSettings = memo(function OwnerVoiceSettings({ voice, micr
   // Every state speaks in the same place and has the same rows, so nothing on the page moves.
   return <div data-owner-voice style={{ display: "grid", gap: "var(--density-gap)" }}>
     <hr className="settings-window-rule" />
-    <h3 className="settings-window-section">Recognize my voice on calls</h3>
-    <p className="settings-accounts-note">Anyone can fake a phone number. If a call comes from your number but the voice is not yours, your assistant treats the caller as a stranger. Your voice never unlocks anything. It stays on this machine, and the recording is not kept.</p>
+    <h3 className="settings-window-section">Recognize my voice</h3>
+    <p className="settings-accounts-note">Anyone can fake a phone number. If a call comes from your number but the voice is not yours, your assistant treats the caller as a stranger. The locked phone answers only your voice, if you turned that on. Your voice never unlocks anything. It stays on this machine, and the recording is not kept.</p>
     <div className="status-row" role="status"><Icon name="mic" /><span>{said}</span></div>
     <div className="dialog-actions">
       {phase === "recording" ? <>

@@ -29,10 +29,24 @@ const PIECES: usize = 4;
 /// mean. All four were chosen on one set of open recordings. On another set, with 10 s of speech, the owner was called
 /// another voice in 1 of 879 tries. Speech from another day did not fit in 32 of 219 tries, so "not sure" is normal.
 /// Another voice was noticed in 83 of 100 tries and fitted in 149 of 107,287.
-const OTHERS_MEAN: f32 = 0.233_43;
-const OTHERS_SPREAD: f32 = 0.116_405;
-const FITS_FROM: f32 = 3.602;
-const ANOTHER_BELOW: f32 = 1.359;
+const CALL: Lines = Lines {
+    others_mean: 0.233_43,
+    others_spread: 0.116_405,
+    fits_from: 3.602,
+    another_below: 1.359,
+};
+/// The same for one sentence into this machine's own microphone, which can be shorter than 2 s. Only "fits" counts there.
+/// Chosen on open recordings; to be set again by the owner's own numbers from the phone before this goes out.
+const MICROPHONE: Lines = Lines {
+    others_mean: 0.163_4,
+    others_spread: 0.118_7,
+    fits_from: 3.0,
+    another_below: 3.0,
+};
+/// The model takes 10 s at once.
+const LONGEST: usize = 10 * SAMPLE_RATE;
+/// Less than this says nothing about a voice.
+const SHORTEST: usize = SAMPLE_RATE / 2;
 const RELEASE_AFTER: Duration = Duration::from_secs(300);
 
 /// 3D-Speaker CAM++ (Apache-2.0), as published for sherpa-onnx.
@@ -45,6 +59,14 @@ fn model_spec() -> FileSpec {
         sha256: "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b".into(),
         size_bytes: 28_281_165,
     }
+}
+
+#[derive(Clone, Copy)]
+struct Lines {
+    others_mean: f32,
+    others_spread: f32,
+    fits_from: f32,
+    another_below: f32,
 }
 
 /// Turns up to 10 s of speech into a voice print, on this machine.
@@ -202,7 +224,7 @@ impl OwnerVoice {
             .collect::<Result<Vec<_>, _>>()?;
         for (at, piece) in pieces.iter().enumerate() {
             let rest = pieces.iter().enumerate().filter(|(i, _)| *i != at);
-            if compare(&mean(rest.map(|(_, p)| p)), piece) != VoiceMatch::Fits {
+            if compare(&mean(rest.map(|(_, p)| p)), piece, &CALL) != VoiceMatch::Fits {
                 return Err(refuse(
                     "owner_voice_unclear",
                     "The recording does not sound like one person all the way. Record it again in a quiet place, alone.",
@@ -278,8 +300,30 @@ impl OwnerVoice {
             Arc::new(OwnerCheck {
                 voice: Arc::clone(self),
                 owner: owner.to_string(),
+                microphone: false,
             }) as Arc<dyn CallerVoiceCheck>
         })
+    }
+
+    /// The check for what this machine's own microphone hears; `None` until the owner recorded their voice. It gets
+    /// the model ready meanwhile.
+    pub fn check_for_microphone(
+        self: &Arc<Self>,
+        owner: &str,
+    ) -> Option<Arc<dyn CallerVoiceCheck>> {
+        if !self.model_ready() || !self.has_print(owner) {
+            return None;
+        }
+        let voice = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            // The answer to silence is of no use; the model stays loaded.
+            let _ = voice.vector(&vec![0.0; SHORTEST], false);
+        });
+        Some(Arc::new(OwnerCheck {
+            voice: Arc::clone(self),
+            owner: owner.to_string(),
+            microphone: true,
+        }))
     }
 
     fn vector(&self, speech: &[f32], microphone: bool) -> Result<Zeroizing<Vec<f32>>, DaemonError> {
@@ -312,22 +356,34 @@ impl OwnerVoice {
 struct OwnerCheck {
     voice: Arc<OwnerVoice>,
     owner: String,
+    microphone: bool,
 }
 
 impl CallerVoiceCheck for OwnerCheck {
     fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
         let (voice, owner) = (Arc::clone(&self.voice), self.owner.clone());
+        let microphone = self.microphone;
         Box::pin(async move {
             let checked = Arc::clone(&voice);
             let result = tokio::task::spawn_blocking(move || {
                 if !checked.has_print(&owner) {
                     return Ok(VoiceMatch::NotSure);
                 }
-                let heard = checked.vector(&samples(&speech), false)?;
+                let speech = Zeroizing::new(speech);
+                let said = if microphone {
+                    spoken(&speech)
+                } else {
+                    samples(&speech)
+                };
+                if microphone && said.len() < SHORTEST {
+                    return Ok(VoiceMatch::NotSure);
+                }
+                let heard = checked.vector(&said[..said.len().min(LONGEST)], microphone)?;
+                let lines = if microphone { &MICROPHONE } else { &CALL };
                 // Read only now: a print deleted meanwhile decides nothing any more.
-                Ok(checked
-                    .load(&owner)
-                    .map_or(VoiceMatch::NotSure, |print| compare(&print.call, &heard)))
+                Ok(checked.load(&owner).map_or(VoiceMatch::NotSure, |print| {
+                    compare(&print.call, &heard, lines)
+                }))
             })
             .await
             .map_err(|error| refuse("owner_voice_check_failed", error.to_string(), true))?;
@@ -337,12 +393,12 @@ impl CallerVoiceCheck for OwnerCheck {
     }
 }
 
-fn compare(print: &[f32], heard: &[f32]) -> VoiceMatch {
+fn compare(print: &[f32], heard: &[f32], lines: &Lines) -> VoiceMatch {
     let similarity: f32 = print.iter().zip(heard).map(|(a, b)| a * b).sum();
-    let above_others = (similarity - OTHERS_MEAN) / OTHERS_SPREAD;
-    if above_others >= FITS_FROM {
+    let above_others = (similarity - lines.others_mean) / lines.others_spread;
+    if above_others >= lines.fits_from {
         VoiceMatch::Fits
-    } else if above_others < ANOTHER_BELOW {
+    } else if above_others < lines.another_below {
         VoiceMatch::AnotherVoice
     } else {
         VoiceMatch::NotSure

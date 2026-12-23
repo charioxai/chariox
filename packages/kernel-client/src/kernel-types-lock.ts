@@ -78,6 +78,8 @@ export type LockTalkState =
   | "no_speech_model"
   | "no_agent"
   | "turned_off"
+  | "voice_not_recorded"
+  | "another_voice"
   | "failed"
 
 /** What the phone hears after a double press of its power key. Sent only to the phone's own locked screen. */

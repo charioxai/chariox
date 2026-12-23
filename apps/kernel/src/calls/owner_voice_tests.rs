@@ -340,3 +340,31 @@ async fn row_1409_the_phones_call_voice_brings_the_check() {
     voice.delete(OWNER).unwrap();
     assert!(!has_check());
 }
+
+#[tokio::test]
+async fn row_1409_the_locked_phone_knows_its_owner_by_one_sentence() {
+    let temp = TestTempDir::new("owner-voice-microphone");
+    let (voice, _) = service(temp.path());
+    assert!(
+        voice.check_for_microphone("owner").is_none(),
+        "no recording"
+    );
+    voice.record("owner", &speech(21, true)).unwrap();
+    assert!(voice.check_for_microphone("somebody").is_none());
+    let check = voice.check_for_microphone("owner").unwrap();
+    // A long sentence is more than the model takes at once.
+    for (said, answer) in [
+        (speech(1, true), VoiceMatch::Fits),
+        (speech(14, true), VoiceMatch::Fits),
+        (speech(1, false), VoiceMatch::AnotherVoice),
+        (vec![0; 200], VoiceMatch::NotSure),
+    ] {
+        assert_eq!(check.compare(said).await.unwrap(), answer);
+    }
+    voice.delete("owner").unwrap();
+    assert_ne!(
+        check.compare(speech(1, true)).await.ok(),
+        Some(VoiceMatch::Fits),
+        "a deleted voice opens nothing"
+    );
+}

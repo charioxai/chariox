@@ -68,7 +68,10 @@ async fn hear(
     let shown = Mutex::new(Vec::new());
     let (reader, _) = microphone(parts);
     let started = Instant::now();
-    let last = listen(reader, transcriber, |talk| shown.lock().unwrap().push(talk)).await;
+    let last = listen(reader, transcriber, None, |talk| {
+        shown.lock().unwrap().push(talk)
+    })
+    .await;
     (last, shown.into_inner().unwrap(), started.elapsed())
 }
 
@@ -78,7 +81,7 @@ async fn the_screen_says_listening_at_once_and_shows_the_words_as_they_come() {
     let shown = Arc::new(Mutex::new(Vec::new()));
     let (seen, microphone_off) = (Arc::clone(&shown), Arc::new(AtomicBool::new(false)));
     let started = Instant::now();
-    let last = listen(reader, Arc::new(Words), |talk| {
+    let last = listen(reader, Arc::new(Words), None, |talk| {
         seen.lock().unwrap().push((talk, started.elapsed()));
     })
     .await;
@@ -110,6 +113,36 @@ async fn the_screen_says_listening_at_once_and_shows_the_words_as_they_come() {
     assert!(microphone_off.load(Ordering::SeqCst));
 }
 
+/// Says how the voice compares, `after` a time.
+struct Compared(Option<VoiceMatch>, Duration);
+
+impl CallerVoiceCheck for Compared {
+    fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+        assert!(speech.len() >= SECOND_OF_SOUND, "the whole sentence");
+        let (result, after) = (self.0, self.1);
+        Box::pin(async move {
+            tokio::time::sleep(after).await;
+            result.ok_or_else(|| crate::voice::refuse("test", "no comparison", false))
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_owners_voice_gets_its_words_through() {
+    for (voice, state) in [
+        (Some(VoiceMatch::Fits), LockTalkState::Heard),
+        (Some(VoiceMatch::NotSure), LockTalkState::AnotherVoice),
+        (Some(VoiceMatch::AnotherVoice), LockTalkState::AnotherVoice),
+        (None, LockTalkState::Failed),
+    ] {
+        let (reader, _) = microphone(&[(ROOM, 500), (VOICE, 2000), (ROOM, 5000)]);
+        let check = Arc::new(Compared(voice, Duration::from_millis(200)));
+        let last = listen(reader, Arc::new(Words), Some(check), |_| {}).await;
+        assert_eq!(last.state, state);
+        assert_eq!(last.words.is_empty(), state != LockTalkState::Heard);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_log_has_the_times_and_never_the_words() {
     let log = crate::logging::capture::start();
@@ -128,7 +161,7 @@ async fn the_level_sign_answers_a_voice_within_100_ms_and_rests_in_silence() {
     let (reader, _) = microphone(&[(ROOM, 600), (VOICE, 1500), (ROOM, 5000)]);
     let shown = Mutex::new(Vec::new());
     let started = Instant::now();
-    let last = listen(reader, Arc::new(Words), |talk| {
+    let last = listen(reader, Arc::new(Words), None, |talk| {
         shown.lock().unwrap().push((talk, started.elapsed()));
     })
     .await;
@@ -237,7 +270,7 @@ async fn stopping_ends_the_recorder_and_leaves_no_sound_behind() {
     files(temp.path(), &mut before);
 
     let sound = record(&recorder, temp.path()).unwrap();
-    let listening = tokio::spawn(listen(sound, Arc::new(Words), |_| {}));
+    let listening = tokio::spawn(listen(sound, Arc::new(Words), None, |_| {}));
     let process = loop {
         tokio::time::sleep(Duration::from_millis(20)).await;
         if let Ok(process) = std::fs::read_to_string(&pid).unwrap().trim().parse::<u32>() {
@@ -259,12 +292,10 @@ async fn stopping_ends_the_recorder_and_leaves_no_sound_behind() {
         "the recorder still runs"
     );
     // The recorder writes to its output only, and nothing here keeps what it said.
-    assert!(
-        std::fs::read_to_string(&arguments)
-            .unwrap()
-            .trim()
-            .ends_with(" -")
-    );
+    assert!(std::fs::read_to_string(&arguments)
+        .unwrap()
+        .trim()
+        .ends_with(" -"));
     let mut after = BTreeSet::new();
     files(temp.path(), &mut after);
     assert_eq!(before, after);

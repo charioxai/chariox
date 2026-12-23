@@ -231,7 +231,8 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
   kernel records only while the value is there, at most 30 s and 6 s without speech. An
   unlocked phone ends locked. A single press never waits for a second one, and during a call there is no
   double press.
-- **Talking to the locked phone**: with `talk_while_locked` on, the words go as a turn of its own to the agent the
+- **Talking to the locked phone**: with `talk_while_locked` on and the owner's voice recorded, the sentence is compared
+  with that voice. Only if it fits (always, on a phone without a PIN) the words go as a turn of its own to the agent the
   phone's screen reported last with `talk_to`, or to the default Assistant, and the answer is shown and said sentence by
   sentence. With a PIN the turn is marked as spoken on the locked phone. A step of such a turn that reaches other people,
   spends money, deletes for good or touches security or private messages waits for the unlock and then goes on by

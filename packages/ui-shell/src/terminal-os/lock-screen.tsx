@@ -187,6 +187,8 @@ function talkStatus(state: LockTalk["state"]): string {
   if (state === "no_speech_model") return "Unlock, then set up speech recognition in Settings → Voice."
   if (state === "no_agent") return "There is nobody to talk to yet. Unlock, then create an Assistant."
   if (state === "turned_off") return "Unlock, then turn on Talk while locked in Settings → Lock screen."
+  if (state === "voice_not_recorded") return "Unlock, then record your voice in Settings → Voice."
+  if (state === "another_voice") return "That did not sound like you. Try again, or unlock."
   return "That did not work."
 }
 
@@ -196,7 +198,7 @@ const talkRunsIn = (state: LockTalk["state"] | undefined) =>
 
 /** The person has to do something first: talking again would only say the same. */
 const talkNeedsUnlock = (state: LockTalk["state"]) =>
-  state === "no_speech_model" || state === "no_agent" || state === "turned_off" || state === "waits_for_unlock"
+  state === "no_speech_model" || state === "no_agent" || state === "turned_off" || state === "voice_not_recorded" || state === "waits_for_unlock"
 
 /** Tells the phone, once this is on the glass, that the screen says what it does: it stays lit meanwhile. */
 function ListensMark() {

@@ -11,6 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::calls::caller_voice::{CallerVoiceCheck, VoiceMatch};
 use crate::calls::CallTranscriber;
 use crate::dictation::streaming::{
     BargeInDetector, BargeInEvent, CALL_MIN_UTTERANCE_SPEECH_FRAMES, VAD_FRAME_BYTES,
@@ -183,6 +184,7 @@ impl Levels {
 pub(crate) async fn listen<S: AsyncRead + Unpin>(
     recorder: S,
     transcriber: Arc<dyn CallTranscriber>,
+    owner: Option<Arc<dyn CallerVoiceCheck>>,
     show: impl Fn(LockTalk),
 ) -> LockTalk {
     use LockTalkState::*;
@@ -272,7 +274,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     };
     drop(recorder);
     let end_noticed = voiced_at.elapsed();
-    let measured = |words_ready: Option<Duration>| {
+    let measured = |words_ready: Option<Duration>, voice_known: Option<Duration>| {
         let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
         // Times only: never the words.
         crate::logging::info_with_fields(
@@ -282,11 +284,12 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
                 "first_sound_ms": first_sound.map(ms),
                 "end_noticed_ms": spoke.then(|| ms(end_noticed)),
                 "words_ready_ms": words_ready.map(ms),
+                "voice_known_ms": voice_known.map(ms),
             }),
         );
     };
     if !spoke {
-        measured(None);
+        measured(None, None);
         return talk(
             if microphone_works {
                 NothingHeard
@@ -300,20 +303,34 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     if decoded < voiced_until || (decode.is_none() && words.is_empty()) {
         decode = Some(Decode::start(&transcriber, &heard));
     }
-    drop(heard);
-    if let Some(mut last) = decode {
-        match last.words().await {
-            Ok(all) => words = all,
-            Err(error) => {
-                // The failure only: never the words.
-                tracing::warn!(%error, "could not understand what was said to the locked phone");
-                return talk(Failed, "");
-            }
+    let understand = async {
+        let said = match decode {
+            Some(mut last) => last.words().await,
+            None => Ok(words),
+        };
+        (said, voiced_at.elapsed())
+    };
+    // At the same time as the last words, so that the answer does not wait for it.
+    let recognise = async {
+        match owner {
+            Some(owner) => (owner.compare(heard).await, Some(voiced_at.elapsed())),
+            None => (Ok(VoiceMatch::Fits), None),
         }
-    }
-    measured(Some(voiced_at.elapsed()));
+    };
+    let ((words, words_ready), (voice, voice_known)) = tokio::join!(understand, recognise);
+    let (words, voice) = match (words, voice) {
+        (Ok(words), Ok(voice)) => (words, voice),
+        (Err(error), _) | (_, Err(error)) => {
+            // The failure only: never the words.
+            tracing::warn!(%error, "could not understand what was said to the locked phone");
+            return talk(Failed, "");
+        }
+    };
+    measured(Some(words_ready), voice_known);
     if words.is_empty() {
         talk(NothingHeard, "")
+    } else if voice != VoiceMatch::Fits {
+        talk(AnotherVoice, "")
     } else {
         talk(Heard, &words)
     }

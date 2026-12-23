@@ -9,7 +9,7 @@ import { useDeviceLock } from "./data/use-device-lock.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
 import { uninstallAppConfirmStyles } from "./uninstall-app-confirm-styles.js"
-import { talkWhileLockedRisk } from "./talk-while-locked.js"
+import { talkWhileLockedRisk, talkWhileLockedUse } from "./talk-while-locked.js"
 
 warmHeadStyle("uninstall-app-confirm", uninstallAppConfirmStyles)
 
@@ -45,7 +45,7 @@ const TalkQuestion = memo(function TalkQuestion({ navigator, kernelId }: { reado
     <Overlay label="Talk while locked" className="app-popup uninstall-app-popup short-sheet" layer="app-popup-layer uninstall-app-popup-layer" deferFocus="after-transition" onClose={() => setLater(true)}>
       <div className="app-popup-body" data-talk-question>
         <p className="uninstall-app-title">Talk to your agent while the phone is locked?</p>
-        <p className="uninstall-app-note">Press the power button twice and speak. {talkWhileLockedRisk}</p>
+        <p className="uninstall-app-note">{talkWhileLockedUse} {talkWhileLockedRisk}</p>
         {error ? <p className="uninstall-app-error" role="alert">{error}</p> : null}
         <div className="dialog-actions">
           <button type="button" className="button-secondary" data-action="talk-while-locked-off" disabled={lock.busy} onClick={() => { void answer(false) }}>Leave off</button>

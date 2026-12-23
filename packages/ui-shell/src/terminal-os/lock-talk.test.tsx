@@ -115,7 +115,7 @@ test("a tap on the microphone stops, and Talk again starts, with an answer at on
   await phone.says(locked)
   assert.equal(phone.text("[data-lock-talk]"), null)
 
-  for (const state of ["nothing_heard", "no_microphone", "answered", "failed"]) {
+  for (const state of ["nothing_heard", "no_microphone", "another_voice", "answered", "failed"]) {
     await phone.hears(state)
     const before: number = phone.asked.length
     await phone.click("[data-action='lock-talk-again']")
@@ -165,6 +165,7 @@ test("what the person has to do first is said, and talking again is not offered"
     ["waits_for_unlock", "Unlock the phone to go on."],
     ["no_agent", "There is nobody to talk to yet. Unlock, then create an Assistant."],
     ["turned_off", "Unlock, then turn on Talk while locked in Settings → Lock screen."],
+    ["voice_not_recorded", "Unlock, then record your voice in Settings → Voice."],
   ] as const) {
     await phone.hears(state)
     assert.equal(phone.text(".device-lock-talk-status"), says)
