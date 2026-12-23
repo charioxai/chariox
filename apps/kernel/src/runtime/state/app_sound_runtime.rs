@@ -6,9 +6,10 @@ use super::*;
 use crate::runtime::{
     app_device_sound_broker::{error, SoundCommand},
     app_sound::{
-        file_type, station_url, AppSounds, Begin, HostSound, Next, SoundSource, SoundState,
+        file_type, station_url, AppSounds, Begin, HostSound, Next, Place, SoundSource, SoundState,
     },
     browser_controller_process::controller_failure_code,
+    command::{KernelCaller, KernelCommand},
 };
 use chariox_app_runtime::wire::RemoteError;
 use serde_json::{json, Value};
@@ -18,10 +19,89 @@ use std::time::Duration;
 const START_WAIT: Duration = Duration::from_secs(20);
 /// The host answers a parked question at the latest after this; a change is told at once.
 const HOST_WAIT_MS: u64 = 10_000;
+/// A screen that reloads or connects again within this time goes on playing.
+const SCREEN_GRACE: Duration = Duration::from_secs(10);
+/// How long one read for a screen elsewhere waits for sound; also how long a pause goes unnoticed by its reader.
+const FRAMES_WAIT_MS: u64 = 2_000;
 
 impl KernelRuntimeState {
     pub(in crate::runtime) fn app_sounds(&self) -> &AppSounds {
         &self.owned.app_sounds
+    }
+
+    /// Which screen this is: `None` for one that is no person's.
+    pub(crate) fn sound_place(&self, caller: &KernelCaller, same_computer: bool) -> Option<Place> {
+        let client = crate::runtime::ui_surface::person_client(caller)?;
+        let device = self.device_services();
+        let own = same_computer
+            || caller
+                .public_key_thumbprint
+                .as_deref()
+                .is_some_and(|thumbprint| device.is_device_screen_thumbprint(thumbprint));
+        Some(Place {
+            person: self.provider_account_authority_owner_user_id(&client.person),
+            screen: (!own).then_some(client.id),
+        })
+    }
+
+    /// The person writes to an agent: what it starts is heard where they are.
+    pub(crate) fn note_sound_place(&self, command: &KernelCommand) {
+        if let Some(place) = self.sound_place(&command.caller, command.same_computer) {
+            self.app_sounds().used(place);
+        }
+    }
+
+    pub(crate) fn sound_screen_opens(&self, place: Place) -> u64 {
+        self.app_sounds().listens(place)
+    }
+
+    pub(crate) fn sound_screen_closes(&self, listener: u64) {
+        self.app_sounds().leaves(listener);
+        let Ok(tasks) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let runtime = self.clone();
+        tasks.spawn(async move {
+            tokio::time::sleep(SCREEN_GRACE).await;
+            for (owner, run) in runtime.app_sounds().gone(listener) {
+                runtime
+                    .tell_sound_host(&owner, run, json!({ "action": "pause" }))
+                    .await;
+            }
+        });
+    }
+
+    /// Returns once this screen is the one to play, with whose sound it is.
+    pub(crate) async fn sound_for_screen(&self, listener: u64) -> String {
+        let sounds = self.app_sounds();
+        loop {
+            let revision = sounds.revision();
+            if let Some(owner) = sounds.hears(listener) {
+                return owner;
+            }
+            sounds
+                .wait_change(revision, Duration::from_secs(3600))
+                .await;
+        }
+    }
+
+    pub(crate) fn screen_hears(&self, listener: u64) -> bool {
+        self.app_sounds().hears(listener).is_some()
+    }
+
+    /// The next frames of what `owner` plays. `None`: nothing is recorded now.
+    pub(crate) async fn sound_frames(&self, owner: &str) -> Option<Vec<Value>> {
+        let host = self.owned.kernel_browser_host.clone();
+        let user = self.provider_account_authority_owner_user_id(owner);
+        let read = json!({ "action": "frames", "wait_ms": FRAMES_WAIT_MS });
+        let told = tokio::task::spawn_blocking(move || host.sound(&user, &read))
+            .await
+            .ok()?
+            .ok()??;
+        if told["listening"].as_bool() != Some(true) {
+            return None;
+        }
+        told["frames"].as_array().cloned()
     }
 
     pub(crate) async fn wait_app_sound(
@@ -55,19 +135,22 @@ impl KernelRuntimeState {
         command.check()?;
         self.has_sound()?;
         let sounds = self.app_sounds().clone();
+        let place = sounds.place(&self.provider_account_authority_owner_user_id(owner));
         let nothing = || error("NOTHING_PLAYS", "Nothing was played yet.");
         let mut started = None;
         match command {
-            SoundCommand::Play { list } => started = sounds.play(owner, installation, list),
+            SoundCommand::Play { list } => started = sounds.play(owner, installation, place, list),
             SoundCommand::Next {} | SoundCommand::Previous {} => {
                 if let Some(direction) = command.direction() {
                     started = sounds
-                        .step(owner, installation, direction)
+                        .step(owner, installation, place, direction)
                         .ok_or_else(nothing)?;
                 }
             }
             SoundCommand::Resume {} => {
-                started = sounds.resume(owner, installation).ok_or_else(nothing)?;
+                started = sounds
+                    .resume(owner, installation, place)
+                    .ok_or_else(nothing)?;
             }
             SoundCommand::Pause {} => {
                 if let Some(run) = sounds.pause(owner, installation).ok_or_else(nothing)? {
@@ -165,19 +248,21 @@ impl KernelRuntimeState {
                             break;
                         }
                         Next::Finished => return,
-                        Next::Superseded => {
-                            // The pause may have come while no browser ran yet to hear it.
-                            if let Some((action, run)) = sounds.quiet(&owner) {
-                                runtime
-                                    .tell_sound_host(&owner, run, json!({ "action": action }))
-                                    .await;
-                            }
-                            return;
-                        }
+                        // The pause may have come while no browser ran yet to hear it.
+                        Next::Superseded => return runtime.quiet_sound(&owner).await,
                     }
                 }
             }
+            // Its screen is not open: what played before, perhaps elsewhere, ends too.
+            runtime.quiet_sound(&owner).await;
         });
+    }
+
+    async fn quiet_sound(&self, owner: &str) {
+        if let Some((action, run)) = self.app_sounds().quiet(owner) {
+            self.tell_sound_host(owner, run, json!({ "action": action }))
+                .await;
+        }
     }
 
     async fn sound_settles(&self, owner: &str, installation: &str) {
@@ -204,7 +289,7 @@ impl KernelRuntimeState {
                 return HostSound::failed(reason);
             }
         };
-        let play = json!({ "action": "play", "run": run, "source": source, "position_ms": begin.position_ms, "volume": begin.volume });
+        let play = json!({ "action": "play", "run": run, "source": source, "position_ms": begin.position_ms, "volume": begin.volume, "listener": begin.listener });
         if let Some(told) = self.sound_host(owner, play.clone()).await {
             return told;
         }

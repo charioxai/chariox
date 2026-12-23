@@ -57,7 +57,7 @@ import { MirrorService, MirrorInputEpochRefusal } from "./kernel-browser-mirror.
 import { VisitedLinks } from "./kernel-browser-visited-links.mjs";
 import { WindowForeground } from './kernel-browser-foreground.mjs';
 import { BrowserAudioHub } from './kernel-browser-audio.mjs';
-import { AppSoundPlayer } from './kernel-browser-app-sound.mjs';
+import { AppSoundListener, AppSoundPlayer } from './kernel-browser-app-sound.mjs';
 import { SampleLane } from './kernel-browser-sample-lane.mjs';
 import { DisplaySessions } from './kernel-display-resumption.mjs';
 import { DisplayDocuments } from './kernel-browser-display-document.mjs';
@@ -246,15 +246,16 @@ export class KernelBrowserHost {
     });
     this.mirror = new MirrorService(this);
     this.audio = new BrowserAudioHub({
-      startCapture: target => {
+      startCapture: (target, { speaker } = {}) => {
         if (typeof this.tabGroups?.startAudioCapture !== "function") {
           throw new BrowserActionError("browser_audio_unavailable", "browser audio capture requires the kernel tab extension");
         }
-        return this.tabGroups.startAudioCapture(target);
+        return this.tabGroups.startAudioCapture(target, speaker);
       },
       stopCapture: target => this.tabGroups?.stopAudioCapture?.(target),
     });
-    this.sound = new AppSoundPlayer({ ready: signal => this.start({ signal }), target: () => ({ connection: this.browser?.connection, targetId: this.keepaliveTarget }) });
+    this.soundListener = new AppSoundListener({ audio: this.audio, target: () => this.keepaliveTarget, onLost: () => this.sound.unheard() });
+    this.sound = new AppSoundPlayer({ ready: signal => this.start({ signal }), target: () => ({ connection: this.browser?.connection, targetId: this.keepaliveTarget }), listen: on => this.soundListener.set(on) });
     this.protection = { values: [], targets: [], unknown: false };
     // MP-08/MP-11: desktop consumers place CDP protection regions on X11 pixels.
     if (this.chromium.desktop) this.chromium.desktop.browser = () => this.browser;
@@ -2845,6 +2846,7 @@ export class KernelBrowserHost {
       await this.sound.signal.wait(Number.isSafeInteger(after) ? after : null, Math.min(Number(wait_ms) || 0, 10_000), signal);
       return this.sound.status();
     }
+    if (action === "frames") return this.soundListener.next(Math.min(Number(wait_ms) || 0, 10_000), signal);
     if (!["play", "pause", "resume", "seek", "volume", "stop"].includes(action)) throw new BrowserActionError("invalid_request", "unknown sound action");
     return this.sound[action](params, signal);
   }

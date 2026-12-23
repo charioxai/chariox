@@ -203,7 +203,7 @@ const ensureAudioOffscreen = () => {
 globalThis.charioxTabs = {
   revision: __CHARIOX_TABS_REVISION__,
   favicon,
-  async startAudioCapture(target) {
+  async startAudioCapture(target, speaker = true) {
     const id = (await targetTabs()).get(target);
     if (id === undefined) throw new Error("tab_unavailable");
     const streamId = await new Promise((resolve, reject) => {
@@ -216,7 +216,7 @@ globalThis.charioxTabs = {
     audioCaptures.add(target);
     try {
       const port = await ensureAudioOffscreen();
-      port.postMessage({ op: "start", target, streamId, sampleRate: 48000, channels: 2, bitrate: 64000 });
+      port.postMessage({ op: "start", target, streamId, sampleRate: 48000, channels: 2, bitrate: 64000, speaker });
     } catch (error) {
       audioCaptures.delete(target);
       void closeAudioOffscreenIfIdle();
@@ -513,8 +513,9 @@ port.onMessage.addListener(async msg => {
       return true;
     };
     // tabCapture mutes the tab's default host output; route it back to AudioContext.destination
-    // so same-computer viewers keep hearing local_audio during simultaneous remote capture.
-    if (typeof AudioContext !== "undefined") {
+    // so same-computer viewers keep hearing local_audio during simultaneous remote capture. Row 1764: an App's
+    // sound that a screen elsewhere hears stays off this machine's speaker.
+    if (msg.speaker !== false && typeof AudioContext !== "undefined") {
       try {
         localPlaybackCtx = new AudioContext();
         localPlaybackSource = localPlaybackCtx.createMediaStreamSource(stream);
@@ -697,7 +698,7 @@ export class ChromeTabGroups {
   audioStates(){return this.evaluate("charioxTabs.audioStates()");}
   mutedTargets(){return this.evaluate("charioxTabs.mutedTargets()");}
   audibleTargets(){return this.evaluate("charioxTabs.audibleTargets()");}
-  startAudioCapture(target){return this.evaluate(`charioxTabs.startAudioCapture(${JSON.stringify(target)})`);}
+  startAudioCapture(target,speaker=true){return this.evaluate(`charioxTabs.startAudioCapture(${JSON.stringify(target)},${speaker!==false})`);}
   stopAudioCapture(target){return this.evaluate(`charioxTabs.stopAudioCapture(${JSON.stringify(target)})`);}
   stopAllAudioCaptures(){return this.evaluate("charioxTabs.stopAllAudioCaptures()");}
   keepalive(target){this.keepaliveTarget=target;return this.evaluate(`charioxTabs.keepalive(${JSON.stringify(target)})`);}

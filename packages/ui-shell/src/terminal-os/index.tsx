@@ -145,6 +145,7 @@ import { useComponentUpdates } from "./data/use-component-updates.js"
 import { StoreAvailable, useReachableStores } from "./data/use-store-availability.js"
 import { NonSmsKernels, SmsKernels, useMessagesUnread } from "./data/use-messages-unread.js"
 import { MachineServicesContext, useMachineServices } from "./data/use-machine-services.js"
+import { useAppSound } from "./data/use-app-sound.js"
 import { useActiveAgentCalls } from "./data/use-active-agent-calls.js"
 import { useInboxAnswer } from "./data/use-inbox-answer.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
@@ -278,6 +279,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   }), [announcement])
   const { entries: cards, loadedKernels: inboxLoadedKernels } = usePersonInboxWithLoaded(navigator, outline)
   const activeAgentCalls = useActiveAgentCalls(navigator, kernelChoicesOutline, cards, announce)
+  useAppSound(navigator, kernelChoicesOutline.filter(kernel => kernel.availability.listed && kernel.id !== local).map(kernel => kernel.id).join("\n"))
   // One array per Inbox change: the banner keeps each change until its chunk is in.
   const inbox = useMemo(() => cards.filter(entry => entry.card.kind !== "needs_you" ||
     (entry.card.interaction.cardType !== "incoming_call" && !activeAgentCalls.entries.some(call => call.handover === entry))), [cards, activeAgentCalls.entries])

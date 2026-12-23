@@ -99,6 +99,7 @@ impl AppDeviceSoundBroker {
         let command = params
             .command
             .ok_or_else(|| error("INVALID_ARGUMENT", "Give command or waitChangeSince."))?;
+        host.state.app_sounds().asked_by(&request.callers);
         host.state.app_sound(owner, app, command).await
     }
 }

@@ -79,17 +79,61 @@ export function soundRange(header, size, chunk = CHUNK_BYTES) {
   return { start, end: Math.min(last, size - 1, start + chunk - 1) };
 }
 
+/**
+ * What is played, as Opus frames for one screen elsewhere. The recording begins before the sound does and keeps it off
+ * this machine's speaker. It goes on through a pause until nobody has read for a while: Play is quick again.
+ */
+export class AppSoundListener {
+  /** `audio`: the browser's audio hub. `target`: the keepalive window as it is now. `onLost`: it ended by itself. */
+  constructor({ audio, target, onLost = () => {} }) {
+    this.audio = audio;
+    this.target = target;
+    this.onLost = onLost;
+    this.held = null; // { targetId, id }
+  }
+
+  async set(on) {
+    const targetId = this.target();
+    if (on && this.held?.targetId === targetId) return;
+    const old = this.held;
+    this.held = null;
+    if (old) await this.audio.unsubscribe(old.id);
+    if (!on) return;
+    const held = { targetId, id: null };
+    ({ subscription_id: held.id } = await this.audio.subscribe({
+      tab_id: "app-sound", target_id: targetId, generation: 1, speaker: false,
+      onEnded: () => {
+        void this.audio.unsubscribe(held.id); // nobody may read it any more: its place is free at once
+        if (this.held === held) { this.held = null; void this.onLost(); }
+      },
+    }));
+    this.held = held;
+  }
+
+  /** The next frames; `listening` false: nothing is recorded now. */
+  async next(wait_ms, signal) {
+    const held = this.held;
+    if (!held) return { frames: [], listening: false };
+    const { frames } = await this.audio.next({ subscription_id: held.id, wait_ms }, signal);
+    return { frames, listening: this.held === held };
+  }
+}
+
 export class AppSoundPlayer {
-  /** `target`: `{ connection, targetId }` of the keepalive window as it is now. `ready`: starts the browser. */
-  constructor({ target, ready = async () => {}, startMs = SOUND_START_MS, clock = () => performance.now(), openFile = path => open(path, constants.O_RDONLY | constants.O_NOFOLLOW) }) {
+  /**
+   * `target`: `{ connection, targetId }` of the keepalive window as it is now. `ready`: starts the browser.
+   * `listen`: whether a screen elsewhere hears it instead of this machine's speaker; settled before it sounds.
+   */
+  constructor({ target, ready = async () => {}, listen = async () => {}, startMs = SOUND_START_MS, clock = () => performance.now(), openFile = path => open(path, constants.O_RDONLY | constants.O_NOFOLLOW) }) {
     this.target = target;
     this.ready = ready;
+    this.listen = listen;
     this.startMs = startMs;
     this.clock = clock;
     this.openFile = openFile;
     this.signal = new StateSignal();
     this.page = null; // { connection, targetId, sessionId, unsubscribe }
-    this.sound = null; // { id, source, file, page, volume, state, reason, position_ms, duration_ms, since }
+    this.sound = null; // { id, source, file, page, volume, listener, state, reason, position_ms, duration_ms, since }
     this.attempt = null; // the newest start; `done` resolves when it plays, failed or was given up
     this.turns = Promise.resolve();
     this.run = 0; // the newest command so far, as the kernel counts them
@@ -119,7 +163,7 @@ export class AppSoundPlayer {
     return turn;
   }
 
-  async play({ source, position_ms = 0, volume = 1, run }, signal) {
+  async play({ source, position_ms = 0, volume = 1, listener = false, run }, signal) {
     checkSource(source); checkVolume(volume); checkPosition(position_ms);
     const attempt = await this.#turn(async () => {
       await this.ready(signal);
@@ -127,7 +171,7 @@ export class AppSoundPlayer {
       try { if (source.kind === "file") file = await this.#open(source); }
       catch (error) { await this.#silence(); throw error; } // the song before it does not play on under the new one's name
       const old = this.sound;
-      this.sound = { id: randomUUID(), source, file, page: null, volume, position_ms, duration_ms: null, reason: null, state: "starting", since: null };
+      this.sound = { id: randomUUID(), source, file, page: null, volume, listener: listener === true, position_ms, duration_ms: null, reason: null, state: "starting", since: null };
       this.signal.notify();
       await this.#close(old); // only now: a start this ends is no failure of the new sound
       return this.#start(this.sound);
@@ -192,6 +236,7 @@ export class AppSoundPlayer {
   async stop({ run } = {}) {
     return this.#turn(async () => {
       await this.#silence();
+      await this.listen(false);
       return this.status();
     }, { run });
   }
@@ -207,6 +252,17 @@ export class AppSoundPlayer {
     this.page?.unsubscribe();
     this.page = null;
     if (sound && this.busy) this.#update(sound, { state: "failed", reason });
+  }
+
+  /** The recording for a screen elsewhere broke off: silent, before this machine's speaker takes the sound over. */
+  unheard() {
+    return this.#turn(async () => {
+      const sound = this.sound;
+      if (!sound?.listener || !this.busy) return;
+      sound.page = null;
+      await this.#call("stop()").catch(() => {});
+      this.#update(sound, { state: "failed", reason: "browser_stopped" });
+    });
   }
 
   #current() {
@@ -267,6 +323,7 @@ export class AppSoundPlayer {
     const visible = enabled => page?.connection.send("Emulation.setFocusEmulationEnabled", { enabled }, page.sessionId);
     try {
       page = sound.page = await this.#attach();
+      await this.listen(sound.listener);
       await visible(true);
       answer = this.#call(`start(${JSON.stringify(request)})`, this.startMs + 5_000);
     } catch (error) { answer = Promise.reject(error); }

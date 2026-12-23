@@ -169,6 +169,26 @@ test("the machine's own browser host plays it with no Tab open and none shown", 
   assert.equal(again.state, "playing", JSON.stringify(again));
   assert.ok(position_ms > 12_800 && position_ms < 16_000, `where it was when the browser went: ${position_ms}`);
   assert.ok(again.position_ms >= position_ms - 300 && again.position_ms < position_ms + 1_500, `it goes on there: ${again.position_ms}`);
+  // For a screen elsewhere: its frames come from the first moment, and none for this machine alone.
+  assert.deepEqual(await ask("host.sound", { action: "frames" }), { frames: [], listening: false });
+  const listen = async ms => {
+    let count = 0, listening = true;
+    for (const end = Date.now() + ms; Date.now() < end && listening;) {
+      const told = await ask("host.sound", { action: "frames", wait_ms: 200 });
+      ({ listening } = told);
+      count += told.frames.length;
+    }
+    return { count, listening };
+  };
+  const away = await ask("host.sound", { action: "play", source: { kind: "file", path: song, type: "audio/wav" }, volume: 0.15, listener: true });
+  assert.equal(away.state, "playing", JSON.stringify(away));
+  const heard = await listen(2_000);
+  assert.ok(heard.listening && heard.count > 70, `2 s of 50 frames each: ${JSON.stringify(heard)}`);
+  await ask("host.sound", { action: "pause" });
+  await listen(400);
+  assert.deepEqual(await listen(600), { count: 0, listening: true }, "a pause is silent and stays ready");
+  assert.equal((await ask("host.sound", { action: "play", source: { kind: "file", path: song, type: "audio/wav" }, volume: 0.15 })).state, "playing");
+  assert.deepEqual(await ask("host.sound", { action: "frames" }), { frames: [], listening: false });
   // Paused before it ran: Play still brings it, at its place.
   const starting = ask("host.sound", { action: "play", source: { kind: "file", path: song, type: "audio/wav" }, position_ms: 5_000, volume: 0.15 });
   for (const { state, reason } of [await ask("host.sound", { action: "pause" }), await starting]) assert.deepEqual([state, reason], ["paused", null]);

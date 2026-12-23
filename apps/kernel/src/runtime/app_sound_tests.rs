@@ -26,6 +26,21 @@ fn station(name: &str) -> SoundItem {
     }
 }
 
+/// This machine's own speaker.
+fn here() -> Place {
+    Place {
+        person: ME.into(),
+        screen: None,
+    }
+}
+
+fn on(screen: &str) -> Place {
+    Place {
+        screen: Some(screen.into()),
+        ..here()
+    }
+}
+
 fn list(items: Vec<SoundItem>) -> SoundList {
     SoundList {
         items,
@@ -72,7 +87,7 @@ fn next_song(sounds: &AppSounds, run: u64, told: HostSound) -> u64 {
 fn songs_follow_each_other_and_one_that_cannot_play_is_left_out() {
     let sounds = AppSounds::default();
     let run = sounds
-        .play(ME, APP, list(vec![song("a"), song("b"), song("c")]))
+        .play(ME, APP, here(), list(vec![song("a"), song("b"), song("c")]))
         .unwrap();
     playing(&sounds, run);
     let run = next_song(&sounds, run, host(SoundState::Ended, 0));
@@ -86,7 +101,7 @@ fn songs_follow_each_other_and_one_that_cannot_play_is_left_out() {
     );
     assert_eq!(at(&sounds), ("ended".into(), "c".into()));
     // Play after the end begins the list again.
-    let mut run = sounds.resume(ME, APP).unwrap().unwrap();
+    let mut run = sounds.resume(ME, APP, here()).unwrap().unwrap();
     assert_eq!(sounds.begin(ME, run).unwrap().item.id, "a");
     for _ in 0..2 {
         run = next_song(&sounds, run, HostSound::failed("file_missing"));
@@ -107,7 +122,7 @@ fn songs_follow_each_other_and_one_that_cannot_play_is_left_out() {
 fn a_song_moved_after_its_end_goes_on_there_and_play_in_a_call_begins_the_list_again() {
     let sounds = AppSounds::default();
     let run = sounds
-        .play(ME, APP, list(vec![song("a"), song("b")]))
+        .play(ME, APP, here(), list(vec![song("a"), song("b")]))
         .unwrap();
     playing(&sounds, run);
     let run = next_song(&sounds, run, host(SoundState::Ended, 0));
@@ -115,14 +130,14 @@ fn a_song_moved_after_its_end_goes_on_there_and_play_in_a_call_begins_the_list_a
     sounds.told(ME, run, host(SoundState::Ended, 0));
     assert_eq!(sounds.seek(ME, APP, 4_000), Some(Ok(None)));
     assert_eq!(at(&sounds), ("paused".into(), "b".into()));
-    let run = sounds.resume(ME, APP).unwrap().unwrap();
+    let run = sounds.resume(ME, APP, here()).unwrap().unwrap();
     let begin = sounds.begin(ME, run).unwrap();
     assert_eq!((begin.item.id.as_str(), begin.position_ms), ("b", 4_000));
 
     playing(&sounds, run);
     sounds.told(ME, run, host(SoundState::Ended, 0));
     sounds.call(true);
-    assert_eq!(sounds.resume(ME, APP), Some(None));
+    assert_eq!(sounds.resume(ME, APP, here()), Some(None));
     assert_eq!(at(&sounds), ("paused".into(), "a".into()));
     assert_eq!(sounds.call(false).start.len(), 1);
     assert_eq!(at(&sounds), ("starting".into(), "a".into()));
@@ -132,7 +147,7 @@ fn a_song_moved_after_its_end_goes_on_there_and_play_in_a_call_begins_the_list_a
 fn what_was_meant_for_one_song_does_not_reach_the_next() {
     let sounds = AppSounds::default();
     let run = sounds
-        .play(ME, APP, list(vec![song("a"), song("b")]))
+        .play(ME, APP, here(), list(vec![song("a"), song("b")]))
         .unwrap();
     playing(&sounds, run);
     assert_eq!(sounds.seek(ME, APP, 3_000), Some(Ok(Some(run))));
@@ -151,12 +166,14 @@ fn what_was_meant_for_one_song_does_not_reach_the_next() {
 #[test]
 fn a_station_that_sounded_is_tried_again_and_a_silent_one_is_not() {
     let sounds = AppSounds::default();
-    let run = sounds.play(ME, APP, list(vec![station("a")])).unwrap();
+    let run = sounds
+        .play(ME, APP, here(), list(vec![station("a")]))
+        .unwrap();
     assert_eq!(
         sounds.told(ME, run, HostSound::failed("no_answer")),
         Next::Finished
     );
-    let run = sounds.resume(ME, APP).unwrap().unwrap();
+    let run = sounds.resume(ME, APP, here()).unwrap().unwrap();
     playing(&sounds, run);
     for wait in RETRIES {
         assert_eq!(
@@ -175,7 +192,7 @@ fn a_station_that_sounded_is_tried_again_and_a_silent_one_is_not() {
 #[test]
 fn a_call_pauses_what_plays_and_only_that_goes_on_afterwards() {
     let sounds = AppSounds::default();
-    let run = sounds.play(ME, APP, list(vec![song("a")])).unwrap();
+    let run = sounds.play(ME, APP, here(), list(vec![song("a")])).unwrap();
     playing(&sounds, run);
     let pause = sounds.call(true).pause;
     assert!(
@@ -201,9 +218,9 @@ fn a_call_pauses_what_plays_and_only_that_goes_on_afterwards() {
 
     // Play during a call begins after it.
     sounds.call(true);
-    assert_eq!(sounds.play(ME, APP, list(vec![song("b")])), None);
-    assert_eq!(sounds.resume(ME, APP), Some(None));
-    assert_eq!(sounds.step(ME, APP, Direction::Next), Some(None));
+    assert_eq!(sounds.play(ME, APP, here(), list(vec![song("b")])), None);
+    assert_eq!(sounds.resume(ME, APP, here()), Some(None));
+    assert_eq!(sounds.step(ME, APP, here(), Direction::Next), Some(None));
     assert_eq!(sounds.call(false).start.len(), 1);
     assert_eq!(at(&sounds), ("starting".into(), "b".into()));
 }
@@ -212,30 +229,33 @@ fn a_call_pauses_what_plays_and_only_that_goes_on_afterwards() {
 fn next_and_previous_step_through_songs_and_go_round_stations() {
     let sounds = AppSounds::default();
     let run = sounds
-        .play(ME, APP, list(vec![song("a"), song("b")]))
+        .play(ME, APP, here(), list(vec![song("a"), song("b")]))
         .unwrap();
     playing(&sounds, run);
-    let run = sounds.step(ME, APP, Direction::Next).unwrap().unwrap();
+    let run = sounds
+        .step(ME, APP, here(), Direction::Next)
+        .unwrap()
+        .unwrap();
     assert_eq!(at(&sounds), ("starting".into(), "b".into()));
     sounds.told(ME, run, host(SoundState::Playing, 8_000));
-    sounds.step(ME, APP, Direction::Previous).unwrap();
+    sounds.step(ME, APP, here(), Direction::Previous).unwrap();
     assert_eq!(at(&sounds).1, "b", "a song that ran begins again");
     assert_eq!(sounds.status(ME, APP)["positionMs"], 0);
-    sounds.step(ME, APP, Direction::Previous).unwrap();
+    sounds.step(ME, APP, here(), Direction::Previous).unwrap();
     assert_eq!(at(&sounds).1, "a");
 
-    sounds.play(ME, APP, list(vec![station("x"), station("y")]));
-    sounds.step(ME, APP, Direction::Previous).unwrap();
+    sounds.play(ME, APP, here(), list(vec![station("x"), station("y")]));
+    sounds.step(ME, APP, here(), Direction::Previous).unwrap();
     assert_eq!(at(&sounds).1, "y");
-    sounds.step(ME, APP, Direction::Next).unwrap();
+    sounds.step(ME, APP, here(), Direction::Next).unwrap();
     assert_eq!(at(&sounds).1, "x");
 }
 
 #[test]
 fn an_older_task_and_another_app_change_nothing() {
     let sounds = AppSounds::default();
-    let old = sounds.play(ME, APP, list(vec![song("a")])).unwrap();
-    let run = sounds.play(ME, APP, list(vec![song("b")])).unwrap();
+    let old = sounds.play(ME, APP, here(), list(vec![song("a")])).unwrap();
+    let run = sounds.play(ME, APP, here(), list(vec![song("b")])).unwrap();
     assert_eq!(sounds.begin(ME, old), None);
     assert_eq!(
         sounds.told(ME, old, host(SoundState::Ended, 0)),
@@ -258,7 +278,9 @@ fn an_older_task_and_another_app_change_nothing() {
 #[test]
 fn a_station_that_breaks_off_at_once_each_time_is_given_up() {
     let sounds = AppSounds::default();
-    let run = sounds.play(ME, APP, list(vec![station("a")])).unwrap();
+    let run = sounds
+        .play(ME, APP, here(), list(vec![station("a")]))
+        .unwrap();
     for wait in RETRIES {
         playing(&sounds, run);
         assert_eq!(
@@ -292,7 +314,7 @@ fn a_station_that_breaks_off_at_once_each_time_is_given_up() {
 #[test]
 fn a_volume_set_while_the_song_is_on_its_way_is_sent_after_it() {
     let sounds = AppSounds::default();
-    let run = sounds.play(ME, APP, list(vec![song("a")])).unwrap();
+    let run = sounds.play(ME, APP, here(), list(vec![song("a")])).unwrap();
     let sent = sounds.begin(ME, run).unwrap().volume;
     assert_eq!(sounds.volume_since(ME, run, sent), None);
     assert_eq!(sounds.volume(ME, APP, 0.15), Some(Some(run)));
@@ -303,7 +325,7 @@ fn a_volume_set_while_the_song_is_on_its_way_is_sent_after_it() {
 #[test]
 fn an_answer_with_nothing_new_wakes_nobody() {
     let sounds = AppSounds::default();
-    let run = sounds.play(ME, APP, list(vec![song("a")])).unwrap();
+    let run = sounds.play(ME, APP, here(), list(vec![song("a")])).unwrap();
     playing(&sounds, run);
     let revision = sounds.revision();
     playing(&sounds, run);
@@ -320,7 +342,7 @@ async fn a_change_wakes_the_reader() {
         let sounds = sounds.clone();
         async move { sounds.wait_change(since, Duration::from_secs(60)).await }
     });
-    sounds.play(ME, APP, list(vec![song("a")]));
+    sounds.play(ME, APP, here(), list(vec![song("a")]));
     tokio::time::timeout(Duration::from_secs(5), reader)
         .await
         .expect("woken")
@@ -367,4 +389,89 @@ fn a_list_is_checked_before_it_plays() {
     ] {
         assert!(wrong.check().is_err(), "{wrong:?}");
     }
+}
+
+#[test]
+fn a_sound_is_heard_on_the_screen_it_was_pressed_on_and_moves_with_the_next_press() {
+    let sounds = AppSounds::default();
+    let laptop = sounds.listens(on("laptop"));
+    let tablet = sounds.listens(on("tablet"));
+    let run = sounds
+        .play(ME, APP, on("laptop"), list(vec![song("a")]))
+        .unwrap();
+    assert!(sounds.begin(ME, run).unwrap().listener);
+    assert_eq!(sounds.hears(laptop), None, "nothing sounds yet");
+    playing(&sounds, run);
+    assert_eq!(sounds.hears(laptop).as_deref(), Some(ME));
+    assert_eq!(sounds.hears(tablet), None);
+
+    // A second window of the laptop: one of the two plays, and the other takes over when it closes.
+    let second = sounds.listens(on("laptop"));
+    assert_eq!(
+        (sounds.hears(laptop), sounds.hears(second).as_deref()),
+        (None, Some(ME))
+    );
+    sounds.leaves(second);
+    assert_eq!(sounds.hears(laptop).as_deref(), Some(ME));
+    assert_eq!(sounds.gone(second), [], "the laptop still listens");
+
+    assert_eq!(sounds.resume(ME, APP, on("laptop")), Some(None));
+    let run = sounds.resume(ME, APP, here()).unwrap().unwrap();
+    assert!(!sounds.begin(ME, run).unwrap().listener);
+    playing(&sounds, run);
+    assert_eq!(sounds.hears(laptop), None);
+    assert_eq!(sounds.gone(laptop), [], "the machine plays on");
+}
+
+#[test]
+fn a_screen_that_closed_pauses_its_sound_and_one_that_is_not_open_gets_none() {
+    let sounds = AppSounds::default();
+    let first = sounds.listens(on("laptop"));
+    let run = sounds
+        .play(ME, APP, on("laptop"), list(vec![song("a"), song("b")]))
+        .unwrap();
+    playing(&sounds, run);
+
+    // It loads again: the song goes on, also with the next one.
+    sounds.leaves(first);
+    let run = next_song(&sounds, run, host(SoundState::Ended, 0));
+    assert!(sounds.begin(ME, run).is_some());
+    playing(&sounds, run);
+    let again = sounds.listens(on("laptop"));
+    assert_eq!(sounds.gone(first), []);
+    assert_eq!(sounds.hears(again).as_deref(), Some(ME));
+
+    // It is closed for good.
+    sounds.leaves(again);
+    let paused = sounds.gone(again);
+    assert!(matches!(&paused[..], [(user, later)] if user == ME && *later > run));
+    let status = sounds.status(ME, APP);
+    assert_eq!(
+        (status["state"].as_str(), status["reason"].as_str()),
+        (Some("paused"), Some("no_screen"))
+    );
+    let run = sounds.resume(ME, APP, on("laptop")).unwrap().unwrap();
+    assert_eq!(sounds.begin(ME, run), None);
+    assert_eq!(sounds.status(ME, APP)["reason"], "no_screen");
+}
+
+#[test]
+fn the_press_that_starts_a_sound_says_where_not_the_pages_that_only_wait() {
+    let sounds = AppSounds::default();
+    let asks = |operation: &str| json!({ "kind": "human", "id": ME, "operation_id": operation });
+    sounds.used(here());
+    let press = sounds.pressed("press", on("laptop"));
+    sounds.asked_by(&[asks("a page that waits")]);
+    assert_eq!(sounds.place(ME), here());
+    sounds.asked_by(&[asks("press"), asks("a page that waits")]);
+    assert_eq!(sounds.place(ME), on("laptop"));
+    drop(press);
+    sounds.used(here());
+    sounds.asked_by(&[asks("press")]);
+    assert_eq!(sounds.place(ME), here(), "an answered press counts no more");
+    assert_eq!(
+        sounds.place("someone else").screen,
+        None,
+        "nobody pressed: this machine"
+    );
 }

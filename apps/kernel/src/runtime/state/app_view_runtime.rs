@@ -190,6 +190,10 @@ impl KernelRuntimeState {
                 .approved_operations()
                 .approve(&caller.operation_id)
         });
+        // Until it is answered, too: a sound that the App starts for this press is heard where it was pressed.
+        let _press = tracked
+            .screen()
+            .map(|screen| self.app_sounds().pressed(&caller.operation_id, screen));
         let tool_name = tool;
         let still_granted = authority.clone();
         let response = tokio::task::spawn_blocking(move || {

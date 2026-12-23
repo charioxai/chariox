@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { AppSoundPlayer, SOUND_ORIGIN, soundRange } from "./kernel-browser-app-sound.mjs";
+import { AppSoundListener, AppSoundPlayer, SOUND_ORIGIN, soundRange } from "./kernel-browser-app-sound.mjs";
+import { BrowserAudioHub } from "./kernel-browser-audio.mjs";
 
 const station = url => ({ kind: "stream", url });
 
@@ -292,4 +293,54 @@ test("a song whose file is gone ends the one before it and lets go of its file",
   assert.equal(chrome.calls.at(-1), "stop");
   assert.equal(open.size, 0);
   assert.equal((await sound.play({ source: song, run: 3 })).state, "playing");
+});
+
+test("a screen elsewhere hears it: the recording runs before the sound does, and ends with Stop or a Play on this machine", async () => {
+  const order = [];
+  const chrome = browser({ start: ({ sound }) => { order.push("start"); return { id: sound, state: "playing", position_ms: 0, duration_ms: null }; }, stop: () => { order.push("silent"); return {}; } });
+  const sound = player(chrome, { listen: async on => { order.push(`listen ${on}`); } }), source = station("https://radio.example.test/");
+  await sound.play({ source, listener: true });
+  assert.deepEqual(order.splice(0), ["listen true", "start"]);
+  await sound.play({ source });
+  assert.deepEqual(order.splice(0), ["silent", "listen false", "start"]);
+  await sound.stop();
+  assert.deepEqual(order, ["silent", "listen false"]);
+});
+
+test("a recording that cannot run or breaks off never lets this machine's speaker take over", async () => {
+  const chrome = browser(), source = station("https://radio.example.test/");
+  const refused = player(chrome, { listen: async () => { throw new Error("no recording"); } });
+  const { state, reason } = await refused.play({ source, listener: true });
+  assert.deepEqual([state, reason, chrome.calls], ["failed", "browser_stopped", []]);
+  const sound = player(chrome);
+  await sound.play({ source });
+  await sound.unheard();
+  assert.equal(sound.status().state, "playing", "on this machine nothing is recorded");
+  await sound.play({ source, listener: true });
+  chrome.calls.length = 0;
+  await sound.unheard();
+  assert.deepEqual([sound.status().state, sound.status().reason, chrome.calls], ["failed", "browser_stopped", ["stop"]]);
+});
+
+test("the recording: one for the window there is, its frames for whoever reads, and a word when it ends by itself", async () => {
+  const captures = [], hub = new BrowserAudioHub({ startCapture: async (target, how) => { captures.push([target, how]); return {}; }, stopCapture: async target => { captures.push([target, "stop"]); } });
+  let target = "keep", lost = 0;
+  const listener = new AppSoundListener({ audio: hub, target: () => target, onLost: () => { lost += 1; } });
+  assert.deepEqual(await listener.next(0), { frames: [], listening: false });
+  await listener.set(true);
+  await listener.set(true);
+  assert.deepEqual(captures.splice(0), [["keep", { speaker: false }]]);
+  hub.onCaptureEvent({ op: "frame", target: "keep", seq: 1, data_base64: "T3B1cw==" });
+  const { frames, listening } = await listener.next(0);
+  assert.deepEqual([frames.map(frame => frame.data_base64), listening], [["T3B1cw=="], true]);
+  target = "next-window";
+  await listener.set(true);
+  assert.deepEqual(captures.splice(0), [["keep", "stop"], ["next-window", { speaker: false }]]);
+  assert.equal(lost, 0, "a change of window is no loss");
+  hub.onCaptureEvent({ op: "ended", target, reason: "track_ended" });
+  assert.equal(lost, 1);
+  assert.deepEqual(await listener.next(0), { frames: [], listening: false });
+  await listener.set(true);
+  await listener.set(false);
+  assert.deepEqual([hub.size, lost], [0, 1]);
 });

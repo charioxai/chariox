@@ -27,6 +27,8 @@ const RETRIES: [Duration; 3] = [
 ];
 /// Only a sound that ran this long gets all its tries again: one that breaks off at once is given up.
 const STEADY: Duration = Duration::from_secs(30);
+/// Why a sound is paused when the screen it is meant for has no Chariox open.
+const NO_SCREEN: &str = "no_screen";
 /// The page moves the position with the clock itself; only a larger difference is a change.
 const DRIFT_MS: u64 = 1_500;
 
@@ -193,17 +195,27 @@ pub(crate) enum Next {
     Superseded,
 }
 
+/// Where a sound is heard: on this machine's own speaker, or on one screen elsewhere that has Chariox open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub(crate) person: String,
+    pub(crate) screen: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Begin {
     pub(crate) item: SoundItem,
     pub(crate) installation: String,
     pub(crate) position_ms: u64,
     pub(crate) volume: f64,
+    /// A screen elsewhere hears it, not this machine's speaker.
+    pub(crate) listener: bool,
 }
 
 #[derive(Debug)]
 struct Session {
     installation: String,
+    place: Place,
     items: Vec<SoundItem>,
     index: usize,
     volume: f64,
@@ -271,6 +283,25 @@ impl Session {
 struct Inner {
     sessions: BTreeMap<String, Session>,
     in_call: bool,
+    /// The screen each person used last: `None` is this machine's own.
+    used: BTreeMap<String, Option<String>>,
+    /// The calls of Apps that go on now, by operation, with the screen they were pressed on.
+    presses: BTreeMap<String, Place>,
+    /// The screens elsewhere that can play, the newest last.
+    listeners: Vec<Listener>,
+}
+
+struct Listener {
+    id: u64,
+    place: Place,
+    /// False once it went away: it counts for a moment longer, as it may only load again.
+    open: bool,
+}
+
+impl Inner {
+    fn is_open(&self, place: &Place) -> bool {
+        place.screen.is_none() || self.listeners.iter().any(|open| open.place == *place)
+    }
 }
 
 /// Later is larger, also after a restart of the machine's program: the browser host leaves out what is older than
@@ -327,8 +358,110 @@ impl AppSounds {
         let _ = tokio::time::timeout(wait, changes.wait_for(|revision| *revision > since)).await;
     }
 
+    /// A press in an App, until its call is answered and the guard dropped.
+    pub(crate) fn pressed(&self, operation: &str, place: Place) -> Press {
+        self.lock().presses.insert(operation.into(), place);
+        Press {
+            sounds: self.clone(),
+            operation: operation.into(),
+        }
+    }
+
+    /// The App asks for these calls. An agent's is none of them: its sound is heard where the person was last.
+    pub(crate) fn asked_by(&self, callers: &[Value]) {
+        let mut inner = self.lock();
+        let place = callers.iter().rev().find_map(|caller| {
+            let operation = caller["operation_id"].as_str()?;
+            inner.presses.get(operation).cloned()
+        });
+        if let Some(place) = place {
+            inner.used.insert(place.person, place.screen);
+        }
+    }
+
+    /// The person wrote something there: what starts next is heard there.
+    pub(crate) fn used(&self, place: Place) {
+        self.lock().used.insert(place.person, place.screen);
+    }
+
+    pub(crate) fn place(&self, person: &str) -> Place {
+        let screen = self.lock().used.get(person).cloned().flatten();
+        Place {
+            person: person.into(),
+            screen,
+        }
+    }
+
+    /// A screen elsewhere can play from now on, until `leaves`.
+    pub(crate) fn listens(&self, place: Place) -> u64 {
+        let id = next_run();
+        self.lock().listeners.push(Listener {
+            id,
+            place,
+            open: true,
+        });
+        self.changed();
+        id
+    }
+
+    pub(crate) fn leaves(&self, id: u64) {
+        for listener in &mut self.lock().listeners {
+            listener.open &= listener.id != id;
+        }
+        self.changed();
+    }
+
+    /// The person whose sound this listener is to play now. Of two windows of one screen only the newer one plays.
+    pub(crate) fn hears(&self, id: u64) -> Option<String> {
+        let inner = self.lock();
+        let place = &inner.listeners.iter().find(|open| open.id == id)?.place;
+        let newest = inner
+            .listeners
+            .iter()
+            .rev()
+            .find(|listener| listener.open && listener.place == *place)?;
+        let plays = inner.sessions.iter().find(|(_, session)| {
+            session.place == *place
+                && matches!(session.state, SoundState::Playing | SoundState::Waiting)
+        })?;
+        (newest.id == id).then(|| plays.0.clone())
+    }
+
+    /// This listener did not come back. Pauses what runs for a screen that is not open any more: the runs to tell
+    /// the host.
+    pub(crate) fn gone(&self, id: u64) -> Vec<(String, u64)> {
+        let paused: Vec<_> = {
+            let mut inner = self.lock();
+            inner.listeners.retain(|listener| listener.id != id);
+            let gone: Vec<_> = inner
+                .sessions
+                .iter()
+                .filter(|(_, session)| session.state.runs() && !inner.is_open(&session.place))
+                .map(|(user, _)| user.clone())
+                .collect();
+            gone.into_iter()
+                .filter_map(|user| {
+                    let session = inner.sessions.get_mut(&user)?;
+                    session.set(SoundState::Paused, Some(NO_SCREEN.into()));
+                    let run = session.begins();
+                    Some((user, run))
+                })
+                .collect()
+        };
+        if !paused.is_empty() {
+            self.changed();
+        }
+        paused
+    }
+
     /// A new list. `None`: it begins after the call that goes on now.
-    pub(crate) fn play(&self, user: &str, installation: &str, list: SoundList) -> Option<u64> {
+    pub(crate) fn play(
+        &self,
+        user: &str,
+        installation: &str,
+        place: Place,
+        list: SoundList,
+    ) -> Option<u64> {
         let run = {
             let mut inner = self.lock();
             let (run, held) = (next_run(), inner.in_call);
@@ -341,6 +474,7 @@ impl AppSounds {
                 .unwrap_or(1.0);
             let mut session = Session {
                 installation: installation.into(),
+                place,
                 items: list.items,
                 index: 0,
                 volume,
@@ -404,10 +538,17 @@ impl AppSounds {
         })
     }
 
-    /// The task to start. `Some(None)`: it runs already, or it goes on after the call.
-    pub(crate) fn resume(&self, user: &str, installation: &str) -> Option<Option<u64>> {
+    /// The task to start. `Some(None)`: it runs there already, or it goes on after the call.
+    pub(crate) fn resume(
+        &self,
+        user: &str,
+        installation: &str,
+        place: Place,
+    ) -> Option<Option<u64>> {
         self.change(user, installation, |session, in_call| {
-            if session.state.runs() {
+            let moves = session.place != place;
+            session.place = place;
+            if session.state.runs() && !moves {
                 return None;
             }
             if session.state == SoundState::Ended {
@@ -429,9 +570,11 @@ impl AppSounds {
         &self,
         user: &str,
         installation: &str,
+        place: Place,
         direction: Direction,
     ) -> Option<Option<u64>> {
         self.change(user, installation, |session, in_call| {
+            session.place = place;
             let last = session.items.len() - 1;
             let restart = session.position(Instant::now()) > RESTART_AFTER_MS && !session.station();
             // A list of stations goes round, a list of songs has a first and a last one.
@@ -569,16 +712,27 @@ impl AppSounds {
         change
     }
 
-    /// What the task of `run` starts now; `None` once something else was asked.
+    /// What the task of `run` starts now; `None` once something else was asked, or when its screen is not open.
     pub(crate) fn begin(&self, user: &str, run: u64) -> Option<Begin> {
-        let inner = self.lock();
-        let session = inner.sessions.get(user).filter(|s| s.run == run)?;
-        Some(Begin {
-            item: session.items[session.index].clone(),
-            installation: session.installation.clone(),
-            position_ms: session.position_ms,
-            volume: session.volume,
-        })
+        {
+            let mut inner = self.lock();
+            let session = inner.sessions.get(user).filter(|s| s.run == run)?;
+            if inner.is_open(&session.place) {
+                return Some(Begin {
+                    item: session.items[session.index].clone(),
+                    installation: session.installation.clone(),
+                    position_ms: session.position_ms,
+                    volume: session.volume,
+                    listener: session.place.screen.is_some(),
+                });
+            }
+            inner
+                .sessions
+                .get_mut(user)?
+                .set(SoundState::Paused, Some(NO_SCREEN.into()));
+        }
+        self.changed();
+        None
     }
 
     pub(crate) fn told(&self, user: &str, run: u64, told: HostSound) -> Next {
@@ -642,6 +796,17 @@ impl AppSounds {
             "volume": session.volume,
             "inCall": inner.in_call,
         })
+    }
+}
+
+pub(crate) struct Press {
+    sounds: AppSounds,
+    operation: String,
+}
+
+impl Drop for Press {
+    fn drop(&mut self) {
+        self.sounds.lock().presses.remove(&self.operation);
     }
 }
 

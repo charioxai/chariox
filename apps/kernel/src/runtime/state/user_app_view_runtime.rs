@@ -369,6 +369,10 @@ impl KernelRuntimeState {
                         lease.touch();
                     }
                 }
+                // An open page asks for news all the time, on every screen: only the rest is a press.
+                if !matches!(request.method.as_str(), "view_state" | "view_changes") {
+                    tracked.pressed_on(self.sound_place(&command.caller, command.same_computer));
+                }
                 let origin_client = crate::runtime::ui_surface::person_client(&command.caller);
                 let result = self
                     .invoke_user_app_view_call_classified(

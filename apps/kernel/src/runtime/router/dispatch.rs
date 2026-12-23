@@ -71,6 +71,14 @@ impl CommandRouter {
                 &follow_request,
                 accepted,
             );
+            if matches!(
+                follow_request,
+                LocalDaemonRequest::SubmitPrompt(_)
+                    | LocalDaemonRequest::SubmitPrompts(_)
+                    | LocalDaemonRequest::SteerActivePrompt(_)
+            ) {
+                router.runtime_state.note_sound_place(&response_command);
+            }
         }
         if let (Some(grant_id), Ok(response)) =
             (response_command.external_grant_id(), &mut response)

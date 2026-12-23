@@ -3322,3 +3322,117 @@ async fn row1435_auth_change_pushes_before_next_poll() {
         .expect("provider_accounts must push immediately on auth_revision change");
     assert_ne!(first_rev, second_rev);
 }
+
+/// Row 1764: a browser host that plays what it is told and has a frame for whoever reads.
+const SOUND_HOST: &str = r##"set -eu
+state() { cat "$1/state" 2>/dev/null || echo stopped; }
+told() { printf '{"id":%s,"ok":true,"result":{"state":"%s","position_ms":0,"duration_ms":30000,"signal":%s}}\n' "$2" "$(state "$1")" "$(cat "$1/signal" 2>/dev/null || echo 0)"; }
+now() { printf '%s' "$2" > "$1/state"; printf '%s' "$(( $(cat "$1/signal" 2>/dev/null || echo 0) + 1 ))" > "$1/signal"; }
+while IFS= read -r request; do
+ printf '%s\n' "$request" >> "$1/requests.log"
+ id=${request#*:}; id=${id%%,*}
+ case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"action":"play"'*) now "$1" playing; told "$1" "$id" ;;
+  *'"action":"pause"'*) now "$1" paused; told "$1" "$id" ;;
+  *'"action":"wait"'*) ( sleep 0.05; told "$1" "$id" ) & ;;
+  *'"action":"frames"'*) ( sleep 0.02; if test "$(state "$1")" = playing; then printf '{"id":%s,"ok":true,"result":{"listening":true,"frames":[{"seq":7,"codec":"opus","sample_rate_hz":48000,"channels":2,"duration_us":20000,"timestamp_us":0,"data_base64":"T3B1cw=="}]}}\n' "$id"; else printf '{"id":%s,"ok":true,"result":{"listening":false,"frames":[]}}\n' "$id"; fi ) & ;;
+  *'"op":"start"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":[]}}\n' "$id" ;;
+  *) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+ esac
+done
+"##;
+
+#[tokio::test]
+async fn row_1764_what_an_app_plays_is_heard_on_the_screen_the_person_used_and_on_no_other() {
+    let kernel = Kernel::new();
+    let runtime = kernel.router.runtime_state();
+    let me = crate::session::DEFAULT_LOCAL_USER_ID;
+    let files = crate::test_support::TestTempDir::new("app-sound-feed");
+    std::fs::write(files.path().join("one.wav"), "tone").unwrap();
+    let script = files.path().join("host.sh");
+    std::fs::write(&script, SOUND_HOST).unwrap();
+    let user = runtime.provider_account_authority_owner_user_id(me);
+    runtime
+        .kernel_browser_host_for_test()
+        .install_fixture_backend(&user, &script, files.path());
+    let grant = runtime
+        .app_control()
+        .folder_grants()
+        .grant_folder(
+            me,
+            "music",
+            None,
+            &files.path().to_string_lossy(),
+            crate::local::AppFolderAccessMode::ReadOnly,
+            1,
+        )
+        .unwrap()
+        .grant_id;
+
+    let (stranger, _events) = kernel.feed();
+    let refused = submit_watch_set(&stranger, vec![watch("app_sound", None)], collaborator())
+        .await
+        .unwrap();
+    assert_eq!(refused[0].code, "app_sound_watch_refused");
+
+    let (own, mut own_events) = kernel.feed();
+    let watches = vec![watch("app_sound", None)];
+    let refused = submit_watch_set_with_locality(&own, watches.clone(), owner(), true)
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let kind = |body: &Value| body["snapshot"]["data"]["kind"].clone();
+    assert_eq!(kind(&next_change(&mut own_events).await.1), "local_audio");
+
+    let mut tablet = owner();
+    tablet.client_id = Some("client-tablet".into());
+    let (other, mut other_events) = kernel.feed();
+    submit_watch_set(&other, watches.clone(), tablet)
+        .await
+        .unwrap();
+    assert_eq!(kind(&next_change(&mut other_events).await.1), "idle");
+    let (laptop, mut events) = kernel.feed();
+    submit_watch_set(&laptop, watches.clone(), owner())
+        .await
+        .unwrap();
+    assert_eq!(kind(&next_change(&mut events).await.1), "idle");
+
+    let request = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+    let command = KernelCommand::from_local_request_with_caller(
+        "written-on-the-laptop",
+        KernelCommandSource::RelayClient,
+        owner(),
+        None,
+        None,
+        &request,
+    );
+    runtime.note_sound_place(&command);
+    let play = serde_json::from_value(json!({ "action": "play", "list": { "items": [
+        { "id": "one", "title": "one", "source": { "kind": "song", "grantId": grant, "path": "one.wav" } }
+    ] } }))
+    .unwrap();
+    let status = runtime.app_sound(me, "music", play).await.unwrap();
+    assert_eq!(status["state"], "playing", "{status}");
+    let requests = || std::fs::read_to_string(files.path().join("requests.log")).unwrap();
+    assert!(
+        requests().contains("\"listener\":true"),
+        "never on this machine's speaker: {}",
+        requests()
+    );
+    let (_, frame) = next_change(&mut events).await;
+    assert_eq!(frame["snapshot"]["data"]["kind"], "frame");
+    assert_eq!(frame["snapshot"]["data"]["data_base64"], "T3B1cw==");
+
+    let pause = serde_json::from_value(json!({ "action": "pause" })).unwrap();
+    runtime.app_sound(me, "music", pause).await.unwrap();
+    while kind(&next_change(&mut events).await.1) != "idle" {}
+    for (screen, events) in [("tablet", &mut other_events), ("own", &mut own_events)] {
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(event, KernelEvent::KernelResourceChanged { .. }),
+                "{screen} stays silent: {event:?}"
+            );
+        }
+    }
+}

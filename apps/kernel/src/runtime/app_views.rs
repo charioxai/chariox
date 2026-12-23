@@ -197,9 +197,17 @@ pub(crate) struct ViewCall {
     run_fence: Option<super::kernel_browser_host::AgentRunFence>,
     /// A call that no Tab hosts is cancelled by its caller dropping it, never by a Tab going away.
     _detached: Option<tokio::sync::watch::Sender<()>>,
+    /// Row 1764: the screen a person pressed this on; a sound it starts is heard there.
+    screen: Option<super::app_sound::Place>,
 }
 
 impl ViewCall {
+    pub(crate) fn pressed_on(&mut self, screen: Option<super::app_sound::Place>) {
+        self.screen = screen;
+    }
+    pub(crate) fn screen(&self) -> Option<super::app_sound::Place> {
+        self.screen.clone()
+    }
     pub(crate) fn retain_run_fence(&mut self, grant: super::kernel_browser_host::AgentRunFence) {
         self.run_fence = Some(grant);
     }
@@ -903,6 +911,7 @@ impl AppViews {
             cancelled,
             run_fence: None,
             _detached: None,
+            screen: None,
         }
     }
 
@@ -916,6 +925,7 @@ impl AppViews {
             cancelled,
             run_fence: None,
             _detached: Some(keep),
+            screen: None,
         }
     }
 
