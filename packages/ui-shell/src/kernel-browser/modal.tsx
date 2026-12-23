@@ -382,9 +382,8 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const addressTyping = useRef<(() => void) | null>(null)
   useEffect(() => () => addressTyping.current?.(), [])
   // Enter gives the focus to the Browser window: what is typed there next is for the page this address opens.
-  const enterAddress = (field: HTMLInputElement) => {
-    const before = controller.current?.tab, browser = field.closest<HTMLElement>("[data-room-browser]")
-    const value = field.value, opened = submitAddress(value).then(() => {
+  const enterAddress = (value: string, browser: HTMLElement | null) => {
+    const before = controller.current?.tab, navigated = submitAddress(value), opened = navigated.then(() => {
       const tab = controller.current?.tab
       // A download, a refused address or another tab: this address opened no page here.
       if (!tab || before && tab.tab_id !== before.tab_id) return undefined
@@ -396,9 +395,10 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
       if (tab.url === before.url && !controller.addressUnanswered) return undefined
       return { tab_id: tab.tab_id, url: tab.url === before.url ? omniboxUrl(value) : tab.url, left: before.document_id }
     })
-    field.blur()
+    address.current?.blur()
     addressTyping.current?.()
     if (browser) { addressTyping.current = typeAfterAddress(browser, opened); browser.focus() }
+    return navigated
   }
   const startHeaderNavigation = (action: () => Promise<void>) => {
     const token = headerNavigation.begin()
@@ -478,7 +478,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   return <><section ref={windowElement} role={embedded ? "region" : "dialog"} aria-modal={embedded ? undefined : "false"} data-embedded={embedded || undefined} data-phone={phone || undefined} data-suspended={suspendSurfaces ? "true" : undefined} aria-hidden={!open || undefined} inert={!open} className="kernel-browser-window" aria-label="Browser" onWheelCapture={event => { if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.noteForegroundInput() }} onPointerDownCapture={event => { if (!(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown() }} onKeyDownCapture={event => { const tabShortcut = browserTabShortcut(event); if (tabShortcut) { event.preventDefault(); event.stopPropagation(); handleTabShortcut(tabShortcut); return } if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown(); const direction = historyShortcut(event.nativeEvent); if (direction) { event.preventDefault(); event.stopPropagation(); void controller.history(direction) } }} data-band={native ? "" : undefined}
     style={area ? { left: area.left, top: area.top, width: area.width, height: area.height } : undefined}
     onKeyDown={event => event.stopPropagation()} onKeyUp={event => event.stopPropagation()} onKeyPress={event => event.stopPropagation()}>
-    {phone && open && <PhoneBrowserPages addressRef={address} url={url} editing={editing} loading={opening || !!leaving || bandNavigation.navigating || linkNavigation.navigating || headerNavigation.navigating} headerAvailable={headerAvailable} chooseRoom={chooseRoom} controller={controller} historyAvailable={historyAvailable} session={closeTabs => renderSession(closeTabs)} label={tabLabel} agentLine={agentLine} onUrlChange={value => { selectNewTabAddress.current = false; setEditing(true); setUrl(value) }} onUrlFocus={hasValue => { if (hasValue) selectNewTabAddress.current = false; setEditing(true) }} onUrlBlur={() => setEditing(false)} onSubmit={value => startHeaderNavigation(() => submitAddress(value))} onHistory={direction => { if (!controller.current || controller.busy) return; startHeaderNavigation(() => controller.history(direction)) }} onReload={() => { if (!controller.current) return; startHeaderNavigation(() => controller.reload()) }} onNewTab={openNewTab} onSelectTab={activateTab} onCloseTab={closeTab} />}
+    {phone && open && <PhoneBrowserPages addressRef={address} url={url} editing={editing} loading={opening || !!leaving || bandNavigation.navigating || linkNavigation.navigating || headerNavigation.navigating} headerAvailable={headerAvailable} chooseRoom={chooseRoom} controller={controller} historyAvailable={historyAvailable} session={closeTabs => renderSession(closeTabs)} label={tabLabel} agentLine={agentLine} onUrlChange={value => { selectNewTabAddress.current = false; setEditing(true); setUrl(value) }} onUrlFocus={hasValue => { if (hasValue) selectNewTabAddress.current = false; setEditing(true) }} onUrlBlur={() => setEditing(false)} onSubmit={(value, browser) => startHeaderNavigation(() => enterAddress(value, browser))} onHistory={direction => { if (!controller.current || controller.busy) return; startHeaderNavigation(() => controller.history(direction)) }} onReload={() => { if (!controller.current) return; startHeaderNavigation(() => controller.reload()) }} onNewTab={openNewTab} onSelectTab={activateTab} onCloseTab={closeTab} />}
     {phone ? null : native ? (embedded ? null : <div className="kernel-browser-sessionbar">{session}</div>) : <><div className="kernel-browser-tabstrip">
       <div className="kernel-browser-tabs" role="tablist" aria-label="Browser tabs" ref={strip} onKeyDown={event => tabStripKey(event, tab => { closeTab(tab) })}
         onWheel={event => { if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY }}>
@@ -539,7 +539,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
         // Like Chrome's omnibox, Enter hands focus back to the page: a focused field would keep its selected address (a
         // Notes selection) and hold focus away from the page's own focused element. W0-T2: the Browser window takes it, as a
         // window whose focus is on its own chrome: the navigation's new page receives it (page-navigation.ts), not the body.
-        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); enterAddress(event.currentTarget) } }}
+        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); void enterAddress(event.currentTarget.value, event.currentTarget.closest<HTMLElement>("[data-room-browser]")) } }}
         value={url}
         onMouseDown={event => { keepFocusSelection.current = event.currentTarget !== document.activeElement }}
         onMouseUp={event => { if (!keepFocusSelection.current) return; keepFocusSelection.current = false; const field = event.currentTarget; if (field.value && field.selectionStart === 0 && field.selectionEnd === field.value.length) event.preventDefault() }}

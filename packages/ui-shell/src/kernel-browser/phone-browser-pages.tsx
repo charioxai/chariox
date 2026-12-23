@@ -241,7 +241,8 @@ export function PhoneBrowserPages({
   onUrlChange: (value: string) => void
   onUrlFocus: (hasValue: boolean) => void
   onUrlBlur: () => void
-  onSubmit: (value: string) => void
+  /** `browser` is the window that gets the focus: what is typed there next is for the page this address opens. */
+  onSubmit: (value: string, browser: HTMLElement | null) => void
   onHistory: (direction: "back" | "forward") => void
   onReload: () => void
   onNewTab: () => void
@@ -485,10 +486,11 @@ export function PhoneBrowserPages({
   }
 
   const submitAndBlur = (value: string, field?: HTMLInputElement | null) => {
-    onSubmit(value)
+    const browser = anchorRef.current?.closest<HTMLElement>("[data-room-browser]") ?? null
+    onSubmit(value, browser)
     const input = field ?? addressRef.current
     input?.blur()
-    anchorRef.current?.closest<HTMLElement>("[data-room-browser]")?.focus()
+    browser?.focus()
   }
 
   const tabsButton = (
