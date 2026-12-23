@@ -51,6 +51,7 @@ const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/provider-login-vault-entry-1012.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/provider-auth-error-1014.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/app-accounts-1011.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/app-agent-permissions.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/app-event-routing-1011.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/app-standing-1011.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/agent-waiting-events-1011.json",
