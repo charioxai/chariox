@@ -10,6 +10,15 @@ use crate::session::{
     PromptAttachment, PromptOrigin, PromptQueueItem, PromptStatus, PromptSubmissionOutcome,
 };
 
+#[cfg(test)]
+type QueueCommitHook = Box<dyn FnOnce(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once between the look at the provider run and the prompt's place in the queue.
+    pub(crate) static BEFORE_QUEUE_COMMIT: std::cell::RefCell<Option<QueueCommitHook>> = const { std::cell::RefCell::new(None) };
+}
+
 fn remote_workspace_live_sync_mode_for_submission(
     app: &crate::app::DaemonApp,
     session_id: &str,
@@ -355,6 +364,10 @@ impl<'a> KernelAgentService<'a> {
         &mut self,
         admission: KernelPromptAdmission,
     ) -> Result<KernelPromptOwnerSubmission, DaemonError> {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_QUEUE_COMMIT.with(|hook| hook.borrow_mut().take()) {
+            hook(admission.provider_run_id.as_deref().unwrap_or_default());
+        }
         let outcome = self.app.prompt_owner_submit_prepared_prompt(
             &admission.session_id,
             admission.prompt.clone(),

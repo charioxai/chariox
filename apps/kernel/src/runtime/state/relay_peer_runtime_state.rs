@@ -1178,7 +1178,27 @@ impl KernelRuntimeState {
         }
         #[cfg(test)]
         admission_cut::at(admission_cut::Point::TurnStarted).await?;
+        if let crate::session::PromptSubmissionOutcome::Queued { prompt } = &outcome {
+            self.start_leased_queue_of_ready_run(&run, prompt.target_agent_id());
+        }
         Ok((run, outcome))
+    }
+
+    /// The admission queues a prompt for a run it saw starting. A run that became ready before the
+    /// prompt was in the queue has looked there already and does not look again.
+    fn start_leased_queue_of_ready_run(&self, provider_run_id: &str, agent_id: &str) {
+        let started = match self.owned.provider_store.get_run(provider_run_id) {
+            Ok(run) if run.state() == crate::provider::ProviderRunState::Running => {
+                self.spawn_idle_local_prompt_queue_promotion(run.session_id(), agent_id)
+            }
+            // A starting run looks into the queue once it is ready.
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        // The prompt is accepted: this cannot turn it into a refused one.
+        if let Err(error) = started {
+            tracing::warn!(%error, provider_run_id, "could not look into a leased agent's queue again");
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
