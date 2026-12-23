@@ -390,11 +390,6 @@ export class MailActions {
       throw err;
     }
 
-    if (input.markRead) {
-      this.mailFlag({ messageIds: messages.map((m) => m.id), read: true });
-      messages = messages.map((m) => this.db.getMessageById(m.id) ?? { ...m, unread: false });
-    }
-
     const MAX_RESPONSE_BYTES = 192 * 1024;
     const isThreadQuery = !input.occurrenceId && !input.messageId && Boolean(input.threadId);
     const messageCursor = Math.max(0, Number(input.messageCursor ?? 0));
@@ -1213,16 +1208,14 @@ export class MailActions {
         draftIds.push(id);
       }
     }
-    let discardedDrafts = 0;
-    for (const draftId of draftIds) {
-      const undone = this.mailUndo({ undoToken: `draft:${draftId}` });
-      if (undone?.undone) discardedDrafts += 1;
-    }
-    if (realMessageIds.length === 0) {
-      return { moved: 0, discardedDrafts, undoToken: null };
-    }
-    const movedRes = this.mailMove({ messageIds: realMessageIds, targetFolder: 'trash' });
-    return discardedDrafts > 0 ? { ...movedRes, discardedDrafts } : movedRes;
+    const movedRes =
+      realMessageIds.length > 0
+        ? this.mailMove({ messageIds: realMessageIds, targetFolder: 'trash' })
+        : { moved: 0, undoToken: null };
+    // One token brings back the messages and the drafts of one call.
+    const undoToken = movedRes.undoToken ?? `undo-${randomUUID().slice(0, 12)}`;
+    const discardedDrafts = draftIds.filter((draftId) => this.#discardDraft(draftId, undoToken)).length;
+    return discardedDrafts > 0 ? { ...movedRes, discardedDrafts, undoToken } : movedRes;
   }
 
   mailDeletePermanent({ messageIds }) {
@@ -1345,23 +1338,32 @@ export class MailActions {
     }
   }
 
+  #discardDraft(draftId, undoToken) {
+    if (!this.db.discardDraft(draftId, undoToken)) return false;
+    if (this.activeComposeDraft?.draftId === draftId) {
+      this.activeComposeDraft = null;
+      this.recordChange('close_compose', { draftId });
+    }
+    this.recordChange('draft_deleted', { draftId });
+    return true;
+  }
+
   mailUndo({ undoToken }) {
     if (typeof undoToken === 'string' && undoToken.startsWith('draft:')) {
       const draftId = undoToken.slice('draft:'.length).trim();
-      const deleted = this.db.deleteDraft(draftId);
-      if (deleted) {
+      const bringBack = `undo-${randomUUID().slice(0, 12)}`;
+      if (this.#discardDraft(draftId, bringBack)) {
         this.#markActivityUndoneByToken(undoToken);
-        if (this.activeComposeDraft?.draftId === draftId) {
-          this.activeComposeDraft = null;
-          this.recordChange('close_compose', { draftId });
-        }
-        this.recordChange('draft_deleted', { draftId });
-        return { undone: true, kind: 'draft', draftId };
+        return { undone: true, kind: 'draft', draftId, undoToken: bringBack };
       }
       return { undone: false, reason: 'not_found' };
     }
+    const restoredDrafts = this.db.restoreDiscardedDrafts(undoToken);
+    for (const draftId of restoredDrafts) this.recordChange('draft_saved', { draftId });
     const ops = this.db.listPendingOpsByUndoToken(undoToken);
-    if (!ops.length) return { undone: false, reason: 'not_found' };
+    if (!ops.length) {
+      return restoredDrafts.length > 0 ? { undone: true, restoredDrafts } : { undone: false, reason: 'not_found' };
+    }
 
     let undoneCount = 0;
     let deferred = false;

@@ -2200,7 +2200,7 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('R5 P2 #9 & #10: mail_label replays via IMAP with working undo, and mailRead(markRead) returns unread=false', async () => {
+  it('R5 P2 #9 & #10: mail_label replays via IMAP with working undo, and a message opened and flagged as read says so', async () => {
     const dir = makeTempDir();
     const db = new MailDatabase(dir);
     db.upsertAccount({
@@ -2231,9 +2231,10 @@ describe('SQLite WAL, FTS5, expunge reconciliation & broker transport factories'
 
     const actions = new MailActions({ db, sync: null, outbox: null, uiActions: [] });
 
-    // P2 #10: mailRead with markRead: true must return unread: false immediately.
-    const readRes = actions.mailRead({ messageId: 'lbl-msg', markRead: true });
-    assert.equal(readRes.messages[0].unread, false, 'mailRead(markRead: true) must return updated unread=false');
+    // P2 #10: reading alone changes nothing; after mail_flag the message says unread: false at once.
+    assert.equal(actions.mailRead({ messageId: 'lbl-msg' }).messages[0].unread, true);
+    actions.mailFlag({ messageIds: ['lbl-msg'], read: true });
+    assert.equal(actions.mailRead({ messageId: 'lbl-msg' }).messages[0].unread, false);
 
     // P2 #9: mailLabel queues pending op, replays to IMAP, and mailUndo reverts + queues inverse IMAP removal.
     const added = [];

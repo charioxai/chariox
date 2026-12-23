@@ -89,7 +89,6 @@
           "occurrenceId": { "type": "string", "maxLength": 128 },
           "messageId": { "type": "string", "maxLength": 128 },
           "threadId": { "type": "string", "maxLength": 128 },
-          "markRead": { "type": "boolean" },
           "includeRawHeaders": { "type": "boolean" },
           "messageCursor": { "type": "integer", "minimum": 0 },
           "messageLimit": { "type": "integer", "minimum": 1, "maximum": 50 },

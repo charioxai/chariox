@@ -1028,7 +1028,6 @@ async function openConversation(msg) {
       for (let page = 0; page < 25; page += 1) {
         const res = await callBackend('mail_read', {
           threadId: msg.threadId,
-          markRead: page === 0,
           messageCursor: cursor,
           messageLimit: 20,
         });
@@ -1039,11 +1038,13 @@ async function openConversation(msg) {
         cursor = res.nextMessageCursor;
       }
     } else {
-      const res = await callBackend('mail_read', { messageId: msg.id, markRead: true });
+      const res = await callBackend('mail_read', { messageId: msg.id });
       if (res.threadId) threadId = res.threadId;
       msgs.push(...(res.messages ?? []));
     }
     if (msgs.length === 0) return;
+    const unreadIds = msgs.filter((m) => m.unread).map((m) => m.id);
+    for (const m of msgs) m.unread = false;
 
     // Sort oldest -> newest so conversation reads chronologically and newest is selected by default.
     msgs.sort((a, b) => (a.dateMs || 0) - (b.dateMs || 0));
@@ -1076,6 +1077,9 @@ async function openConversation(msg) {
     reader.resetOverrides();
     setMobilePane('reader');
     renderAll();
+    for (let i = 0; i < unreadIds.length; i += 200) {
+      await callBackend('mail_flag', { messageIds: unreadIds.slice(i, i + 200), read: true });
+    }
     void refreshMessages();
     setStatus('');
   } catch (err) {

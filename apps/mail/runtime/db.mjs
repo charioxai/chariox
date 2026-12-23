@@ -138,6 +138,14 @@ CREATE TABLE IF NOT EXISTS drafts (
   updated_at_ms INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS discarded_drafts (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  undo_token TEXT NOT NULL,
+  draft_json TEXT NOT NULL,
+  discarded_at_ms INTEGER NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   message_pk UNINDEXED,
   subject,
@@ -209,6 +217,8 @@ export const DEFAULT_PREFERENCES = {
   theme: 'system',
 };
 
+const DISCARDED_DRAFT_DAYS = 30;
+
 export class MailDatabase {
   constructor(dataDir) {
     this.dataDir = dataDir;
@@ -226,6 +236,7 @@ export class MailDatabase {
     if (current < SCHEMA_VERSION) {
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     }
+    this.#forgetOldDiscardedDrafts();
     this.#sanitizeLegacySenderNames();
     this.#sanitizeLegacyInternalLabels();
   }
@@ -1213,10 +1224,55 @@ export class MailDatabase {
     return results;
   }
 
-  deleteDraft(draftId) {
-    if (!draftId) return false;
-    const res = this.db.prepare('DELETE FROM drafts WHERE id = ?').run(draftId);
-    return Number(res.changes ?? 0) > 0;
+  #atOnce(work) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** Takes a draft away but keeps it for DISCARDED_DRAFT_DAYS, so that `undoToken` can bring it back. */
+  discardDraft(draftId, undoToken) {
+    const row = draftId ? this.db.prepare('SELECT * FROM drafts WHERE id = ?').get(draftId) : null;
+    if (!row) return false;
+    this.#atOnce(() => {
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO discarded_drafts (id, account_id, undo_token, draft_json, discarded_at_ms)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(row.id, row.account_id, undoToken, JSON.stringify(row), Date.now());
+      this.db.prepare('DELETE FROM drafts WHERE id = ?').run(row.id);
+    });
+    this.#forgetOldDiscardedDrafts();
+    return true;
+  }
+
+  /** Puts back what one undo token discarded. A draft that exists again under the same id stays as it is. */
+  restoreDiscardedDrafts(undoToken) {
+    const rows = this.db.prepare('SELECT id, draft_json FROM discarded_drafts WHERE undo_token = ?').all(undoToken);
+    return rows.flatMap(({ id, draft_json }) => {
+      const row = JSON.parse(draft_json);
+      const columns = Object.keys(row);
+      const { changes } = this.#atOnce(() => {
+        this.db.prepare('DELETE FROM discarded_drafts WHERE id = ?').run(id);
+        return this.db
+          .prepare(`INSERT OR IGNORE INTO drafts (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
+          .run(...Object.values(row));
+      });
+      return Number(changes) > 0 ? [id] : [];
+    });
+  }
+
+  #forgetOldDiscardedDrafts() {
+    this.db
+      .prepare('DELETE FROM discarded_drafts WHERE discarded_at_ms < ?')
+      .run(Date.now() - DISCARDED_DRAFT_DAYS * 86_400_000);
   }
 
   deleteDraftIfVersion(draftId, draftVersion) {
