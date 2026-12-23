@@ -31,7 +31,8 @@ def process_snapshot():
             if not entry.name.isdigit():
                 continue
             try:
-                text = (entry / "stat").read_text()
+                # A process name may hold bytes that are not UTF-8; it is not used here.
+                text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
                 fields = text[text.rindex(")") + 2:].split()
                 rows.append(dict(pid=int(entry.name), ppid=int(fields[1]),
                                  pgid=int(fields[2]), sid=int(fields[3]), start=fields[19], state=fields[0]))
