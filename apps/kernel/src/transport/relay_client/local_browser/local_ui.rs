@@ -226,38 +226,13 @@ impl LocalUiState {
         if !session_live {
             return Err("local ui session is no longer active");
         }
-        let owner_user_id = direct.router.local_owner_user_id();
-        let config = direct.router.relay_config_snapshot();
-        let realm_id = config
-            .cloud_relay
-            .as_ref()
-            .map(|profile| profile.realm_id.clone())
-            .unwrap_or_else(|| "local-ui".to_owned());
-        let account_id = config
-            .cloud_relay
-            .as_ref()
-            .map(|profile| profile.account_id.clone())
-            .unwrap_or_else(|| owner_user_id.clone());
-        let user_id = config
-            .cloud_relay
-            .as_ref()
-            .map(|profile| profile.user_id.clone())
-            .unwrap_or_else(|| owner_user_id.clone());
-        let identity = RelayCallerIdentity {
-            subject: format!("local-ui:{thumbprint}"),
-            subject_kind: RelaySubjectKind::Client,
-            realm_id: realm_id.clone(),
-            user_id: Some(user_id.clone()),
-            token_id: None,
-            public_key_thumbprint: Some(thumbprint.to_owned()),
-            expires_at_ms: u64::MAX,
-        };
+        let (identity, account_id) = page_identity(direct, thumbprint);
         let authority = LocalBrowserAuthority {
-            realm_id,
+            realm_id: identity.realm_id.clone(),
             account_id,
-            user_id,
+            user_id: identity.user_id.clone().unwrap_or_default(),
             origin: self.origin(),
-            relay_public_key: config.relay_public_key,
+            relay_public_key: direct.router.relay_config_snapshot().relay_public_key,
         };
         Ok(LocalBrowserGrant {
             lease_id: format!("local-ui-{}", random_token()),
@@ -268,6 +243,46 @@ impl LocalUiState {
             expires_at_ms: u64::MAX,
             local_ui: true,
         })
+    }
+}
+
+/// Who a session's page is, on its connection and before it has one; with the account it belongs to.
+fn page_identity(direct: &LocalBrowserDirect, thumbprint: &str) -> (RelayCallerIdentity, String) {
+    let owner_user_id = direct.router.local_owner_user_id();
+    let (realm_id, account_id, user_id) = match direct.router.relay_config_snapshot().cloud_relay {
+        Some(profile) => (profile.realm_id, profile.account_id, profile.user_id),
+        None => ("local-ui".to_owned(), owner_user_id.clone(), owner_user_id),
+    };
+    let identity = RelayCallerIdentity {
+        subject: format!("local-ui:{thumbprint}"),
+        subject_kind: RelaySubjectKind::Client,
+        realm_id,
+        user_id: Some(user_id),
+        token_id: None,
+        public_key_thumbprint: Some(thumbprint.to_owned()),
+        expires_at_ms: u64::MAX,
+    };
+    (identity, account_id)
+}
+
+/// The Inbox cards of the calls that ring now, as a locked screen gets them: a page that starts
+/// during a call shows it before its connection is there. A failed read must not stop the page:
+/// the Inbox on its connection brings the same cards.
+fn ringing_calls(direct: &LocalBrowserDirect) -> serde_json::Value {
+    let (identity, _) = page_identity(direct, "starting-page");
+    let caller = crate::runtime::command::KernelCaller::from_relay_identity(identity);
+    match crate::runtime::person_inbox::locked_incoming_call_inbox_response(
+        &direct.router.runtime_state(),
+        &caller,
+    ) {
+        Ok(crate::local::LocalDaemonResponse::PersonInbox { cards, .. }) => {
+            serde_json::json!(cards)
+        }
+        Ok(_) => serde_json::json!([]),
+        Err(error) => {
+            tracing::warn!(%error, "calls for a starting page could not be read");
+            serde_json::json!([])
+        }
     }
 }
 
@@ -686,7 +701,7 @@ fn answer_new_session(
         format!("{LOCAL_UI_COOKIE_NAME}={session_cookie}; HttpOnly; SameSite=Strict; Path=/");
     json_response(
         StatusCode::OK,
-        session_bootstrap_payload(direct, state, Some(&ws_nonce)),
+        first_answer(direct, state, Some(&ws_nonce)),
         Some(&cookie_header),
     )
 }
@@ -710,11 +725,7 @@ fn handle_get_session(
             "missing or invalid local ui session",
         );
     }
-    json_response(
-        StatusCode::OK,
-        session_bootstrap_payload(direct, state, None),
-        None,
-    )
+    json_response(StatusCode::OK, first_answer(direct, state, None), None)
 }
 
 /// Also from a locked page: it says nothing about the call and changes nothing, and the answer is the same for any card.
@@ -761,6 +772,18 @@ fn handle_mint_ws_nonce(
         session_bootstrap_payload(direct, state, Some(&ws_nonce)),
         None,
     )
+}
+
+/// What a page asks for before anything else. Only this answer names a ringing call: a page that
+/// asks for another nonce is about to get its Inbox.
+fn first_answer(
+    direct: &LocalBrowserDirect,
+    state: &LocalUiState,
+    ws_nonce: Option<&str>,
+) -> serde_json::Value {
+    let mut payload = session_bootstrap_payload(direct, state, ws_nonce);
+    payload["ringing_calls"] = ringing_calls(direct);
+    payload
 }
 
 fn session_bootstrap_payload(

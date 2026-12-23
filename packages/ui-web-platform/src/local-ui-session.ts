@@ -45,6 +45,8 @@ export interface LocalUiBootstrap {
   readonly wsUrl: string
   readonly wsNonce?: string
   readonly cloudOrigin: string | null
+  /** The Inbox cards of the calls that ring now, only in the page's first answer; read where they are shown. */
+  readonly ringingCalls?: unknown
 }
 
 type LocalHandshakeFrame =
@@ -118,6 +120,7 @@ function parseLocalUiBootstrap(raw: unknown): LocalUiBootstrap {
     wsUrl,
     ...(wsNonce ? { wsNonce } : {}),
     cloudOrigin,
+    ...(record.ringing_calls === undefined ? {} : { ringingCalls: record.ringing_calls }),
   }
 }
 
@@ -400,5 +403,5 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
 
   const callScreenDrawn = (card: string, agoMs: number) => { void reportCallScreenDrawn(win.location.origin, card, agoMs) }
 
-  return { identity, directory: machines.directory, openKernelLink, display, linkCarriers, callScreenDrawn, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
+  return { identity, directory: machines.directory, openKernelLink, display, linkCarriers, callScreenDrawn, ringingCalls: session.ringingCalls, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
 }

@@ -350,6 +350,16 @@ test("the local connection supplies one direct machine and no hosted identity", 
   assert.deepEqual(requests, [location.origin + "/v1/local-ui/session"])
 })
 
+test("the calls of the page's first answer go to the shell as they came, and an older kernel names none", async t => {
+  const document = { defaultView: { location: new URL("http://127.0.0.1:44123/terminal?local_ui=1") } } as unknown as Document
+  const answer = { kernel_id: "local-machine", daemon_public_key: "test-public-key", endpoint_epoch: "first", ws_url: "ws://127.0.0.1:44123/v1/browser", cloud_origin: null }
+  const openLink = (() => { throw new Error("no link is needed to know of a call") }) as unknown as NonNullable<Parameters<typeof connectLocalUi>[1]>
+  for (const named of [[{ card_id: "call-ring-c1" }], [], undefined]) {
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...answer, ringing_calls: named }))
+    assert.deepEqual((await connectLocalUi(document, openLink)).ringingCalls, named)
+  }
+})
+
 test("the page works on over the connection that named its account, and later links get their own", async t => {
   const location = new URL("http://127.0.0.1:44123/terminal?local_ui=1")
   t.mock.method(globalThis, "fetch", async () => Response.json({

@@ -147,6 +147,7 @@ import { NonSmsKernels, SmsKernels, useMessagesUnread } from "./data/use-message
 import { MachineServicesContext, useMachineServices } from "./data/use-machine-services.js"
 import { useActiveAgentCalls } from "./data/use-active-agent-calls.js"
 import { useInboxAnswer } from "./data/use-inbox-answer.js"
+import { useStartingCalls } from "./data/use-starting-calls.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
 import { ScreenBlankedContext, ScreenLockedContext } from "./screen-lock-context.js"
 import { setPageScreenBlanked } from "./page-screen-blank.js"
@@ -197,6 +198,8 @@ export type TerminalOsOptions = {
   readonly localKernelId?: KernelId | null
   /** Tells the kernel that serves this page that the ringing screen of a call is drawn; absent on every other page. */
   readonly callScreenDrawn?: CallScreenDrawn
+  /** The calls that rang when the page asked its machine for the first time, as Inbox cards; absent on every page another machine serves. */
+  readonly ringingCalls?: unknown
   /** Optional assistants controller override (used until Row 1134's kernel resource lands). */
   readonly assistants?: AssistantsController
 }
@@ -239,7 +242,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   }
 }
 
-function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assistants: providedAssistants, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
+function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringingCalls, assistants: providedAssistants, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
   useEffect(() => { prefetchLazySurfaces() }, [])
   useCloseShellRegistries(navigator)
   const filesRegistry = useShellFilesRegistry(navigator, data)
@@ -285,10 +288,12 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   const inboxAnswer = useInboxAnswer(navigator)
   const [answeringCalls, setAnsweringCalls] = useState<ReadonlySet<string>>(() => new Set())
   const [claimedRemoteCall, setClaimedRemoteCall] = useState<{ readonly kernelId: KernelId; readonly callId: string; readonly streamId?: string } | null>(null)
-  const incomingCalls = useMemo(
+  const inboxCalls = useMemo(
     () => cards.filter(entry => !entry.reconnecting && entry.card.kind === "needs_you" && entry.card.interaction.cardType === "incoming_call"),
     [cards],
   )
+  const startingCalls = useStartingCalls(ringingCalls, local ?? null, outline, inboxCalls)
+  const incomingCalls = startingCalls.entries.length > 0 ? startingCalls.entries : inboxCalls
   const { capable, nonSms, total: messagesUnread } = useMessagesUnread(navigator, kernelChoicesOutline)
   const stores = useReachableStores(navigator, kernelChoicesOutline)
   const smsKernels = useMemo(() => capable.size === 0 ? [] : kernelChoicesOutline.filter(k => capable.has(k.id)), [kernelChoicesOutline, capable])
@@ -1070,6 +1075,13 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     }
   }, [pendingLockCard, screenLocked, inbox, inboxLoadedKernels])
 
+  // A tap on a call the Inbox has not confirmed waits for it and is sent once, so it never answers a call that is over.
+  const answerCall = async (entry: InboxEntry, choiceId: string, text?: string) => {
+    const call = startingCalls.entries.includes(entry) ? await startingCalls.confirmed(entry) : entry
+    if (call) return await inboxAnswer.run(call, choiceId, text)
+    if (choiceId !== "decline") announce("The call was not answered. It ended or the connection was not ready in time.")
+    return false
+  }
   const incomingCallSurface = (enforcedLock
         ? (incomingCalls.some(entry => entry.kernel.id === enforcedLock.kernel.id) || activeAgentCalls.answered.some(entry => entry.kernel.id === enforcedLock.kernel.id))
         : (incomingCalls.length > 0 || activeAgentCalls.entries.length > 0 || activeAgentCalls.answered.length > 0 || claimedRemoteCall !== null)
@@ -1099,7 +1111,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
               ? /^call-ring-(.+)$/.exec(entry.card.interaction.id.trim())?.[1]?.trim() ?? null
               : null
             if (remoteCallId) setClaimedRemoteCall({ kernelId: entry.kernel.id, callId: remoteCallId })
-            void inboxAnswer.run(entry, choiceId).then(answered => {
+            void answerCall(entry, choiceId).then(answered => {
               setAnsweringCalls(current => { const next = new Set(current); next.delete(entry.key); return next })
               if (!answered && remoteCallId) {
                 setClaimedRemoteCall(current => current && current.callId === remoteCallId ? null : current)
@@ -1109,7 +1121,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
           onGuideIncoming={async (entry, text) => {
             setAnsweringCalls(current => new Set(current).add(entry.key))
             try {
-              await inboxAnswer.run(entry, "agent_answers", text)
+              await answerCall(entry, "agent_answers", text)
             } finally {
               setAnsweringCalls(current => { const next = new Set(current); next.delete(entry.key); return next })
             }

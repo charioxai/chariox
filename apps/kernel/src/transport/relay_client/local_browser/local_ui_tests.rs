@@ -1306,6 +1306,91 @@ fn a_call_screen_report_needs_this_pages_origin_and_session_and_answers_the_same
     });
 }
 
+/// A page that starts while a call rings: its connection brings the Inbox seconds later.
+#[test]
+fn a_starting_page_is_told_of_the_ringing_call_and_of_no_other_card() {
+    use crate::calls::watcher::ModemSignal;
+    large_stack(async {
+        let kernel = Kernel::new();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().unwrap();
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .unwrap();
+        let port = handle.port();
+        let (cookie, quiet) =
+            redeem_ticket(port, &mint_ticket(port, handle.owner_secret()).await).await;
+        assert_eq!(quiet["ringing_calls"], serde_json::json!([]));
+
+        let runtime = kernel.direct.router.runtime_state();
+        runtime.reconcile_calls(ModemSignal::Modems).await;
+        let (modem, _) = runtime.calls().test_parts();
+        let ring = || async {
+            let call = modem.simulate_incoming_call("0", "+491701234567").unwrap();
+            runtime.reconcile_calls(ModemSignal::Calls).await;
+            call.id
+        };
+        let first = ring().await;
+
+        // Reloaded and newly signed in: the same card its Inbox would bring, with the choices of a locked screen.
+        let reloaded = get_session_with_cookie(port, &cookie).await;
+        assert_eq!(parse_http_status(&reloaded), 200, "{reloaded}");
+        let reloaded: serde_json::Value = serde_json::from_str(parse_http_body(&reloaded)).unwrap();
+        let (_, opened) =
+            redeem_ticket(port, &mint_ticket(port, handle.owner_secret()).await).await;
+        let cards =
+            |answer: &serde_json::Value| answer["ringing_calls"].as_array().unwrap().clone();
+        assert_eq!(cards(&reloaded).len(), 1, "{reloaded}");
+        assert_eq!(cards(&reloaded), cards(&opened));
+        let interaction = &cards(&reloaded)[0]["body"]["needs_you"]["interaction"];
+        assert_eq!(interaction["card_type"], "incoming_call", "{interaction}");
+        let choices = interaction["choices"].as_array().unwrap();
+        assert!(!choices.is_empty(), "{interaction}");
+        for choice in choices {
+            let id = choice["id"].as_str().unwrap();
+            assert!(["answer", "decline", "agent_answers"].contains(&id), "{id}");
+        }
+
+        // Nobody without the page's session learns of the call, and the connection's own request does not repeat it.
+        let stranger = get_session_without_cookie(port).await;
+        assert_eq!(parse_http_status(&stranger), 401, "{stranger}");
+        assert!(!stranger.contains("4567"), "{stranger}");
+        let nonce = raw_http(
+            port,
+            &format!(
+                "POST {LOCAL_UI_WS_NONCE_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nCookie: {cookie}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(parse_http_status(&nonce), 200, "{nonce}");
+        assert!(!nonce.contains("ringing_calls"), "{nonce}");
+
+        // The caller gives up: a missed call waits in the Inbox, and a starting page hears of no call.
+        modem.remote_hangup("0", &first).unwrap();
+        runtime.reconcile_calls(ModemSignal::Calls).await;
+        let ended = get_session_with_cookie(port, &cookie).await;
+        let ended: serde_json::Value = serde_json::from_str(parse_http_body(&ended)).unwrap();
+        assert_eq!(ended["ringing_calls"], serde_json::json!([]), "{ended}");
+        let caller = crate::runtime::command::KernelCaller::from_relay_identity(
+            page_identity(&kernel.direct, "test").0,
+        );
+        let LocalDaemonResponse::PersonInbox { cards: inbox, .. } =
+            crate::runtime::person_inbox::execute_person_inbox_request(&runtime, &caller).unwrap()
+        else {
+            panic!("no inbox");
+        };
+        assert!(
+            !inbox.is_empty(),
+            "the missed call is a card of another kind"
+        );
+    });
+}
+
 /// Sends one request on an open page and returns the kernel's answer.
 async fn page_request(
     socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
