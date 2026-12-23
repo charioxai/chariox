@@ -111,18 +111,79 @@ impl Worker {
         run_id
     }
 
-    /// The home hears that its prompt ended, and nothing is left that could run it.
-    async fn assert_ended_and_gone(&self, run_id: &str) {
-        // Gone before the home asks: it may never ask again.
-        let open_workflow_turn = self
+    fn run(&self, run_id: &str) -> crate::provider::RuntimeProviderRun {
+        self.runtime.owned.provider_store.get_run(run_id).unwrap()
+    }
+
+    async fn fail_start(&self, run_id: &str) {
+        let run = self.run(run_id);
+        assert_eq!(run.state(), ProviderRunState::Starting);
+        self.runtime
+            .fail_provider_launch(
+                &crate::app::StartedProviderLaunch {
+                    run,
+                    previous_active_run_id: None,
+                    older_launches: Vec::new(),
+                    focus_generation: 0,
+                    provider_credential_env: Default::default(),
+                },
+                &DaemonError::LocalTransport {
+                    operation: "initialize remote lease provider runtime",
+                    message: FAILURE.into(),
+                },
+            )
+            .await;
+    }
+
+    /// Ends the run and starts another one for `agent_id`, as a finished sign-in does.
+    async fn replace(&self, run_id: &str, agent_id: &str) {
+        let run = self.run(run_id);
+        let request = super::provider_reload::policy_reload_launch_request(
+            &run,
+            agent_id,
+            crate::provider::ProviderResumeState::default(),
+        );
+        self.runtime
+            .retire_owned_provider_run_after_terminal_failure(run.session_id(), run_id)
+            .await;
+        self.runtime
+            .spawn_provider_relaunch(request, 3_600_000, Some(run_id.into()), 0);
+    }
+
+    async fn queue_is_empty(&self) -> bool {
+        let session = self
             .runtime
+            .owned
+            .session_store
+            .get_session(&self.leased.backing_session_id)
+            .unwrap();
+        let (active, queued) = self
+            .runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &self.leased.backing_agent_id);
+        assert!(active.is_none(), "{active:?}");
+        queued.is_empty()
+    }
+
+    async fn workflow_turn_is_open(&self) -> bool {
+        self.runtime
             .with_app_side_effect(|app| {
                 crate::app::RemoteLeaseRuntime::new(app)
                     .has_leased_workflow_turn_binding_for_test(HOME_PROMPT)
             })
-            .await;
+            .await
+    }
+
+    /// Nothing is left that could run the prompt, and the home hears that it ended.
+    async fn assert_ended_and_gone(&self, run_id: &str) {
         assert!(
-            !open_workflow_turn,
+            self.queue_is_empty().await,
+            "the ended prompt would run in front of the next one"
+        );
+        // Gone before the home asks: it may never ask again.
+        assert!(
+            !self.workflow_turn_is_open().await,
             "the worker still holds the workflow turn open"
         );
         let (_, event) = self
@@ -154,23 +215,20 @@ impl Worker {
             .map(|completion| completion.home_prompt_id.as_deref())
             .collect();
         assert_eq!(ended, [Some(HOME_PROMPT)]);
-        let session = self
-            .runtime
-            .owned
-            .session_store
-            .get_session(&self.leased.backing_session_id)
-            .unwrap();
-        let (active, queued) = self
-            .runtime
-            .owned
-            .prompt_state_owner
-            .state_parts(&session, &self.leased.backing_agent_id);
-        assert!(active.is_none(), "{active:?}");
-        assert!(
-            queued.is_empty(),
-            "the ended prompt would run in front of the next one: {queued:?}"
-        );
     }
+}
+
+async fn eventually<T>(what: &str, mut look: impl AsyncFnMut() -> Option<T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(found) = look().await {
+                return found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"))
 }
 
 #[tokio::test]
@@ -178,29 +236,7 @@ async fn a_leased_prompt_whose_start_failed_does_not_wait_for_the_next_one() {
     for from_workflow in [false, true] {
         let worker = worker();
         let run_id = worker.submit(from_workflow).await;
-        let run = worker
-            .runtime
-            .owned
-            .provider_store
-            .get_run(&run_id)
-            .unwrap();
-        assert_eq!(run.state(), ProviderRunState::Starting);
-        worker
-            .runtime
-            .fail_provider_launch(
-                &crate::app::StartedProviderLaunch {
-                    run,
-                    previous_active_run_id: None,
-                    older_launches: Vec::new(),
-                    focus_generation: 0,
-                    provider_credential_env: Default::default(),
-                },
-                &DaemonError::LocalTransport {
-                    operation: "initialize remote lease provider runtime",
-                    message: FAILURE.into(),
-                },
-            )
-            .await;
+        worker.fail_start(&run_id).await;
         worker.assert_ended_and_gone(&run_id).await;
     }
 }
@@ -223,5 +259,49 @@ async fn a_leased_prompt_whose_start_failed_while_it_was_queued_is_gone_too() {
         });
         let run_id = worker.submit(from_workflow).await;
         worker.assert_ended_and_gone(&run_id).await;
+    }
+}
+
+#[tokio::test]
+async fn a_leased_prompt_goes_when_the_replacement_of_its_start_fails() {
+    for from_workflow in [false, true] {
+        let worker = worker();
+        let run_id = worker.submit(from_workflow).await;
+        worker
+            .replace(&run_id, &worker.leased.backing_agent_id)
+            .await;
+        let replacement = eventually("the replacement starts", async || {
+            worker
+                .runtime
+                .owned
+                .provider_store
+                .get_run_for_agent(
+                    &worker.leased.backing_session_id,
+                    &worker.leased.backing_agent_id,
+                )
+                .filter(|run| run.id() != run_id)
+        })
+        .await;
+        assert!(
+            !worker.queue_is_empty().await,
+            "the prompt waits for the replacement"
+        );
+        worker.fail_start(replacement.id()).await;
+        // The home still names the run it was given.
+        worker.assert_ended_and_gone(&run_id).await;
+    }
+}
+
+#[tokio::test]
+async fn a_leased_prompt_goes_when_the_replacement_of_its_start_never_starts() {
+    for from_workflow in [false, true] {
+        let worker = worker();
+        let run_id = worker.submit(from_workflow).await;
+        worker.replace(&run_id, "no-such-agent").await;
+        eventually("the prompt leaves the queue", async || {
+            worker.queue_is_empty().await.then_some(())
+        })
+        .await;
+        assert!(!worker.workflow_turn_is_open().await);
     }
 }

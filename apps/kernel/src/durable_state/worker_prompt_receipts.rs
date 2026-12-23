@@ -113,19 +113,20 @@ impl WorkerPromptReceiptStore {
             .get(&(leased_agent_id.to_string(), home_prompt_id.to_string()))
     }
 
-    /// Whether the worker accepted its own prompt `backing_prompt_id` for this provider run.
-    pub(crate) fn accepted_for_run(
+    /// The provider run the worker accepted its own prompt `backing_prompt_id` for.
+    pub(crate) fn accepted_run(
         &self,
         leased_agent_id: &str,
         backing_prompt_id: &str,
-        provider_run_id: &str,
-    ) -> bool {
-        self.records.values().any(|record| {
-            record.leased_agent_id == leased_agent_id
-                && record.backing_prompt_id.as_deref() == Some(backing_prompt_id)
-                && record.receipt.worker_provider_run_id.as_deref() == Some(provider_run_id)
-                && record.receipt.phase == WorkerPromptReceiptPhase::Accepted
-        })
+    ) -> Option<&str> {
+        self.records
+            .values()
+            .find(|record| {
+                record.leased_agent_id == leased_agent_id
+                    && record.backing_prompt_id.as_deref() == Some(backing_prompt_id)
+                    && record.receipt.phase == WorkerPromptReceiptPhase::Accepted
+            })
+            .and_then(|record| record.receipt.worker_provider_run_id.as_deref())
     }
 
     /// The execution leases the retained receipts of a leased agent were admitted under.

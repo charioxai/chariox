@@ -125,12 +125,19 @@ impl RemoteLeaseRuntime<'_> {
         };
         let session = self.app.sessions.get_session(run.session_id())?;
         let (_, queued) = self.app.prompt_state_owner.state_parts(&session, agent_id);
+        // A receipt keeps the run the prompt was admitted for, also when a relaunch replaced that
+        // run. With no live run left, nothing starts such a prompt any more either.
+        let no_live_run = self
+            .app
+            .providers
+            .get_run_for_agent(run.session_id(), agent_id)
+            .is_none();
         for prompt in &queued {
-            let waited_for_run = self.app.worker_prompt_receipts.accepted_for_run(
-                &leased_agent_id,
-                prompt.id(),
-                run.id(),
-            );
+            let waited_for_run = self
+                .app
+                .worker_prompt_receipts
+                .accepted_run(&leased_agent_id, prompt.id())
+                .is_some_and(|admitted| no_live_run || admitted == run.id());
             if waited_for_run {
                 self.app
                     .prompt_state_owner
