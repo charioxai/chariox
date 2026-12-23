@@ -210,6 +210,7 @@ if ! command -v node >/dev/null || [[ "$(node -p 'Number(process.versions.node.s
 fi
 
 log "installing provider CLIs"
+need_sudo npm uninstall -g opencode-ai # version 1 has the same command
 need_sudo npm install -g @openai/codex @opencode/cli @anthropic-ai/claude-code
 
 if ! command -v cargo >/dev/null; then
