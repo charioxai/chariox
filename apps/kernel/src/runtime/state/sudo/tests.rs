@@ -1723,7 +1723,6 @@ fn remote_origin() -> OnBehalfOf {
         harness: "codex".into(),
         assistant: false,
         person_asked: false,
-        person_asked: false,
     }
 }
 

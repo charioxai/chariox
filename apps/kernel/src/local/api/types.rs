@@ -929,4 +929,7 @@ pub use workspace::*;
 /// Local 1066 (row 1801, relay peer unchanged): why the call agent cannot take a call and the settings page that
 /// helps: optional `CallCard.agent_unavailable` and `CallAgentState::Unavailable.remedy` (`CallAgentRemedy`).
 /// `HandToAgent` and an agent's `Answer` are refused while the call takes away the phone's internet.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1066;
+/// Local 1075 (row 1936, relay peer unchanged): an agent gets the words of a call only when the person asked for them,
+/// and none while the phone is locked. Optional `OnBehalfOf.person_asked`, sent only with a `Call` request to a kernel
+/// that advertises `person_asked_v1`; refusals `call_text_locked` and `call_text_not_asked`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1075;

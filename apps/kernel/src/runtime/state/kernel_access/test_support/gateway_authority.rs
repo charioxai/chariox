@@ -146,7 +146,6 @@ fn gateway_origin(grant: String) -> crate::local::OnBehalfOf {
         harness: "test".into(),
         assistant: false,
         person_asked: false,
-        person_asked: false,
     }
 }
 
