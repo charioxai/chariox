@@ -112,13 +112,18 @@ impl KernelRuntimeState {
             };
             let runtime = self.clone();
             tokio::spawn(async move {
-                let decision = receiver.await.ok().and_then(|resolution| {
-                    match resolution.choice_id.as_deref() {
-                        Some("approve") if resolution.status == "answered" => Some(true),
-                        Some("deny") if resolution.status == "answered" => Some(false),
-                        _ => None,
-                    }
-                });
+                // Abandoned, not answered: a still pending request waits for the periodic pass.
+                let Ok(resolution) = receiver.await else {
+                    runtime
+                        .app_control()
+                        .end_validation_prompt(&operation.operation_id);
+                    return;
+                };
+                let decision = match resolution.choice_id.as_deref() {
+                    Some("approve") if resolution.status == "answered" => Some(true),
+                    Some("deny") if resolution.status == "answered" => Some(false),
+                    _ => None,
+                };
                 if let Some(approved) = decision {
                     let store = runtime.owned.durable_state_store.clone();
                     let operation_id = operation.operation_id.clone();
@@ -131,11 +136,8 @@ impl KernelRuntimeState {
                     })
                     .await;
                 }
-                // Undecided (timed out or abandoned): shown again on a later pass
-                // while the operation is still pending.
-                runtime
-                    .app_control()
-                    .end_validation_prompt(&operation.operation_id);
+                // Undecided (timed out): shown again while the operation is still pending.
+                runtime.end_app_card(&operation.operation_id);
             });
         }
     }

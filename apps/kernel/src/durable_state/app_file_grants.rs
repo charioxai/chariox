@@ -277,8 +277,15 @@ impl DurableKernelStateStore {
         &self,
         command: FileGrantCommand,
     ) -> Result<FileGrantReply, &'static str> {
-        // The pass that shows the cards expires old requests itself; only that must not call for one more.
-        let shows_cards = !matches!(command, FileGrantCommand::Expire { .. });
+        // Only what shows or ends a card. The pass that shows them expires old requests itself.
+        let shows_cards = matches!(
+            command,
+            FileGrantCommand::Create(_)
+                | FileGrantCommand::Grant { .. }
+                | FileGrantCommand::Decline { .. }
+                | FileGrantCommand::Cancel { .. }
+                | FileGrantCommand::Revoke { .. }
+        );
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::AppFileGrant(Box::new(

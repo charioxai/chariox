@@ -327,7 +327,9 @@ impl KernelRuntimeState {
         tokio::spawn(async move {
             let mut receiver = initial_receiver;
             let mut retries = 0usize;
+            let mut closed = false;
             while let Ok(resolution) = receiver.await {
+                closed = true;
                 if resolution.status != "answered" {
                     break;
                 }
@@ -441,7 +443,11 @@ impl KernelRuntimeState {
                     _ => break,
                 }
             }
-            runtime.app_control().end_validation_prompt(&operation_id);
+            if closed {
+                runtime.end_app_card(&operation_id);
+            } else {
+                runtime.app_control().end_validation_prompt(&operation_id);
+            }
         });
     }
 

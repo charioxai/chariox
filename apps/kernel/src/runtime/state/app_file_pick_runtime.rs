@@ -128,11 +128,16 @@ impl KernelRuntimeState {
             }
             let runtime = self.clone();
             tokio::spawn(async move {
-                let declined = receiver.await.is_ok_and(|resolution| {
-                    resolution.status == "answered"
-                        && resolution.choice_id.as_deref() == Some("decline")
-                });
-                if declined {
+                // Abandoned, not answered: a still pending request waits for the periodic pass.
+                let Ok(resolution) = receiver.await else {
+                    runtime
+                        .app_control()
+                        .end_validation_prompt(&pick.operation_id);
+                    return;
+                };
+                if resolution.status == "answered"
+                    && resolution.choice_id.as_deref() == Some("decline")
+                {
                     let store = runtime.owned.durable_state_store.clone();
                     let operation_id = pick.operation_id.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -143,11 +148,8 @@ impl KernelRuntimeState {
                     })
                     .await;
                 }
-                // Granted from a terminal, timed out or abandoned: a still
-                // pending pick is shown again on a later pass.
-                runtime
-                    .app_control()
-                    .end_validation_prompt(&pick.operation_id);
+                // Granted from a terminal or timed out: a still pending pick is shown again.
+                runtime.end_app_card(&pick.operation_id);
             });
         }
     }
@@ -217,11 +219,16 @@ impl KernelRuntimeState {
             };
             let runtime = self.clone();
             tokio::spawn(async move {
-                let declined = receiver.await.is_ok_and(|resolution| {
-                    resolution.status == "answered"
-                        && resolution.choice_id.as_deref() == Some("decline")
-                });
-                if declined {
+                // Abandoned, not answered: a still pending request waits for the periodic pass.
+                let Ok(resolution) = receiver.await else {
+                    runtime
+                        .app_control()
+                        .end_validation_prompt(&export.operation_id);
+                    return;
+                };
+                if resolution.status == "answered"
+                    && resolution.choice_id.as_deref() == Some("decline")
+                {
                     let store = runtime.owned.durable_state_store.clone();
                     let operation_id = export.operation_id.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -232,9 +239,7 @@ impl KernelRuntimeState {
                     })
                     .await;
                 }
-                runtime
-                    .app_control()
-                    .end_validation_prompt(&export.operation_id);
+                runtime.end_app_card(&export.operation_id);
             });
         }
     }

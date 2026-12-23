@@ -423,6 +423,13 @@ impl KernelRuntimeState {
         self.owned.durable_state_store.wait_for_app_request().await;
     }
 
+    /// A card of an App was answered or closed. Its place is free before the pass for the next
+    /// one in line is called: a person has only a few of these cards at a time.
+    pub(super) fn end_app_card(&self, operation_id: &str) {
+        self.app_control().end_validation_prompt(operation_id);
+        self.owned.durable_state_store.signal_app_request();
+    }
+
     /// Shows what an App just asked, without a whole maintenance pass.
     pub(crate) fn show_app_requests(&self) {
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]

@@ -64,18 +64,22 @@ impl KernelRuntimeState {
             };
             let runtime = self.clone();
             tokio::spawn(async move {
-                let resolution = receiver.await.ok();
-                if resolution.as_ref().is_some_and(|reply| {
-                    reply.status == "answered"
-                        && reply.choice_id.as_deref() == Some("accept_host_action")
-                }) {
+                // Abandoned, not answered: a still pending request waits for the periodic pass.
+                let Ok(resolution) = receiver.await else {
+                    runtime
+                        .app_control()
+                        .end_validation_prompt(&offer.operation_id);
+                    return;
+                };
+                let answer = (resolution.status == "answered")
+                    .then_some(resolution.choice_id.as_deref())
+                    .flatten();
+                if answer == Some("accept_host_action") {
                     // The take path keeps the prompt slot until its durable
                     // transaction finishes, preventing a duplicate projection.
                     return;
                 }
-                if resolution.is_some_and(|reply| {
-                    reply.status == "answered" && reply.choice_id.as_deref() == Some("decline")
-                }) {
+                if answer == Some("decline") {
                     let store = runtime.owned.durable_state_store.clone();
                     let operation_id = offer.operation_id.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -87,9 +91,7 @@ impl KernelRuntimeState {
                     })
                     .await;
                 }
-                runtime
-                    .app_control()
-                    .end_validation_prompt(&offer.operation_id);
+                runtime.end_app_card(&offer.operation_id);
             });
         }
     }
@@ -126,8 +128,7 @@ impl KernelRuntimeState {
             })
         })
         .await;
-        self.app_control()
-            .end_validation_prompt(&request.operation_id);
+        self.end_app_card(&request.operation_id);
         match result {
             Ok(Ok(Some(offer))) => LocalDaemonResponse::AppHostActionAccepted {
                 operation_id: offer.operation_id,
