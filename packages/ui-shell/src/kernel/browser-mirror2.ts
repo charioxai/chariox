@@ -3461,8 +3461,8 @@ export class BrowserMirror2Renderer {
     }
     this.kept.clear()
   }
-  /** `progressive`: a navigation's handover shows the page as soon as its DOM text and sheets are applied; images, fonts and resource slices
-   * keep arriving into the live copy (fallback fonts swap when theirs come), as they do in the native page. */
+  /** `progressive`: with no picture of the page on screen, a navigation's handover shows it as soon as its DOM text and sheets are applied;
+   * images, fonts and resource slices keep arriving into the live copy (fallback fonts swap when theirs come), as they do in the native page. */
   async readyForHandover(hurry = false, progressive = false): Promise<boolean> {
     const doc = this.doc, documentId = this.documentId, proofSequence = this.sequence
     if (!doc || !this.navigation.readyToPresent) { this.handoverDiagnostic('wait_content'); return false }

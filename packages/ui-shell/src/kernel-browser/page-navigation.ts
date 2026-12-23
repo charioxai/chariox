@@ -20,7 +20,7 @@ export type NavigationDisplay = {
  blank?(): boolean
 }
 /** A snapshot is settled when complete, or (viewport-first, protocol 629) when its viewport records are complete and placed; packets without that field wait for a filled viewport.
- * `progressive`: a navigation's handover does not wait for the kept boxes to sit where the native page has them (that needs the images and fonts the handover no longer waits for). */
+ * `progressive`: a navigation's handover does not wait for the kept boxes to sit where the native page has them. */
 export function mirrorViewportSettled(packet:Mirror2Packet|undefined,renderer:Pick<NavigationMirror['renderer'],'viewportFilled'|'viewportPlaced'>|undefined,progressive=false):boolean{
  return !!packet&&(packet.snapshot_complete||(packet.snapshot_viewport_complete===undefined
   ?!!renderer?.viewportFilled?.():packet.snapshot_viewport_complete&&(progressive||!!renderer?.viewportPlaced?.())))
@@ -383,6 +383,9 @@ export class BrowserNavigationTransition {
   this.retryTimer??=setTimeout(()=>{this.retryTimer=undefined;void this.consider()},250)
   return true
  }
+ // Over the previous page or a loading screen, text without its pictures is news. Over a picture of the page itself it is a step
+ // back: that picture stays until the copy has the images and fonts it shows (nih.gov, 2026-12-23: its large photo went for 3 s).
+ private get progressive():boolean{return !this.showing&&!this.showingHistory}
  // Why a settled page is still on the preview, once per change; public enum tokens only.
  private block(reason:string):void{if(reason!==this.blocked){this.blocked=reason;this.options.diagnostic('handover_block',reason)}}
  private async consider(packet=false):Promise<void>{
@@ -397,7 +400,7 @@ export class BrowserNavigationTransition {
    // Taken before any wait: an input that starts during a probe or the receipts invalidates this drain.
    const revision=this.revision
    if(await this.parkedBarrier())return this.block('parked_input')
-   const mirror=this.options.mirror();if(!mirror||!await mirror.renderer.readyForHandover?.(!this.showing,!this.showingHistory)){
+   const mirror=this.options.mirror();if(!mirror||!await mirror.renderer.readyForHandover?.(!this.showing,this.progressive)){
     // Only a preview that received user input needs a kernel synchronize() drain; untouched navigations hand over directly from `latest`.
     if(this.touched&&mirror&&mirror.renderer.documentId===doc&&!this.inputs.size&&!this.parked&&this.revision===revision&&(this.early?.serial!==serial||this.early.revision!==revision)){
      const packet=mirror.synchronize();packet.catch(()=>{});this.early={serial,revision,packet}
@@ -418,7 +421,7 @@ export class BrowserNavigationTransition {
    // An old document may still be held on the canvas while the next native producer starts.
    // Only a native paint of THIS document constrains its DOM presentation geometry.
    if(this.showing&&this.presented?.documentId===doc&&!this.mirrorViewport(fresh)&&(this.presented.viewport.width!==fresh.css_width||this.presented.viewport.height!==fresh.css_height))return this.block('geometry')
-   if(!await mirror.renderer.readyForHandover?.(!this.showing,!this.showingHistory))return this.block('renderer_second')
+   if(!await mirror.renderer.readyForHandover?.(!this.showing,this.progressive))return this.block('renderer_second')
    if(this.closed||this.serial!==serial||this.revision!==revision||this.inputs.size||this.parked||this.pointerDown)return this.block('input_during_proof')
    const focus=browserCanvasInputState(this.options.canvas)
    if(focus.composing)return this.block('typing')
