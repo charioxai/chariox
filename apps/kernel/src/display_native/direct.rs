@@ -4,6 +4,7 @@
 //! never reach Node. MP-11: every retire (Node's retire pipe, the kernel's
 //! `retire`, the record's expiry) is applied under this one lock right before
 //! each send, so no frame read back after a retire leaves the worker.
+use super::below::{Below, Spot};
 use super::worker::Auto;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -51,6 +52,40 @@ pub(super) struct Direct {
     root: PathBuf,
     /// Lease generations that ended; the main loop tells Node, then reads back for it.
     pub(super) ended: Vec<u64>,
+    /// Row 1363: the film below the page of this phone's own screen, and that screen's socket.
+    film: Option<(PathBuf, Below)>,
+    /// The film got its first picture (`true`) or its screen went away (`false`); the main loop tells Node.
+    pub(super) film_news: Option<bool>,
+    film_shown: bool,
+    /// Pictures shown since Node last asked: a page that shows none of them itself still knows that the film moves.
+    film_pictures: u32,
+}
+
+/// Row 1363: open (`screen` and `spot`), move (`spot`) or close (neither) the film below the page.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FilmRequest {
+    pub(super) id: u64,
+    #[serde(default)]
+    screen: Option<PathBuf>,
+    #[serde(default)]
+    spot: Option<Spot>,
+}
+
+/// Row 1363: Node's permission to show the film until then. A retired generation never shows it again.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FilmPermission {
+    generation: u64,
+    until_ms: f64,
+}
+
+/// What the main loop needs to know of the film for its next readback.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct FilmState {
+    pub(super) showing: bool,
+    pub(super) ready: bool,
+    pub(super) wants_picture: bool,
 }
 
 impl Direct {
@@ -65,6 +100,108 @@ impl Direct {
             incoming: Vec::new(),
             root,
             ended: Vec::new(),
+            film: None,
+            film_news: None,
+            film_shown: false,
+            film_pictures: 0,
+        }
+    }
+
+    /// Row 1363: answers a film request. A refusal leaves no film; the page keeps today's way.
+    pub(super) fn film_request(&mut self, request: FilmRequest, size: (i32, i32)) -> Value {
+        // Without the retire pipe nothing could take the film away at once.
+        let opened = match (request.screen, request.spot) {
+            _ if self.retires < 0 => Err("Row 1363: film below retire pipe".into()),
+            (Some(screen), Some(spot)) => self.film_open(screen, size, spot),
+            (None, Some(spot)) => self.film_move(size, spot),
+            (Some(_), None) => Err("Row 1363: film below place".into()),
+            (None, None) => {
+                // Off the glass before the answer, not only once the screen notices the closed connection.
+                self.film_hide();
+                self.film = None;
+                return json!({ "film": false });
+            }
+        };
+        match opened {
+            Ok(()) => json!({"film": true, "pictures": std::mem::take(&mut self.film_pictures)}),
+            Err(reason) => {
+                self.film = None;
+                let reason: String = reason;
+                json!({"film": false, "refused": reason.rsplit("film below ").next()})
+            }
+        }
+    }
+
+    fn film_open(&mut self, screen: PathBuf, size: (i32, i32), spot: Spot) -> Result<(), String> {
+        self.film_hide();
+        self.film = None;
+        self.film_pictures = 0;
+        let film = Below::open(&screen, size, spot)?;
+        self.film = Some((screen, film));
+        Ok(())
+    }
+
+    fn film_move(&mut self, size: (i32, i32), spot: Spot) -> Result<(), String> {
+        let (screen, film) = self.film.as_mut().ok_or("Row 1363: film below closed")?;
+        if film.move_to(spot)? {
+            return Ok(());
+        }
+        let screen = screen.clone();
+        self.film_open(screen, size, spot)
+    }
+
+    pub(super) fn film_allow(&mut self, permission: FilmPermission, now: f64) {
+        self.drain();
+        if permission.generation <= self.auto.retired() {
+            return;
+        }
+        self.with_film(|film| film.allow(permission.until_ms, now));
+    }
+
+    /// Off the screen when this returns: hidden, or its connection closed.
+    pub(super) fn film_hide(&mut self) {
+        self.film_shown = false;
+        self.with_film(Below::hide);
+    }
+
+    pub(super) fn film_state(&mut self, now: f64) -> FilmState {
+        let state = self.with_film(|film| {
+            film.receive()?;
+            Ok(FilmState {
+                showing: film.allowed(now)?,
+                ready: film.ready(),
+                wants_picture: film.wants_picture(),
+            })
+        });
+        state.unwrap_or_default()
+    }
+
+    /// One readback for the film, refused when a retire or the permission's end came first.
+    pub(super) fn film_show(&mut self, picture: &[u8], now: f64) {
+        self.drain();
+        let shown = self.with_film(|film| Ok(film.allowed(now)? && film.show(picture)?));
+        if shown == Some(true) {
+            self.film_pictures = self.film_pictures.saturating_add(1);
+            if !std::mem::replace(&mut self.film_shown, true) {
+                self.film_news = Some(true);
+            }
+        }
+    }
+
+    pub(super) fn film_fd(&self) -> RawFd {
+        self.film.as_ref().map_or(-1, |(_, film)| film.fd())
+    }
+
+    /// A screen that fails once is given up: closing its connection removes the film.
+    fn with_film<T>(&mut self, act: impl FnOnce(&mut Below) -> Result<T, String>) -> Option<T> {
+        let (_, film) = self.film.as_mut()?;
+        match act(film) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                self.film = None;
+                self.film_news = Some(false);
+                None
+            }
         }
     }
 
@@ -94,6 +231,7 @@ impl Direct {
                 self.retires = -1;
                 self.partial.clear();
                 self.auto.retire(u64::MAX);
+                self.film_hide();
                 return self.end();
             }
             break;
@@ -114,6 +252,7 @@ impl Direct {
 
     pub(super) fn retire(&mut self, generation: u64) {
         self.auto.retire(generation);
+        self.film_hide();
         if self
             .lease
             .as_ref()

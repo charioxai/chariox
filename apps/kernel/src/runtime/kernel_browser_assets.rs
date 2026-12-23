@@ -41,6 +41,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-codec-protection.py"),
     ),
     (
+        "kernel-browser-film-below.mjs",
+        include_bytes!("../../slice-linux-docker/docker/kernel-browser-film-below.mjs"),
+    ),
+    (
         "kernel-browser-native-worker.mjs",
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-native-worker.mjs"),
     ),

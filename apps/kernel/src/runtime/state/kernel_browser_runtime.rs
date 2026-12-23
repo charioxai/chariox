@@ -74,6 +74,12 @@ pub(crate) enum KernelBrowserDisplayRequest {
         parked: bool,
         watch: bool,
     },
+    /// Row 1363: the phone's own page puts this region's film below its hole (`spot`), or takes its pictures back.
+    Film {
+        subscription_id: String,
+        generation: u64,
+        spot: Option<crate::local::KernelBrowserFilmSpot>,
+    },
     /// Row 871: updates whether a watched Browser display's view is focused for CPU-bound fallback.
     Focus {
         subscription_id: String,
@@ -133,6 +139,7 @@ fn browser_tool_params(arguments: serde_json::Value) -> Result<serde_json::Value
             | KernelBrowserCommand::DisplaySuspend { .. }
             | KernelBrowserCommand::DisplayResume { .. }
             | KernelBrowserCommand::DisplayPark { .. }
+            | KernelBrowserCommand::DisplayFilm { .. }
             | KernelBrowserCommand::DisplayFocus { .. }
             | KernelBrowserCommand::DisplayAck { .. }
             | KernelBrowserCommand::DisplayInput { .. }
@@ -275,6 +282,7 @@ impl KernelRuntimeState {
                         | C::DisplaySubscribe { .. }
                         | C::DisplayFocus { .. }
                         | C::DisplayPark { .. }
+                        | C::DisplayFilm { .. }
                         | C::DisplaySuspend { .. }
                         | C::DisplayResume { .. }
                         | C::Unsubscribe { .. }
@@ -446,6 +454,15 @@ impl KernelRuntimeState {
                 generation,
                 parked,
                 watch: false,
+            },
+            KernelBrowserCommand::DisplayFilm {
+                subscription_id,
+                generation,
+                spot,
+            } => KernelBrowserDisplayRequest::Film {
+                subscription_id,
+                generation,
+                spot,
             },
             KernelBrowserCommand::DisplayFocus {
                 subscription_id,
@@ -845,6 +862,7 @@ impl KernelRuntimeState {
         let host = &self.owned.kernel_browser_host;
         let admission =
             host.admit_terminal(&user, caller.terminal_lifetime.clone().unwrap_or_default());
+        let mut film = false;
         let mut params = match request {
             KernelBrowserDisplayRequest::NegotiatedSubscribe {
                 tab_id,
@@ -920,6 +938,18 @@ impl KernelRuntimeState {
             } => {
                 serde_json::json!({"op":"display_park","subscription_id":subscription_id,"generation":generation,"parked":parked,"watch":watch})
             }
+            KernelBrowserDisplayRequest::Film {
+                subscription_id,
+                generation,
+                spot,
+            } => {
+                let screen = spot.as_ref().and_then(|_| self.film_screen(caller));
+                film = screen.is_some();
+                if film {
+                    self.hide_films_at_lock(&user);
+                }
+                serde_json::json!({"op":"display_film","subscription_id":subscription_id,"generation":generation,"spot":spot,"screen":screen})
+            }
             KernelBrowserDisplayRequest::Focus {
                 subscription_id,
                 generation,
@@ -993,6 +1023,9 @@ impl KernelRuntimeState {
         let mut result = self
             .kernel_browser_operation_admitted(&user, Some(admission), "host.browser", params)
             .await?;
+        if film {
+            self.film_opened(&user).await;
+        }
         // PERF_AUDIT 4.2.2/4.2.6: the window a person's Chrome UI input left is read after the
         // serial input lane is free (a read inside it queued every later key) and joins this reply.
         // The relay's input turn for this lane is given back too: a typed URL otherwise waited one
@@ -1609,7 +1642,12 @@ mod document_tests {
         }
         {
             eprintln!("case: mp11_provider_tools_cannot_suspend_or_resume_human_display_leases");
-            for op in ["display_suspend", "display_resume", "display_park"] {
+            for op in [
+                "display_suspend",
+                "display_resume",
+                "display_park",
+                "display_film",
+            ] {
                 assert!(browser_tool_params(serde_json::json!({"command":{
                     "op":op,"subscription_id":"human-display","generation":7
                 }}))

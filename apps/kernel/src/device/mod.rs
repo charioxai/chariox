@@ -758,6 +758,11 @@ impl DeviceServices {
         self.lock.record_screen_thumbprint(thumbprint);
     }
 
+    /// The owner's runtime folder, where the screen program's socket lies.
+    pub(crate) fn runtime_dir(&self) -> Option<&std::path::Path> {
+        self.environment.runtime_dir.as_deref()
+    }
+
     pub(crate) fn is_device_screen_thumbprint(&self, thumbprint: &str) -> bool {
         self.lock.is_screen_thumbprint(thumbprint)
     }

@@ -57,6 +57,7 @@ export async function startNativeReadback(capture,config){
    const pool=new SharedRasterPool(capture.poolRoot,(slot,serial)=>{capture.nativeWorker?.dropAuto(serial);capture.control({release:slot,serial})},config.window_region?{width:config.width,height:config.height}:null);
    const pipe=new NativePipe(header=>{
     if(header.windows_changed!==undefined){if(!Number.isFinite(header.windows_changed)||Object.keys(header).length!==2)throw Error('MD-DISPLAY: native windows header');return;}
+    if(header.film!==undefined){if(!capture.nativeWorker||typeof header.film!=='boolean'||Object.keys(header).length!==2||header.length!==1)throw Error('Row 1363: native film header');return;}
     if(header.reply!==undefined){capture.nativeWorker?.validate(header);if(!capture.nativeWorker)throw Error('MP-11: unexpected native reply');return;}
     if(header.ended!==undefined){if(!capture.nativeWorker||Object.keys(header).length!==2||!Number.isSafeInteger(header.ended)||header.length!==1)throw Error('MP-11: native lease end');return;}
     if(header.generation!==undefined){if(!capture.nativeWorker||Object.keys(header).length!==3||!Number.isSafeInteger(header.auto)||!Number.isSafeInteger(header.generation)||!Number.isSafeInteger(header.length)||header.length<1||header.length>8*1024*1024)throw Error('MP-11: native auto reply');return;}
@@ -64,6 +65,7 @@ export async function startNativeReadback(capture,config){
     if(header.width!==config.width||header.height!==config.height||!Number.isSafeInteger(header.serial)||header.serial<1||!Number.isFinite(header.captured_ms)||!Number.isFinite(header.capture_ms)||!/^[a-f0-9]{16}$/.test(header.signature))throw Error('raw geometry');
    },(header,pixels)=>{
     if(header.windows_changed!==undefined){capture.windowsChanged?.();return;}
+    if(header.film!==undefined){capture.nativeWorker.film?.news(header.film);return;}
     if(header.reply!==undefined){capture.nativeWorker.receive(header,pixels);return;}
     if(header.generation!==undefined){capture.nativeWorker.autoReceive(header,pixels);return;}
     if(header.ended!==undefined){capture.nativeWorker.ended(header.ended);return;}

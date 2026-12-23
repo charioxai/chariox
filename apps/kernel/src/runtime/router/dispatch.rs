@@ -140,19 +140,8 @@ impl CommandRouter {
         caller: &crate::runtime::command::KernelCaller,
         same_computer: bool,
     ) -> bool {
-        let is_terminal = matches!(
-            caller.connection_class,
-            None | Some(crate::local::KernelConnectionClass::Terminal)
-        );
-        if !is_terminal {
-            return false;
-        }
-        let device = self.runtime_state.device_services();
-        same_computer
-            || caller
-                .public_key_thumbprint
-                .as_deref()
-                .is_some_and(|thumbprint| device.is_device_screen_thumbprint(thumbprint))
+        self.runtime_state
+            .is_device_screen_caller(caller, same_computer)
     }
 
     /// True when `caller` comes from this device's own screen (loopback/local direct transport or

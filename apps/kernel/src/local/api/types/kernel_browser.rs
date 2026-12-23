@@ -1,6 +1,14 @@
 //! MD-2: sessionless host browser protocol (legacy 417; display 419).
 use super::*;
 
+/// Row 1363: where the page's hole for a film lies: left, top, width and height in a page of `view` size.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KernelBrowserFilmSpot {
+    pub place: [f64; 4],
+    pub view: [f64; 2],
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum KernelBrowserCommand {
@@ -209,6 +217,14 @@ pub enum KernelBrowserCommand {
         subscription_id: String,
         generation: u64,
         parked: bool,
+    },
+    /// Row 1363: on this device's own screen, put a page region's film below the page's hole at `spot` (or move it);
+    /// without `spot` the page takes its pictures back. Answers `{film, refused?}`; a refusal changes nothing.
+    DisplayFilm {
+        subscription_id: String,
+        generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spot: Option<KernelBrowserFilmSpot>,
     },
     /// Row 871 (local 1041): update whether a watched Browser display's view is focused for CPU-bound fallback.
     DisplayFocus {

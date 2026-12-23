@@ -1,4 +1,4 @@
-import {displayGeometryMatches,reboundBinding,regionBindingCurrent,regionInputBinding,regionMinimumProtocolVersion,resizeRebindCapability,tabDisplayMinimumProtocolVersion,viewerDensityStillsCapability,visiblePageMinimumProtocolVersion,wholePageBindingCurrent} from './region-binding.mjs';
+import {displayGeometryMatches,filmCapability,reboundBinding,regionBindingCurrent,regionInputBinding,regionMinimumProtocolVersion,resizeRebindCapability,tabDisplayMinimumProtocolVersion,viewerDensityStillsCapability,visiblePageMinimumProtocolVersion,wholePageBindingCurrent} from './region-binding.mjs';
 import {StripePresenter,independentStripeCover} from './stripe-presenter.mjs';
 import {ScrollPrediction} from './scroll-prediction.mjs';
 import {WorkerVideoDecoder} from './decoder-worker.mjs';
@@ -660,6 +660,8 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
     // P1 (protocol 720): a Tab display sends nothing while parked; the Tab's next commit unparks it in the kernel,
     // so its first frame arrives without a request. Reception keeps running.
     park: parked => binding.tab_display === true ? request({ op: 'display_park', subscription_id: binding.subscription_id, generation: binding.generation, parked }) : Promise.reject(Error('MP-08: not a Tab display')),
+    ...(options.target?.kind === 'region' && binding.source_kind === 'region' && transport.kernelCapabilities?.includes?.(filmCapability)
+      ? { film: spot => request({ op: 'display_film', subscription_id: binding.subscription_id, generation: binding.generation, ...(spot ? { spot } : {}) }) } : {}),
     input: async input => {presenter.prediction?.restore();const submitted={...input},sequence=presenter.sequence,epoch=++predictionEpoch;const reply=await request(presenter.input(submitted));if(!closed&&epoch===predictionEpoch&&presenter.sequence===sequence)presenter.prediction?.predict(submitted,options.deviceScaleFactor??1);return reply;},
     takeover: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('takeover'));},
     release: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('release'));},

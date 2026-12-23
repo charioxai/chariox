@@ -395,6 +395,16 @@ enum Command {
     Plans {
         plans: bool,
     },
+    /// Row 1363: the film below the page of this phone's own screen.
+    Film {
+        film: super::direct::FilmRequest,
+    },
+    FilmAllow {
+        film_allow: super::direct::FilmPermission,
+    },
+    FilmHide {
+        film_hide: WindowsQuery,
+    },
 }
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -501,6 +511,9 @@ impl Auto {
             self.state = None;
             self.speculated = false;
         }
+    }
+    pub(super) fn retired(&self) -> u64 {
+        self.retired
     }
     /// The current, unexpired record generation.
     pub(super) fn current(&self, now: f64) -> Option<u64> {
@@ -899,12 +912,26 @@ pub(super) fn run() -> Result<(), String> {
         if resume(&direct)? {
             (dirty, refresh, wake) = (true, true, Some(epoch()));
         }
-        let due = !held && !paused && readback_due(dirty, wake.is_some(), last.elapsed());
+        // Row 1363: a film below the page takes the readbacks a parked display no longer needs.
+        let (film, film_news) = {
+            let mut d = locked_direct(&direct);
+            let film = d.film_state(epoch());
+            (film, d.film_news.take())
+        };
+        if let Some(shown) = film_news {
+            emit(json!({"film":shown,"length":1}), &[0])?;
+        }
+        dirty |= film.wants_picture;
+        let film_only = paused && film.showing;
+        let held = held || film_only && !film.ready;
+        let paused_now = paused && !film.showing;
+        let due = !held && !paused_now && readback_due(dirty, wake.is_some(), last.elapsed());
         if due {
             if let Some(slot) = slots.iter_mut().find(|s| s.available()) {
                 let at = epoch();
                 last = Instant::now();
-                let fast_leased = !refresh && locked_direct(&direct).leased(at).is_some();
+                let fast_leased =
+                    !refresh && (film_only || locked_direct(&direct).leased(at).is_some());
                 let changed = if fast_leased {
                     unsafe {
                         ffi::cx_capture_read_fast(capture.0, slot.pixels, bounds.as_mut_ptr())
@@ -916,6 +943,16 @@ pub(super) fn run() -> Result<(), String> {
                     return Err("MP-11: native window retired".into());
                 }
                 dirty = false;
+                if film.showing && (changed > 0 || film.wants_picture) {
+                    let picture = unsafe { std::slice::from_raw_parts(slot.pixels, slot.length) };
+                    locked_direct(&direct).film_show(picture, epoch());
+                }
+                if film_only {
+                    // The end of the pause reads everything back again.
+                    refresh = false;
+                    wake = None;
+                    continue;
+                }
                 if changed > 0 || refresh {
                     if changed == 0 {
                         bounds = [0, 0, w, h];
@@ -1042,9 +1079,12 @@ pub(super) fn run() -> Result<(), String> {
                 wake = None;
             }
         }
-        let [retire_fd, link_fd] = locked_direct(&direct).fds();
+        let ([retire_fd, link_fd], film_fd) = {
+            let d = locked_direct(&direct);
+            (d.fds(), d.film_fd())
+        };
         let timeout = poll_timeout(
-            dirty && !paused,
+            dirty && !paused_now,
             slots.iter().any(|s| s.available()),
             held,
             link_fd >= 0,
@@ -1071,8 +1111,13 @@ pub(super) fn run() -> Result<(), String> {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: film_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        if unsafe { libc::poll(fds.as_mut_ptr(), 4, timeout) } < 0 {
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
@@ -1167,6 +1212,18 @@ pub(super) fn run() -> Result<(), String> {
                         (dirty, refresh, wake) = (true, true, Some(epoch()));
                     }
                 }
+                Command::Film { film } => {
+                    let id = film.id;
+                    let answer = locked_direct(&direct).film_request(film, (w, h));
+                    reply(id, answer)?;
+                }
+                Command::FilmAllow { film_allow } => {
+                    locked_direct(&direct).film_allow(film_allow, epoch())
+                }
+                Command::FilmHide { film_hide } => {
+                    locked_direct(&direct).film_hide();
+                    reply(film_hide.id, json!({ "film": false }))?;
+                }
                 Command::Plans { plans } => unsafe {
                     ffi::cx_capture_plans(capture.0, plans as i32)
                 },
@@ -1220,6 +1277,7 @@ pub(super) fn run() -> Result<(), String> {
                             } else {
                                 d.end();
                             }
+                            d.film_hide();
                         }
                         unsafe { ffi::cx_capture_set_crop(capture.0, crop.left, crop.top) == 0 }
                     } else {

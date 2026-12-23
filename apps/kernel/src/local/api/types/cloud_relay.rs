@@ -235,6 +235,7 @@ pub const RUNTIME_CONTROL_CAPABILITIES: &[&str] = &[
     crate::vault_entry_copy::VAULT_ENTRY_COPY_CAPABILITY,
     VIEWER_DENSITY_STILLS_CAPABILITY,
     DISPLAY_RESIZE_REBIND_CAPABILITY,
+    DISPLAY_FILM_CAPABILITY,
     MANAGED_CONTEXT_ALL_PROVIDERS_CAPABILITY,
     crate::runtime::agent_machine_install::AGENT_MACHINE_INSTALL_CAPABILITY,
 ];
@@ -246,3 +247,6 @@ pub const VIEWER_DENSITY_STILLS_CAPABILITY: &str = "viewer_density_stills_v1";
 /// Row 487: `display_subscribe` accepts `resize_rebind` (a visible-page video keeps its subscription across a resize of the
 /// Browser window). Viewers ask for it only of a kernel that advertises this, as for `viewer_density_stills`.
 pub const DISPLAY_RESIZE_REBIND_CAPABILITY: &str = "display_resize_rebind_v1";
+
+/// Row 1363: `display_film` is understood. Whether a film can lie below the page is answered per request.
+pub const DISPLAY_FILM_CAPABILITY: &str = "display_film_v1";

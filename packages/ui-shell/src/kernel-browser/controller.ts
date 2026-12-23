@@ -728,7 +728,7 @@ export class KernelBrowserController {
             ? { ...command, focused: this.viewFocused }
             : command
         const roomOps = speaksOwnership
-          ? ["open", "navigate", "input", "mirror_input", "display_input", "state", "state_wait", "show_tab", "close", "display_subscribe", "display_focus", "display_park", "display_suspend", "display_resume", "unsubscribe", "mirror_subscribe"]
+          ? ["open", "navigate", "input", "mirror_input", "display_input", "state", "state_wait", "show_tab", "close", "display_subscribe", "display_focus", "display_park", "display_film", "display_suspend", "display_resume", "unsubscribe", "mirror_subscribe"]
           : ["open", "navigate", "input", "mirror_input", "display_input"]
         const scoped = roomId && op && roomOps.includes(op)
           ? { KernelBrowser: { command: { op: "room", session_id: roomId, command: decoratedCommand } } }

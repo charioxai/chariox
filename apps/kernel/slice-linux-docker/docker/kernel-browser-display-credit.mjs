@@ -321,13 +321,13 @@ export async function displayPushCredit(host, stream, command, signal, { budgetM
   const deadline = now() + budgetMs;
   // P1: a parked Tab display holds the pump's credit until the Tab's next commit unparks it (or the budget ends).
   // A retired binding still ends the pump at once, so the viewer learns it before its next navigation.
-  if (stream.parked) {
+  if (stream.silent) {
     await stream.waitUnparked(budgetMs, signal);
     if (signal?.aborted) return { generation: host.generation, frame_sent: false, display_frame: null };
     const region = stream.regionLease;
     if (region && !(command.generation === host.generation && stream.regionSource.valid() && region.isAlive() && stream.regionWindow.isCurrent()))
       throw new UserDomainRefusal('stale_epoch', 'region_retired');
-    if (stream.parked) return { generation: host.generation, frame_sent: false, display_frame: null };
+    if (stream.silent) return { generation: host.generation, frame_sent: false, display_frame: null };
   }
   for (;;) {
     const reply = await displayCredit(host, stream, command, signal);

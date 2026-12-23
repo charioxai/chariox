@@ -9920,3 +9920,33 @@ to `RunCommand` `exec_output` outcomes of kind `timed_out` so callers see which 
 when its deadline elapsed. Client minimum version is unchanged: older clients ignore the additive field and newer
 clients fall back when talking to kernels below 1041. `exec-timeout-phase-1041.json` and `exec_timeout_phase.rs` pin
 the populated wire shape.
+
+### A video below the page on the phone's own screen — local 1059, row 1363
+
+A phone that shows its own Browser decodes and paints every picture of a video twice: Chromium in the Browser, then the
+page that mirrors it. With this request the page gives one video region's pictures away: Chariox hands them straight to
+the screen program, which draws them *below* the page and leaves out the page's pixels of one agreed colour (`#020102`)
+inside that place. The page paints that colour over the video (the hole) and decodes nothing meanwhile.
+
+- `KernelBrowser` `{op: "display_film", subscription_id, generation, spot?}` for a `region` display of the caller.
+  `spot` is `{place: [left, top, width, height], view: [width, height]}`: the hole in CSS px of the whole page of the
+  window, and that page's size. The page must fill the screen; Chariox rounds the place outwards.
+- With `spot`: `{film: true}` once the film's first picture is on its way to the screen, so the page opens its hole over a
+  film that is there. Again with a `spot` it moves the film, or with the same one only asks; the answer adds `pictures`,
+  how many it showed since. `{film: false, refused}` is an answer, not an error: `not_this_screen` (another device, a
+  locked phone, no single screen program), `no_native_region`, `unsupported` (the screen program cannot do it),
+  `not_now` (a protected field, a page that is not still, a covered Tab) or what the screen said.
+- Without `spot`: the page wants its own pictures. The first one starts the encoded stream again and leaves the film for
+  at most 600 ms; the page closes its hole over its first own picture and sends the second one, which ends the film.
+- While the film shows, the display's encoded stream rests and still counts as watched. Whatever ends the film starts the
+  stream again. An encoded picture that reaches the page while its hole is open therefore says that the film ended.
+- The client never names the screen. Chariox does, only for a request from the page on this device's own unlocked
+  screen, and takes every film off the screen when it locks. The film lies on the lowest layer: the lock screen, an
+  incoming call, menus and every card of Chariox lie above it whatever the page does. It shows only while the Browser's
+  host renews its permission (300 ms), under the rules of a direct display lease: a protected field, a navigation or a
+  scroll takes it away before the next picture.
+- Kernels that can do this advertise the capability `display_film_v1`. Agents and guests cannot send the request.
+
+Focused checks: `cargo test -p chariox-kernel --lib row1363`, `cargo test -p chariox-kernel-display --features
+native-display below`, `kernel-browser-film-below.test.mjs`, `browser-mirror2-film-below.test.ts` and
+`browser-mirror2-film-hole.browser-test.mjs`.

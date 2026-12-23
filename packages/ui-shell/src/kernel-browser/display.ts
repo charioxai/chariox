@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { browserDisplayTiming } from "@chariox/kernel-transport/browser-room-display-timing"
+import type { FilmAnswer, FilmSpot } from '../kernel/browser-mirror2-film-below.js'
 import type {Mirror2RegionPresentation} from '../kernel/browser-mirror2-regions.js'
 import { pageRegionMinimumProtocolVersion, type Mirror2RegionBinding } from '../kernel/browser-mirror2-regions.js'
 import type { Watched } from './watched.js'
@@ -114,6 +115,8 @@ interface PipelinedDisplay {
  readonly binding?:Mirror2RegionBinding; readonly error:unknown; readonly running:boolean
  /** Pushed displays only (protocol 720 Tab display). */
  park?(parked:boolean):Promise<unknown>
+ /** Row 1363: pushed page regions of a kernel that can put their film below the page. */
+ film?(spot?:FilmSpot):Promise<FilmAnswer>
  readonly presenter?:{videoSink:{snapshot(context:CanvasRenderingContext2D):boolean|void;last?:VideoFrame|null;writeExternalFrame?(frame:VideoFrame):void}}
 }
 type PresenterModule={attachBrowserDisplay(canvas:HTMLCanvasElement,transport:object,tab:object,options:object):Promise<PipelinedDisplay>}
@@ -211,12 +214,12 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
    const op=request.KernelBrowser?.command?.op
    if(closed&&(skipRemoteClose||remoteRetired)&&(op==="unsubscribe"||op==="display_suspend"))return {KernelBrowser:{result:{}}}
    if(closed&&op!=="unsubscribe"&&op!=="display_suspend")throw Error("Browser display closed")
-   const lifecycle=op==="display_subscribe"||op==="display_resume"||op==="display_suspend"||op==="display_park"||op==="unsubscribe"
+   const lifecycle=op==="display_subscribe"||op==="display_resume"||op==="display_suspend"||op==="display_park"||op==="display_film"||op==="unsubscribe"
    let response: unknown
    try {
     response=await client.send(request,{timeoutMs:30_000,retryOnTimeout:false,...(lifecycle?{expectedFailure:isRetiredBrowserLifecycleFailure}:{})})
    } catch (error) {
-    if ((op==="display_next"||op==="display_ack"||op==="display_park"||op==="display_focus"||op==="display_input")&&isRetiredDisplayReference(error)) {
+    if ((op==="display_next"||op==="display_ack"||op==="display_park"||op==="display_film"||op==="display_focus"||op==="display_input")&&isRetiredDisplayReference(error)) {
      remoteRetired=true
     }
     throw error
@@ -273,6 +276,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   // The kernel unparks a Tab display at the Tab's next commit; its first frame then needs no request.
   tabDisplay:(display.binding as {tab_display?:unknown}|undefined)?.tab_display===true&&typeof display.park==='function',
   park:(parked:boolean)=>display.park?display.park(parked):Promise.reject(Error('Browser display cannot park')),
+  ...(display.film?{film:(spot?:FilmSpot)=>display.film!(spot)}:{}),
   blank:()=>{const sink=display.presenter?.videoSink;return !!sink&&canvasIsBlank(canvas,context=>sink.snapshot(context))},
   close(options?:{preserveFrame?:boolean;suspend?:boolean;skipRemote?:boolean}){
    return closing ??= (async()=>{

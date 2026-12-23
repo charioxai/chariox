@@ -445,6 +445,8 @@ struct KernelRuntimeOwnedState {
     attached_provider_transcript_cursors: AttachedProviderTranscriptCursorStore,
     slice_store: crate::slice::SliceStore,
     kernel_browser_host: crate::runtime::kernel_browser_host::KernelBrowserHost,
+    /// Row 1363: waits for the lock while a film may lie on this device's screen.
+    film_lock_watch: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     dictation: Arc<crate::dictation::DictationService>,
     device: Arc<crate::device::DeviceServices>,
     calls: Arc<crate::calls::CallService>,
@@ -917,6 +919,7 @@ mod kernel_browser_command_error;
 mod kernel_browser_downloads;
 mod kernel_browser_exclusive;
 mod kernel_browser_favicons;
+mod kernel_browser_film;
 mod kernel_browser_find;
 mod kernel_browser_mirror;
 mod kernel_browser_password_save;
@@ -1537,6 +1540,7 @@ impl KernelRuntimeState {
                 attached_provider_transcript_cursors,
                 slice_store,
                 kernel_browser_host,
+                film_lock_watch: Default::default(),
                 dictation,
                 // Conversations talk on the same live voice engine as calls.
                 voice_conversations: crate::voice::conversation::VoiceConversations::new(

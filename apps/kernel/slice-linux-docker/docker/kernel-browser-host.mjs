@@ -60,6 +60,7 @@ import { BrowserAudioHub } from './kernel-browser-audio.mjs';
 import { SampleLane } from './kernel-browser-sample-lane.mjs';
 import { DisplaySessions } from './kernel-display-resumption.mjs';
 import { DisplayDocuments } from './kernel-browser-display-document.mjs';
+import { filmBelow, hideFilms } from './kernel-browser-film-below.mjs';
 
 // Private display operations may overlap input; lifecycle still settles all
 // owned work before closing. Public admission/Vault barriers stay in Rust.
@@ -2127,7 +2128,7 @@ export class KernelBrowserHost {
       return result;
     }
     // MP-11: observation never launches/relaunches the browser.
-    await this.start({ signal, allowStart: !["cancel_download", "dialog", "state", "snapshot", "screenshot", "save", "wait", "unsubscribe", "display_subscribe", "display_attach", "display_suspend", "display_resume", "display_park", "display_input_target", "resize", "note_selection", "pointer_cursor", "mirror_subscribe", "mirror_next", "mirror_close", "chrome_window_follow", "popup_region", "audio_subscribe"].includes(command.op) });
+    await this.start({ signal, allowStart: !["cancel_download", "dialog", "state", "snapshot", "screenshot", "save", "wait", "unsubscribe", "display_subscribe", "display_attach", "display_suspend", "display_resume", "display_park", "display_film", "display_input_target", "resize", "note_selection", "pointer_cursor", "mirror_subscribe", "mirror_next", "mirror_close", "chrome_window_follow", "popup_region", "audio_subscribe"].includes(command.op) });
     assertNotCancelled(signal);
     const browserAtStart = this.browser;
     if (this.protection.unknown) throw new Error("MD-5: observation registry unavailable");
@@ -2281,6 +2282,8 @@ export class KernelBrowserHost {
       stream.lastCreditAt=Date.now();stream.expires=Date.now()+60_000;this.armDisplayExpiry(stream);
       return {generation:this.generation,parked:Boolean(stream.parked)};
     }
+    // Row 1363: the phone's own page puts this region's film below its hole, or takes its pictures back.
+    if(command.op==='display_film')return filmBelow(this,command,scope);
     // Row 871: a viewer reports whether its Browser view has focus so CPU-bound fallback keeps the focused view at full rate.
     if(command.op==='display_focus'){
       if(command.focused_agent||command._agent_input)throw new UserDomainRefusal('not_granted');
@@ -3026,6 +3029,9 @@ export class KernelBrowserHost {
         const parked = await this.stateSignal.wait(Number.isSafeInteger(after) ? after : null, Math.min(Number(wait_ms) || 0, 10_000), signal);
         return { id: request.id, ok: true, result: { signal: parked } };
       }
+      // Row 1363: the screen locks. This waits for no browser operation and no barrier.
+      if (request.method === "host.browser" && request.params?.op === "films_hide")
+        return { id: request.id, ok: true, result: await hideFilms(this) };
       // Row 1347: remote browser audio pull/teardown stay outside input and Vault protection barriers.
       if (request.method === "host.browser" && request.params?.op === "audio_next") {
         const result = await this.audio.next(request.params, signal);

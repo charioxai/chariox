@@ -37,7 +37,7 @@ const utf8Encoder = new TextEncoder()
 
 const displayControlOps = new Set([
   "display_subscribe", "display_next", "display_ack", "display_attach",
-  "display_park", "display_suspend", "display_resume", "display_input", "unsubscribe",
+  "display_park", "display_film", "display_suspend", "display_resume", "display_input", "unsubscribe",
 ])
 
 function kernelBrowserRequestIdPrefix(request: unknown): string {

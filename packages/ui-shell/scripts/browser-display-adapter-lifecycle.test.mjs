@@ -196,7 +196,8 @@ test("Row 1449: display_suspend and display_park pass expectedFailure for retire
 
   await transport.request({ KernelBrowser: { command: { op: "display_suspend", subscription_id: "sub-1", generation: 1 } } })
   await transport.request({ KernelBrowser: { command: { op: "display_park", subscription_id: "sub-1", generation: 1, parked: true } } })
-  for (const op of ["display_suspend", "display_park"]) {
+  await transport.request({ KernelBrowser: { command: { op: "display_film", subscription_id: "sub-1", generation: 1 } } })
+  for (const op of ["display_suspend", "display_park", "display_film"]) {
     const call = sent.find(s => s.op === op)
     assert.ok(call, `expected ${op} request`)
     assert.equal(typeof call.options.expectedFailure, "function", `${op} must pass expectedFailure`)

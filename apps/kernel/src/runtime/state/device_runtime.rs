@@ -1035,6 +1035,26 @@ impl KernelRuntimeState {
         &self.owned.device
     }
 
+    /// True when `caller` comes from this device's own screen (loopback/local direct transport or
+    /// a persisted screen browser thumbprint).
+    pub(crate) fn is_device_screen_caller(
+        &self,
+        caller: &crate::runtime::command::KernelCaller,
+        same_computer: bool,
+    ) -> bool {
+        matches!(
+            caller.connection_class,
+            None | Some(crate::local::KernelConnectionClass::Terminal)
+        ) && (same_computer
+            || caller
+                .public_key_thumbprint
+                .as_deref()
+                .is_some_and(|thumbprint| {
+                    self.device_services()
+                        .is_device_screen_thumbprint(thumbprint)
+                }))
+    }
+
     pub(crate) fn device_services_arc(&self) -> Arc<crate::device::DeviceServices> {
         Arc::clone(&self.owned.device)
     }

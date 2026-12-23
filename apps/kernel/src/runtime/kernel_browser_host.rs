@@ -804,6 +804,7 @@ impl KernelBrowserHost {
                             | "unsubscribe"
                             | "display_subscribe"
                             | "display_attach"
+                            | "display_film"
                             | "note_selection"
                             | "pointer_cursor"
                             | "mirror_subscribe"
@@ -909,7 +910,7 @@ impl KernelBrowserHost {
                     }
                     Some(
                         "screenshot" | "display_attach" | "mirror_next" | "display_park"
-                        | "display_suspend",
+                        | "display_film" | "display_suspend",
                     ) => {
                         state.renew_display_subscription(user, subscription, now);
                         state.touch_activity(user, now);
@@ -1167,11 +1168,11 @@ impl KernelBrowserHost {
         // before dispatch and after readiness, as for other observations.
         let display_subscribe = method == "host.browser" && params["op"] == "display_subscribe";
         // r55: a selection note or the cursor under the pointer on a busy page waits for its renderer;
-        // neither may hold the controller lock meanwhile.
+        // neither may hold the controller lock meanwhile. Row 1363: a film's request waits for its first picture.
         let note = method == "host.browser"
             && matches!(
                 params["op"].as_str(),
-                Some("note_selection" | "pointer_cursor" | "popup_region")
+                Some("note_selection" | "pointer_cursor" | "popup_region" | "display_film")
             );
         // Dropping a display stream releases its compositor on the controller, which can take seconds
         // (the Browser view does it right after a navigation paints): input must not queue behind it.
@@ -1574,6 +1575,26 @@ impl KernelBrowserHost {
         };
         let _ = pending.wait(&signal);
         Ok(())
+    }
+    /// Row 1363: the screen locks. Takes every film off it; returns once they are gone.
+    pub(crate) fn films_hide(&self, user: &str) -> Result<(), String> {
+        let browser = self.backend(user)?;
+        let signal = Arc::new(BrowserCancellation::default());
+        let pending = {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if !backend.host_is_live()? {
+                return Ok(());
+            }
+            let params = serde_json::json!({"op": "films_hide"});
+            backend.begin_cancellable_mutation("host.browser", &params, &signal)?
+        };
+        pending
+            .wait(&signal)?
+            .into_host_result("host.browser")
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
     pub(crate) fn downloads_wait(
         &self,

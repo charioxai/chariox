@@ -50,6 +50,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "vault_entry_copy_v1",
             "viewer_density_stills_v1",
             "display_resize_rebind_v1",
+            "display_film_v1",
             "managed_context_all_providers_v1",
             "agent_machine_install_v1"
         ])
@@ -59,7 +60,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "{:x}",
             Sha256::digest(serde_json::to_string(&response).unwrap().as_bytes())
         ),
-        "eff4b45e3261239288abe8e19c6cd54a6b5e69725cc291ae0492faa6da71798d"
+        "9a69a3db5ec6947da706e8371134fc1471e9ae39d30c18fd3c45442722c95de2"
     );
 }
 

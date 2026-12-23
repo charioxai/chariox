@@ -556,6 +556,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-cd
      apps/kernel/slice-linux-docker/docker/kernel-browser-state-signal.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-native-viewport.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-native-windows.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-film-below.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-native-worker.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-native.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-visible-page.mjs \

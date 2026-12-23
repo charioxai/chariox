@@ -558,20 +558,27 @@ export class DisplayStream {
   // the viewer kept no reference it can trust. Two holders park it, each cleared only by its own owner: the viewer
   // painting the DOM mirror (a Tab's next commit clears it) and the kernel pump while nobody watches (`watch`).
   get parked() { return Boolean(this.viewParked || this.watchParked); }
+  // Row 1363: a stream also rests while its film lies below the page; it is watched all the same.
+  get silent() { return this.parked || Boolean(this.filmResting); }
+  rest(resting) { const was = this.silent; this.filmResting = Boolean(resting); this.settle(was); }
   park(parked, watch = false) {
-    const was = this.parked;
+    const was = this.silent;
     this[watch ? 'watchParked' : 'viewParked'] = Boolean(parked);
-    if (this.parked === was) return;
+    if (this.parked) this.film?.end('parked');
+    this.settle(was, watch);
+  }
+  settle(was, watch = false) {
+    if (this.silent === was) return;
     // Keep the continuous H.264 reference chain across viewer park/unpark on an unprotected Tab display
     // when no encoded frame is discarded (same DPB as the live viewer VideoDecoder).
     if (this.tabDisplay && !watch && this.dependencies && this.previous && this.compositorMasks === '[]' && this.producer && !this.producer.holdsVideo) {
       this.producer.dropPending(); this.refiner?.invalidate();
     } else this.invalidate(true,'park');
-    this.regionSource?.park?.(this.parked);
-    if (!this.parked) { for (const wake of this.unparkWaiters ?? []) wake(); this.unparkWaiters = null; }
+    this.regionSource?.park?.(this.silent);
+    if (!this.silent) { for (const wake of this.unparkWaiters ?? []) wake(); this.unparkWaiters = null; }
   }
   waitUnparked(ms, signal) {
-    if (!this.parked || signal?.aborted) return Promise.resolve();
+    if (!this.silent || signal?.aborted) return Promise.resolve();
     return new Promise(resolve => {
       const waiters = this.unparkWaiters ??= new Set();
       const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); waiters.delete(done); resolve(); };
@@ -581,7 +588,7 @@ export class DisplayStream {
   }
   close() {
     if(this.closing)return this.closing;
-    clearTimeout(this.timer);this.endLease();this.park(false);this.park(false,true);this.invalidate();
+    this.film?.end('closed');clearTimeout(this.timer);this.endLease();this.park(false);this.park(false,true);this.invalidate();
     // Stop offering work before closing the encoder that releases active work.
     this.closing=Promise.allSettled([this.producer?.close(),this.refiner?.close(),this.pixels.close(),this.encoder.close()]).then(results=>{
       const errors=results.filter(result=>result.status==='rejected').map(result=>result.reason);
