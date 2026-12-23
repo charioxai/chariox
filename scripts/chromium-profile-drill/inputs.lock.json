@@ -6,7 +6,7 @@
   "docker/browser-controller-actions.mjs": "28b33c4dcee57c12b04d454966fb0fb9c54b2d0fcb3a874027e8833528687936",
   "docker/browser-controller-artifacts.mjs": "cb8f747d0c229f1d367cc5d352c531ac25df6efa9fd3a4a7d36f36aacccee97f",
   "docker/browser-controller-bar.mjs": "f9c2f5b1a4beea186d04eb75a7a1a94fcab41903f887cc3ee03d8fac01853c5d",
-  "docker/browser-controller-cdp.mjs": "b2fc5811cb34671ddee06d9911c439cd7fc6796cff30b6902c9097f0770a6a3b",
+  "docker/browser-controller-cdp.mjs": "dc1797cb60f2314f103ee3c96a7dd0e0d077dfd61f0305dfc94287f2879bb765",
   "docker/browser-controller-compatibility.mjs": "96ce20ec07d1243aaec96ea60e0ff1b61f137149ba1f4464cda5c0311c4fc269",
   "docker/browser-controller-cookie-fence.mjs": "af935a1f063151adecdfc3790e935d19da04961bfca51754a840ddb85d26ca42",
   "docker/browser-controller-dialogs.mjs": "3814b386b33bc8ce47b89901f0d15cffa8406663e1db20937fe6929e31b2208d",
