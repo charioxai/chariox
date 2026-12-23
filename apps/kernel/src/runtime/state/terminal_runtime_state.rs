@@ -261,7 +261,7 @@ impl KernelRuntimeState {
             ) else {
                 continue;
             };
-            output.text = String::from_utf8_lossy(&kept.into_owned()).into_owned();
+            output.text = String::from_utf8_lossy(&kept).into_owned();
             let prompt_metadata = self.owned.active_prompt_transcript_metadata_for_agent(
                 &request.session_id,
                 agent_id.as_deref(),
