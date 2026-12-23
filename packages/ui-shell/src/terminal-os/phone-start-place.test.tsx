@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Row 1939: Start on the phone opens where the person left its list, already in the first picture.
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
+import { createStore, noAgentsPanelFilters, type Navigator, type PersonAgentRow, type PersonAgents } from "@chariox/terminal-domain"
+
+import type { PhoneStartState } from "./agents-panel/phone-start-state.js"
+
+const rowPx = 50, listTop = 100
+const agents = (count: number, first = 0): PersonAgents => {
+  const rows = Array.from({ length: count }, (_, at): PersonAgentRow => ({
+    kernel_id: "kernel-1" as PersonAgentRow["kernel_id"], room_id: "room-1", agent_id: `agent-${first + at}`, name: `Agent ${first + at}`, status: "idle",
+    machine_name: "Studio", room_name: "Release", project: null, branch: null, directory: null, activity_line: null, last_said: null, last_active_ms: 1, hidden: false, unreachable: false,
+  } as unknown as PersonAgentRow))
+  return { rows, totals: { working: 0, waiting: 0, blocked: 0, done: 0, idle: count }, groups: { machines: [], projects: [], rooms: [] } }
+}
+
+test("row 1939: Start on the phone opens at the agent the person left at the top, before the first picture", async t => {
+  const view = window as unknown as Window & typeof globalThis
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true, HTMLElement: view.HTMLElement, Element: view.Element, Node: view.Node, MutationObserver: view.MutationObserver, CSS: { escape: (text: string) => text.replace(/["\\]/g, "\\$&") } })
+  // The rest of the rows comes a frame later; a test that never draws that frame sees the first picture.
+  const frames: FrameRequestCallback[] = []
+  const frame = { requestAnimationFrame: (run: FrameRequestCallback) => frames.push(run), cancelAnimationFrame: () => {} }
+  Object.assign(globalThis, frame); Object.assign(view, frame)
+  // Rows of one height, moved by how far the list is scrolled.
+  const rect = view.HTMLElement.prototype.getBoundingClientRect
+  view.HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+    const list = this.closest<HTMLElement>(".agents-list"), at = list && this.dataset.agent ? [...list.querySelectorAll("[data-agent]")].indexOf(this) : -1
+    const top = listTop + (at < 0 ? 0 : at * rowPx - list!.scrollTop), height = at < 0 ? 300 : rowPx
+    return { x: 0, y: top, top, left: 0, width: 390, right: 390, height, bottom: top + height, toJSON() {} } as DOMRect
+  }
+  t.after(() => { view.HTMLElement.prototype.getBoundingClientRect = rect })
+
+  const { AgentsPanel } = await import("./agents-panel/agents-panel.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  const navigator = { prompts: { pendingDeletes: createStore(new Map()) } } as unknown as Navigator
+  const phone: PhoneStartState = {}
+  const open = async (shown: PersonAgents, selected: string | null = null) => {
+    const host = document.body.appendChild(document.createElement("div")), root = createRoot(host)
+    await act(async () => root.render(
+      <DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>
+        <AgentsPanel navigator={navigator} agents={shown} place={{ phone, width: "compact", pinned: false, setWidth: () => {}, setPinned: () => {}, close: () => {} }}
+          choices={{ filters: noAgentsPanelFilters, group: "room" }} change={() => {}} search="" onSearch={() => {}} selected={selected} takeFocus={false} startButton={() => null}
+          onOpen={() => {}} changeRoom={async () => true} onSeeArchive={() => {}} favoriteRooms={[]} toggleFavorite={() => {}} openRoom={() => {}} openProject={() => {}} pinnedProjects={[]} toggleProjectPin={() => {}} />
+      </DataProvider>))
+    const list = host.querySelector<HTMLElement>(".agents-list")!
+    return {
+      list,
+      atTop: () => { const row = [...list.querySelectorAll<HTMLElement>("[data-agent]")].find(each => each.getBoundingClientRect().bottom > listTop)!; return { name: row.textContent!.match(/Agent \d+/)![0], offset: row.getBoundingClientRect().top - listTop } },
+      rows: () => list.querySelectorAll("[data-agent]").length,
+      drawRest: async () => { for (let i = 0; i < 4; i++) await act(async () => { for (const run of frames.splice(0)) run(0) }) },
+      close: async () => { await act(async () => root.unmount()); host.remove(); frames.length = 0 },
+    }
+  }
+
+  const first = await open(agents(40))
+  assert.equal(first.list.scrollTop, 0)
+  assert.equal(first.rows(), 8, "a list at its top draws only its first rows at once")
+  await first.drawRest()
+  assert.equal(first.rows(), 40)
+  first.list.scrollTop = 1020
+  await first.close()
+
+  const again = await open(agents(40), "kernel-1/room-1/agent-0")
+  assert.deepEqual(again.atTop(), { name: "Agent 20", offset: -20 }, "in the first picture, not after it")
+  assert.ok(again.rows() >= 28 && again.rows() < 40, `the first picture draws the rows down to that place and a screen more, not all: ${again.rows()}`)
+  await again.drawRest()
+  assert.deepEqual(again.atTop(), { name: "Agent 20", offset: -20 }, "and it stays when the rest is drawn, also with another agent selected")
+  await again.close()
+
+  // Two agents that came in above do not push the place away.
+  const more = await open(agents(42, -2))
+  assert.deepEqual(more.atTop(), { name: "Agent 20", offset: -20 })
+  more.list.scrollTop = 0
+  await more.close()
+  const top = await open(agents(40))
+  assert.equal(top.list.scrollTop, 0, "a list left at its top opens at its top")
+  await top.close()
+
+  // The agent at the top is gone: the list opens at its top.
+  phone.place = { id: "kernel-1/room-1/agent-99", offset: -20 }
+  const gone = await open(agents(40))
+  assert.equal(gone.list.scrollTop, 0)
+  assert.equal(gone.rows(), 8)
+  await gone.close()
+})

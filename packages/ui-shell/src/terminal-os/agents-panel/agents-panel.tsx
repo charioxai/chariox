@@ -40,6 +40,17 @@ import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 // triggers a second full-shell UpdateLayoutTree mid-animation.
 /** On phone Start open, mount only the first viewport's worth of rows synchronously on Frame 1 and reveal off-screen rows after paint. */
 const PHONE_INITIAL_ROWS = 8
+type ListPlace = { readonly id: string; readonly offset: number }
+/** The row at the top edge of the list and where it begins. */
+function placeOf(box: HTMLElement): ListPlace | null {
+  const top = box.getBoundingClientRect().top
+  const first = [...box.querySelectorAll<HTMLElement>("[data-agent]")].find(row => row.getBoundingClientRect().bottom > top)
+  return first ? { id: first.dataset.agent!, offset: first.getBoundingClientRect().top - top } : null
+}
+function scrollToPlace(box: HTMLElement, place: ListPlace): void {
+  const row = box.querySelector<HTMLElement>(`[data-agent="${CSS.escape(place.id)}"]`)
+  if (row) box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top - place.offset
+}
 let panelMoreStylesInstalled = false
 const fullPanelMoreStyles = () => inventoryTableStyles + agentsPanelMoreStyles + agentsPanelUsageStyles
 function ensureAgentsPanelMoreStyles(): void {
@@ -108,7 +119,21 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   const panel = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const thumbRef = useRef<HTMLDivElement>(null)
-  const onListScroll = useScrollIndicator(listRef, thumbRef)
+  const showScrollPlace = useScrollIndicator(listRef, thumbRef)
+  // On the phone Start opens where the person left its list, already in its first picture. That is no scroll of theirs, so the mark at the side stays away.
+  const [openedAt] = useState(() => place.phone?.place ?? null)
+  const placing = useRef(false)
+  const onListScroll = () => { if (placing.current) placing.current = false; else showScrollPlace() }
+  useLayoutEffect(() => {
+    const box = listRef.current, phone = place.phone
+    if (!box || !phone) return
+    if (openedAt) {
+      const before = box.scrollTop
+      scrollToPlace(box, openedAt)
+      placing.current = box.scrollTop !== before
+    }
+    return () => { phone.place = box.scrollTop > 0 ? placeOf(box) ?? undefined : undefined }
+  }, [place.phone, openedAt])
   const { width, pinned } = place
   const { group } = choices
   const [tableSort, setTableSort] = useState<SortState>(null)
@@ -179,7 +204,8 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
     if (takeFocus) panel.current?.querySelector<HTMLInputElement>(".agents-search input")?.focus({ preventScroll: true })
     // The selected agent is in view when the panel opens; skip DOM query/reflow when nothing is selected,
     // and defer past first paint on phone so opening the Start sheet never forces synchronous layout (Row 1394).
-    if (!selected) return
+    // A list that opens where the person left it stays there.
+    if (!selected || openedAt) return
     const revealSelected = () => {
       const list = listRef.current
       if (!list || list.ownerDocument.visibilityState === "hidden" || list.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) return
@@ -193,14 +219,10 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
     revealSelected()
   }, [])
   // The list keeps the row at its top where it was while the width changes (compact rows are taller when they carry the route line or a search match line).
-  const anchor = useRef<{ id: string; offset: number } | null>(null)
+  const anchor = useRef<ListPlace | null>(null)
   const changeWidth = (next: "compact" | "expanded") => {
     const box = listRef.current
-    if (box) {
-      const top = box.getBoundingClientRect().top
-      const first = [...box.querySelectorAll<HTMLElement>("[data-agent]")].find(row => row.getBoundingClientRect().bottom > top)
-      anchor.current = first ? { id: first.dataset.agent!, offset: first.getBoundingClientRect().top - top } : null
-    }
+    if (box) anchor.current = placeOf(box)
     setMenu(null)
     place.setWidth(next)
   }
@@ -208,8 +230,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
     const box = listRef.current, kept = anchor.current
     if (!box || !kept) return
     anchor.current = null
-    const row = box.querySelector<HTMLElement>(`[data-agent="${CSS.escape(kept.id)}"]`)
-    if (row) box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top - kept.offset
+    scrollToPlace(box, kept)
   }, [width])
 
   const baseView = useMemo(() => agentsPanelView(agents, filters, group, { query: search, hits }), [agents, filters, group, search, hits])
@@ -382,10 +403,13 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
             onOpen={open}
           />
         ) : (() => {
-          let rowBudget = place.phone && !phoneFullRows && !query ? PHONE_INITIAL_ROWS : Infinity
+          const folded = (section: (typeof view.sections)[number]) => !query && (section.hidden ? !hiddenOpen : group === "status" && collapsedStatuses.includes(section.key as PersonAgentStatus))
+          // A list that opens further down has the rows above that place in its first picture too.
+          const above = openedAt && !phoneFullRows ? view.sections.flatMap(section => folded(section) ? [] : section.rows).findIndex(({ row }) => personAgentKey(row) === openedAt.id) : 0
+          let rowBudget = place.phone && !phoneFullRows && !query ? PHONE_INITIAL_ROWS + Math.max(0, above) : Infinity
           return view.sections.map(section => {
             const isStatus = group === "status" && !section.hidden
-            const collapsed = !query && (section.hidden ? !hiddenOpen : isStatus && collapsedStatuses.includes(section.key as PersonAgentStatus))
+            const collapsed = folded(section)
             if (!collapsed && rowBudget <= 0) return null
             const visibleRows = collapsed || rowBudget === Infinity ? section.rows : section.rows.slice(0, rowBudget)
             if (!collapsed && rowBudget !== Infinity) rowBudget -= visibleRows.length
