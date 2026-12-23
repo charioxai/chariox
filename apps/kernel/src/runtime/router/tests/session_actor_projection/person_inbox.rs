@@ -945,6 +945,31 @@ async fn dismissed_machine_notice_stays_closed_and_stale_sign_in_notices_auto_cl
         inbox(&router).await.is_empty(),
         "reconciling the same unchanged auth error must not resurrect a dismissed sign-in notice"
     );
+
+    // Once the account works again the dismissal is over: the next failure is news.
+    let observe = |state| {
+        registry
+            .update_observation(
+                DEFAULT_LOCAL_USER_ID,
+                "codex",
+                &expired.profile_id,
+                state,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    observe(ProviderAccountAuthState::Authenticated);
+    assert!(inbox(&router).await.is_empty());
+    let expired_again = observe(ProviderAccountAuthState::Expired);
+    router
+        .runtime_state
+        .notify_provider_account_sign_in(&expired_again)
+        .await
+        .unwrap();
+    assert_eq!(inbox(&router).await.len(), 1, "a new failure is shown");
 }
 
 #[test]
@@ -1036,14 +1061,20 @@ fn person_inbox_warns_before_claude_setup_token_year_ends_and_clears_on_renewal(
             if provider == "claude" && account_profile == &profile.profile_id
         ));
 
-        // A dismissed reminder stays closed on the following days; the end of the year is news.
-        let dismiss = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
-            card_ids: vec![cards[0].card_id.clone()],
-            change: InboxCardChange::Dismiss {},
-        });
-        let cmd = KernelCommand::from_local_request("dismiss-token-reminder", None, None, &dismiss);
-        router.dispatch(cmd, dismiss).await.unwrap();
-        for day in 1..=3 {
+        // A reminder that was seen and dismissed stays closed for the rest of the year; the end of
+        // the year is news.
+        for (id, change) in [
+            ("see-token-reminder", InboxCardChange::Seen {}),
+            ("dismiss-token-reminder", InboxCardChange::Dismiss {}),
+        ] {
+            let request = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+                card_ids: vec![cards[0].card_id.clone()],
+                change,
+            });
+            let cmd = KernelCommand::from_local_request(id, None, None, &request);
+            router.dispatch(cmd, request).await.unwrap();
+        }
+        for day in [1, 2, 3, 8, 14] {
             crate::runtime::person_inbox::reconcile_claude_setup_token_expiry_notices(
                 &router.runtime_state,
                 &config,
