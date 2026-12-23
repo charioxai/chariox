@@ -351,6 +351,33 @@ for (const site of ["same", "other", "unknown"] as const) test(`row 1667: typing
   const closing = runtime.close(); for (const resolve of shown) resolve(false); await closing
 })
 
+test("row 1721: of what the mirror could not bring to the page only typing, presses and choices are told", async () => {
+  const { container, canvas } = fakeSurface()
+  const errors: string[] = [], told: string[] = []
+  let handlers: any
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError: message => { if (message) errors.push(message) }, onInputLost: message => told.push(message), onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        handlers ??= h
+        return { renderer: { frame: { focus() {} }, painted: true, documentId: "kept-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
+      }) as any,
+      display: (async () => assert.fail("no video here")) as any,
+    },
+  )
+  await tick()
+  const silent = ["scroll", "scroll_to", "leave", "blur", "focus", "selection"]
+  for (const kind of silent) handlers.inputFailure(new Error("gone"), kind)
+  assert.equal(errors.length, silent.length, "still logged"); assert.deepEqual(told, [])
+  for (const kind of ["text", "key", "set", "click", "drag"]) handlers.inputFailure(new Error("gone"), kind)
+  assert.equal(told.length, 1, "the same sentence once")
+  await runtime.close()
+})
+
 test("row 1721: a burst of lost keys is told once, a lost scroll and an interruption are not told", async () => {
   const { container, canvas } = fakeSurface()
   Object.assign(canvas, { hidden: true, focus() {} })

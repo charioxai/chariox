@@ -89,6 +89,8 @@ function layoutChanged(a:ReturnType<typeof displayLayout>,b:ReturnType<typeof di
 // re-bind) a refused subscribe goes again every RESIZE_RETRY_MS, for RESIZE_RECONNECT_MS after the resize at most.
 const RESIZE_RECONNECT_MS=3000,RESIZE_RETRY_MS=40,RESIZE_RETRIES=40
 /** A sentence about lost input that comes again within this time (every key of one burst) is not told again. */
+/** What a person typed, pressed or chose. A scroll, a pointer that left or a moved focus that fails goes to the log only. */
+const TOLD_WHEN_LOST:ReadonlySet<string>=new Set(['text','key','set','click','drag'])
 const OTHER_PAGE_DROPPED="Another page opened, so what you typed was dropped. Type it again."
 const LOST_NOTICE_REPEAT_MS=5_000
 const RESIZE_APPLIED=Error("resize applied")
@@ -510,7 +512,7 @@ export function startBrowserPage(options: {
           diagnostic(stage,error,{wire:2,sequence})
         }},
         heldTyping:(action,page,pin)=>{if(isHeldAction(action))typing.hold(action,page,pin)},
-        inputFailure:error=>{if(active&&current)inputLost(browserInputRefused(browserFailureReason(error)))},
+        inputFailure:(error,kind)=>{if(active&&current)(TOLD_WHEN_LOST.has(kind)?inputLost:options.onError)(browserInputRefused(browserFailureReason(error)))},
         failure:error=>{if(current)settle(error)},packet:packet=>{
           if(!active||!current)return
           if(!bgMode&&!packet.fallback)epoch={tab_id:packet.tab_id,generation:packet.generation,document_id:packet.document_id,subscription_id:packet.subscription_id,sequence:packet.sequence}
