@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Preinstalled built-in v2 App bootstrapper (e.g. `com.chariox.mail`).
 //!
 //! Built-in Apps are standard signed `chariox.app.v2` packages shipped outside
@@ -66,6 +68,7 @@ pub(crate) const SYSTEM_APP_IDS: &[&str] = &[
     "com.chariox.phone",
     "com.chariox.camera",
     "com.chariox.files",
+    "com.chariox.music",
 ];
 
 /// Returns true when `app_id` is a Chariox system App that cannot be uninstalled.
