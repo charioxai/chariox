@@ -3224,7 +3224,8 @@ Rules:
   the summary. A forwarded `Call` or Inbox request says that the person asked in the optional
   `on_behalf_of.person_asked`, sent only to a kernel that advertises `person_asked_v1`; absent means not asked.
   The agent that sent a `request_call` may `read` that one call once it ended, without the person asking again and
-  under the same lock. The kernel goes by who sent the request, not by its `requester`, and forgets it when it restarts.
+  under the same lock, but not in a turn that a guest wrote in; for a call on another kernel its own kernel refuses that
+  read before it is sent. The kernel goes by who sent the request, not by its `requester`, and forgets it when it restarts.
   The message to `requester` says how the call ended and nothing of what was said.
   Local 1077: `Call` with `command: { op: "delete", call_id }` deletes one ended call: its entry, its text and its
   notices. The answer is `{ event: "deleted", call_id }`, also when the call was deleted before. An open call answers

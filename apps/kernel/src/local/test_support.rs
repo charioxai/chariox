@@ -183,22 +183,23 @@ impl LocalRouterTestHarness {
         asked: bool,
         request: LocalDaemonRequest,
     ) -> Result<serde_json::Value, String> {
-        let (router, grant_id, command_id) = (
-            self.router.clone(),
-            grant_id.to_owned(),
-            command_id.to_owned(),
-        );
-        self.block_on_test_task(async move {
-            let owner = router.runtime_state().kernel_owner_user_id();
-            crate::transport::relay_client::forwarded_answer_asked(
-                &router,
-                &owner,
-                &grant_id,
-                &command_id,
-                asked,
-                request,
-            )
-            .await
+        let (router, runtime) = (self.router.clone(), self.runtime.handle());
+        // The whole way of a forwarded request is one future, larger than a test thread's stack in a debug build.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    runtime.block_on(async move {
+                        let owner = router.runtime_state().kernel_owner_user_id();
+                        crate::transport::relay_client::forwarded_answer_asked(
+                            &router, &owner, grant_id, command_id, asked, request,
+                        )
+                        .await
+                    })
+                })
+                .expect("the thread starts")
+                .join()
+                .expect("the request is answered")
         })
     }
 

@@ -431,32 +431,45 @@ impl Rig {
     }
 
     fn person_prompt_to(&self, agent_id: &str, text: &str) -> String {
-        let LocalDaemonResponse::SessionAttached { attachment } = self
-            .harness
-            .dispatch(LocalDaemonRequest::AttachToSession(
-                crate::local::AttachToSessionRequest {
-                    session_id: self.session_id.clone(),
-                    client_id: format!("prompt-bar-{}", rand::random::<u32>()),
-                    capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
-                },
-            ))
-            .unwrap()
-        else {
+        self.prompt_from(None, agent_id, text)
+    }
+
+    /// A guest who may write to the owner's agents in this Room starts the agent's turn.
+    fn guest_prompt_to(&self, agent_id: &str, text: &str) -> String {
+        const GUEST: &str = "guest";
+        self.harness.with_app_mut(|app| {
+            let mut session = app.sessions().get_session(&self.session_id).unwrap();
+            session.add_member(GUEST, None, crate::session::CollaborationLevel::Full);
+            app.sessions_mut().restore_session(session);
+        });
+        self.prompt_from(Some(GUEST), agent_id, text)
+    }
+
+    fn prompt_from(&self, guest: Option<&str>, agent_id: &str, text: &str) -> String {
+        let send = |request| match guest {
+            Some(guest) => self.harness.dispatch_as_user(guest, request),
+            None => self.harness.dispatch(request),
+        };
+        let LocalDaemonResponse::SessionAttached { attachment } = send(
+            LocalDaemonRequest::AttachToSession(crate::local::AttachToSessionRequest {
+                session_id: self.session_id.clone(),
+                client_id: format!("prompt-bar-{}", rand::random::<u32>()),
+                capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+            }),
+        )
+        .unwrap() else {
             panic!("attached");
         };
-        let LocalDaemonResponse::PromptSubmitted { outcome, .. } = self
-            .harness
-            .dispatch(LocalDaemonRequest::SubmitPrompt(
-                crate::local::SubmitPromptRequest {
-                    session_id: self.session_id.clone(),
-                    attachment_id: attachment.id().to_string(),
-                    target_agent_id: Some(agent_id.into()),
-                    prompt: text.into(),
-                    attachments: Vec::new(),
-                },
-            ))
-            .unwrap()
-        else {
+        let LocalDaemonResponse::PromptSubmitted { outcome, .. } = send(
+            LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+                session_id: self.session_id.clone(),
+                attachment_id: attachment.id().to_string(),
+                target_agent_id: Some(agent_id.into()),
+                prompt: text.into(),
+                attachments: Vec::new(),
+            }),
+        )
+        .unwrap() else {
             panic!("prompt");
         };
         let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
@@ -2785,8 +2798,10 @@ fn row_1961_only_the_persons_own_message_lets_the_agent_answer_whatever_began_it
             "a turn made for a schedule, a call or an App",
             "prompt-made-",
             |prompt| {
-                prompt
-                    .with_source_attribution(format!("{KERNEL_PROMPT_CLIENT_PREFIX}room"), "person")
+                prompt.with_source_attribution(
+                    format!("{KERNEL_PROMPT_CLIENT_PREFIX}room"),
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                )
             },
         ),
         ("an incoming text", "sms-in-", |prompt| {
@@ -2814,10 +2829,10 @@ fn row_1961_only_the_persons_own_message_lets_the_agent_answer_whatever_began_it
             "{began_by}"
         );
 
-        let joined = rig.harness.runtime_state().note_the_person_joins(
+        let joined = rig.harness.runtime_state().note_someone_writes(
             &rig.session_id,
             &rig.agent_id,
-            Ok(None),
+            Ok((crate::session::PromptWriter::Person, None)),
         );
         assert!(
             joined.is_some(),
@@ -4110,6 +4125,72 @@ fn row_1967_the_agent_that_asked_for_a_call_reads_it_by_itself_and_its_room_keep
     assert!(read(&helper_token, &call_id)
         .unwrap()
         .contains("SECRETWORD"));
+}
+
+/// Decision 221: a turn that a guest of the Room wrote in gets no words, not even for the agent that asked for the
+/// call, on this phone or on another kernel's. The owner's turn has them.
+#[test]
+fn row_1967_the_agent_that_asked_for_a_call_reads_nothing_in_a_turn_a_guest_wrote_in() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("asked-call-guest");
+    let (helper, helper_token) = rig.second_agent("helper");
+    let requested = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.request",
+            serde_json::json!({"number": "+49 30 1234567", "goal": "Ask for the opening hours."}),
+        )
+        .unwrap();
+    let call_id = requested["request_id"].as_str().unwrap().to_string();
+    asked_call_ends(&rig, "SECRETWORD, nine to five.");
+    let state = rig.harness.runtime_state();
+    let grant = rig.harness.with_app(|app| {
+        let run = app.providers().get_run_for_agent(&rig.session_id, &helper);
+        format!("reach:{}", run.unwrap().id())
+    });
+    let there = LocalDaemonRequest::Call(CallRequest {
+        command: CallCommand::Read {
+            call_id: "call-there".into(),
+            after_seq: 0,
+        },
+    });
+    let reads = |what: &str, words: bool| {
+        let arguments = serde_json::json!({ "call_id": call_id });
+        let answer = rig.tool_as(&helper_token, "chariox.call.read", arguments);
+        assert_eq!(
+            state.admit_forwarded_read(&grant, &there).is_ok(),
+            words,
+            "{what}, on another kernel"
+        );
+        match answer {
+            Ok(answer) => assert!(
+                words && answer.to_string().contains("SECRETWORD"),
+                "{what}: {answer}"
+            ),
+            Err(refused) => assert!(
+                !words && refused.contains("the person's own question"),
+                "{what}: {refused}"
+            ),
+        }
+    };
+    reads("the turn about the call's end", true);
+    rig.end_turn(&helper);
+
+    rig.guest_prompt_to(&helper, "What did they say?");
+    reads("the guest's turn", false);
+    let writes = |writer| {
+        state
+            .note_someone_writes(&rig.session_id, &helper, Ok((writer, None)))
+            .expect("the turn runs")
+    };
+    writes(crate::session::PromptWriter::Person);
+    reads("the guest's turn, the owner wrote into it", false);
+    rig.end_turn(&helper);
+
+    rig.person_prompt_to(&helper, "What did they say?");
+    reads("the owner's turn", true);
+    writes(crate::session::PromptWriter::Guest);
+    reads("the owner's turn, the guest wrote into it", false);
 }
 
 /// Decision 217 for an agent of another kernel: the phone goes by who sent the request. The agent that the request

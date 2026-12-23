@@ -348,6 +348,22 @@ impl KernelGateway {
         if grant_live {
             self.ensure_access_live(origin, target)?;
         }
+        if let Err(crate::error::DaemonError::RelayTransport {
+            code,
+            message,
+            retryable,
+            ..
+        }) = self
+            .runtime_state
+            .admit_forwarded_read(&origin.grant_id, request)
+        {
+            return Err(GatewayError::Remote {
+                name: target.into(),
+                code,
+                message,
+                retryable,
+            });
+        }
         let kernel = self.resolve(target).await?;
         if let Some(expected) = expected {
             validate_machine_target(expected, &kernel)?;

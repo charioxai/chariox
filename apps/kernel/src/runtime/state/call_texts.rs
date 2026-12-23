@@ -190,13 +190,44 @@ impl KernelRuntimeState {
 
     /// The same for a reach caller: what a forwarded request's `OnBehalfOf.person_asked` vouches for.
     pub(crate) fn reach_person_asked(&self, grant_id: &str) -> bool {
+        self.of_the_reach_turn(grant_id, |session, agent_id| {
+            self.person_asked_at(session, agent_id).is_some()
+        })
+    }
+
+    fn of_the_reach_turn(
+        &self,
+        grant_id: &str,
+        holds: impl FnOnce(&crate::session::RuntimeSession, &str) -> bool,
+    ) -> bool {
         self.reach_for_id(grant_id)
             .and_then(|reach| {
                 let session_id = self.reach_agent_session_id(&reach.agent_id)?;
                 let session = self.owned.session_store.get_session(&session_id).ok()?;
-                self.person_asked_at(&session, &reach.agent_id)
+                Some(holds(&session, &reach.agent_id))
             })
-            .is_some()
+            .unwrap_or(false)
+    }
+
+    /// Decision 221 for a call on another kernel, which knows the agent that asked for it but not who wrote in its
+    /// turn: this kernel does, and refuses the read before it leaves.
+    pub(crate) fn admit_forwarded_read(
+        &self,
+        grant_id: &str,
+        request: &crate::local::LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        match request {
+            crate::local::LocalDaemonRequest::Call(call) if self.reach_has_a_guest(grant_id) => {
+                CallTexts::NotAsked.admit(&call.command)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn reach_has_a_guest(&self, grant_id: &str) -> bool {
+        self.of_the_reach_turn(grant_id, |session, agent_id| {
+            self.a_guest_wrote_in_the_turn(session, agent_id)
+        })
     }
 
     /// The Inbox for an agent the person did not ask, or while the phone is locked: it says that a call took place,
@@ -266,6 +297,7 @@ impl KernelRuntimeState {
         self.call_texts_for_agent(session, agent_id)
             .or_asked_for(|| {
                 call_id.is_some_and(|call| self.owned.calls.asked_for_ended_call(call, &asker))
+                    && !self.a_guest_wrote_in_the_turn(session, agent_id)
             })
     }
 
@@ -293,9 +325,11 @@ impl KernelRuntimeState {
         call: &CallCommand,
     ) -> CallTexts {
         self.call_texts_for(command).or_asked_for(|| match call {
-            CallCommand::Read { call_id, .. } => self
-                .call_asker(command)
-                .is_some_and(|asker| self.owned.calls.asked_for_ended_call(call_id, &asker)),
+            CallCommand::Read { call_id, .. } => {
+                self.call_asker(command)
+                    .is_some_and(|asker| self.owned.calls.asked_for_ended_call(call_id, &asker))
+                    && !self.reach_has_a_guest(&command.caller.caller_id)
+            }
             _ => false,
         })
     }
