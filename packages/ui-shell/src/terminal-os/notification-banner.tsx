@@ -7,6 +7,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import type { InboxEntry } from "./data/use-person-inbox.js"
+import type { OpenAppItem } from "./pane-turn-info.js"
 import { Icon } from "./icon.js"
 import { BANNER_AUTO_HIDE_MS, bannerContent, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound } from "./notification-banner-state.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
@@ -21,7 +22,7 @@ import type { InboxSnapshot } from "./use-notification-banners.js"
 export interface BannerTargets {
   readonly openMessages: (kernelId: KernelId, threadId?: string) => void
   readonly openPhone?: (kernelId: KernelId, tab?: "keypad" | "recents" | "contacts") => void
-  readonly openApp?: (kernelId: KernelId, appId: string, item?: { readonly itemId?: string | null; readonly itemData?: unknown }) => boolean | void
+  readonly openApp?: (kernelId: KernelId, appId: string, item?: OpenAppItem) => boolean | void
   readonly openAssistant?: (kernelId: KernelId, sessionId: string | null) => boolean | Promise<boolean> | void
   readonly openAccounts: (kernelId: KernelId) => void
   readonly openRoom: (room: RoomLaunch) => Promise<void>
@@ -30,6 +31,7 @@ export interface BannerTargets {
 }
 
 function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
+  const { appName } = entry.card.origin
   const markRead = () => {
     if (entry.card.kind === "notice" && !entry.card.notice.read) targets.onMarkRead?.(entry)
   }
@@ -65,7 +67,7 @@ function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
       return
     }
     if (action?.kind === "open_app" && targets.openApp) {
-      if (targets.openApp(action.kernelId as KernelId, action.appId, { itemId: action.itemId, itemData: action.itemData }) !== false) markRead()
+      if (targets.openApp(action.kernelId as KernelId, action.appId, { itemId: action.itemId, itemData: action.itemData, appName }) !== false) markRead()
       return
     }
     if (action?.kind === "provider_sign_in") {
@@ -76,7 +78,7 @@ function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
   const itemTarget = entry.card.origin.itemTarget
   if (itemTarget) {
     if (itemTarget.kind === "open_app" && targets.openApp) {
-      if (targets.openApp(itemTarget.kernelId as KernelId, itemTarget.appId, { itemId: itemTarget.itemId, itemData: itemTarget.itemData }) !== false) markRead()
+      if (targets.openApp(itemTarget.kernelId as KernelId, itemTarget.appId, { itemId: itemTarget.itemId, itemData: itemTarget.itemData, appName }) !== false) markRead()
       return
     }
     if (itemTarget.kind === "open_phone" && targets.openPhone) {
@@ -111,13 +113,13 @@ function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
       markRead()
       return
     } else if (appId && targets.openApp) {
-      if (targets.openApp(entry.kernel.id, appId) !== false) markRead()
+      if (targets.openApp(entry.kernel.id, appId, { appName }) !== false) markRead()
       return
     }
     if (entry.card.notice.agentId.startsWith("app-notify:") && targets.openApp) {
       const installationId = entry.card.notice.agentId.slice("app-notify:".length).trim()
       if (installationId) {
-        if (targets.openApp(entry.kernel.id, `install:${installationId}`) !== false) markRead()
+        if (targets.openApp(entry.kernel.id, `install:${installationId}`, { appName }) !== false) markRead()
         return
       }
     }

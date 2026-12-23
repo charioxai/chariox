@@ -15,7 +15,13 @@ export const OpenPhoneContext = createContext<((kernelId: KernelId, target?: str
 /** Opens the Contacts window on a kernel, optionally previewing a `.vcf` file path for import. */
 export const OpenContactsContext = createContext<((kernelId: KernelId, importPath?: string) => void) | null>(null)
 /** Opens an installed App window on a kernel, optionally navigating to a specific item; returns false if unavailable. */
-export const OpenAppContext = createContext<((kernelId: KernelId, appId: string, item?: { readonly itemId?: string | null; readonly itemData?: unknown }) => boolean | void) | null>(null)
+/** What the notice that opens an App knows: the item it is about and the App's name as the notice shows it. */
+export interface OpenAppItem {
+  readonly itemId?: string | null
+  readonly itemData?: unknown
+  readonly appName?: string | null
+}
+export const OpenAppContext = createContext<((kernelId: KernelId, appId: string, item?: OpenAppItem) => boolean | void) | null>(null)
 /** Opens an Assistant thread on a kernel by its session id, returning false when no matching assistant is available. */
 export const OpenAssistantContext = createContext<((kernelId: KernelId, sessionId: string | null) => boolean | void) | null>(null)
 /** Opens the Machines window on the row of a command waiting for room, by its process id. */
