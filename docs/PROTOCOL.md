@@ -3939,8 +3939,10 @@ Workflow trigger and deployment direction:
   `ListAppStanding`, `standing_permissions`, `AppViewAction.effect` and the camera's `policy` with `set_policy` are gone:
   the camera's commands follow the switches of the Camera App.
 - protocol 1086: `ListAppInstallations` answers the owner with `builtin_apps_missing`, one sentence that names the built-in
-  Apps this start could not add, why, and what to do (for example no usable Node.js). Clients and agents show it as it is;
-  it is absent when none is missing, and a later start replaces it.
+  Apps this start could not add, why, and what to do (for example no usable Node.js). An App whose first start failed after
+  it was accepted joins the sentence then. Clients and agents show it as it is; it is absent when none is missing, and a
+  later start replaces it. The new failure code `app_install_node_configured_unusable` says that `CHARIOX_NODE_BIN` names
+  a Node.js the App runtime refuses.
 - protocol 1011 / relay peer 448: `app_confirmation.preview` (`[{label, value}]`, 1 to 12 rows of plain text) carries the
   rows a backend-served App answered.
 - protocol 1012: sign in to a provider from a Vault entry. `SendProviderLoginVaultEntry {login_id, credential_id}`

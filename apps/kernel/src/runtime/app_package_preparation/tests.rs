@@ -555,5 +555,10 @@ fn node_v2_upload_is_refused_when_node_runtime_is_unavailable() {
         Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
         PreparationSource::Publisher,
     ));
-    assert_eq!(result.err(), Some(PreparationError::NodeRuntimeUnavailable));
+    assert_eq!(
+        result.err(),
+        Some(PreparationError::NodeRuntimeUnavailable(
+            NodeUnavailable::Worker
+        ))
+    );
 }

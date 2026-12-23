@@ -202,6 +202,32 @@ fn verify_trusted_directory_chain(
 /// Verifies that `path` is an absolute path to a trusted executable regular file
 /// whose symlink parent and canonical ancestor chain are not writable by untrusted users,
 /// before any process is ever spawned for identity probing.
+/// Why this machine runs no Node App, told apart by what repairs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeUnavailable {
+    /// `chariox-app-node-worker`, which comes with Chariox, is missing or refused.
+    Worker,
+    /// `CHARIOX_NODE_BIN` names a Node.js that is missing or refused; no other is tried.
+    Configured,
+    /// No Node.js that the App runtime accepts.
+    NotFound,
+}
+
+fn open_worker(program: &Path) -> Result<File, AotError> {
+    let directory = Dir::open_installed_parent(program.parent().ok_or(AotError::Runtime)?)
+        .map_err(|_| AotError::Runtime)?;
+    let installed = directory
+        .open_installed(program.file_name().ok_or(AotError::Runtime)?)
+        .map_err(|_| AotError::Runtime)?;
+    let metadata = installed.metadata()?;
+    if !metadata.is_file()
+        || !trusted_runtime(metadata.uid(), metadata.mode(), unsafe { libc::geteuid() })
+    {
+        return Err(AotError::Runtime);
+    }
+    Ok(installed)
+}
+
 fn verify_trusted_node_binary(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
@@ -290,17 +316,7 @@ impl NodeRuntime {
     /// Open and verify an installed `chariox-app-node-worker` binary together
     /// with a pinned Node.js LTS executable.
     pub fn open(program: &Path, node_binary: &Path) -> Result<Self, AotError> {
-        let directory = Dir::open_installed_parent(program.parent().ok_or(AotError::Runtime)?)
-            .map_err(|_| AotError::Runtime)?;
-        let mut installed = directory
-            .open_installed(program.file_name().ok_or(AotError::Runtime)?)
-            .map_err(|_| AotError::Runtime)?;
-        let metadata = installed.metadata()?;
-        if !metadata.is_file()
-            || !trusted_runtime(metadata.uid(), metadata.mode(), unsafe { libc::geteuid() })
-        {
-            return Err(AotError::Runtime);
-        }
+        let mut installed = open_worker(program)?;
         let canonical_node = verify_trusted_node_binary(node_binary).ok_or(AotError::Runtime)?;
         let expected_node_sha = sha256_file(&canonical_node)?;
 
@@ -410,6 +426,29 @@ impl NodeRuntime {
         }
         let joined = kernel_node_search_path();
         Self::open_beside_dir(parent, None, joined.as_deref())
+    }
+
+    /// What to repair on this machine, or `None` when `beside_kernel` opens.
+    pub fn unavailable_beside_kernel() -> Option<NodeUnavailable> {
+        Self::beside_kernel().err()?;
+        let worker = std::env::current_exe()
+            .ok()
+            .and_then(|kernel| Some(kernel.parent()?.join("chariox-app-node-worker")));
+        let configured = std::env::var_os("CHARIOX_NODE_BIN").is_some_and(|node| !node.is_empty());
+        Some(worker.map_or(NodeUnavailable::Worker, |worker| {
+            Self::unavailable(&worker, configured)
+        }))
+    }
+
+    /// Why a refused runtime is refused; `configured`: one Node.js was named and nothing else tried.
+    pub fn unavailable(worker: &Path, configured: bool) -> NodeUnavailable {
+        if open_worker(worker).is_err() {
+            NodeUnavailable::Worker
+        } else if configured {
+            NodeUnavailable::Configured
+        } else {
+            NodeUnavailable::NotFound
+        }
     }
 
     pub fn identity(&self) -> &NodeRuntimeIdentity {

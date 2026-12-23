@@ -7,6 +7,8 @@ export function appInstallFailureReason(code: string | null): string {
   switch (code) {
     case "app_install_node_runtime_unavailable":
       return "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again."
+    case "app_install_node_configured_unusable":
+      return "Chariox is set to use a Node.js that is gone from this machine or not accepted. Install Node.js 22 or newer with this machine's package manager, then reinstall Chariox."
     case "app_wasm_runtime":
       return "The App runtime on this machine isn't installed correctly. Reinstall Chariox."
     case "app_wasm_containment":

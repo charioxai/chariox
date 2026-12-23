@@ -14,6 +14,7 @@ use chariox_app_runtime::{
     package_upload::{UploadError, MAX_UPLOAD_ARCHIVE_BYTES},
     publisher_trust::PublisherTrustError,
     release_store::{ReleaseStore, ReleaseStoreError, StageBudget, StagedRelease},
+    worker_process::node::{NodeRuntime, NodeUnavailable},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -47,7 +48,7 @@ pub(crate) enum PreparationError {
     PublisherRevoked,
     PackageRejected(ErrorCode),
     LegacyNodePackage,
-    NodeRuntimeUnavailable,
+    NodeRuntimeUnavailable(NodeUnavailable),
     InsufficientStorage,
     UnsafeRelease,
     ArchiveMismatch,
@@ -121,7 +122,7 @@ impl AppPackagePreparation {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((worker, node));
     }
 
-    fn node_runtime_available(&self) -> bool {
+    fn node_runtime_unavailable(&self) -> Option<NodeUnavailable> {
         #[cfg(test)]
         {
             if let Some((worker, node)) = self
@@ -130,13 +131,12 @@ impl AppPackagePreparation {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
             {
-                return chariox_app_runtime::worker_process::node::NodeRuntime::open(
-                    &worker, &node,
-                )
-                .is_ok();
+                return NodeRuntime::open(&worker, &node)
+                    .err()
+                    .map(|_| NodeRuntime::unavailable(&worker, true));
             }
         }
-        chariox_app_runtime::worker_process::node::NodeRuntime::beside_kernel().is_ok()
+        NodeRuntime::unavailable_beside_kernel()
     }
     /// Frees the upload a durably staged operation came from. Best effort:
     /// expiry removes an upload this misses.
@@ -369,9 +369,10 @@ impl AppPackagePreparation {
             &verified,
             chariox_app_package::VerifiedAppPackage::Wasm(package)
                 if package.manifest().runtime.node_entry().is_some()
-        ) && !self.node_runtime_available()
-        {
-            return Err(PreparationError::NodeRuntimeUnavailable);
+        ) {
+            if let Some(reason) = self.node_runtime_unavailable() {
+                return Err(PreparationError::NodeRuntimeUnavailable(reason));
+            }
         }
         let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).map_err(
             |error| match error {

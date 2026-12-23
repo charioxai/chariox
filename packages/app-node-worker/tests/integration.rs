@@ -22,7 +22,7 @@ use chariox_app_runtime::{
     wire::{Message, Outcome, RemoteError},
     worker_peer::{Broker, BrokerFuture, BrokerRequest, PeerLimits, WorkerPeer},
     worker_process::{
-        node::{NodeCandidateSource, NodeRuntime},
+        node::{NodeCandidateSource, NodeRuntime, NodeUnavailable},
         PreparedWorker, WorkerLimits, WorkerProcess,
     },
 };
@@ -1959,6 +1959,21 @@ fn release_layout_discovers_supported_node_lts_and_rejects_old_versions() {
     assert!(
         !sentinel.exists(),
         "explicit CHARIOX_NODE_BIN must never execute inside a world-writable directory"
+    );
+
+    // What the person has to repair: the named Node.js, any Node.js, or Chariox itself.
+    let worker = bin_dir.join("chariox-app-node-worker");
+    assert_eq!(
+        NodeRuntime::unavailable(&worker, true),
+        NodeUnavailable::Configured
+    );
+    assert_eq!(
+        NodeRuntime::unavailable(&worker, false),
+        NodeUnavailable::NotFound
+    );
+    assert_eq!(
+        NodeRuntime::unavailable(&unsafe_dir.join("chariox-app-node-worker"), true),
+        NodeUnavailable::Worker
     );
 
     // When only an unsupported Node (< v22) is on PATH, discovery fails closed.

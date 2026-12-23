@@ -19,6 +19,7 @@ use base64::Engine;
 use chariox_app_package::{TrustedPublisher, VerificationPolicy, VerifiedApp};
 use chariox_app_runtime::installation::{CapabilityApproval, CapabilityDecision};
 use chariox_app_runtime::publisher_trust::TrustDecision;
+use chariox_app_runtime::worker_process::node::NodeUnavailable;
 use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -33,6 +34,10 @@ const BUILTIN_BUSY_BACKOFF: Duration = Duration::from_millis(50);
 /// package manager installs it for the whole machine.
 const NODE_MISSING: &str = "this machine has no Node.js that Chariox can use. Install Node.js 22 \
     or newer with this machine's package manager, then restart Chariox.";
+/// Longer than the lifecycle service gives a first start; only a store that lost its outcome
+/// never answers.
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+const FIRST_START_WAIT: Duration = Duration::from_secs(600);
 
 /// Retries transient `Busy` responses from `AppPackageUploadControl` (for example
 /// while initial boot maintenance holds the upload store lock) instead of skipping
@@ -205,31 +210,91 @@ async fn install_builtin_apps_in(
         .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("chariox-app"))
         .collect();
     archives.sort();
+    let configured_node = std::env::var("CHARIOX_NODE_BIN").unwrap_or_default();
     let mut missing = Vec::new();
+    let mut starting = Vec::new();
     for archive_path in archives {
-        if let Err(failure) =
-            install_one_builtin_app(&store, &control, &owner, &archive_path, &runtime).await
-        {
-            crate::logging::warn_with_fields(
-                "app.builtin",
-                "Skipping built-in App bootstrap",
-                serde_json::json!({
-                    "owner": owner,
-                    "archive": archive_path.display().to_string(),
-                    "error": failure.error,
-                }),
-            );
-            missing.extend(failure.missing.map(|name| (name, failure.no_node)));
+        match install_one_builtin_app(&store, &control, &owner, &archive_path, &runtime).await {
+            Ok(started) => starting.extend(started),
+            Err(failure) => {
+                crate::logging::warn_with_fields(
+                    "app.builtin",
+                    "Skipping built-in App bootstrap",
+                    serde_json::json!({
+                        "owner": owner,
+                        "archive": archive_path.display().to_string(),
+                        "error": failure.error,
+                    }),
+                );
+                missing.extend(failure.missing.map(|name| (name, failure.no_node)));
+            }
         }
     }
-    control.set_builtin_apps_missing(&owner, missing_builtin_apps_notice(&missing));
+    let notice = |missing: &[_]| missing_builtin_apps_notice(missing, &configured_node);
+    control.set_builtin_apps_missing(&owner, notice(&missing));
+    // An accepted start can still fail: the App then has no copy that works.
+    for FirstStart { name, request_id } in starting {
+        if let Some(error) = first_start_failure(&store, &owner, &request_id).await {
+            crate::logging::warn_with_fields(
+                "app.builtin",
+                "Built-in App did not start",
+                serde_json::json!({ "owner": owner, "app": name, "error": error }),
+            );
+            missing.push((name, None));
+            control.set_builtin_apps_missing(&owner, notice(&missing));
+        }
+    }
+}
+
+/// A first start the lifecycle service accepted; its outcome comes later.
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+struct FirstStart {
+    name: String,
+    request_id: String,
+}
+
+/// Waits for the outcome of an accepted first start. `None` when the App is there, or when its
+/// owner cancelled it.
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+async fn first_start_failure(
+    store: &DurableKernelStateStore,
+    owner: &str,
+    request_id: &str,
+) -> Option<String> {
+    use crate::durable_state::app_installation_operations::InstallPhase;
+    let outcome = async {
+        loop {
+            let (store, owner, request_id) =
+                (store.clone(), owner.to_owned(), request_id.to_owned());
+            let status = tokio::task::spawn_blocking(move || {
+                store.first_app_install_status(&owner, &request_id)
+            })
+            .await;
+            match status {
+                Ok(Ok(operation)) => match operation.phase {
+                    InstallPhase::Failed => {
+                        return Some(operation.failure.unwrap_or_default());
+                    }
+                    InstallPhase::Committed | InstallPhase::Cancelled => return None,
+                    _ => {}
+                },
+                Ok(Err(_)) => {}
+                Err(_) => return None,
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::time::timeout(FIRST_START_WAIT, outcome)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Why one built-in App was skipped at this start.
 struct BuiltinFailure {
     error: String,
-    /// The App needs Node.js and this machine has none the App runtime accepts.
-    no_node: bool,
+    /// The App needs Node.js, and why the App runtime has none.
+    no_node: Option<NodeUnavailable>,
     /// The App's name when the person now has no copy of it at all; a failed update keeps the
     /// installed version.
     missing: Option<String>,
@@ -239,7 +304,7 @@ impl From<String> for BuiltinFailure {
     fn from(error: String) -> Self {
         Self {
             error,
-            no_node: false,
+            no_node: None,
             missing: None,
         }
     }
@@ -247,8 +312,11 @@ impl From<String> for BuiltinFailure {
 
 /// What the person and agents read about built-in Apps that are not there: which ones, why, and
 /// what to do. `None` when nothing is missing.
-fn missing_builtin_apps_notice(missing: &[(String, bool)]) -> Option<String> {
-    let sentence = |no_node: bool, reason: &str| {
+fn missing_builtin_apps_notice(
+    missing: &[(String, Option<NodeUnavailable>)],
+    configured_node: &str,
+) -> Option<String> {
+    let sentence = |no_node: Option<NodeUnavailable>, reason: &str| {
         let names: Vec<&str> = missing
             .iter()
             .filter(|(_, node)| *node == no_node)
@@ -263,9 +331,22 @@ fn missing_builtin_apps_notice(missing: &[(String, bool)]) -> Option<String> {
         Some(format!("{names} could not be added: {reason}"))
     };
     let sentences: Vec<String> = [
-        sentence(true, NODE_MISSING),
+        sentence(Some(NodeUnavailable::NotFound), NODE_MISSING),
+        // Installing another Node.js changes nothing here: only the named one is tried.
         sentence(
-            false,
+            Some(NodeUnavailable::Configured),
+            &format!(
+                "Chariox is set to use the Node.js at {configured_node}, which is gone or not \
+                 accepted. Install Node.js 22 or newer with this machine's package manager, then \
+                 reinstall Chariox."
+            ),
+        ),
+        sentence(
+            Some(NodeUnavailable::Worker),
+            "the App runtime on this machine isn't installed correctly. Reinstall Chariox.",
+        ),
+        sentence(
+            None,
             "something went wrong on this machine. Restart Chariox to try again.",
         ),
     ]
@@ -339,7 +420,7 @@ async fn install_one_builtin_app(
     owner: &str,
     archive_path: &Path,
     runtime: &tokio::runtime::Handle,
-) -> Result<(), BuiltinFailure> {
+) -> Result<Option<FirstStart>, BuiltinFailure> {
     let publisher = read_publisher_pin(&archive_path.with_extension("publisher.json"))?;
 
     let bytes =
@@ -372,7 +453,7 @@ async fn install_one_builtin_app(
     .await
     .map_err(|_| "builtin check task panicked".to_owned())??;
     let update_target = match builtin_state {
-        BuiltinState::UpToDate | BuiltinState::UninstalledByOwner => return Ok(()),
+        BuiltinState::UpToDate | BuiltinState::UninstalledByOwner => return Ok(None),
         BuiltinState::NotInstalled => None,
         BuiltinState::NeedsUpgrade {
             installation_id,
@@ -494,7 +575,7 @@ async fn install_one_builtin_app(
     .and_then(|started| started)
     .map_err(|error| not_added(error.into()))?;
 
-    Ok(())
+    Ok(missing.map(|name| FirstStart { name, request_id }))
 }
 
 /// Uploads, verifies, and stages one built-in App archive, then immediately
@@ -562,7 +643,10 @@ async fn stage_builtin_archive(
             )
             .await
             .map_err(|error| BuiltinFailure {
-                no_node: error == PreparationError::NodeRuntimeUnavailable,
+                no_node: match error {
+                    PreparationError::NodeRuntimeUnavailable(reason) => Some(reason),
+                    _ => None,
+                },
                 ..format!("builtin prepare failed: {error:?}").into()
             })?;
 
@@ -1113,17 +1197,76 @@ mod tests {
 
     #[test]
     fn row_1867_missing_built_in_apps_are_named_with_the_reason() {
-        assert_eq!(missing_builtin_apps_notice(&[]), None);
+        let notice = |missing: &[_]| missing_builtin_apps_notice(missing, "/opt/node/bin/node");
+        assert_eq!(notice(&[]), None);
         assert_eq!(
-            missing_builtin_apps_notice(&[("Camera".into(), false), ("Mail".into(), true)]).unwrap(),
+            notice(&[
+                ("Camera".into(), None),
+                ("Mail".into(), Some(NodeUnavailable::NotFound))
+            ])
+            .unwrap(),
             "Mail could not be added: this machine has no Node.js that Chariox can use. Install \
              Node.js 22 or newer with this machine's package manager, then restart Chariox. Camera \
              could not be added: something went wrong on this machine. Restart Chariox to try again."
         );
+        // Another Node.js would not help: only the configured one is tried.
+        assert_eq!(
+            notice(&[("Mail".into(), Some(NodeUnavailable::Configured))]).unwrap(),
+            "Mail could not be added: Chariox is set to use the Node.js at /opt/node/bin/node, \
+             which is gone or not accepted. Install Node.js 22 or newer with this machine's \
+             package manager, then reinstall Chariox."
+        );
     }
 
-    /// Row 1867: this test machine has no App runtime beside the kernel, as a machine whose
-    /// Node.js the runtime refuses. The person's list of Apps says so, to its owner only.
+    /// Row 1867: the machine takes the start of a built-in App, and the start then fails, here
+    /// because this test machine has no App runtime.
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test]
+    async fn row_1867_a_built_in_app_whose_accepted_start_fails_is_missing_too() {
+        let root = crate::test_support::TestTempDir::new("builtin-start-fails");
+        let apps = root.path().join("apps");
+        std::fs::create_dir(&apps).unwrap();
+        let (bytes, publisher) = crate::durable_state::app_state::fixture_event_package();
+        let archive = apps.join("example.chariox-app");
+        std::fs::write(&archive, bytes).unwrap();
+        let pin = serde_json::json!({
+            "publisher_id": publisher.publisher_id,
+            "key_id": publisher.key_id,
+            "public_key_base64": base64::engine::general_purpose::STANDARD
+                .encode(publisher.public_key.as_bytes()),
+        });
+        std::fs::write(archive.with_extension("publisher.json"), pin.to_string()).unwrap();
+        let store = DurableKernelStateStore::open_owned(root.path().join("kernel.sqlite")).unwrap();
+        let control = AppControlService::new(store.clone());
+        let handle = tokio::runtime::Handle::current();
+        let started = install_one_builtin_app(&store, &control, "alice", &archive, &handle)
+            .await
+            .map_err(|failure| failure.error)
+            .expect("the start is accepted")
+            .expect("a first install starts the App");
+        assert!(
+            first_start_failure(&store, "alice", &started.request_id)
+                .await
+                .is_some(),
+            "the accepted start fails without an App runtime"
+        );
+
+        install_builtin_apps_in(&apps, store, control.clone(), "alice".into(), handle).await;
+        assert_eq!(
+            control.builtin_apps_missing("alice").as_deref(),
+            Some(
+                format!(
+                    "{} could not be added: something went wrong on this machine. Restart Chariox \
+                     to try again.",
+                    started.name
+                )
+                .as_str()
+            )
+        );
+    }
+
+    /// Row 1867: this test machine has no App runtime beside the kernel. The person's list of
+    /// Apps says so, to its owner only.
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     #[tokio::test]
     async fn row_1867_the_list_of_apps_says_which_built_in_apps_are_missing_without_node() {
@@ -1201,9 +1344,8 @@ mod tests {
         assert_eq!(
             notice("alice").await.as_deref(),
             Some(
-                "Calendar and Mail could not be added: this machine has no Node.js that Chariox can \
-                 use. Install Node.js 22 or newer with this machine's package manager, then restart \
-                 Chariox."
+                "Calendar and Mail could not be added: the App runtime on this machine isn't \
+                 installed correctly. Reinstall Chariox."
             )
         );
         assert_eq!(notice("bob").await, None);
