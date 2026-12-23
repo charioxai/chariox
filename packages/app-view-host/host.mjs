@@ -81,7 +81,7 @@ addEventListener('message', async event => {
       document.documentElement.style.colorScheme = initialTheme.base;
       nextFrame.style.colorScheme = initialTheme.base;
     }
-    nextFrame.srcdoc = await renderAppDocument(source, event.data.allowedOrigins, initialTheme, { deliverScriptViaPort: true });
+    nextFrame.srcdoc = await renderAppDocument(source, event.data.allowedOrigins, initialTheme, { deliverScriptViaPort: true, reportsLinks: builtIn });
     frame = nextFrame;
     page = new MessageChannel();
     bindPort(port);

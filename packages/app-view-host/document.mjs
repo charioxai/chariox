@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { allowedOriginsOf, base64, verifiedSourcePayload } from './bundle.mjs';
 import { bootstrap, assemble } from './bootstrap.mjs';
+import { LINK_REPORTER_HASH } from './link-reporter.mjs';
 import { readThemePayload, themeStylesheetHref } from './call-bridge.mjs';
 
 export const SANDBOX = 'allow-scripts';
@@ -40,6 +41,8 @@ function getStaticScriptHashes() {
 
 export async function renderAppDocument(source, allowedOrigins = [], theme = null, options = null) {
   const deliverScriptViaPort = options?.deliverScriptViaPort === true;
+  // A frame inside an App's page obeys that page's rules too, so an App signed by Chariox that shows emails needs the link reporter allowed here.
+  const reporter = options?.reportsLinks === true ? ' ' + LINK_REPORTER_HASH : '';
   const [[bootstrapHash, assemblyHash], appHash] = await Promise.all([getStaticScriptHashes(), scriptHash(source.script)]);
   const cleanTheme = theme ? readThemePayload(theme) : null;
   const htmlAttr = cleanTheme
@@ -48,14 +51,14 @@ export async function renderAppDocument(source, allowedOrigins = [], theme = nul
   const themeLink = cleanTheme ? '<link id="chariox-theme-sheet" rel="stylesheet" href="' + themeStylesheetHref(cleanTheme) + '">' : '';
   if (deliverScriptViaPort) {
     if (!/^[a-z][a-z0-9_-]{0,63}$/.test(source.rootId)) throw new Error('Invalid self-contained App view source');
-    const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + bootstrapHash + ' ' + appHash + " 'wasm-unsafe-eval'";
+    const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + bootstrapHash + ' ' + appHash + reporter + " 'wasm-unsafe-eval'";
     const css = 'html,body{margin:0;width:100%;height:100%;overflow:hidden}#' + source.rootId + '{width:100%;height:100%}' + source.style;
     const styleLink = '<link rel="stylesheet" href="data:text/css;base64,' + base64(encoder.encode(css)) + '">';
     return '<!doctype html><html' + htmlAttr + '><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp
       + '"><meta name="referrer" content="no-referrer"><meta name="x-dns-prefetch-control" content="off">' + themeLink + styleLink + '<script>' + bootstrapScript
       + '</script></head><body><div id="' + source.rootId + '"></div></body></html>';
   }
-  const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + bootstrapHash + ' ' + assemblyHash + ' ' + appHash + " 'wasm-unsafe-eval'";
+  const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + bootstrapHash + ' ' + assemblyHash + ' ' + appHash + reporter + " 'wasm-unsafe-eval'";
   const payload = verifiedSourcePayload(source) ?? base64(encoder.encode(JSON.stringify(source)));
   return '<!doctype html><html' + htmlAttr + '><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp
     + '"><meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off">' + themeLink + '<script>' + bootstrapScript

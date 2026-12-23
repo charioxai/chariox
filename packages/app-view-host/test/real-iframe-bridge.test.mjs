@@ -10,8 +10,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packView } from '../pack.mjs';
-import { renderHostDocument } from '../document.mjs';
 import { clientViewChromiumArgs } from '../chromium-launch.mjs';
+import { buildHostHtml } from './host-document.mjs';
 
 const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
 
@@ -28,37 +28,6 @@ function findChrome() {
     if (existsSync(path)) return path;
   }
   return null;
-}
-
-// Minimal dependency-free IIFE bundler for the 5 host runtime modules so this test
-// executes the exact renderHostDocument() + HOST_CSP pipeline without requiring esbuild.
-async function buildHostHtml() {
-  const order = ['bundle.mjs', 'call-bridge.mjs', 'bootstrap.mjs', 'document.mjs', 'host.mjs'];
-  const chunks = ['(() => {', 'const __m = {};'];
-  for (const file of order) {
-    let src = await readFile(join(pkgRoot, file), 'utf8');
-    const exports = [];
-    src = src.replace(/import\s*\{([^}]+)\}\s*from\s*'([^']+)';/g, (_, names, spec) => {
-      const target = spec.replace(/^\.\//, '');
-      return `const {${names}} = __m[${JSON.stringify(target)}];`;
-    });
-    src = src.replace(/^export\s+async\s+function\s+(\w+)/gm, (_, name) => {
-      exports.push(name);
-      return `async function ${name}`;
-    });
-    src = src.replace(/^export\s+function\s+(\w+)/gm, (_, name) => {
-      exports.push(name);
-      return `function ${name}`;
-    });
-    src = src.replace(/^export\s+const\s+(\w+)/gm, (_, name) => {
-      exports.push(name);
-      return `const ${name}`;
-    });
-    chunks.push(`__m[${JSON.stringify(file)}] = (() => {\n${src}\nreturn { ${exports.join(', ')} };\n})();`);
-  }
-  chunks.push('})();');
-  // Match esbuild's inline-script escaping of raw-text HTML closing tags inside string literals.
-  return renderHostDocument(chunks.join('\n').replace(/<\/script/gi, '<\\/script'));
 }
 
 test('real Chrome opaque srcdoc iframe enforces AV1 isolation and runs full Stage 1 bridge & >400 KiB handoff roundtrip', async t => {

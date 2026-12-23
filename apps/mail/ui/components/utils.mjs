@@ -4,6 +4,9 @@
  * is directly unit-testable in Node.
  */
 
+import { LINK_REPORTER, LINK_REPORTER_HASH } from '../../../../packages/app-view-host/link-reporter.mjs';
+import { readLink } from './link-address.mjs';
+
 export const SUPPORTED_MAIL_PORTS = Object.freeze([143, 465, 587, 993, 2525]);
 export const MAX_ATTACHMENT_CHUNK_BYTES = 256 * 1024;
 export const MAX_DRAFT_SNAPSHOT_BYTES = 192 * 1024;
@@ -196,13 +199,13 @@ export function parseSearchQuery(rawQuery = '') {
 }
 
 /**
- * Builds strict CSP + sanitized `<iframe sandbox="" referrerpolicy="no-referrer" srcdoc="...">`
- * document for HTML emails.
+ * Builds strict CSP + sanitized `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="...">`
+ * document for HTML emails. The one script the CSP lets run is Chariox's own link reporter, by its fingerprint.
  */
 export function buildSafeHtmlCsp() {
   // Remote images never load in the frame itself: the kernel fetches them on the
   // person's click and they arrive as data: URLs (chariox.images.load).
-  return "default-src 'none'; style-src data:; img-src data: cid:; font-src data:;";
+  return `default-src 'none'; script-src ${LINK_REPORTER_HASH}; style-src data:; img-src data: cid:; font-src data:;`;
 }
 
 /** The distinct remote image addresses a message keeps blocked, in document order. */
@@ -389,103 +392,14 @@ function splitInlineStyleDeclarations(declText) {
   return { normal, important };
 }
 
-export function extractLinksFromHtml(rawHtml) {
-  const html = String(rawHtml || '');
-  const links = [];
-  const seen = new Set();
-  const re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
-  let match;
-  while ((match = re.exec(html)) !== null) {
-    const attrs = match[1] || '';
-    const hrefMatch = attrs.match(/\b(?:href|data-external-href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-    const rawHref = decodeHtmlAttrEntities(hrefMatch?.[1] || hrefMatch?.[2] || hrefMatch?.[3] || '').trim();
-    const text = decodeHtmlAttrEntities(String(match[2] || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
-    const link = readLink(rawHref, text);
-    if (!link) continue;
-    const key = `${link.href}|${text}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    links.push(link);
-  }
-  return links;
-}
-
-/** A web or mail address from an email as something the person can open, or null for every other scheme. */
-export function readLink(rawHref, text = '') {
-  let parsed;
-  try {
-    parsed = new URL(rawHref);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol === 'mailto:') {
-    const compose = readMailto(parsed);
-    if (!compose) return null;
-    const named = text.match(/[^\s<>@]+@[^\s<>@]+\.[a-z]{2,}/i)?.[0].toLowerCase();
-    const host = compose.to[0];
-    return { href: parsed.href, host, text: text || host, deceptive: Boolean(named && !compose.to.some((to) => to.toLowerCase() === named)), compose };
-  }
-  if (!/^https?:\/\//i.test(rawHref) || parsed.username || parsed.password) return null;
-  return { href: parsed.href, host: parsed.hostname.toLowerCase(), text: text || parsed.hostname, deceptive: isDeceptiveLink(text, parsed.href) };
-}
-
-/** Only what the person sees in the new message is taken from the link: no blind copies, no files. */
-function readMailto(url) {
-  const list = (value) => String(value || '').split(',').map((address) => address.trim()).filter((address) => /^[^\s<>@]+@[^\s<>@]+$/.test(address));
-  const query = new URLSearchParams(url.search.replace(/\+/g, '%2B'));
-  const field = (name) => [...query].filter(([key]) => key.toLowerCase() === name).map(([, value]) => value);
-  let path;
-  try {
-    path = decodeURIComponent(url.pathname);
-  } catch {
-    return null;
-  }
-  const to = [...list(path), ...field('to').flatMap(list)];
-  if (to.length === 0) return null;
-  return { to, cc: field('cc').flatMap(list), subject: (field('subject')[0] ?? '').replace(/\s+/g, ' ').slice(0, 998), textBody: (field('body')[0] ?? '').slice(0, 64 * 1024) };
-}
-
-/** A plain-text body in pieces: text as it is, and each address in it as a link. */
-export function splitTextLinks(body) {
-  const parts = [];
-  let from = 0;
-  for (const match of String(body || '').matchAll(/\b(?:https?:\/\/|mailto:)[^\s<>"]+/gi)) {
-    let address = match[0].replace(/[.,;:!?'*\]]+$/, '');
-    while (address.endsWith(')') && address.split(')').length > address.split('(').length) address = address.slice(0, -1).replace(/[.,;:!?'*\]]+$/, '');
-    const link = readLink(address, address);
-    if (!link) continue;
-    if (match.index > from) parts.push({ text: body.slice(from, match.index) });
-    parts.push({ text: address, link });
-    from = match.index + address.length;
-  }
-  if (from < String(body || '').length) parts.push({ text: body.slice(from) });
-  return parts;
-}
-
-export function isDeceptiveLink(visibleText, href) {
-  const text = String(visibleText || '').trim();
-  if (!text || !href) return false;
-  let actualHost = '';
-  try {
-    actualHost = new URL(href).hostname.toLowerCase();
-  } catch {
-    return false;
-  }
-  const urlInText = text.match(/https?:\/\/([a-z0-9.-]+\.[a-z]{2,})/i)
-    || text.match(/\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|gov|edu|co|ai|app|dev|uk|de|es|fr))\b/i);
-  if (!urlInText) return false;
-  const claimedHost = urlInText[1].toLowerCase();
-  if (claimedHost === actualHost || actualHost.endsWith(`.${claimedHost}`)) {
-    return false;
-  }
-  return true;
-}
-
 export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {}) {
   const styleBlockCssParts = [];
   const inlineNormalRules = [];
   const inlineImportantRules = [];
+  const hrefs = new Map();
   let html = withRawTextEscaped(String(rawHtml || ''))
+    // Where a script may run a browser hides what an email shows without one.
+    .replace(/<(\/?)noscript(?=[\s/>])[^>]*>/gi, '<$1span>')
     .replace(/<script\b[\s\S]*?<\/script>/gi, '')
     .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
     .replace(/<object\b[\s\S]*?<\/object>/gi, '')
@@ -506,11 +420,16 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
     })
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/href\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'data-blocked-href="#"')
-    // Prevent navigation inside the sandboxed email iframe: links open exclusively via
-    // Mail's own links bar under the email (RD-01).
-    .replace(/(<a\b[^>]*?)\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (_m, prefix, q1, q2, q3) => {
-      const val = q1 ?? q2 ?? q3 ?? '';
-      return `${prefix} data-external-href="${escapeHtml(val)}"`;
+    // No link navigates the frame. Mail gives each one it can open a number nobody can guess, so no email can point its
+    // text at another link's number, and opens it when the frame reports that number. In front of everything the sender
+    // wrote on the tag, because of two attributes with one name a browser reads the first.
+    .replace(/<a\b([^>]*?)\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (_m, before, q1, q2, q3) => {
+      const href = decodeHtmlAttrEntities(q1 ?? q2 ?? q3 ?? '').trim();
+      const link = readLink(href);
+      if (!link) return `<a${before}`;
+      const number = linkNumber(hrefs);
+      hrefs.set(number, href);
+      return `<a data-chx-link="${number}" title="${escapeHtml(link.href)}" role="link" tabindex="0"${before}`;
     });
 
   // Every remote image is blocked in the frame; the ones the kernel loaded come back as data: URLs.
@@ -610,7 +529,14 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
     layeredCssParts.push(`@layer email-inline {\n${inlineNormalRules.join('\n')}\n}`);
   }
 
-  return { html: withoutNavigationAttributeNames(html), blockedCount, extractedCss: layeredCssParts.join('\n') };
+  return { html: withoutNavigationAttributeNames(html), blockedCount, extractedCss: layeredCssParts.join('\n'), hrefs };
+}
+
+function linkNumber(taken) {
+  for (;;) {
+    const [number] = crypto.getRandomValues(new Uint32Array(1));
+    if (number > 0 && !taken.has(number)) return number;
+  }
 }
 
 // Any element can carry a link (`<area>`, SVG `xlink:href`), a browser reads an attribute after `/` or a closing
@@ -621,7 +547,7 @@ export function sanitizeEmailHtmlForFrame(rawHtml, { loadedImages = null } = {})
 // section is a comment that ends at its first `>`, so up to there nothing in it can be an attribute and it stays as
 // written (SVG and MathML CDATA is already escaped text, see `withRawTextEscaped`).
 function withoutNavigationAttributeNames(html) {
-  return html.replace(/<!\[CDATA\[[^>]*|(data-(?:external|blocked)-)?(href|http-equiv|attributename)/gi, (match, ownMarker, name) =>
+  return html.replace(/<!\[CDATA\[[^>]*|(data-blocked-)?(href|http-equiv|attributename)/gi, (match, ownMarker, name) =>
     !name || ownMarker ? match : `${name.slice(0, -1)}&#${name.charCodeAt(name.length - 1)};`);
 }
 
@@ -691,7 +617,7 @@ export function buildReaderIframeSpec(rawHtml, {
   baseFontSizePx = 14,
 } = {}) {
   const csp = buildSafeHtmlCsp();
-  const { html, blockedCount, extractedCss } = sanitizeEmailHtmlForFrame(rawHtml, { loadedImages });
+  const { html, blockedCount, extractedCss, hrefs } = sanitizeEmailHtmlForFrame(rawHtml, { loadedImages });
   const isDark = readerTheme === 'dark';
   const bg = safeReaderColor(palette?.bg, isDark ? '#121212' : '#ffffff');
   const fg = safeReaderColor(palette?.fg, isDark ? '#f2f2f2' : '#111111');
@@ -709,7 +635,7 @@ export function buildReaderIframeSpec(rawHtml, {
     '@layer reader-base, email-inline-important, email-style, email-inline;',
     '@layer reader-base {',
     `html,body{margin:0;padding:0;color-scheme:${scheme};background:${bg};color:${fg};font-family:${fontFamily};font-size:${fontSizePx}px;line-height:1.58;word-break:break-word;overflow-wrap:anywhere;}`,
-    `a{color:${link};} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
+    `a{color:${link};} [data-chx-link]{cursor:pointer;} @media (pointer:coarse){[data-chx-link]{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;}} img{max-width:100%;height:auto;} table{max-width:100%;border-collapse:collapse;}`,
     `.chx-blocked-img{display:inline-block;max-width:100%;vertical-align:middle;background:${border};border-radius:4px;overflow:hidden;} .chx-blocked-img-unsized{min-width:16px;min-height:16px;} .chx-blocked-img-note{display:block;padding:4px 6px;font-size:${noteFontSizePx}px;line-height:1.3;opacity:0.8;}`,
     `blockquote{margin:8px 0;padding-left:12px;border-left:2px solid ${border};opacity:0.85;}`,
     `pre,code{font-family:"Bitstream Vera Sans Mono","SFMono-Regular",ui-monospace,monospace;white-space:pre-wrap;}`,
@@ -722,17 +648,20 @@ export function buildReaderIframeSpec(rawHtml, {
     '<html><head><meta charset="utf-8">',
     `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">`,
     '<meta name="referrer" content="no-referrer">',
+    `<script>${LINK_REPORTER}</script>`,
     `<link rel="stylesheet" href="${stylesheetHref}">`,
     '</head>',
     `<body>${html}</body></html>`,
   ].join('');
 
   return {
-    sandbox: '',
+    sandbox: 'allow-scripts',
     referrerPolicy: 'no-referrer',
     csp,
     srcdoc,
     blockedCount,
+    html,
+    hrefs,
   };
 }
 

@@ -14,9 +14,7 @@ import {
   chunkBytesForStaging,
   composeBodyWithSignatureAndQuote,
   createRemoteImagePolicy,
-  extractLinksFromHtml,
   getOutboxActionsForRow,
-  isDeceptiveLink,
   parseAuthResultsSummary,
   parseSearchQuery,
   resolveKeyboardShortcut,
@@ -24,6 +22,7 @@ import {
   summarizeOutboxCounts,
   validateMailPort,
 } from '../ui/components/utils.mjs';
+import { LINK_REPORTER, LINK_REPORTER_HASH } from '../../../packages/app-view-host/link-reporter.mjs';
 import { createMessageListView, groupMessagesByThread, sortMessageItems } from '../ui/components/message-list.mjs';
 import { createReaderView } from '../ui/components/reader.mjs';
 import { MailDatabase } from '../runtime/db.mjs';
@@ -32,19 +31,20 @@ import { MailOutboxService } from '../runtime/outbox.mjs';
 import { createComposerController } from '../ui/components/composer.mjs';
 
 describe('HTML iframe sandbox & strict CSP generation', () => {
-  it('generates strict default CSP blocking remote images and empty sandbox attribute', () => {
+  it('generates strict default CSP blocking remote images, and lets only the link reporter run', () => {
     const html = '<p>Hello</p><script>alert(1)</script><img src="https://tracker.test/pixel.png" onerror="evil()" /><a href="javascript:alert(2)">click</a>';
     const spec = buildReaderIframeSpec(html, { readerTheme: 'dark' });
 
-    assert.equal(spec.sandbox, '');
+    assert.equal(spec.sandbox, 'allow-scripts');
     assert.equal(spec.referrerPolicy, 'no-referrer');
     assert.equal(
       spec.csp,
-      "default-src 'none'; style-src data:; img-src data: cid:; font-src data:;",
+      `default-src 'none'; script-src ${LINK_REPORTER_HASH}; style-src data:; img-src data: cid:; font-src data:;`,
     );
     assert.equal(spec.blockedCount, 1);
     assert.ok(spec.srcdoc.includes('http-equiv="Content-Security-Policy"'));
-    assert.ok(!spec.srcdoc.includes('<script>'));
+    assert.deepEqual(spec.srcdoc.match(/<script[\s\S]*?<\/script>/gi), [`<script>${LINK_REPORTER}</script>`]);
+    assert.ok(spec.srcdoc.indexOf('<script>') < spec.srcdoc.indexOf('<body>'), 'it listens before the email is read');
     assert.ok(!spec.srcdoc.includes('onerror='));
     assert.ok(!spec.srcdoc.includes('javascript:alert'));
     assert.ok(spec.srcdoc.includes('class="chx-blocked-img chx-blocked-img-unsized"'));
@@ -72,7 +72,7 @@ describe('HTML iframe sandbox & strict CSP generation', () => {
     ]);
     const spec = buildReaderIframeSpec(preSanitized, { loadedImages });
     assert.equal(spec.csp, buildSafeHtmlCsp());
-    assert.equal(buildSafeHtmlCsp(), "default-src 'none'; style-src data:; img-src data: cid:; font-src data:;");
+    assert.equal(buildSafeHtmlCsp(), `default-src 'none'; script-src ${LINK_REPORTER_HASH}; style-src data:; img-src data: cid:; font-src data:;`);
     assert.ok(spec.srcdoc.includes('<img src="data:image/jpeg;base64,/9j/AAAA" alt="hero">'));
     assert.ok(spec.srcdoc.includes('aria-label="Image too large to load"'));
     assert.ok(spec.srcdoc.includes('<span class="chx-blocked-img-note">Image too large to load</span>'));
@@ -458,7 +458,7 @@ describe('Structured search, folder tree, port validation, signature & threading
 });
 
 describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, SQLite prefs, links)', () => {
-  it('strips iframe link navigation and detects deceptive links for openLink handoff', () => {
+  it('strips iframe link navigation and gives each link a number and its real address', () => {
     const html = '<p><a href="https://evil.test/login">https://paypal.com/verify</a> and <a href="https://docs.chariox.com/mail">Read docs</a></p>';
     const spec = buildReaderIframeSpec(html, { readerTheme: 'light' });
     assert.ok(!/<a\b[^>]*\shref=/i.test(spec.srcdoc), 'iframe srcdoc must not contain navigable link href attributes');
@@ -467,14 +467,13 @@ describe('M3 real entry-point flows (HTML paging, thread paging, schedule send, 
     const hrefTags = spec.srcdoc.match(/<[^>]*\shref\s*=[^>]*>/gi) ?? [];
     assert.equal(hrefTags.length, 1, `only the reader stylesheet may carry an href: ${hrefTags.join(' | ')}`);
     assert.match(hrefTags[0], /^<link rel="stylesheet" href="data:text\/css;base64,[A-Za-z0-9+/=]+">$/);
-    assert.ok(spec.srcdoc.includes('data-external-href="https://evil.test/login"'));
-
-    const links = extractLinksFromHtml(html);
-    assert.equal(links.length, 2);
-    assert.equal(links[0].deceptive, true);
-    assert.equal(links[1].deceptive, false);
-    assert.equal(isDeceptiveLink('paypal.com', 'https://evil.test/x'), true);
-    assert.equal(isDeceptiveLink('paypal.com', 'https://www.paypal.com/x'), false);
+    const [[first, evil], [, docs]] = spec.hrefs;
+    assert.deepEqual([evil, docs], ['https://evil.test/login', 'https://docs.chariox.com/mail']);
+    assert.ok(spec.srcdoc.includes(`<a data-chx-link="${first}" title="https://evil.test/login" role="link" tabindex="0">https://paypal.com/verify</a>`), spec.srcdoc);
+    // A number is new each time, so an email cannot know it; what the sender writes stands behind ours and is not read.
+    assert.ok(!buildReaderIframeSpec(html, {}).hrefs.has(first));
+    const forged = buildReaderIframeSpec('<a data-chx-link="1" title="https://bank.test/" href="https://evil.test/">x</a>', {});
+    assert.match(forged.srcdoc, /<a data-chx-link="\d+" title="https:\/\/evil\.test\/" role="link" tabindex="0" data-chx-link="1"/);
   });
 
   it('row 1209: no link, refresh or animation of any element or spelling can navigate the reader frame', () => {
@@ -1337,6 +1336,7 @@ describe('Row 1155: Mail follows Chariox theme light/dark and palette tokens', (
     };
     globalThis.window = {
       matchMedia: () => ({ matches: true }),
+      addEventListener: () => {},
     };
 
     try {

@@ -511,6 +511,17 @@ const imageLoader = createImageLoader({
   notify: (text) => showToast(text),
 });
 
+async function openLink(link) {
+  if (link.compose) {
+    composer.open(state, { restoreDraft: link.compose, title: 'New Message' });
+    return;
+  }
+  const answer = await window.chariox.call('host.open_link', { url: link.href }).catch(() => null);
+  if (answer?.state !== 'opened') {
+    await tell({ title: 'The link was not opened', text: `Copy this address into a browser:\n${link.href}` });
+  }
+}
+
 const reader = createReaderView({
   emptyEl: el('reader-empty'),
   shellEl: el('reader-shell'),
@@ -557,24 +568,18 @@ const reader = createReaderView({
     },
     async onOpenExternalLink(link) {
       if (!link?.href) return;
-      if (
-        link.deceptive &&
-        !(await ask({
-          title: 'Open this link?',
-          text: `The link says "${link.text}" but leads to ${link.host}:\n${link.href}`,
-          confirmLabel: 'Open link',
-        }))
-      ) {
-        return;
-      }
-      if (link.compose) {
-        composer.open(state, { restoreDraft: link.compose, title: 'New Message' });
-        return;
-      }
-      const answer = await window.chariox.call('host.open_link', { url: link.href }).catch(() => null);
-      if (answer?.state !== 'opened') {
-        await tell({ title: 'The link was not opened', text: `Copy this address into a browser:\n${link.href}` });
-      }
+      const why = {
+        text: `The link says "${link.text}" but leads to ${link.host}:`,
+        name: `The sender put a name in front of the site to hide it. The link leads to ${link.host}:`,
+        address: `This is not a usual site name. The link leads to ${link.host}:`,
+        letters: `This site's name has letters that look like other letters. The link leads to ${link.host}:`,
+      }[link.ask];
+      if (why && !(await ask({ title: 'Open this link?', text: `${why}\n${link.href}`, confirmLabel: 'Open link' }))) return;
+      await openLink(link);
+    },
+    // A long press: the person wants to see where a link leads. Mail shows it and opens it only on their word.
+    async onShowLinkAddress(link) {
+      if (await ask({ title: 'Link address', text: link.href, confirmLabel: 'Open link' })) await openLink(link);
     },
     async onLoadMoreHtml(messageId, nextHtmlOffset) {
       setStatus('Loading full HTML…');

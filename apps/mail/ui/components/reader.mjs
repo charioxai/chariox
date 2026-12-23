@@ -2,8 +2,8 @@
  * Message / Thread Reader Component
  * Covers: RD-01..RD-15.
  * - Thread conversation view with expandable recipients (From/To/Cc/Reply-To/Date)
- * - Strict sandboxed `<iframe sandbox="" referrerpolicy="no-referrer" srcdoc="...">`
- *   with CSP `default-src 'none'; style-src 'unsafe-inline'; img-src data: cid:; font-src data:`
+ * - Strict sandboxed `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="...">` whose CSP lets
+ *   nothing of the email run: only the fixed link reporter, by its fingerprint (`buildSafeHtmlCsp`)
  * - Remote-image blocked banner with "Load once" AND "Always allow for <sender>"
  * - RFC 8058 "Unsubscribe" banner
  * - HTML/Plain toggle, fixed-width font toggle, per-message light/dark toggle, zoom
@@ -11,12 +11,11 @@
  * - Attachment chips with size, preview, & download
  * - Reply / Reply All / Forward / Forward as Attachment / Edit as New / Archive / Move / Label / Star / Delete
  */
+import { readLink, splitTextLinks } from './link-address.mjs';
 import { createCharioxMenu } from './menu.mjs';
 import {
   blockedImageUrls,
   buildReaderIframeSpec,
-  extractLinksFromHtml,
-  splitTextLinks,
   formatAddress,
   formatBytes,
   formatCount,
@@ -25,6 +24,32 @@ import {
   normalizeSenderEmail,
   parseAuthResultsSummary,
 } from './utils.mjs';
+
+const OWN_LINE = new Set(['BR', 'P', 'DIV', 'LI', 'UL', 'OL', 'TABLE', 'TR', 'TD', 'TH', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'PRE', 'HR', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'CENTER']);
+
+/** The links of a cleaned email by number, each with the text the browser shows for it. Read by the browser itself, so nothing is read differently from what the person sees. */
+function readFrameLinks({ html, hrefs }) {
+  const links = new Map();
+  if (!hrefs.size) return links;
+  const textOf = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return node.data;
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+    // A picture speaks through its description, also where Mail shows a placeholder for it.
+    const picture = node.getAttribute('alt') ?? (node.classList.contains('chx-blocked-img') ? node.getAttribute('aria-label') : null);
+    const inside = `${picture ? ` ${picture} ` : ''}${[...node.childNodes].map(textOf).join('')}`;
+    return OWN_LINE.has(node.tagName) ? ` ${inside} ` : inside;
+  };
+  // A browser may show one link in several pieces, each with the same number: what all of them say together counts.
+  const texts = new Map();
+  for (const element of new DOMParser().parseFromString(html, 'text/html').querySelectorAll('[data-chx-link]')) {
+    const number = Number(element.getAttribute('data-chx-link'));
+    texts.set(number, `${texts.get(number) ?? ''} ${textOf(element)}`);
+  }
+  for (const [number, href] of hrefs) {
+    if (texts.has(number)) links.set(number, readLink(href, texts.get(number).replace(/\s+/g, ' ').trim()));
+  }
+  return links;
+}
 
 function resolveReaderPalette(hostThemeTokens) {
   if (hostThemeTokens && typeof hostThemeTokens === 'object') {
@@ -70,6 +95,14 @@ export function createReaderView({
   let lastRenderKey = '';
   const expandedMessageIds = new Set();
   const expandedRecipientIds = new Set();
+  // The links of each email frame on show, by the number its link reporter names. Nothing else is taken from a frame.
+  const frameLinks = new WeakMap();
+  window.addEventListener('message', ({ source, data }) => {
+    if (!Number.isSafeInteger(data)) return;
+    const frame = [...threadListEl.querySelectorAll('.reader-html-frame')].find(({ contentWindow }) => contentWindow === source);
+    const link = frame && frameLinks.get(frame)?.get(Math.abs(data));
+    if (link) (data > 0 ? callbacks.onOpenExternalLink : callbacks.onShowLinkAddress)?.(link);
+  });
 
   function resolveEffectiveReaderTheme() {
     const docTheme = document.documentElement.dataset.theme;
@@ -323,11 +356,12 @@ export function createReaderView({
       iframe.setAttribute('referrerpolicy', spec.referrerPolicy);
       iframe.setAttribute('title', `Email body: ${msg.subject || 'message'}`);
       iframe.srcdoc = spec.srcdoc;
+      const links = readFrameLinks(spec);
+      frameLinks.set(iframe, links);
       bodyWrap.append(iframe);
 
-      // Links bar: links never navigate the sandboxed iframe; Mail opens them from here, and asks
-      // first when a link's text names another address (RD-01, docs/MAIL.md §6).
-      const extractedLinks = extractLinksFromHtml(msg.sanitizedHtmlExcerpt);
+      // Links bar: the same links with their real sites, for whoever wants to see them before pressing (RD-01, docs/MAIL.md §6).
+      const extractedLinks = [...new Map([...links.values()].map((link) => [`${link.href}|${link.text}`, link])).values()];
       if (extractedLinks.length > 0) {
         const linksBar = document.createElement('div');
         linksBar.className = 'reader-links-bar';
@@ -346,7 +380,7 @@ export function createReaderView({
           btn.className = 'btn-ghost';
           btn.style.minHeight = '24px';
           btn.style.fontSize = '12px';
-          btn.textContent = link.deceptive ? `⚠ ${link.text} (${link.host})` : `${link.text} (${link.host})`;
+          btn.textContent = link.ask ? `⚠ ${link.text} (${link.host})` : `${link.text} (${link.host})`;
           btn.title = link.href;
           btn.addEventListener('click', () => callbacks.onOpenExternalLink?.(link));
           linksBar.append(btn);
@@ -393,6 +427,7 @@ export function createReaderView({
         link.setAttribute('role', 'link');
         link.tabIndex = 0;
         link.textContent = part.text;
+        link.title = part.link.href;
         const openLink = () => callbacks.onOpenExternalLink?.(part.link);
         link.addEventListener('click', openLink);
         link.addEventListener('keydown', (event) => {

@@ -1,4 +1,4 @@
-// Builds a static App host document from the five host runtime modules without esbuild,
+// Builds a static App host document from the six host runtime modules without esbuild,
 // the same way Cloud's build bundles host.mjs into renderHostDocument().
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -8,7 +8,7 @@ import { renderHostDocument } from '../document.mjs';
 const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
 
 export async function buildHostHtml(policy) {
-  const order = ['bundle.mjs', 'call-bridge.mjs', 'bootstrap.mjs', 'document.mjs', 'host.mjs'];
+  const order = ['bundle.mjs', 'call-bridge.mjs', 'bootstrap.mjs', 'link-reporter.mjs', 'document.mjs', 'host.mjs'];
   const chunks = ['(() => {', 'const __m = {};'];
   for (const file of order) {
     let src = await readFile(join(pkgRoot, file), 'utf8');
