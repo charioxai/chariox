@@ -186,17 +186,17 @@ export function playNotificationChime(closeFallbackMs = 600): void {
   }
 }
 
-/** A banner that has gone moves out the way it came, as a picture: it takes no press, no focus and has no name. Returns what takes it away at once. */
-function moveOut(layer: HTMLElement, host: Element): () => void {
+/** A banner that has gone moves out the way it came, as a picture: it takes no press, no focus and has no name. `leaving` holds what takes it away at once until it has gone. */
+function moveOut(layer: HTMLElement, host: Element, leaving: Set<() => void>): void {
   layer.inert = true
   layer.setAttribute("aria-hidden", "true")
   layer.dataset.leaving = ""
   for (const node of [layer, ...layer.querySelectorAll<HTMLElement>("*")]) for (const name of ["data-notification-banner-layer", "data-notification-banner", "data-action"]) node.removeAttribute(name)
   host.append(layer)
-  const gone = () => layer.remove(), movements = layer.getAnimations?.() ?? []
+  const gone = () => { layer.remove(); leaving.delete(gone) }, movements = layer.getAnimations?.() ?? []
+  leaving.add(gone)
   if (movements.length === 0) gone()
   else void Promise.allSettled(movements.map(movement => movement.finished)).then(gone)
-  return gone
 }
 
 export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, hidden, compact, targets }: {
@@ -228,15 +228,15 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     recordBannerArrival(entry, soundedArrivals.current)
     if (audible) playNotificationChime()
   }, [hidden, entry, quiet, audible])
-  const standing = useRef<HTMLElement | null>(null), place = useRef<Element | null>(null), leaving = useRef<(() => void) | null>(null)
+  const standing = useRef<HTMLElement | null>(null), place = useRef<Element | null>(null), leaving = useRef(new Set<() => void>())
   const shown = hidden || !entry || quiet ? null : entry.key
   useLayoutEffect(() => {
     const before = standing.current, host = place.current
     standing.current = shown === null ? null : document.querySelector<HTMLElement>("[data-notification-banner-layer]")
     place.current = standing.current?.parentElement ?? null
     // What the lock screen covers is gone at once.
-    if (hidden) leaving.current?.()
-    else if (before && host?.isConnected && !before.isConnected) leaving.current = moveOut(before, host)
+    if (hidden) for (const gone of leaving.current) gone()
+    else if (before && host?.isConnected && !before.isConnected) moveOut(before, host, leaving.current)
   }, [hidden, shown])
   const openEntry = useCallback((item: InboxEntry) => openBannerTarget(item, targets), [targets])
   // Checked again as the banner draws: the queue catches up with a Do Not Disturb change one render later.

@@ -86,6 +86,12 @@ test("row 1912: the lock screen takes a banner away at once, also one that is le
   assert.equal(page.leaving().length, 1)
   await page.show([entry("one")], true)
   assert.equal(page.leaving().length, 0)
+  await page.show([entry("two"), entry("three")])
+  await page.close()
+  await page.close()
+  assert.equal(page.leaving().length, 2, "closed one right after the other, both are on their way")
+  await page.show([entry("two"), entry("three")], true)
+  assert.equal(page.leaving().length, 0, "neither stands still under the lock screen")
 })
 
 test("row 1912: where nothing moves, a closed banner is just gone", async t => {
@@ -96,7 +102,8 @@ test("row 1912: where nothing moves, a closed banner is just gone", async t => {
 })
 
 test("row 1912: the banner, a page's row, the page zoom and a floating window take the length battery saving shortens", () => {
-  const shared = "var(--move-duration, var(--desk-slide-duration))"
+  // Where the page has no shared length, each keeps the length it had: the banner 180 ms, the others the Desk's.
+  const banner = "var(--move-duration, calc(var(--ms) * 180))", desk = "var(--move-duration, var(--desk-slide-duration))"
   for (const [name, css, rule] of [
     ["banner in", notificationBannerStyles, /animation: notification-banner-slide-in ([^;]*)/g],
     ["banner out", notificationBannerStyles, /animation: notification-banner-slide-out ([^;]*)/g],
@@ -105,6 +112,7 @@ test("row 1912: the banner, a page's row, the page zoom and a floating window ta
     ["floating window", phoneFloatingStyles, /\.phone-floating:not\(\[data-dragging\]\) \{\s*transition: ([^;]*)/g],
   ] as const) {
     const lengths = [...css.matchAll(rule)].map(found => found[1]!).filter(length => length !== "none")
+    const shared = name.startsWith("banner") ? banner : desk
     assert.ok(lengths.length > 0, name)
     for (const length of lengths) {
       assert.ok(length.includes(shared), `${name}: ${length}`)
