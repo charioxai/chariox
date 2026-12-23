@@ -1070,7 +1070,6 @@ impl KernelRuntimeState {
         }
         let finish_leased_agent_id = leased_agent_id.clone();
         let finish_home_prompt_id = home_prompt_id.clone();
-        let finish_provider_run_id = provider_run_id.clone();
         let outcome = self
             .with_app_side_effect(move |app| {
                 let backing_session_id = prepared.leased_agent.backing_session_id.clone();
@@ -1125,15 +1124,6 @@ impl KernelRuntimeState {
                     .await
                     .map(|_| (run, outcome));
             }
-        }
-        if let Some(home_prompt_id) = finish_home_prompt_id.as_deref().filter(|_| new_receipt) {
-            self.update_relay_leased_prompt_admission_receipt(
-                &finish_leased_agent_id,
-                home_prompt_id,
-                WorkerPromptReceiptPhase::Accepted,
-                Some(finish_provider_run_id.clone()),
-            )
-            .await?;
         }
         Ok((run, outcome))
     }

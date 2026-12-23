@@ -371,9 +371,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 execution_lease_id: Some(execution_lease_id.to_string()),
             });
         }
-        if held_lease.is_none() {
-            self.settle_interrupted_leased_prompt_admission(leased_agent_id, home_prompt_id)?;
-        }
+        self.settle_interrupted_leased_prompt_admission(leased_agent_id, home_prompt_id)?;
         if let Some(receipt) = self.leased_prompt_receipt(leased_agent_id, home_prompt_id)? {
             return Ok(receipt);
         }
@@ -398,10 +396,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
             })
     }
 
-    /// An admission whose leased agent the worker no longer holds was interrupted: the
-    /// reconciliation holds the admission lock, so none is still running, and none can start.
-    /// Its receipt tells how far it got. Before the provider run was bound the prompt never
-    /// reached the provider; after, the turn may have started and nothing will finish it.
+    /// An admission still open here was interrupted, by a restart or a hot reload that kept the
+    /// lease: the reconciliation holds the admission lock, so none is still running. Its receipt
+    /// tells how far it got. Before the provider run was bound the prompt never reached the
+    /// provider; after, the turn may have started and nothing will finish it. One whose worker
+    /// prompt exists is Accepted already.
     fn settle_interrupted_leased_prompt_admission(
         &mut self,
         leased_agent_id: &str,
@@ -1059,8 +1058,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .get(&leased_agent.id, home)
                 .cloned()
         }) {
+            // Accepted together with its worker prompt: from here on the turn runs, also in the
+            // program a hot reload hands it to, and the home learns it from this receipt alone.
             receipt.backing_prompt_id = Some(accepted_prompt.id().to_string());
             receipt.receipt.worker_provider_run_id = Some(provider_run_id.clone());
+            receipt.receipt.phase = WorkerPromptReceiptPhase::Accepted;
             self.app.worker_prompt_receipts.persist(receipt)?;
         }
         let backing_active = self.app.prompt_owner_active_prompt_for_agent(
@@ -1909,15 +1911,87 @@ mod receipt_tests {
             )
             .expect("worker should accept the prompt");
         assert!(matches!(outcome, PromptSubmissionOutcome::Started { .. }));
+        (home_prompt_id, provider_run_id)
+    }
+
+    fn reconciled_phase(
+        app: &mut crate::app::DaemonApp,
+        leased_agent_id: &str,
+        home_prompt_id: &str,
+    ) -> LeasedPromptReceiptPhase {
+        let lease_id = app
+            .leased_agents
+            .get(leased_agent_id)
+            .unwrap()
+            .lease_id
+            .clone();
         RemoteLeaseRuntime::new(app)
+            .reconcile_leased_prompt_receipt(leased_agent_id, home_prompt_id, &lease_id)
+            .expect("the worker should settle its receipt")
+            .phase
+    }
+
+    // A hot reload can take the worker's program between the turn's start and the answer to the
+    // home. The home then asks for the receipt, and must learn that the turn runs or has finished.
+    #[test]
+    fn a_turn_the_worker_started_is_accepted_without_its_answer_to_the_home() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, _, _, home_prompt, run) = submit_cancellable_prompt(&mut app, "answer-lost");
+        assert_eq!(
+            reconciled_phase(&mut app, &leased, &home_prompt),
+            LeasedPromptReceiptPhase::Active
+        );
+        RemoteLeaseRuntime::new(&mut app)
+            .settle_leased_prompt(&leased)
+            .expect("worker prompt should complete");
+        RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection(&leased, &run, false)
+            .unwrap()
+            .expect("the finished turn should project");
+        assert_eq!(
+            reconciled_phase(&mut app, &leased, &home_prompt),
+            LeasedPromptReceiptPhase::Completed
+        );
+    }
+
+    // A hot reload keeps the lease, but not an admission that was still running: no worker
+    // prompt exists for it, so the home must not wait for its outcome for ever.
+    #[test]
+    fn an_admission_interrupted_under_a_held_lease_is_settled() {
+        use crate::transport::relay_peer::LeasedPromptRejection;
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, _, _, running, run) = submit_cancellable_prompt(&mut app, "interrupted");
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        for home_prompt in ["before-the-run", "after-the-run"] {
+            runtime
+                .begin_leased_prompt_receipt(&leased, home_prompt)
+                .unwrap();
+        }
+        runtime
             .update_leased_prompt_receipt(
-                &leased_agent.id,
-                &home_prompt_id,
-                WorkerPromptReceiptPhase::Accepted,
-                Some(&provider_run_id),
+                &leased,
+                "after-the-run",
+                WorkerPromptReceiptPhase::Dispatching,
+                Some(&run),
             )
             .unwrap();
-        (home_prompt_id, provider_run_id)
+        for (home_prompt, phase) in [
+            (
+                "before-the-run",
+                LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::NotReceived),
+            ),
+            (
+                "after-the-run",
+                LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::Interrupted),
+            ),
+            (running.as_str(), LeasedPromptReceiptPhase::Active),
+        ] {
+            assert_eq!(reconciled_phase(&mut app, &leased, home_prompt), phase);
+        }
     }
 
     // MP-08 / MP-10 / MP-11: queue admission journals the native invocation,
