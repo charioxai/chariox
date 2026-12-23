@@ -1016,7 +1016,6 @@ mod tests {
             LocalDaemonRequest::NativeProviderServer(crate::local::NativeProviderServerRequest {
                 session_id: "s".into(),
                 agent_id: "a".into(),
-                provider_run_id: "r".into(),
                 operation,
             })
         };
