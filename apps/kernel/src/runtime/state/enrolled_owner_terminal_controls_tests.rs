@@ -14,7 +14,16 @@ fn enrolled_owner_room(label: &str) -> Room {
     enrolled_owner_room_of(crate::config::DaemonConfig::for_tests(), label)
 }
 
-fn enrolled_owner_room_of(mut config: crate::config::DaemonConfig, label: &str) -> Room {
+fn enrolled_owner_room_of(config: crate::config::DaemonConfig, label: &str) -> Room {
+    enrolled_owner_room_owned_by(config, label, crate::session::DEFAULT_LOCAL_USER_ID)
+}
+
+/// A room on an enrolled kernel, owned by `owner`: `local` when it was made before enrollment.
+fn enrolled_owner_room_owned_by(
+    mut config: crate::config::DaemonConfig,
+    label: &str,
+    owner: &str,
+) -> Room {
     config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
         user_id: "kernel-owner".into(),
         realm_id: "test-realm".into(),
@@ -23,7 +32,7 @@ fn enrolled_owner_room_of(mut config: crate::config::DaemonConfig, label: &str) 
     let harness = crate::local::test_support::LocalRouterTestHarness::with_config(config);
     let request = harness
         .fixture_session_request(label)
-        .with_owner_user_id(crate::session::DEFAULT_LOCAL_USER_ID);
+        .with_owner_user_id(owner);
     let (session, agent) = harness.with_app_mut(|app| {
         crate::app::KernelSessionService::new(app)
             .create_session(request)
@@ -42,10 +51,7 @@ fn enrolled_owner_room_of(mut config: crate::config::DaemonConfig, label: &str) 
             ),
         )
         .unwrap();
-    assert_eq!(
-        attachment.owner_user_id(),
-        crate::session::DEFAULT_LOCAL_USER_ID
-    );
+    assert_eq!(attachment.owner_user_id(), owner);
     Room {
         session_id: session.id().into(),
         agent_id: agent.id().into(),
@@ -327,6 +333,39 @@ fn row_1455_owner_authorized_agents_can_start_and_control_goals() {
 
 type Class = crate::local::KernelConnectionClass;
 
+impl Room {
+    fn owner(&self) -> String {
+        let sessions = &self.state.owned.session_store;
+        let session = sessions.get_session(&self.session_id).unwrap();
+        session.owner_user_id().to_string()
+    }
+
+    fn give_goal(&self) {
+        use crate::durable_state::agent_lifecycle::Operation;
+        let (owner, now) = (self.owner(), crate::session::unix_epoch_ms());
+        let store = &self.state.owned.durable_state_store;
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: owner.clone(),
+                room: self.session_id.clone(),
+                agent: self.agent_id.clone(),
+                prompt: "existing-work".into(),
+                run: None,
+                now,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::StartGoal {
+                task: "existing-work".into(),
+                owner,
+                objective: "finish the drill".into(),
+                minutes: 10,
+                now,
+            })
+            .unwrap();
+    }
+}
+
 /// A room whose agents may have goals, with one that brings an attachment of its own, as an agent
 /// does: the kernel makes it an automated one whatever the agent asks for.
 struct GoalRoom {
@@ -339,7 +378,8 @@ impl GoalRoom {
     fn new(label: &str, class: Class, user: &str) -> Self {
         let mut config = crate::config::DaemonConfig::for_tests();
         config.room_agent_tools = true;
-        let room = enrolled_owner_room_of(config, label);
+        // An agent reaches a room of its owner under the name the room stores.
+        let room = enrolled_owner_room_owned_by(config, label, user);
         let mut caller =
             crate::runtime::command::KernelCaller::default().with_connection_class(class);
         caller.user_id = Some(user.into());
@@ -430,34 +470,6 @@ impl GoalRoom {
             .pop()
             .expect("the agent has a goal")
     }
-
-    fn give_goal(&self) {
-        use crate::durable_state::agent_lifecycle::Operation;
-        let (owner, now) = (
-            crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
-            crate::session::unix_epoch_ms(),
-        );
-        let store = &self.room.state.owned.durable_state_store;
-        store
-            .agent_lifecycle(Operation::Begin {
-                owner: owner.clone(),
-                room: self.room.session_id.clone(),
-                agent: self.room.agent_id.clone(),
-                prompt: "existing-work".into(),
-                run: None,
-                now,
-            })
-            .unwrap();
-        store
-            .agent_lifecycle(Operation::StartGoal {
-                task: "existing-work".into(),
-                owner,
-                objective: "finish the drill".into(),
-                minutes: 10,
-                now,
-            })
-            .unwrap();
-    }
 }
 
 /// Row 1455: an agent never has a terminal's attachment, so the check above alone let it through
@@ -474,7 +486,7 @@ fn row_1455_an_agent_starts_edits_and_cancels_a_goal_with_its_own_attachment() {
         assert_eq!(start.waiting_goal().as_deref(), Some("finish the drill"));
 
         let control = GoalRoom::new(&format!("row-1455-control-{name}"), class, "kernel-owner");
-        control.give_goal();
+        control.room.give_goal();
         control.send("/goal edit finish the drill twice").unwrap();
         assert_eq!(
             control.goal_task().goal.unwrap().objective,
@@ -487,7 +499,7 @@ fn row_1455_an_agent_starts_edits_and_cancels_a_goal_with_its_own_attachment() {
         );
 
         let task = GoalRoom::new(&format!("row-1455-task-{name}"), class, "kernel-owner");
-        task.give_goal();
+        task.room.give_goal();
         let goal = task.goal_task();
         let request = LocalDaemonRequest::CancelAgentTask(crate::local::CancelAgentTaskRequest {
             session_id: task.room.session_id.clone(),
