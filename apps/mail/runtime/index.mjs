@@ -10,6 +10,7 @@ import { brokerHttpsFetch } from './broker-transport.mjs';
 import { MailDatabase } from './db.mjs';
 import { MailOutboxService } from './outbox.mjs';
 import { createStandingRulesEngine } from './standing-rules.mjs';
+import { ReceivedFiles } from './received-files.mjs';
 import { MailSyncEngine } from './sync-engine.mjs';
 
 const BROKER = globalThis[Symbol.for('chariox.app.broker.v1')];
@@ -35,6 +36,8 @@ const sync = new MailSyncEngine({
     });
   },
 });
+
+const files = new ReceivedFiles({ db, sync, log });
 
 const outbox = new MailOutboxService({
   db,
@@ -97,6 +100,8 @@ export default {
     mail_search: (input) => actions.mailSearch(input),
     mail_read: (input) => actions.mailRead(input),
     mail_attachment_stage: (input) => actions.mailAttachmentStage(input),
+    mail_attachment_fetch: (input) => files.fetch(input),
+    mail_attachment_read: (input) => files.read(input),
     mail_draft: (input) => actions.mailDraft(input),
     mail_open_compose: (input) => actions.mailOpenCompose(input),
     mail_draft_get: (input) => actions.mailDraftGet(input),
@@ -122,6 +127,11 @@ export default {
   events: {},
   lifecycle: {
     async startup() {
+      try {
+        files.prune();
+      } catch (err) {
+        log.write('warn', 'unused files were not cleared', JSON.stringify({ error: err?.message ?? String(err) }));
+      }
       try {
         db.recoverInterruptedPendingOps();
       } catch (err) {

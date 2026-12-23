@@ -133,6 +133,34 @@
       }
     },
     {
+      "name": "mail_attachment_fetch",
+      "description": "Fetch a file of a received mail from the mail server as a staged part for Save or Forward. Call again while pending.",
+      "effect": "write",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["messageId", "attachmentId"],
+        "properties": {
+          "messageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "attachmentId": { "type": "string", "minLength": 1, "maxLength": 128 }
+        }
+      }
+    },
+    {
+      "name": "mail_attachment_read",
+      "description": "Read a fetched file in chunks of 120 KiB until final",
+      "effect": "read",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stagedPartId", "offset"],
+        "properties": {
+          "stagedPartId": { "type": "string", "minLength": 4, "maxLength": 64 },
+          "offset": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    {
       "name": "mail_draft",
       "description": "Create or update a draft, open it visibly in Mail Compose (To/Subject/Body filled in) unless openCompose is false, and return its canonical sendSnapshot and messageDigest",
       "effect": "write",

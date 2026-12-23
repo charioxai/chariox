@@ -453,13 +453,20 @@ export function createReaderView({
 
     card.append(bodyWrap);
 
-    // Attachments metadata chips (read-only until attachment blob download action is wired)
     if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
       const attWrap = document.createElement('div');
       attWrap.className = 'reader-attachments';
       for (const att of msg.attachments) {
-        const chip = document.createElement('div');
+        const chip = document.createElement('button');
+        chip.type = 'button';
         chip.className = 'att-chip';
+        chip.title = `Save ${att.filename}`;
+        chip.setAttribute('aria-label', `Save ${att.filename}, ${formatBytes(att.sizeBytes)}`);
+        chip.addEventListener('click', async () => {
+          chip.disabled = true;
+          await callbacks.onSaveFile(msg.id, att);
+          chip.disabled = false;
+        });
         const name = document.createElement('span');
         name.textContent = `📎 ${att.filename}`;
         const size = document.createElement('span');

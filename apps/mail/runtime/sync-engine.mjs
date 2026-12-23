@@ -115,6 +115,37 @@ export class MailSyncEngine {
     runDetached(() => this.#startSyncRun(accountId, next.onlyFolder, state)).then(next.resolve, next.reject);
   }
 
+  /**
+   * The mail as the server has it: where Mail last saw it, then wherever a mail with its Message-ID is now.
+   * A connection of its own, so a long download holds nothing else up.
+   */
+  async *messageSources(message) {
+    const account = this.db.getAccount(message.accountId);
+    const client = this.createImapClient(account, { expectedBindingId: account.vaultBindingId || null, disableAutoIdle: true });
+    client.on?.('error', () => {});
+    try {
+      await client.connect();
+      const folders = this.db.listFolders(account.id);
+      const known = folders.filter((folder) => folder.path === message.folder);
+      for (const folder of [...known, ...folders.filter((other) => !known.includes(other))]) {
+        const lock = await client.getMailboxLock(folder.path);
+        try {
+          const sameNumbers = Number(client.mailbox?.uidValidity ?? 0) === folder.uidValidity;
+          const uids = known.includes(folder) && message.uid > 0 && sameNumbers ? [message.uid] : [];
+          if (message.messageId) uids.push(...(await client.search({ header: { 'message-id': message.messageId } }, { uid: true }) || []));
+          for (const uid of new Set(uids)) {
+            const found = await client.fetchOne(String(uid), { source: true }, { uid: true });
+            if (found?.source) yield found.source;
+          }
+        } finally {
+          lock.release();
+        }
+      }
+    } finally {
+      await Promise.resolve(client.logout()).catch(() => client.close());
+    }
+  }
+
   #evictSyncClient(accountId, { logout = false } = {}) {
     const entry = this.syncClients.get(accountId);
     if (!entry) return;

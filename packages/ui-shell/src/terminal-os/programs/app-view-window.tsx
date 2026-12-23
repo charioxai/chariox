@@ -55,6 +55,8 @@ import { AppViewFooter } from "./app-view-footer-view.js"
 import { formatRecoveryExport, type AppViewHandoffPhase, type AppViewRecoveryState } from "./app-view-handoff.js"
 import { startAppViewSession, type AppViewFailure, type AppViewSession } from "./app-view-session.js"
 import { openAppLink } from "./app-view-link.js"
+import { createAppFileSaver } from "./app-view-save-file.js"
+import { saveBlob } from "./files/save-blob.js"
 import { ActionControl } from "../action-control.js"
 import { InstalledAppIcon } from "../dock.js"
 import { useScreenBlanked, useScreenLocked } from "../screen-lock-context.js"
@@ -409,6 +411,7 @@ export const AppViewWindow = memo(function AppViewWindow({
             if (isActive()) dictationActionRef.current(action)
           },
           onOpenLink: (input: unknown) => openAppLink(input, slotContainer(0).ownerDocument, kioskLinkRef.current),
+          onSaveFile: createAppFileSaver(slotContainer(0).ownerDocument, saveBlob),
         } : {}),
         onPrepareReady: input => {
           if (isActive()) sessionRef.current?.completePrepare(input)

@@ -34,7 +34,7 @@ export async function startPackedMail(message = {}, { accounts, identitiesByAcco
   );
   const ofScreen = createRequire(join(screen, 'package.json'));
   const bridge = await ofScreen('esbuild').build({
-    stdin: { resolveDir: join(screen, 'src/terminal-os/programs'), contents: "export { createAppChromeBridge } from './app-view-chrome-bridge.ts'; export { openAppLink } from './app-view-link.ts'" },
+    stdin: { resolveDir: join(screen, 'src/terminal-os/programs'), contents: "export { createAppChromeBridge } from './app-view-chrome-bridge.ts'; export { openAppLink } from './app-view-link.ts'; export { createAppFileSaver } from './app-view-save-file.ts'; export { saveBlob } from './files/save-blob.ts'" },
     bundle: true, format: 'esm', write: false, logLevel: 'error',
     plugins: [{
       name: 'sources',
@@ -114,7 +114,7 @@ function page(packed, message, accounts = [ALICE], identitiesByAccount = {}) {
 <style>html,body,#mount{margin:0;width:100vw;height:100vh}</style>
 <body><div id="mount"></div><script type="module">
 import { mountAppView } from '/assets/app-view-host/client.mjs';
-import { createAppChromeBridge, openAppLink } from '/bridge.mjs';
+import { createAppChromeBridge, createAppFileSaver, openAppLink, saveBlob } from '/bridge.mjs';
 const packed = ${json(packed)}, message = ${json(shown)};
 const identitiesByAccount = ${json(identitiesByAccount)};
 let accounts = ${json(accounts)};
@@ -137,7 +137,7 @@ window.answers = {
 const bridge = createAppChromeBridge({
   onSetFooter: () => {}, onSetAgentPane: () => {},
   onPrepareReady: (input) => { window.calls.push(['chariox.view.prepareReady', input]); },
-  ...(new URLSearchParams(location.search).has('older') ? {} : { onOpenLink: (input) => openAppLink(input, document, null) }),
+  ...(new URLSearchParams(location.search).has('older') ? {} : { onOpenLink: (input) => openAppLink(input, document, null), onSaveFile: createAppFileSaver(document, saveBlob) }),
 });
 window.shown = mountAppView(document.getElementById('mount'), {
   hostUrl: '/assets/app-view-host/host.html', bundle: packed.bundle, trust: packed.trust, allowedOrigins: [],

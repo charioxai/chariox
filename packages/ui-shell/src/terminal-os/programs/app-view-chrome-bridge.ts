@@ -34,6 +34,8 @@ export interface AppChromeBridgeCallbacks {
   readonly onDictation?: (action: AppDictationAction) => void | Promise<void>
   /** A Chariox-signed App's link, opened at once; any other App's link stays an offer the machine asks about. */
   readonly onOpenLink?: (input: unknown) => Promise<unknown>
+  /** A file the person saves from a Chariox-signed App; any other App offers it through the machine. */
+  readonly onSaveFile?: (input: unknown) => unknown
   readonly onPrepareReady?: (input: unknown) => void | Promise<void>
   readonly onHandoffApplied?: (input: unknown) => void | Promise<void>
   readonly onDraftConflict?: (input: unknown) => void | Promise<void>
@@ -181,6 +183,7 @@ export function createAppChromeBridge(callbacks: AppChromeBridgeCallbacks): AppC
       return { ok: true }
     }
     if (method === "host.open_link" && callbacks.onOpenLink) return callbacks.onOpenLink(input)
+    if (method === "host.save_file" && callbacks.onSaveFile) return callbacks.onSaveFile(input)
     if (method === "chariox.view.prepareReady") {
       await callbacks.onPrepareReady?.(input)
       return { ok: true }

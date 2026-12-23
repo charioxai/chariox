@@ -939,6 +939,15 @@ export class MailDatabase {
     return this.db.prepare('SELECT * FROM message_bodies WHERE message_id = ?').get(messageId) ?? null;
   }
 
+  /** The files a draft or a mail that is not sent yet still needs. */
+  stagedPartIdsInUse() {
+    const kept = [
+      ...this.db.prepare('SELECT parts_json AS json FROM drafts').all(),
+      ...this.db.prepare("SELECT json_extract(snapshot_json, '$.parts') AS json FROM outbox WHERE status <> 'sent'").all(),
+    ];
+    return new Set(kept.flatMap(({ json }) => JSON.parse(json || '[]').map((part) => part.id)));
+  }
+
   getMessageAttachments(messageId) {
     return this.db
       .prepare('SELECT * FROM attachments WHERE message_id = ? ORDER BY id ASC')

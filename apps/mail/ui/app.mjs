@@ -16,6 +16,7 @@ import {
 } from './components/message-list.mjs';
 import { createRailView } from './components/rail.mjs';
 import { createImageLoader } from './components/image-loader.mjs';
+import { saveReceivedFile } from './components/received-files.mjs';
 import { createReaderView } from './components/reader.mjs';
 import { createSettingsController } from './components/settings.mjs';
 import { createTriageDrawerView } from './components/triage-drawer.mjs';
@@ -614,6 +615,16 @@ const reader = createReaderView({
         reader.render(state);
       }
       setStatus('');
+    },
+    async onSaveFile(messageId, file) {
+      setStatus(`Saving ${file.filename}…`);
+      try {
+        showToast(`Saved ${await saveReceivedFile(callBackend, messageId, file)}`);
+      } catch (err) {
+        showToast(`${file.filename} was not saved. ${err?.message || ''}`.trim());
+      } finally {
+        setStatus('');
+      }
     },
     async onUnsubscribe(messageId) {
       setStatus('Unsubscribing…');
