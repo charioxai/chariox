@@ -422,7 +422,8 @@ async fn leased_requested_reply_carries_worker_answer() {
     let _tools = with_room_tools();
     let mut fixture = LiveWorker::start().await;
     let room = fixture.rooms[0].clone();
-    let (child, _) = spawn_leased(&mut fixture, &room, "terminal-echo-a").await;
+    // A program that stays silent: after an echo the worker ends the turn by itself in 50 ms.
+    let (child, _) = spawn_leased(&mut fixture, &room, "native-tui-idle").await;
     let parent = local_agent(&fixture, &room, &child).await;
     let store = store(&fixture).await;
     let task = delegator_waiting_on(&store, &room, &parent, "unused-source");
