@@ -5,6 +5,7 @@
 // reads from its first frame (the types and the `messages` feed's status) is in `kernel-messages.ts`.
 // No SMS text, phone number, or contact name is ever written to browser storage.
 import { flag, given, isRecord, listOf, nullable, oneOf, whole, words, type Read } from "../data/sanitize.js"
+import { deviceLockRefusal } from "../device/kernel-lock.js"
 import { plainFailureText } from "../failure/plain-kernel-failure.js"
 import type { KernelId, KernelLink, KernelRequest } from "../platform/kernel-link.js"
 import { contactsListRequest, contactsSearchRequest, readContactsResponse } from "../phone/phone-client.js"
@@ -96,8 +97,11 @@ export interface KernelMessagesClient {
   listContacts(query?: string, limit?: number): Promise<readonly PhoneContact[]>
 }
 
+/** The sentence a person reads, with the machine's own code beside it: the caller tells a refusal by a lock from a failure. */
 function normalizeFailure(error: unknown): Error {
-  return new Error(plainFailureText(error, "The Messages request failed."))
+  const failure = new Error(plainFailureText(error, "The Messages request failed."))
+  const { code } = deviceLockRefusal(error)
+  return code ? Object.assign(failure, { code }) : failure
 }
 
 export function createKernelMessagesClient(kernelId: KernelId, link: Pick<KernelLink, "send">): KernelMessagesClient {

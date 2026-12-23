@@ -7,6 +7,8 @@ import { NonSmsKernels, SmsKernels } from "./use-messages-unread.js"
 import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   contactsListResource,
+  deviceLockRefusal,
+  deviceLockResource,
   kernelSupportsMessages,
   messagesStatusResource,
   type KernelId,
@@ -25,6 +27,46 @@ import { useOptionalResource } from "./use-resource.js"
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+const refusedByLock = (error: unknown) => deviceLockRefusal(error).code === "device_locked"
+
+/** What a person reads when their own action failed; the lock's "enter your PIN" is no help once the screen is open again. */
+const actionError = (error: unknown, whileLocked: string) => refusedByLock(error) ? whileLocked : errorMessage(error)
+
+/**
+ * Reads the machine refused because its screen was locked. The lock screen covers the window meanwhile, so nothing is said here:
+ * the first unlock, with or without a PIN, asks for the same things again.
+ */
+function useReadsAfterUnlock(client: KernelMessagesClient | null) {
+  const lock = useOptionalResource(deviceLockResource, client?.kernelId ?? null, undefined)
+  const locked = lock.state === "data" && lock.data.locked && lock.data.enforced_for_client
+  const wasLocked = useRef(locked), unlocks = useRef(0)
+  const refused = useRef(new Map<string, () => void>()), latestClient = useRef(client)
+  latestClient.current = client
+  useEffect(() => () => { refused.current.clear() }, [client])
+  useEffect(() => {
+    const unlocked = wasLocked.current && !locked
+    wasLocked.current = locked
+    if (!unlocked) return
+    unlocks.current += 1
+    const again = [...refused.current.values()]
+    refused.current.clear()
+    for (const read of again) read()
+  }, [locked])
+  /** Starts a read; the returned function tells whether its failure was the lock's and, if so, keeps the read for the unlock. */
+  return useCallback((name: string, read: () => void) => {
+    const startedAt = unlocks.current, startedBy = latestClient.current
+    return (error: unknown): boolean => {
+      if (!refusedByLock(error)) return false
+      // A new connection has already asked for everything itself.
+      if (latestClient.current !== startedBy) return true
+      // A refusal that arrives after the unlock answers a request from before it.
+      if (unlocks.current !== startedAt) read()
+      else refused.current.set(name, read)
+      return true
+    }
+  }, [])
 }
 
 export function useMessagesClient(
@@ -111,6 +153,7 @@ export function useMessagesData(
   const [error, setError] = useState<string | null>(null)
   const selectedRef = useRef<string | null>(selectedThreadId)
   selectedRef.current = selectedThreadId
+  const startRead = useReadsAfterUnlock(client)
 
   useEffect(() => {
     if (initialThreadId) setSelectedThreadId(initialThreadId)
@@ -119,6 +162,8 @@ export function useMessagesData(
   const listRequest = useRef(0)
   const loadThreads = useCallback(async (c: KernelMessagesClient) => {
     const request = ++listRequest.current
+    const keptForUnlock = startRead("threads", () => { void loadThreads(c) })
+    let loaded = true
     setLoadingThreads(true)
     try {
       const page = await c.listThreads(100)
@@ -126,18 +171,21 @@ export function useMessagesData(
       setThreads(page.threads)
       setStatus(prev => prev ? { ...prev, unread_count: page.unread_count } : prev)
     } catch (err) {
-      if (request === listRequest.current) setError(errorMessage(err))
+      if (request !== listRequest.current) return
+      loaded = !keptForUnlock(err)
+      if (loaded) setError(errorMessage(err))
     } finally {
       if (request === listRequest.current) {
         setLoadingThreads(false)
-        setThreadsLoaded(true)
+        if (loaded) setThreadsLoaded(true)
       }
     }
-  }, [])
+  }, [startRead])
 
   const detailRequest = useRef(0)
   const loadThread = useCallback(async (c: KernelMessagesClient, threadId: string) => {
     const request = ++detailRequest.current
+    const keptForUnlock = startRead("thread", () => { if (selectedRef.current === threadId) void loadThread(c, threadId) })
     setLoadingMessages(true)
     try {
       const detail = await c.getThread(threadId, 200)
@@ -145,11 +193,11 @@ export function useMessagesData(
       setActiveThread(detail.thread)
       setMessages(detail.messages)
     } catch (err) {
-      if (request === detailRequest.current) setError(errorMessage(err))
+      if (request === detailRequest.current && !keptForUnlock(err)) setError(errorMessage(err))
     } finally {
       if (request === detailRequest.current) setLoadingMessages(false)
     }
-  }, [])
+  }, [startRead])
 
   // A newer text may arrive between rendering this page and the kernel receiving
   // its receipt. Never send an unbounded receipt, even for an empty page.
@@ -172,25 +220,33 @@ export function useMessagesData(
     if (!client) return
     let cancelled = false
     setError(null)
-    void client.status().then(next => {
-      if (cancelled) return
-      setStatus(next)
-      setStatusLoaded(true)
-      if (next.sms_capable) void loadThreads(client)
-      else setThreadsLoaded(true)
-    }).catch(err => {
-      if (cancelled) return
-      setStatusLoaded(true)
-      setThreadsLoaded(true)
-      setError(errorMessage(err))
-    })
-    void client.listContacts(undefined, 200).then(list => {
-      if (!cancelled) setContacts(list)
-    }).catch(err => {
-      if (!cancelled) reportBackgroundReadError("messages.contacts", err)
-    })
+    const loadStatus = () => {
+      const keptForUnlock = startRead("status", loadStatus)
+      void client.status().then(next => {
+        if (cancelled) return
+        setStatus(next)
+        setStatusLoaded(true)
+        if (next.sms_capable) void loadThreads(client)
+        else setThreadsLoaded(true)
+      }).catch(err => {
+        if (cancelled || keptForUnlock(err)) return
+        setStatusLoaded(true)
+        setThreadsLoaded(true)
+        setError(errorMessage(err))
+      })
+    }
+    const loadContacts = () => {
+      const keptForUnlock = startRead("contacts", loadContacts)
+      void client.listContacts(undefined, 200).then(list => {
+        if (!cancelled) setContacts(list)
+      }).catch(err => {
+        if (!cancelled && !keptForUnlock(err)) reportBackgroundReadError("messages.contacts", err)
+      })
+    }
+    loadStatus()
+    loadContacts()
     return () => { cancelled = true }
-  }, [client, loadThreads])
+  }, [client, loadThreads, startRead])
 
   // Subscribe to the `messages` kernel resource feed (zero polling) so incoming SMS & rule edits push live.
   useEffect(() => {
@@ -237,7 +293,7 @@ export function useMessagesData(
       setThreads(prev => [sent.thread, ...prev.filter(t => t.thread_id !== sent.thread.thread_id)])
       return sent.thread
     } catch (err) {
-      setError(errorMessage(err))
+      setError(actionError(err, "The message was not sent because the screen was locked. Send it again."))
       // A failed send is still persisted on the kernel for inline retry: refresh to show it.
       void loadThreads(client)
       if (selectedRef.current) void loadThread(client, selectedRef.current)
@@ -254,7 +310,7 @@ export function useMessagesData(
       setMessages(prev => prev.filter(m => m.message_id !== messageId))
       void loadThreads(client)
     } catch (err) {
-      setError(errorMessage(err))
+      setError(actionError(err, "The message was not deleted because the screen was locked. Try again."))
     }
   }, [client, loadThreads])
 
@@ -271,7 +327,7 @@ export function useMessagesData(
         setMessages([])
       }
     } catch (err) {
-      setError(errorMessage(err))
+      setError(actionError(err, "The conversation was not deleted because the screen was locked. Try again."))
     }
   }, [client])
 
@@ -283,13 +339,14 @@ export function useMessagesData(
       setStatus(prev => prev ? { ...prev, rules: saved } : prev)
       return saved
     } catch (err) {
-      setError(errorMessage(err))
+      setError(actionError(err, "The rules were not saved because the screen was locked. Save them again."))
       return null
     }
   }, [client])
 
   const refresh = useCallback(async () => {
     if (!client) return
+    const keptForUnlock = startRead("status", () => { void refresh() })
     setError(null)
     try {
       const next = await client.status()
@@ -300,9 +357,9 @@ export function useMessagesData(
         if (selectedRef.current) await loadThread(client, selectedRef.current)
       }
     } catch (err) {
-      setError(errorMessage(err))
+      if (!keptForUnlock(err)) setError(errorMessage(err))
     }
-  }, [client, loadThreads, loadThread])
+  }, [client, loadThreads, loadThread, startRead])
 
   return {
     client,
