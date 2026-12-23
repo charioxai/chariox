@@ -38,13 +38,23 @@ async function show(t: TestContext, view: React.ReactNode) {
   const close = async () => { await act(async () => root.unmount()); host.remove() }
   t.after(close)
   await act(async () => root.render(<DataProvider store={createDataStore({ principal: "person", persistence: null })}>{view}</DataProvider>))
+  const waitFor = async (predicate: () => boolean, label: string, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs
+    while (!predicate()) {
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`)
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+  }
+  const flush = () => act(async () => { await Promise.resolve() })
   return {
     host,
     close,
-    view: async (command: Omit<Extract<MachineCommand, { kind: "view" }>, "kind">) => {
+    waitFor,
+    view: async (command: Omit<Extract<MachineCommand, { kind: "view" }>, "kind">, until?: () => boolean, label?: string) => {
       // Not inside act: the command itself waits until the tab it chose is on screen.
       const result = await sendMachineCommand(document, { kind: "view", ...command })
-      await new Promise(resolve => setTimeout(resolve, 20))
+      if (until) await waitFor(until, label ?? JSON.stringify(command))
+      else await flush()
       return result
     },
     shown: () => [...host.querySelectorAll("tr[data-node-id]")].map(row => row.getAttribute("data-node-id")),
@@ -55,33 +65,40 @@ const code = (result: Awaited<ReturnType<typeof sendMachineCommand>>) => result.
 test("an agent expands, collapses and toggles a machine by name or id", async t => {
   const table = await show(t, <Table/>)
   assert.deepEqual(table.shown(), ["node:m-studio", "node:m-a", "node:m-b", "node:m-empty"])
-  assert.deepEqual(await table.view({ expand: " studio " }), { ok: true, detail: { expand: "Studio" } })
+  assert.deepEqual(await table.view({ expand: " studio " }, () => table.shown().includes("p-1"), "Studio expanded"), { ok: true, detail: { expand: "Studio" } })
   assert.deepEqual(table.shown().slice(0, 4), ["node:m-studio", "k-studio", "room-1", "p-1"], "a name shared with its kernel means the machine")
-  await table.view({ expand: "m-studio" })
+  await table.view({ expand: "m-studio" }, () => table.shown().includes("k-studio"), "m-studio stays expanded")
   assert.ok(table.shown().includes("k-studio"), "expanding again keeps it open")
-  assert.deepEqual(await table.view({ collapse: "m-studio" }), { ok: true, detail: { collapse: "Studio" } })
+  assert.deepEqual(await table.view({ collapse: "m-studio" }, () => !table.shown().includes("k-studio"), "m-studio collapsed"), { ok: true, detail: { collapse: "Studio" } })
   assert.ok(!table.shown().includes("k-studio"))
-  await table.view({ toggle: "Studio" })
+  await table.view({ toggle: "Studio" }, () => table.shown().includes("k-studio"), "Studio toggled open")
   assert.ok(table.shown().includes("k-studio"))
 })
 
 test("a row inside a machine collapses alone, and expanding it opens every row above it", async t => {
   const table = await show(t, <Table/>)
-  await table.view({ expand: "Studio" })
-  assert.deepEqual(await table.view({ collapse: "Deploy" }), { ok: true, detail: { collapse: "Deploy" } })
+  await table.view({ expand: "Studio" }, () => table.shown().includes("p-1"), "Studio expanded")
+  assert.deepEqual(await table.view({ collapse: "Deploy" }, () => !table.shown().includes("p-1"), "Deploy collapsed"), { ok: true, detail: { collapse: "Deploy" } })
   assert.ok(table.shown().includes("room-1") && !table.shown().includes("p-1"))
-  await table.view({ collapse: "k-studio" })
-  await table.view({ collapse: "m-studio" })
-  await table.view({ expand: "Deploy" })
+  await table.view({ collapse: "k-studio" }, () => !table.shown().includes("room-1"), "k-studio collapsed")
+  await table.view({ collapse: "m-studio" }, () => !table.shown().includes("k-studio"), "m-studio collapsed")
+  await table.view({ expand: "Deploy" }, () => table.shown().includes("p-1"), "Deploy expanded")
   assert.deepEqual(table.shown().slice(0, 4), ["node:m-studio", "k-studio", "room-1", "p-1"])
 })
 
 test("the Offline group and the disk order follow the same command", async t => {
   const table = await show(t, <Table/>)
-  assert.deepEqual(await table.view({ expand: "offline", sortByDisk: true }), { ok: true, detail: { expand: "Offline", sort_by_disk: true } })
+  assert.deepEqual(
+    await table.view(
+      { expand: "offline", sortByDisk: true },
+      () => table.host.querySelector("[data-offline-machine='m-old']") !== null && table.host.querySelector("th[aria-sort='descending']") !== null,
+      "Offline expanded and sorted by disk",
+    ),
+    { ok: true, detail: { expand: "Offline", sort_by_disk: true } },
+  )
   assert.ok(table.host.querySelector("[data-offline-machine='m-old']"))
   assert.equal(table.host.querySelector("th[aria-sort='descending']")?.textContent?.trim().startsWith("Disk"), true)
-  await table.view({ sortByDisk: false })
+  await table.view({ sortByDisk: false }, () => table.host.querySelector("th[aria-sort='descending']") === null, "disk sort cleared")
   assert.equal(table.host.querySelector("th[aria-sort='descending']"), null)
 })
 
@@ -101,26 +118,26 @@ test("equal names on different machines or branches are refused at every depth, 
     node("k-ada", "kernel", "Ada", [node("room-3", "room", "Empty")]),
   ])
   const table = await show(t, <Table more={[other]}/>)
-  await table.view({ expand: "m-studio" })
-  await table.view({ expand: "m-other" })
+  await table.view({ expand: "m-studio" }, () => table.shown().includes("k-studio"), "m-studio expanded")
+  await table.view({ expand: "m-other" }, () => table.shown().includes("room-2"), "m-other expanded")
   const before = table.shown()
   const refused = async (name: string) => { const result = await table.view({ collapse: name }); assert.ok(!result.ok && result.code === "node_ambiguous", name); return result.message }
   assert.match(await refused("Studio"), /^2 rows .*: m-studio, k-other\.$/, "a machine and another machine's kernel")
   assert.match(await refused("Ada"), /^2 rows .*: a-1, k-ada\.$/, "a kernel and an agent on another branch")
   assert.match(await refused("Empty"), /^2 rows .*: m-empty, room-3\.$/, "a machine and another machine's Room")
   assert.deepEqual(table.shown(), before, "a refusal changes nothing")
-  assert.deepEqual(await table.view({ collapse: "k-other" }), { ok: true, detail: { collapse: "Studio" } })
+  assert.deepEqual(await table.view({ collapse: "k-other" }, () => !table.shown().includes("room-2"), "k-other collapsed"), { ok: true, detail: { collapse: "Studio" } })
   assert.ok(table.shown().includes("k-studio") && !table.shown().includes("room-2"))
 })
 
 for (const phone of [false, true]) test(`a tab and a row in one command: the tab first, then the row once (${phone ? "table kept hidden" : "table not there"})`, async t => {
   const machines = await show(t, <Window phone={phone}/>)
   assert.equal(code(await machines.view({ toggle: "Studio" })), "machine_list_hidden")
-  assert.deepEqual(await machines.view({ tab: "machines", toggle: "Studio" }), { ok: true, detail: { tab: "machines", toggle: "Studio" } })
+  assert.deepEqual(await machines.view({ tab: "machines", toggle: "Studio" }, () => machines.shown().includes("k-studio"), "Machines tab and Studio toggled"), { ok: true, detail: { tab: "machines", toggle: "Studio" } })
   assert.ok(machines.shown().includes("k-studio"))
   assert.equal(code(await machines.view({ tab: "machines", expand: "Nowhere" })), "node_not_found")
   assert.equal(code(await machines.view({ tab: "images", expand: "Studio" })), "invalid_input")
-  assert.deepEqual(await machines.view({ tab: "images" }), { ok: true, detail: { tab: "images" } })
+  assert.deepEqual(await machines.view({ tab: "images" }, () => machines.host.querySelector("[data-tab='images']") !== null, "Images tab shown"), { ok: true, detail: { tab: "images" } })
 })
 
 test("on a phone a row opens as its own page, and the Images tab closes it", async t => {
@@ -129,11 +146,11 @@ test("on a phone a row opens as its own page, and the Images tab closes it", asy
   t.after(() => { Object.assign(window, { matchMedia: media }) })
   const phone = await show(t, <Window phone/>)
   const pages = () => [...document.querySelectorAll(".phone-machine-detail")].map(page => page.querySelector("strong")?.textContent)
-  assert.deepEqual(await phone.view({ tab: "machines", expand: "Deploy" }), { ok: true, detail: { tab: "machines", expand: "Deploy" } })
+  assert.deepEqual(await phone.view({ tab: "machines", expand: "Deploy" }, () => pages().length === 3, "Deploy detail pages opened"), { ok: true, detail: { tab: "machines", expand: "Deploy" } })
   assert.deepEqual(pages(), ["Studio", "Studio", "Deploy"])
-  await phone.view({ collapse: "Deploy" })
+  await phone.view({ collapse: "Deploy" }, () => pages().length === 2, "Deploy detail page collapsed")
   assert.deepEqual(pages(), ["Studio", "Studio"])
-  await phone.view({ tab: "images" })
+  await phone.view({ tab: "images" }, () => pages().length === 0, "Images tab closed detail pages")
   assert.deepEqual(pages(), [])
 })
 
