@@ -7987,9 +7987,9 @@ mod lost_worker_run {
 
     // MP-08 / MP-10 / MP-11 A10-S02: Ctrl+C on a leased turn whose worker never
     // comes back stayed Cancelling forever: nothing could reach the worker and
-    // home has no lease expiry. After the deadline home ends it, and says why.
+    // home has no lease expiry. Home ends it and owes the worker the stop.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancel_the_worker_never_answers_ends_the_turn_cancelled_with_a_reason() {
+    async fn cancel_the_worker_never_answers_ends_the_turn_and_owes_the_stop() {
         // A relay nobody answers on: the worker is gone for good.
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -8025,11 +8025,13 @@ mod lost_worker_run {
 
         assert!(fixture
             .runtime
-            .end_remote_cancellation_the_worker_never_answered(
+            .end_stopped_remote_prompt(
                 &fixture.session_id,
-                &fixture.agent_id
+                &fixture.agent_id,
+                &fixture.dispatch.prompt_id,
             )
-            .expect("home ends the cancellation"));
+            .expect("home ends the cancellation")
+            .is_some());
 
         let session = owned
             .session_store
@@ -8055,13 +8057,6 @@ mod lost_worker_run {
             .operational_history_store
             .load_session_history_entries(&fixture.session_id, Some(&fixture.agent_id))
             .unwrap();
-        assert!(
-            history.iter().any(|entry| entry.kind
-                == crate::history::SessionHistoryEntryKind::Notice
-                && entry.text.contains("did not answer for 120 s")
-                && entry.text.contains("Chariox cancelled this turn here")),
-            "the owner is told why the turn ended without the worker"
-        );
         let last_tool = history
             .iter()
             .rfind(|entry| entry.kind == crate::history::SessionHistoryEntryKind::ProviderTool)
@@ -8070,13 +8065,110 @@ mod lost_worker_run {
             last_tool.as_ref().map(|row| row["status"].clone()),
             Some("cancelled".into())
         );
-        assert!(
-            owned
-                .provider_run_projection
-                .get(&projected)
-                .is_none_or(|run| run.state() == crate::provider::ProviderRunState::Ended),
-            "the projected run ends with the turn"
+        assert_eq!(fixture.runtime.unstopped_worker_runs_for_test(), 1);
+        drop(listener);
+    }
+
+    /// The person pressed Stop, then the home restarted: the turn ends although nobody answers.
+    async fn a_restart_ends_the_stopped_turn(
+        fixture: ReceiptReconciliationFixture,
+        observed: crate::session::DurablePromptDeliveryPhase,
+    ) {
+        let owned = &fixture.runtime.owned;
+        owned
+            .begin_remote_prompt_cancellation_if_matches(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &fixture.dispatch.source_attachment_id,
+                Some(&fixture.dispatch.prompt_id),
+            )
+            .expect("Stop starts the cancellation")
+            .expect("the prompt is cancelling");
+        let restarted = std::time::Instant::now();
+        let recovery = tokio::spawn({
+            let runtime = fixture.runtime.clone();
+            let (session_id, agent_id) = (fixture.session_id.clone(), fixture.agent_id.clone());
+            async move {
+                runtime
+                    .recover_remote_prompt_after_kernel_restart(
+                        &session_id,
+                        &agent_id,
+                        Some(observed),
+                        None,
+                    )
+                    .await
+            }
+        });
+        loop {
+            let session = owned
+                .session_store
+                .get_session(&fixture.session_id)
+                .unwrap();
+            if owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &fixture.agent_id)
+                .is_none()
+            {
+                break;
+            }
+            assert!(
+                restarted.elapsed() < std::time::Duration::from_secs(2),
+                "the stopped turn is still open after the restart"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            fixture.runtime.unstopped_worker_runs_for_test(),
+            1,
+            "the worker is still owed the stop"
         );
+        recovery
+            .await
+            .expect("recovery should not panic")
+            .expect("recovery runs");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_ends_a_stopped_turn_whose_worker_stays_silent() {
+        // A relay nobody answers on.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture = delivered_fixture(&relay_url, "restart-silent", "worker-run-silent").await;
+        a_restart_ends_the_stopped_turn(
+            fixture,
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+        )
+        .await;
+        drop(listener);
+    }
+
+    /// What is stored about the turn's delivery contradicts itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_ends_a_stopped_turn_whose_delivery_is_unclear() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture = make_receipt_reconciliation_fixture(&relay_url, "restart-unclear").await;
+        fixture
+            .runtime
+            .owned
+            .mark_active_prompt_delivery(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &fixture.dispatch.prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Accepted,
+                None,
+                None,
+            )
+            .expect("the turn is stored as accepted");
+        a_restart_ends_the_stopped_turn(
+            fixture,
+            crate::session::DurablePromptDeliveryPhase::Dispatching,
+        )
+        .await;
         drop(listener);
     }
 
@@ -9557,17 +9649,19 @@ mod agent_issued_remote_cancel {
     }
 
     #[tokio::test]
-    async fn the_silence_deadline_leaves_a_peers_cancel_agent_cancelled() {
+    async fn a_silent_worker_leaves_a_peers_cancel_agent_cancelled() {
         let fixture =
             delivered_fixture("ws://127.0.0.1:9", "peer-deadline", "worker-run-silent").await;
         peer_cancels(&fixture).await;
         assert!(fixture
             .runtime
-            .end_remote_cancellation_the_worker_never_answered(
+            .end_stopped_remote_prompt(
                 &fixture.session_id,
-                &fixture.agent_id
+                &fixture.agent_id,
+                &fixture.dispatch.prompt_id,
             )
-            .expect("home ends the cancellation"));
+            .expect("home ends the cancellation")
+            .is_some());
         assert_agent_cancelled(&turn_task(&fixture));
     }
 

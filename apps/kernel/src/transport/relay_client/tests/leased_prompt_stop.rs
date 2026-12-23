@@ -1365,7 +1365,7 @@ async fn the_run_that_outlives_a_stop_holds_a_later_background_command(ends_befo
     assert_eq!(state.projected_run_state_for_test(&projected), running);
     assert_eq!(
         world.worker.lock().unwrap().submitted,
-        [first, waiting],
+        [first.clone(), waiting.clone()],
         "each message went out once"
     );
 

@@ -303,6 +303,9 @@ impl KernelRuntimeState {
                 .is_some_and(|prompt| prompt.status() == crate::session::PromptStatus::Cancelling)
         {
             let prompt = active_prompt.as_ref().expect("checked above");
+            // The stop the person pressed before the restart ends the turn, whatever its worker
+            // answers and whatever is stored about its delivery.
+            self.end_stopped_remote_prompt_after_grace(session_id, agent_id, prompt.id());
             match prompt.durable_delivery_phase() {
                 Some(crate::session::DurablePromptDeliveryPhase::Accepted)
                     if delivery_phase
@@ -343,13 +346,22 @@ impl KernelRuntimeState {
                 }
                 Some(crate::session::DurablePromptDeliveryPhase::Dispatching) => {}
                 Some(crate::session::DurablePromptDeliveryPhase::Accepted) => {
-                    // Conflicting persisted phase evidence cannot prove the worker was untouched.
-                    // Keep cancellation held rather than settling or replaying this prompt.
+                    // Conflicting persisted phase evidence cannot prove the worker was untouched:
+                    // never replay this prompt, and have the worker asked to stop it.
+                    if let Some(binding) = agent.remote_execution() {
+                        self.open_worker_stop_obligation(
+                            session_id,
+                            agent_id,
+                            binding,
+                            prompt.id(),
+                            "",
+                        )?;
+                    }
                     return Ok(true);
                 }
                 None => {
                     // Older or incomplete state has no proof tying this cancellation to a worker
-                    // run. Keep the same prompt held; never redispatch or cancel a lease by guess.
+                    // run: never redispatch it. The worker is asked about exactly this prompt.
                     return Ok(true);
                 }
             }
