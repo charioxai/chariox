@@ -687,36 +687,15 @@ impl KernelRuntimeState {
                         .unwrap_or(provider_run_id)
                         .to_string()
                 });
-                let recorded = if let Some(claude_session_id) = claude_session_id.as_deref() {
-                    owned
-                        .operational_history_store
-                        .save_claude_model_usage_with_account(
-                            session_id,
-                            &agent_id,
-                            &prompt_id,
-                            provider_run_id,
-                            claude_session_id,
-                            account_profile,
-                            recorded_at_ms,
-                            &poll_result.model_usage,
-                        )
-                } else {
-                    owned
-                        .operational_history_store
-                        .save_model_usage_with_account(
-                            session_id,
-                            &agent_id,
-                            &prompt_id,
-                            provider_run_id,
-                            provider_run.adapter_key(),
-                            account_profile,
-                            recorded_at_ms,
-                            &poll_result.model_usage,
-                        )
-                };
-                if let Err(error) = recorded {
-                    // Usage is advisory: a failed write must not block reply completion, so queue
-                    // it for retry on the next poll or usage read instead of dropping it.
+                let claude_deferred_behind_pending =
+                    claude_session_id.as_deref().is_some_and(|claude_sid| {
+                        owned
+                            .operational_history_store
+                            .has_pending_claude_model_usage(session_id, &agent_id, claude_sid)
+                    });
+                if claude_deferred_behind_pending {
+                    // Keep cumulative Claude reports for the same session strictly ordered behind
+                    // any earlier failed report without delaying turn completion.
                     owned.operational_history_store.queue_failed_model_usage(
                         crate::history::model_usage::PendingModelUsageWrite {
                             session_id: session_id.to_string(),
@@ -732,22 +711,69 @@ impl KernelRuntimeState {
                             usage: poll_result.model_usage.clone(),
                         },
                     );
-                    tracing::warn!(
-                        session_id,
-                        agent_id = %agent_id,
-                        %error,
-                        "could not record model usage; queued for retry"
-                    );
                 } else {
-                    self.evaluate_model_usage_alerts(
-                        session_id,
-                        &agent_id,
-                        provider_run_id,
-                        provider_run.provider(),
-                        account_profile,
-                        provider_run.owner_user_id(),
-                        recorded_at_ms,
-                    );
+                    let recorded = if let Some(claude_session_id) = claude_session_id.as_deref() {
+                        owned
+                            .operational_history_store
+                            .save_claude_model_usage_with_account(
+                                session_id,
+                                &agent_id,
+                                &prompt_id,
+                                provider_run_id,
+                                claude_session_id,
+                                account_profile,
+                                recorded_at_ms,
+                                &poll_result.model_usage,
+                            )
+                    } else {
+                        owned
+                            .operational_history_store
+                            .save_model_usage_with_account(
+                                session_id,
+                                &agent_id,
+                                &prompt_id,
+                                provider_run_id,
+                                provider_run.adapter_key(),
+                                account_profile,
+                                recorded_at_ms,
+                                &poll_result.model_usage,
+                            )
+                    };
+                    if let Err(error) = recorded {
+                        // Usage is advisory: a failed write must not block reply completion, so queue
+                        // it for retry on the next poll or usage read instead of dropping it.
+                        owned.operational_history_store.queue_failed_model_usage(
+                            crate::history::model_usage::PendingModelUsageWrite {
+                                session_id: session_id.to_string(),
+                                agent_id: agent_id.clone(),
+                                prompt_id: prompt_id.clone(),
+                                run_id: provider_run_id.to_string(),
+                                provider: provider_run.adapter_key().to_string(),
+                                account_provider: provider_run.provider().to_string(),
+                                claude_session_id,
+                                account_profile: account_profile.map(str::to_string),
+                                owner_user_id: provider_run.owner_user_id().to_string(),
+                                recorded_at_ms,
+                                usage: poll_result.model_usage.clone(),
+                            },
+                        );
+                        tracing::warn!(
+                            session_id,
+                            agent_id = %agent_id,
+                            %error,
+                            "could not record model usage; queued for retry"
+                        );
+                    } else {
+                        self.evaluate_model_usage_alerts(
+                            session_id,
+                            &agent_id,
+                            provider_run_id,
+                            provider_run.provider(),
+                            account_profile,
+                            provider_run.owner_user_id(),
+                            recorded_at_ms,
+                        );
+                    }
                 }
             }
         }

@@ -318,8 +318,25 @@ impl OperationalHistoryStore {
         )
     }
 
+    pub(crate) fn has_pending_claude_model_usage(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider_session_id: &str,
+    ) -> bool {
+        let queue = self
+            .pending_model_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.iter().any(|entry| {
+            entry.session_id == session_id
+                && entry.agent_id == agent_id
+                && entry.claude_session_id.as_deref() == Some(provider_session_id)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn save_claude_model_usage_with_account(
+    fn save_claude_model_usage_inner(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -341,6 +358,39 @@ impl OperationalHistoryStore {
                 id: provider_session_id,
                 totals,
             },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_claude_model_usage_with_account(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        run_id: &str,
+        provider_session_id: &str,
+        account_profile: Option<&str>,
+        recorded_at_ms: u64,
+        totals: &[ModelTurnUsage],
+    ) -> Result<(), DaemonError> {
+        // Never advance a Claude session's cumulative baseline ahead of an older queued report.
+        if self.has_pending_claude_model_usage(session_id, agent_id, provider_session_id) {
+            return Err(DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "record Claude model usage",
+                message: "older Claude model usage report for this session is still pending retry"
+                    .to_string(),
+            });
+        }
+        self.save_claude_model_usage_inner(
+            session_id,
+            agent_id,
+            prompt_id,
+            run_id,
+            provider_session_id,
+            account_profile,
+            recorded_at_ms,
+            totals,
         )
     }
 
@@ -395,7 +445,7 @@ impl OperationalHistoryStore {
         let mut flushed = Vec::new();
         while let Some(entry) = pending.pop_front() {
             let outcome = if let Some(claude_session_id) = entry.claude_session_id.as_deref() {
-                self.save_claude_model_usage_with_account(
+                self.save_claude_model_usage_inner(
                     &entry.session_id,
                     &entry.agent_id,
                     &entry.prompt_id,
@@ -1087,5 +1137,118 @@ mod tests {
         let alerts = store.flush_pending_model_usage();
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].prompt_id, "prompt-1");
+    }
+
+    #[test]
+    fn row_1513_claude_usage_stays_ordered_when_older_retry_still_fails() {
+        let scratch = crate::test_support::TestTempDir::new("row1513-claude-usage-order");
+        let store = OperationalHistoryStore::open(scratch.join("history.sqlite")).unwrap();
+        let make = |prompt_id: &str, total: u64| PendingModelUsageWrite {
+            session_id: "room".into(),
+            agent_id: "agent".into(),
+            prompt_id: prompt_id.into(),
+            run_id: "run-1".into(),
+            provider: "claude".into(),
+            account_provider: "claude".into(),
+            claude_session_id: Some("claude-sess-1".into()),
+            account_profile: Some("default".into()),
+            owner_user_id: "owner".into(),
+            recorded_at_ms: 1_700_000_000_000,
+            usage: vec![ModelTurnUsage {
+                model: "claude-sonnet-4".into(),
+                tokens: ModelTokenCounts {
+                    input_tokens: total,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    cache_write_input_tokens: 0,
+                },
+            }],
+        };
+
+        // Fail initial write for prompt A (cumulative total 100) and its first retry.
+        store.fail_next_model_usage_writes(2);
+        let entry_a = make("prompt-a", 100);
+        assert!(store
+            .save_claude_model_usage_with_account(
+                "room",
+                "agent",
+                "prompt-a",
+                "run-1",
+                "claude-sess-1",
+                Some("default"),
+                1_700_000_000_000,
+                &entry_a.usage,
+            )
+            .is_err());
+        store.queue_failed_model_usage(entry_a);
+
+        // Next batch arrives for prompt B (cumulative total 150): retry of A still fails.
+        assert!(store.flush_pending_model_usage().is_empty());
+        assert!(store.has_pending_claude_model_usage("room", "agent", "claude-sess-1"));
+
+        // Direct write of B must be refused while A is still pending, so B queues behind A
+        // instead of advancing the cumulative baseline to 150 ahead of A.
+        let entry_b = make("prompt-b", 150);
+        assert!(store
+            .save_claude_model_usage_with_account(
+                "room",
+                "agent",
+                "prompt-b",
+                "run-1",
+                "claude-sess-1",
+                Some("default"),
+                1_700_000_000_000,
+                &entry_b.usage,
+            )
+            .is_err());
+        store.queue_failed_model_usage(entry_b);
+        assert_eq!(store.pending_model_usage_count(), 2);
+
+        // Once writes recover, A (100) flushes before B (delta 50), keeping total at 150 (not 250).
+        let flushed = store.flush_pending_model_usage();
+        assert_eq!(flushed.len(), 2);
+        assert_eq!(flushed[0].prompt_id, "prompt-a");
+        assert_eq!(flushed[1].prompt_id, "prompt-b");
+        assert_eq!(
+            store
+                .turn_model_usage("room", "agent", "prompt-a", "run-1")
+                .unwrap()[0]
+                .tokens
+                .input_tokens,
+            100
+        );
+        assert_eq!(
+            store
+                .turn_model_usage("room", "agent", "prompt-b", "run-1")
+                .unwrap()[0]
+                .tokens
+                .input_tokens,
+            50
+        );
+
+        // Follow-up prompt C (cumulative total 180) computes delta 30 from baseline 150.
+        let entry_c = make("prompt-c", 180);
+        store
+            .save_claude_model_usage_with_account(
+                "room",
+                "agent",
+                "prompt-c",
+                "run-1",
+                "claude-sess-1",
+                Some("default"),
+                1_700_000_000_000,
+                &entry_c.usage,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .turn_model_usage("room", "agent", "prompt-c", "run-1")
+                .unwrap()[0]
+                .tokens
+                .input_tokens,
+            30
+        );
+        let agent_totals = store.agent_model_usage("room", "agent").unwrap();
+        assert_eq!(agent_totals[0].input_tokens, 180);
     }
 }
