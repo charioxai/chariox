@@ -13,6 +13,17 @@ export const DictationMenu = memo(function DictationMenu({ trigger, label, close
   const compact = useCompact()
   useMenuKeys(trigger, menu, close)
   useFastTouchTap(menu, compact, "button:not(:disabled)", ".provider-menu")
+  // A step with fewer lines keeps the size of the one before it and its last line keeps its place. Before the menu is placed, so it is placed by that size.
+  const tallest = useRef(0), held = useRef<HTMLElement | null>(null), shown = useRef(false)
+  useLayoutEffect(() => {
+    const panel = menu.current, last = panel?.lastElementChild as HTMLElement | null | undefined
+    if (!panel || !last) return
+    if (held.current) held.current.style.marginTop = ""
+    const height = panel.offsetHeight
+    tallest.current = Math.max(tallest.current, height)
+    held.current = height < tallest.current ? last : null
+    if (held.current) last.style.marginTop = `${tallest.current - height}px`
+  }, [children])
   useLayoutEffect(() => {
     const panel = menu.current, view = trigger.ownerDocument.defaultView
     if (!panel || !view) return
@@ -75,5 +86,13 @@ export const DictationMenu = memo(function DictationMenu({ trigger, label, close
     const selected = panel.querySelector<HTMLButtonElement>("[aria-checked=true]")
     ;(selected ?? panel.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus()
   }, [trigger])
+  useLayoutEffect(() => {
+    const panel = menu.current, doc = panel?.ownerDocument
+    if (!panel || !doc || doc.activeElement !== doc.body) return
+    if (!shown.current && isPhoneSheetMenu(panel)) return
+    // The keyboard stays in the menu when the pressed line goes.
+    panel.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus()
+  }, [children])
+  useLayoutEffect(() => { shown.current = true }, [])
   return createPortal(<div ref={menu} className={`provider-menu agent-row-options-menu${className ? ` ${className}` : ""}`} role="menu" aria-label={label} aria-busy={busy}><PhoneSheet back={close} opener={trigger} deferFocus={compact} />{children}</div>, trigger.closest<HTMLElement>(".shell") ?? trigger.ownerDocument.body)
 })
