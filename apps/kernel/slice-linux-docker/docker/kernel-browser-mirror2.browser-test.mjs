@@ -7683,6 +7683,35 @@ test("Row 1835: a scroll kept while the page was being left still counts when th
   assert.equal(host.busyInputs.parked("adapter"), 0);
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));
 
+// Row 1870: a rebuilt copy numbers its elements anew. A scroll inside the page or a form choice still means the element its viewer saw.
+const listForm = '<div id="list" style="height:80px;width:200px;overflow:auto"><div style="height:2000px">long</div></div><p id="around"><select id="s"><option>one<option>two<option>three</select></p><input id="c" type="date"><input id="d" type="date">';
+const byId = (snapshot, id) => elements(snapshot).find(([, , attrs]) => attrs.id === id)[0];
+const chosen = 'JSON.stringify([document.querySelector("#list")?.scrollTop, document.querySelector("#s")?.selectedIndex, document.querySelector("#c")?.value, document.querySelector("#d")?.value])';
+test("Row 1870: a scroll in a list and a form choice from before a rebuilt copy reach the same elements", () => mirrored(listForm, async ({ next, input, evaluate }) => {
+  const first = await next(0, true), [list, select, day] = ["list", "s", "c"].map(id => byId(first, id));
+  await evaluate("document.body.prepend(...Array.from({ length: 7 }, () => document.createElement('hr')))");
+  const second = await next(0, true); assert.notEqual(byId(second, "list"), list, "the numbers moved");
+  for (const action of [{ kind: "scroll_to", node_id: list, x: 0, y: 500 }, { kind: "set", node_id: select, selected_index: 2 }, { kind: "set", node_id: day, value: "2026-01-02" }]) assert.equal((await timed(input(first.sequence, action))).outcome, "taken", action.kind);
+  assert.equal(await evaluate(chosen), '[500,2,"2026-01-02",""]');
+  assert.notEqual((await timed(input(first.sequence, { kind: "text", node_id: day, text: "x" }))).outcome, "taken", "typing still needs the copy of now");
+}));
+for (const [what, change] of [["is gone", "document.querySelector('#s').remove()"], ["stands inside other elements", "document.body.append(document.querySelector('#s'))"], ["was replaced by one that looks the same", "document.querySelector('#s').replaceWith(document.querySelector('#s').cloneNode(true))"]])
+  test(`Row 1870: a form choice from before a rebuilt copy is refused when its element ${what}`, () => mirrored(listForm, async ({ next, input, evaluate }) => {
+    const first = await next(0, true), select = byId(first, "s");
+    await evaluate(change); await next(0, true);
+    assert.notEqual((await timed(input(first.sequence, { kind: "set", node_id: select, selected_index: 2 }))).outcome, "taken");
+    await settle(4500); assert.equal(await evaluate("document.querySelector('#s')?.selectedIndex ?? 0"), 0);
+  }));
+test("Row 1870: what was scrolled and chosen while a next page took 12 s and did not come is there afterwards", () => mirrored(`<a id="go" href="/slow">go on</a>${listForm}`, async context => {
+  const { next, input, evaluate, requested, host } = context, snapshot = await next(0, true), [list, select, day] = ["list", "s", "c"].map(id => byId(snapshot, id));
+  await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
+  for (const action of [{ kind: "scroll_to", node_id: list, x: 0, y: 500 }, { kind: "set", node_id: select, selected_index: 2 }, { kind: "set", node_id: day, value: "2026-01-02" }]) { const { outcome, ms } = await timed(input(snapshot.sequence, action)); assert.equal(outcome, "taken", action.kind); assert.ok(ms < 1500, `${action.kind} was answered in ${ms} ms`); }
+  let resets = 0; const until = performance.now() + 25000;
+  while (performance.now() < until && await Promise.race([evaluate(chosen), settle(500)]) !== '[500,2,"2026-01-02",""]') { const packet = await next(100).catch(() => null); if (packet?.reset) resets++; await settle(100); }
+  assert.equal(await evaluate(chosen), '[500,2,"2026-01-02",""]'); assert.equal(host.busyInputs.parked("adapter"), 0);
+  assert.ok(resets > 0 || snapshot.sequence < [...host.mirror.streams.values()][0].resetAt, "the copy was rebuilt meanwhile");
+}, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 12000 } }));
+
 test("Row 1835: after a load that comes to nothing the page that stays stands where it was scrolled to, and so after a second one", () => mirrored(tallLeavingPage, async context => {
   const { snapshot, field } = await beginLeaving(context), { input, evaluate, requested, host } = context, to = y => timed(input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y }));
   const stands = async y => { const at = performance.now(); while (performance.now() - at < 9000) { if (await evaluate("scrollY") === y) return true; await settle(50); } return false; };

@@ -1004,7 +1004,7 @@ export class Mirror2 {
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
     if (stream.document_id !== tab.document_id) {
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
-      stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
+      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
       stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
@@ -1042,6 +1042,7 @@ export class Mirror2 {
         const snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
         this.host.timing?.('mirror2_snapshot', snapshotAt);
         if (snap.resync) return snap;
+        stream.snapshotCopy = snap.copy;
         // The sheets and the closed roots with the child frames do not depend on each other: they overlap, as they cost the page's
         // main thread and the CDP round trips in turn (a page full of custom elements took 0.5 s to inspect before its sheets began).
         const sheetsAt = timestamp();
@@ -1339,6 +1340,8 @@ export class Mirror2 {
     if (packet.nodes) packet.nodes = encodeMirrorRecords(packet.nodes, null);
     if (packet.ops) packet.ops = packet.ops.map(op => op.op === 'children' ? { ...op, nodes: encodeMirrorRecords(op.nodes, op.id) } : op);
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
+    // Row 1870: which copy of the page the viewer saw at which sequence, and what changed in it since.
+    if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity }].slice(-3);
     if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     if (reset) stream.pageScroll = JSON.stringify(header.scroll);
@@ -2183,15 +2186,19 @@ export class Mirror2 {
     if (stream.tab_id !== tab.tab_id || stream.document_id !== tab.document_id) throw new Error('MP-11: stale mirror input document');
     if (stream.policy !== this.host.protection) throw new Error('MP-11: stale mirror protection policy');
     // Epochs are sequences of this document's current snapshot, never a wall clock.
-    const action = input.action, generation = this.host.generation;
+    let action = input.action; const generation = this.host.generation;
     // Keys already in flight follow native focus on this same document. A
     // reconstructed observation does not cancel them or let Enter overtake a
     // refused letter's retry. Addressed input still needs its observed base.
     const nativeFocus = action?.kind === 'key' || action?.kind === 'text' && action.node_id === undefined;
     // Row 1835: where the page itself stands depends on no node of a copy, so a copy rebuilt meanwhile does not cancel it.
-    const wholePage = action?.kind === 'scroll_to' && (action.node_id ?? null) === null;
-    if (stream.fallback || !Number.isSafeInteger(input.sequence) || input.sequence < 1 || input.sequence > stream.issued || !nativeFocus && !wholePage && input.sequence < stream.resetAt) throw new MirrorInputEpochRefusal();
     const validId = id => typeof id === 'string' && /^n[1-9][0-9]{0,15}$/.test(id);
+    // Row 1870: a scroller's place and a control's state name an element of the copy the viewer saw. The page still knows that
+    // element after a rebuild. An element of a cross-origin frame is not looked up.
+    const earlier = ['scroll_to', 'set'].includes(action?.kind) && input.sequence < stream.resetAt && validId(action.node_id) && !slotOf(action.node_id)
+      ? stream.copies?.findLast(entry => entry.sequence <= input.sequence) : undefined;
+    const wholePage = action?.kind === 'scroll_to' && (action.node_id ?? null) === null;
+    if (stream.fallback || !Number.isSafeInteger(input.sequence) || input.sequence < 1 || input.sequence > stream.issued || !nativeFocus && !wholePage && !earlier && input.sequence < stream.resetAt) throw new MirrorInputEpochRefusal();
     if (!action || typeof action.kind !== 'string') throw new Error('MP-11: invalid mirror input');
     if (['click', 'move', 'focus', 'scroll', 'blur', 'set'].includes(action.kind) && !validId(action.node_id) || action.kind === 'selection' && (!validId(action.anchor_id) || !validId(action.focus_id))) throw new Error('MP-11: invalid mirror input');
     if (action.kind === 'move' && (!Number.isFinite(action.x) || !Number.isFinite(action.y)) || action.kind === 'click' && action.button !== undefined && !['middle', 'right'].includes(action.button)) throw new Error('MP-11: invalid mirror input');
@@ -2204,7 +2211,7 @@ export class Mirror2 {
       ? (stream.clickSequence ?? stream.attrSequence)
       : stream.identity ?? new Map();
     // Row 1106: a hover move is never refused here; the move branch skips it only on a changed identity.
-    if (action.kind !== 'move') for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
+    if (action.kind !== 'move' && !earlier) for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
     const inputNow = Date.now();
     // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
     // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
@@ -2240,6 +2247,15 @@ export class Mirror2 {
     };
     const call = async expression => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); assertEpoch(); const value = await this.evaluate(world, expression).catch(translateStale); assertEpoch(); return value; };
     const m = world.ref;
+    // The target (or live focused leaf) and its ancestry must be part of the viewer's applied epoch.
+    const seen = (ids, { introduced, identity } = stream) => { for (const id of ids) { const at = introduced?.get(id); if (!at || at > input.sequence || (identity.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target'); } };
+    let sameCopy = '';
+    if (earlier) {
+      const now = await call(`${m}.inThisCopy(${earlier.copy}, ${JSON.stringify(action.node_id)})`);
+      if (!now) throw new MirrorInputEpochRefusal();
+      seen(now.seen, earlier);
+      action = { ...action, node_id: now.id }; sameCopy = `${m}.requireCopy(${now.copy}) && `;
+    }
     // Nodes of a mirrored cross-origin frame live in that frame's own world.
     const frameOf = id => { const slot = id ? slotOf(id) : 0; if (!slot) return null; const entry = stream.frameSlots.get(slot); if (!entry) throw new Error('MP-11: changed mirror input target'); return entry; };
     const inFrame = async (entry, expression) => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); const value = await this.evaluate(entry.child, expression).catch(translateStale); assertEpoch(); return value; };
@@ -2367,7 +2383,7 @@ export class Mirror2 {
         const payload = watch.length ? { node_id: action.node_id ?? null, x: action.x, y: action.y, watch } : { node_id: action.node_id ?? null, x: action.x, y: action.y };
         stream.scrollToInFlight = (stream.scrollToInFlight ?? 0) + 1;
         let out;
-        try { out = await call(`${m}.scrollTo(${JSON.stringify(payload)})`); }
+        try { out = await call(`${sameCopy}${m}.scrollTo(${JSON.stringify(payload)})`); }
         finally { stream.scrollToInFlight = Math.max(0, (stream.scrollToInFlight ?? 1) - 1); }
         const pos = Array.isArray(out) ? out : out.pos;
         const movedAt = Math.max((stream.movedAt ?? 0) + 1, Date.now());
@@ -2388,13 +2404,11 @@ export class Mirror2 {
         wakeTiles();
       } };
     }
-    // The target (or live focused leaf) and its ancestry must be part of the viewer's applied epoch.
-    const seen = ids => { for (const id of ids) { const at = stream.introduced?.get(id); if (!at || at > input.sequence || (stream.identity.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target'); } };
     if (['focus', 'blur', 'set'].includes(action.kind)) {
-      const entry = frameOf(action.node_id), request = { ...action, node_id: entry ? localId(action.node_id) : action.node_id }, expression = `${m}.${action.kind}(${JSON.stringify(request)})`;
+      const entry = frameOf(action.node_id), request = { ...action, node_id: entry ? localId(action.node_id) : action.node_id }, expression = `${sameCopy}${m}.${action.kind}(${JSON.stringify(request)})`;
       return { perform: async () => {
         // Protocol 492: a committed control state names a control the viewer saw, inside a document it saw.
-        if (action.kind === 'set') { if (entry) { seen((await inFrame(entry, `${m}.ancestry(${JSON.stringify(request.node_id)})`)).map(id => rebaseId(id, entry.slot))); for (const level of hosts(entry)) seen((await onHost(level, `${m}.ancestry(${JSON.stringify(ownerOf(level))})`)).map(id => rebaseId(id, level.hostSlot))); } else seen(await call(`${m}.ancestry(${JSON.stringify(action.node_id)})`)); }
+        if (action.kind === 'set' && !earlier) { if (entry) { seen((await inFrame(entry, `${m}.ancestry(${JSON.stringify(request.node_id)})`)).map(id => rebaseId(id, entry.slot))); for (const level of hosts(entry)) seen((await onHost(level, `${m}.ancestry(${JSON.stringify(ownerOf(level))})`)).map(id => rebaseId(id, level.hostSlot))); } else seen(await call(`${m}.ancestry(${JSON.stringify(action.node_id)})`)); }
         await (entry ? inFrame(entry, expression) : call(expression));
       } };
     }
