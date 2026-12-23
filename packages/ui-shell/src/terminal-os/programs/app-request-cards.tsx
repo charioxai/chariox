@@ -35,7 +35,7 @@ const AppRequestSheet = memo(function AppRequestSheet({ context, onClose }: { re
         {interaction.title ? <strong>{interaction.title}</strong> : null}
         <p className="interaction-message">{interaction.message}</p>
         {custom ? <label className="work-editor-field"><span>{custom.description || custom.label}</span>
-          <input className="ui-input" type="text" autoComplete="off" autoCapitalize="none" spellCheck={false} value={reply} placeholder={custom.placeholder} disabled={pending} onInput={event => setReply(event.currentTarget.value)} onKeyDown={event => { if (cancelPhoneField(event, () => setReply(""))) return; if (event.key === "Enter" && !event.nativeEvent.isComposing && !unready && !pending) { event.preventDefault(); onSend({ id: custom.id }, reply) } }} />
+          <input className="ui-input" type="text" data-dictation-own="" autoComplete="off" autoCapitalize="none" spellCheck={false} value={reply} placeholder={custom.placeholder} disabled={pending} onInput={event => setReply(event.currentTarget.value)} onKeyDown={event => { if (cancelPhoneField(event, () => setReply(""))) return; if (event.key === "Enter" && !event.nativeEvent.isComposing && !unready && !pending) { event.preventDefault(); onSend({ id: custom.id }, reply) } }} />
         </label> : null}
         {failed ? <p role="alert">{failed}</p> : null}
         <div className="dialog-actions">

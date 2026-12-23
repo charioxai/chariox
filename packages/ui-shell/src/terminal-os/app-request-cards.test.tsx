@@ -12,6 +12,7 @@ import { DataProvider } from "./data/data-context.js"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { NotificationBanners } from "./notification-banner.js"
 import { NotificationCenterWindow } from "./notification-center/notification-center-window.js"
+import { isDictatableField } from "./phone-field-dictation.js"
 import { AppRequestCards } from "./programs/app-request-cards.js"
 import { appViewStyles } from "./programs/app-view-styles.js"
 
@@ -73,7 +74,7 @@ function machine() {
       // As the machine does it: an answer sent to a Room needs one, and these cards belong to none.
       if (request.RespondToInteraction) { if (!request.RespondToInteraction.session_id) throw new Error("session `` was not found"); return { InteractionResponded: request.RespondToInteraction } }
       if (request.AnswerUserDomainInteraction) return { UserDomainInteractionAnswered: { interaction_id: request.AnswerUserDomainInteraction.interaction_id } }
-      if (request.GrantAppFolder) return request.GrantAppFolder.path === "/missing" ? { AppRequestFailed: { code: "not_found", message: "There is no folder /missing on Desk." } } : { AppFolderGranted: { installation_id: "docs", operation_id: "op-folder", grant: {} } }
+      if (request.GrantAppFolder) return request.GrantAppFolder.path === "/missing" ? { AppRequestFailed: { code: "not_found" } } : { AppFolderGranted: { installation_id: "docs", operation_id: "op-folder", grant: {} } }
       throw new Error(`unexpected ${Object.keys(request)[0]}`)
     },
   } as unknown as Navigator
@@ -137,7 +138,7 @@ test("a folder an App asks for is named on the App's own window, and a path the 
   assert.match(host.textContent ?? "", /Docs asks for a folder/)
   await type(host.querySelector<HTMLInputElement>("[data-inline-reply] input")!, "/missing")
   await press('[data-action="reply-interaction-inline"]')
-  assert.match(host.querySelector("[role=alert]")?.textContent ?? "", /There is no folder \/missing on Desk/)
+  assert.match(host.querySelector("[role=alert]")?.textContent ?? "", /There is no such folder on that machine/)
   assert.equal(host.querySelector<HTMLInputElement>("[data-inline-reply] input")!.value, "/missing", "the path stays to correct")
   await type(host.querySelector<HTMLInputElement>("[data-inline-reply] input")!, "~/Music")
   await press('[data-action="reply-interaction-inline"]')
@@ -163,6 +164,7 @@ test("on the phone the sheet for a folder has a field for its path", async t => 
   const approve = sheet.querySelector<HTMLButtonElement>('[data-choice-id="approve_folder"]')!
   assert.match(sheet.querySelector("label")?.textContent ?? "", /The folder on Desk/)
   assert.equal(approve.disabled, true, "nothing named yet")
+  assert.equal(isDictatableField(sheet.querySelector("input")), false, "no Dictate button lies over Approve while the path is typed")
   await type(sheet.querySelector("input")!, "~/Music")
   assert.equal(approve.disabled, false)
   await act(async () => { approve.click(); await new Promise(done => setTimeout(done, 20)) })
