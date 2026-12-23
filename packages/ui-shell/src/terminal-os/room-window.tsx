@@ -7,6 +7,7 @@ import { retireOsRoomPreview } from "../platform/os-view-cache-page.js"
 // kernel's own transcripts; the window never talks to a provider.
 import { KernelStatus } from "./kernel-status.js"
 import { reportUiError } from "./ui-error.js"
+import { useStillLoading } from "./loading-patience.js"
 import { createPortal } from "react-dom"
 import { usePanelResize, panelResizeKey } from "./use-panel-resize.js"
 import { useRoomNarrow } from "./use-room-narrow.js"
@@ -29,7 +30,7 @@ import { isLinkDeveloperToolKey } from "./link-developer-tool.js"
 import { LinkDeveloperTool } from "./link-developer-panel.js"
 import { FilesRoomView, RoomExtensions, SlicesWindowChunk } from "./lazy-surfaces.js"
 import { RoomHidden } from "./room-hidden.js"
-import { useRoomApps } from "./room-apps.js"
+import { useOwnerRoomApps } from "./room-apps.js"
 import { PlaceholderView } from "./programs/program-window.js"
 import { useDeviceTransfers } from "./programs/files/files-device-transfers.js"
 import { filesReducer, initialFilesState, type FilesView } from "./programs/files/files-state.js"
@@ -111,6 +112,9 @@ const catalogLabels: Readonly<Record<(typeof roomCatalogViews)[number], ViewLabe
   browser: { label: "Browser", icon: "browser" }, terminal: { label: "Terminal", icon: "code" }, files: { label: "Files", icon: "folder" }, vault: { label: "Vault", icon: "vault" },
   history: { label: "History", icon: "history" }, extensions: { label: "Extensions", icon: "extensions" }, notifications: { label: "Notification center", icon: "bell" }, slices: { label: "Slices", icon: "slices" },
 }
+
+/** The views the kernel leaves to the Room's owner. */
+const isOwnerView = (view: (typeof roomCatalogViews)[number]): boolean => view === "browser" || view === "terminal" || view === "files" || view === "extensions"
 
 export type RoomViewActions = WorkflowActions & {
   readonly select: (view: string) => void
@@ -225,6 +229,9 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   // Subscribe only to this Room's kernel and any remote kernels hosting its agents so unrelated kernel heartbeats do not re-render the Room.
   const roomKernels = useRoomKernels(navigator, kernelId, remoteKernelIds)
   const kernel = roomKernels[kernelId]
+  // While the person's own machine has not answered, the "Open a view" menu keeps the places of the owner's views and says they are loading. On a machine someone shared with them it says nothing of these views.
+  const ownerViewsPending = !viewerOwnsRoom && kernel !== undefined && !kernel.shared && state.phase !== "ready" && state.phase !== "archived"
+  const ownerViewsLoading = useStillLoading(ownerViewsPending, `${kernelId}:${roomId}`)
   // A pane with nothing to show says why when the one shared link state is certain of it; a Room opened from remembered state while its kernel is gone is not an empty frame.
   const terminalLine = terminalLinkLine(kernel?.link)
   const connectivity = kernel ? kernelConnectivity(kernel) : null
@@ -437,7 +444,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   const compact = useCompact()
   const openMenu = useRef<HTMLDivElement>(null)
   // An App's view is the owner's: the kernel answers its open and its calls to the owner only, so only the owner is offered Apps.
-  const apps = useRoomApps(navigator, kernelId, roomId, menu && viewerOwnsRoom)
+  const apps = useOwnerRoomApps(navigator, kernelId, roomId, menu && (viewerOwnsRoom || ownerViewsPending))
   useChoiceMenu(menu ? openTrigger.current : null, openMenu, () => setMenu(false), apps)
   useFastTouchTap(openMenu, compact && menu, 'button[role="menuitem"]:not(:disabled)', ".room-view-open-menu")
   const decisions = useMemo(() => paneDecisions(roomAgents, state.decisions), [roomAgents, state.decisions])
@@ -848,7 +855,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
           ))}
           <div className="room-open-menu-anchor">
             <ActionControl action="room.view_open"><button type="button" ref={openTrigger} className="nav-row nav-row-primary room-open-view" data-room-action="open-view" data-action="open-room-view" aria-label="Open a view" data-tooltip-shortcut="openRoomView" data-tooltip="Open a view" aria-haspopup="menu" aria-expanded={menu} onClick={() => { void loadRoomBrowser(); void loadRoomTerminal(); setMenu(value => !value) }}><Icon name="plus" /><span className="room-open-label">Open</span></button></ActionControl>
-            {menu ? createPortal(<div ref={openMenu} className="provider-menu room-view-open-menu" role="menu" aria-label="Open a view"><PhoneSheet back={() => setMenu(false)} opener={openTrigger.current} deferFocus={compact} />{roomCatalogViews.filter(view => (view !== "terminal" || terminalAllowed) && (view !== "browser" || viewerOwnsRoom) && (view !== "files" || viewerOwnsRoom) && (view !== "extensions" || viewerOwnsRoom)).map(view => <ActionControl key={view} action="room.view_open"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-view={view} onClick={() => { setMenu(false); views.open(view) }}><Icon name={catalogLabels[view].icon} /><span>{catalogLabels[view].label}</span>{open.includes(view) ? <small>Open</small> : null}</button></ActionControl>)}{apps.map(app => <ActionControl key={app.installationId} action="room.app_open"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-app={app.installationId} data-tooltip={app.name} data-tooltip-overflow="span" onClick={() => { setMenu(false); views.openApp(app.installationId, app.name, app.windowMode) }}><Icon name="grid" /><span>{app.name}</span></button></ActionControl>)}</div>, openTrigger.current!.closest(".shell")!) : null}
+            {menu ? createPortal(<div ref={openMenu} className="provider-menu room-view-open-menu" role="menu" aria-label="Open a view"><PhoneSheet back={() => setMenu(false)} opener={openTrigger.current} deferFocus={compact} />{roomCatalogViews.filter(view => !isOwnerView(view) || (viewerOwnsRoom || ownerViewsPending) && (view !== "terminal" || roomBrowser !== undefined)).map(view => <ActionControl key={view} action="room.view_open"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-view={view} disabled={ownerViewsPending && isOwnerView(view)} onClick={() => { setMenu(false); views.open(view) }}><Icon name={catalogLabels[view].icon} /><span>{catalogLabels[view].label}</span>{ownerViewsPending && isOwnerView(view) ? ownerViewsLoading ? <small>Loading…</small> : null : open.includes(view) ? <small>Open</small> : null}</button></ActionControl>)}{apps.map(app => <ActionControl key={app.installationId} action="room.app_open"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-app={app.installationId} disabled={ownerViewsPending} data-tooltip={app.name} data-tooltip-overflow="span" onClick={() => { setMenu(false); views.openApp(app.installationId, app.name, app.windowMode) }}><Icon name="grid" /><span>{app.name}</span></button></ActionControl>)}</div>, openTrigger.current!.closest(".shell")!) : null}
           </div>
         </nav>
         <div className="room-panel-regions">
