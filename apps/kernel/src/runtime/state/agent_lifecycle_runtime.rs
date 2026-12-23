@@ -1654,6 +1654,15 @@ impl KernelRuntimeState {
         &self,
         task: &AgentTaskExecution,
     ) -> Result<(), DaemonError> {
+        self.release_held_task_after(task, None).await
+    }
+    /// `failure` is how the follow-up turn failed that releases the task. The run can still look
+    /// alive then: its end is handled after the batch that reported it.
+    pub(super) async fn release_held_task_after(
+        &self,
+        task: &AgentTaskExecution,
+        failure: Option<&crate::provider::TurnOutcome>,
+    ) -> Result<(), DaemonError> {
         let source = crate::session::PromptQueueItem::new(
             task.prompt_id.clone(),
             "kernel-supervisor",
@@ -1667,7 +1676,14 @@ impl KernelRuntimeState {
             return Ok(());
         }
         if settlement.is_none() {
-            if let Some((held, outcome)) = self.owned.held_task_of_ended_run(task) {
+            let failed = failure
+                .filter(|outcome| outcome.is_error())
+                .and_then(|outcome| {
+                    let held = self.owned.background_holds.get(&task.task_id)?;
+                    Some((held, outcome.clone()))
+                })
+                .or_else(|| self.owned.held_task_of_ended_run(task));
+            if let Some((held, outcome)) = failed {
                 return self.fail_held_task(&task.task_id, held, &outcome).await;
             }
             // Row 1899: a task is held only after its turn ended in order. One that said nothing

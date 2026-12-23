@@ -1081,7 +1081,7 @@ impl KernelRuntimeState {
             Some(super::provider_turn_adoption::HeldRelease::LeasedNotification { .. })
         );
         if let Some(release) = held_release {
-            self.release_held_after_own_turn(session_id, release)
+            self.release_held_after_own_turn(session_id, release, failure.as_ref())
                 .await?;
         }
         for completion in &completions {

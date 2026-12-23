@@ -284,11 +284,12 @@ impl KernelRuntimeState {
 
     /// Finishes the held task of a notification turn that ended before adoption, now that the
     /// batch that ended it is in history. A task no longer held (settled meanwhile) is left as
-    /// it is.
+    /// it is. `failure` is how that batch says the turn failed.
     pub(super) async fn release_held_after_own_turn(
         &self,
         session_id: &str,
         release: HeldRelease,
+        failure: Option<&crate::provider::TurnOutcome>,
     ) -> Result<(), DaemonError> {
         match release {
             HeldRelease::LeasedNotification {
@@ -332,7 +333,7 @@ impl KernelRuntimeState {
                     &provider_run_id,
                 )? {
                     if task.prompt_id == prompt_id {
-                        Box::pin(self.release_held_task(&task)).await?;
+                        Box::pin(self.release_held_task_after(&task, failure)).await?;
                     }
                 }
                 Ok(())

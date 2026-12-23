@@ -49,7 +49,7 @@ impl BackgroundHolds {
                 notification_started: false,
             });
     }
-    fn get(&self, task_id: &str) -> Option<HeldTask> {
+    pub(super) fn get(&self, task_id: &str) -> Option<HeldTask> {
         self.lock().get(task_id).cloned()
     }
     pub(super) fn note_output_of_run(&self, run: &str, active_prompt: Option<&str>) {

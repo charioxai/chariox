@@ -2496,6 +2496,61 @@ async fn row1899_a_silent_held_turn_whose_program_ended_is_failed_not_finished()
     assert_eq!(told[0]["outcome"]["kind"], "provider_crashed", "{told:?}");
 }
 
+/// Row 1899: the follow-up turn about the command waits behind a message, and the provider stops
+/// before it says anything. The batch that reports the stop releases the held task before the run
+/// is retired: its parent hears of the failure, not of a finish.
+#[tokio::test]
+async fn row1899_a_silent_held_turn_whose_waiting_follow_up_turn_crashes_is_failed() {
+    let team = silent_child_with_a_call_running("row1899-follow-up-crash").await;
+    status_message(&team, false).await;
+    apply_own_turn(
+        &team,
+        ProviderOwnTurnSignal::Running,
+        false,
+        vec![ended_at(crate::session::unix_epoch_ms())],
+    )
+    .await;
+    let owned = &team.runtime.owned;
+    let session = owned.session_store.get_session(&team.room).unwrap();
+    assert!(owned
+        .prompt_state_owner
+        .provider_turn_pending(&session, &team.child, &team.child_run));
+    assert!(working(&team));
+    // The kernel handles the run's end only after this batch: held here, the run is still alive
+    // when the task is released.
+    assert_ne!(
+        owned
+            .provider_store
+            .get_run(&team.child_run)
+            .unwrap()
+            .state(),
+        crate::provider::ProviderRunState::Ended
+    );
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                prompt_completed: true,
+                terminal_failure: Some(
+                    "Claude stopped unexpectedly before finishing the reply".into(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        sweep(&team).await;
+    }
+    assert!(!working(&team));
+    let told = finishes_of_held_task(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["success"], false, "{told:?}");
+    assert_ne!(told[0]["outcome"]["kind"], "completed", "{told:?}");
+}
+
 /// The running turn of `task` waits on a watched program.
 fn wait_on_program(team: &Team, task: &AgentTaskExecution) {
     let store = &team.runtime.owned.durable_state_store;
