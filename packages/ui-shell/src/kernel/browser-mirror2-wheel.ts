@@ -138,8 +138,8 @@ export class Mirror2Wheel {
   private steps = new WeakMap<Element, number>() // the previous step's time per scroller
   private frame = 0
   private readonly onTick: FrameRequestCallback = () => this.tick()
-  // `anchored`: Chrome itself keeps this scroller's place when its content changes (scroll anchoring).
-  constructor(private request: (fn: FrameRequestCallback) => number, private cancelFrame: (handle: number) => void, private anchored: (el: Element) => boolean = () => false) {}
+  // `anchored`: Chrome itself keeps the place of this document's own scroller when its content changes (scroll anchoring).
+  constructor(private request: (fn: FrameRequestCallback) => number, private cancelFrame: (handle: number) => void, private anchored: (doc: Document) => boolean = () => false) {}
   private write(glide: Glide): void {
     const { el } = glide, options = { left: glide.x, top: glide.y, behavior: 'instant' as ScrollBehavior }
     if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
@@ -149,7 +149,7 @@ export class Mirror2Wheel {
   // goes on from there with its remaining travel.
   private follows(glide: Glide): boolean {
     const [x, y] = position(glide.el)
-    if (!this.anchored(glide.el)) return Math.abs(x - glide.x) < 1 && Math.abs(y - glide.y) < 1
+    if (!root(glide.el) || !this.anchored(glide.el.ownerDocument)) return Math.abs(x - glide.x) < 1 && Math.abs(y - glide.y) < 1
     if (x !== glide.at[0] || y !== glide.at[1]) this.displace(glide, x - glide.at[0], y - glide.at[1])
     return true
   }

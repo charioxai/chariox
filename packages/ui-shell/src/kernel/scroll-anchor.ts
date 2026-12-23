@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Which content Chrome keeps in place when a page changes above it (its scroll anchoring), for a browser that has none (Safari).
 export interface ScrollAnchor { node: Element | Text; top: number }
 
@@ -59,7 +61,7 @@ export const scrollAnchors = (doc: Document, opaque: (el: Element, style: CSSSty
         const style = view.getComputedStyle(el)
         if (style.display === 'none') continue
         if (style.display === 'contents') { if (style.overflowAnchor !== 'none') walk(el); continue }
-        if (style.overflowX === 'visible' && style.overflowY === 'visible' || el === doc.body && root.overflowX === 'visible' && root.overflowY === 'visible') rect.bottom = Math.max(rect.bottom, box.top + el.clientTop + el.scrollHeight)
+        if (style.overflowY === 'visible' || el === doc.body && root.overflowX === 'visible' && root.overflowY === 'visible') rect.bottom = Math.max(rect.bottom, box.top + el.clientTop + el.scrollHeight)
       }
       const shown = seen(rect)
       if (!shown) continue

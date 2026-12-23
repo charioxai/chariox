@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A page changes above or beside what the person reads. The view of the kernel's page ends where plain Chrome does: the same
 // changes run in both, in one real Chromium, and the two scroll positions are compared.
@@ -79,7 +80,7 @@ for (const native of [true, false]) test(`the page keeps its place as in Chrome$
   })
 })
 
-test('a wheel scroll goes its whole way when something above changes under it', async t => {
+async function scrolling(t) {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 800, height: 600 } })
@@ -89,7 +90,8 @@ test('a wheel scroll goes its whole way when something above changes under it', 
   await page.goto('https://viewer.invalid/')
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
   await page.evaluate(async ({ blocks, css }) => {
-    const view = window.view = new Mirror.BrowserMirror2Renderer(document.querySelector('#pane'), async () => ({ accepted: true }))
+    const sentActions = window.sentActions = []
+    const view = window.view = new Mirror.BrowserMirror2Renderer(document.querySelector('#pane'), async action => { sentActions.push(action); return { accepted: true } })
     await view.ready()
     const ids = new Map([['body', 'n5']]); blocks.forEach(([id], i) => ids.set(id, `n${10 + i}`))
     await view.apply({ wire: 2, subscription_id: 's', tab_id: 't', generation: 1, document_id: 'd', css_width: 800, css_height: 600, device_scale_factor: 1, scroll: [0, 1000], focused: null, selection: null, resources: [], tiles: [],
@@ -100,12 +102,30 @@ test('a wheel scroll goes its whole way when something above changes under it', 
       ] })
     view.setInteractive?.(true)
     for (let i = 0; i < 40 && !view.painted; i++) await new Promise(resolve => setTimeout(resolve, 10))
-    // A picture or font that arrives between two packets: the layout changes on the first frame of the scroll.
-    const { contentWindow: win, contentDocument: doc } = view.frame
-    win.addEventListener('scroll', () => { if (win.scrollY > 1000) doc.getElementById('ad').style.height = '80px' })
   }, { blocks: single, css })
   await page.mouse.move(400, 300)
+  return page
+}
+test('a wheel scroll goes its whole way when something above changes under it', async t => {
+  const page = await scrolling(t)
+  // A picture or font that arrives between two packets: the layout changes on the first frame of the scroll.
+  await page.evaluate(() => {
+    const { contentWindow: win, contentDocument: doc } = view.frame
+    win.addEventListener('scroll', () => { if (win.scrollY > 1000) doc.getElementById('ad').style.height = '80px' })
+  })
   await page.mouse.wheel(0, 120)
   await page.waitForTimeout(700)
   assert.equal(await page.evaluate(() => view.frame.contentWindow.scrollY), 1200)
+})
+test('a late picture on a page at rest is no scroll of the viewer', async t => {
+  const page = await scrolling(t)
+  await page.mouse.wheel(0, 120)
+  await page.waitForTimeout(1500)
+  const sent = await page.evaluate(async () => {
+    const before = sentActions.length
+    view.frame.contentDocument.getElementById('ad').style.height = '80px'
+    await new Promise(resolve => setTimeout(resolve, 300))
+    return { sent: sentActions.slice(before), y: view.frame.contentWindow.scrollY }
+  })
+  assert.deepEqual(sent, { sent: [], y: 1120 })
 })

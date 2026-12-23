@@ -537,7 +537,7 @@ export class BrowserMirror2Renderer {
   private deferredFlushTimer: ReturnType<typeof setTimeout> | undefined
   private atRestAnchor: { base: [number, number]; timer: ReturnType<typeof setTimeout> } | null = null
   private scrollCooldownSuppressed = false // after a click/key handoff: the in-flight scroll_to answer ends viewer ownership at once
-  private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle), el => this.placeKept && el.ownerDocument === this.doc)
+  private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle), doc => this.placeKept && doc === this.doc)
   private scrollPendingForDoc(): boolean {
     return [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId)
       || this.queue.some(q => q.action.kind === 'scroll_to' && q.epoch.document_id === this.documentId)
@@ -1936,6 +1936,14 @@ export class BrowserMirror2Renderer {
     if (!this.doc || this.placeKept === on) return
     this.placeKept = on; this.scrollAnchoring(this.doc)
   }
+  private placeTimer: ReturnType<typeof setTimeout> | undefined
+  // On while the viewer's root scroll leads, off by itself once it has come to rest.
+  private keepPlaceWhileScrolling(): void {
+    clearTimeout(this.placeTimer); this.placeTimer = undefined
+    const left = SCROLL_ANCHORING && this.doc && !this.disposed ? this.targetScrollRemainingMs(this.doc) : 0
+    this.keepPlace(left > 0)
+    if (left > 0) this.placeTimer = setTimeout(() => this.keepPlaceWhileScrolling(), Math.ceil(left))
+  }
   // A browser without scroll anchoring (Safari): the anchors Chrome would choose, before DOM/CSS deltas are applied.
   private pickScrollAnchors(doc: Document, packetOps?: readonly Mirror2Op[]): readonly ScrollAnchor[] {
     const view = doc.defaultView, html = doc.documentElement, body = doc.body
@@ -2039,6 +2047,7 @@ export class BrowserMirror2Renderer {
     this.deferredRoot = null
     this.clearDeferredScrollFlush()
     this.scrollCooldownSuppressed = false
+    this.keepPlaceWhileScrolling()
   }
   private applyElementScroll(element: Element, x: number, y: number): void {
     const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
@@ -2726,7 +2735,7 @@ export class BrowserMirror2Renderer {
     const at = performance.now()
     this.localScrollAt = at; this.kernelOwnsScroll = false; this.scrollCooldownSuppressed = false; this.scrollTargets.add(target)
     this.localScrollByTarget.set(target, at); this.kernelOwnsByTarget.set(target, false)
-    if (target === this.doc) { this.localRootScrollAt = at; this.keepPlace(SCROLL_ANCHORING) }
+    if (target === this.doc) { this.localRootScrollAt = at; this.keepPlaceWhileScrolling() }
     // Flush the first scroll in a frame via microtask (avoiding an extra +16.7ms rAF delay after
     // Mirror2Wheel's own rAF step), then pace follow-up scrolls within the same frame to the next rAF.
     if (!this.scrollFrame && !this.scrollFlushQueued) {
@@ -3608,7 +3617,7 @@ export class BrowserMirror2Renderer {
       const outdatedScroll = includedScroll !== undefined && includedScroll < this.rootScrollExpected
       const mayAnchor = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest)
       const anchors = mayAnchor && !SCROLL_ANCHORING ? this.pickScrollAnchors(this.doc, packet.ops) : [], placeBefore = this.doc.defaultView?.scrollY ?? 0
-      this.keepPlace(SCROLL_ANCHORING && mayAnchor)
+      this.keepPlace(SCROLL_ANCHORING && (mayAnchor || !this.navigation.holding && this.targetScrolling(this.doc)))
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       if (!packet.reset && complete.length > 0) {
@@ -3703,7 +3712,7 @@ export class BrowserMirror2Renderer {
         this.outdatedRoot = outdatedScroll && (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)
         this.scheduleDeferredScrollFlush()
       }
-      this.keepPlace(SCROLL_ANCHORING && this.targetScrolling(this.doc))
+      this.keepPlaceWhileScrolling()
       mark('apply_scroll')
       this.navigation.present(packet.snapshot_complete === true || packet.snapshot_viewport_complete === true)
       mark('apply_present')
@@ -4011,7 +4020,7 @@ export class BrowserMirror2Renderer {
     this.clearAllCheckedHolds()
     this.cancelPendingMove(); if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
     this.previewUrl = undefined
-    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.disposed = true; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.disposed = true; clearTimeout(this.placeTimer); this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const owner = this.container.ownerDocument
     owner.removeEventListener('keydown', this.holdKeys, true)
     owner.removeEventListener('pointerdown', this.arrestWheelOnThumb, true)
