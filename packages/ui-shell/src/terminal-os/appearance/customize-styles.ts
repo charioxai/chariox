@@ -5,7 +5,7 @@
 // the pick outline, and the phone cancel bar. Sizes are the registry's tokens; the picker's field and strip are drawn in the colour space
 // itself (black, white and the hues), not in the skin.
 export const customizeStyles = `
-.terminal-os .customize-title > .settings-window-section { padding: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .customize-page .customize-title > .settings-window-section { display: block; padding: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os [data-customize-tree] > .nav-row-action:first-child { margin-bottom: var(--density-pad-block); padding-bottom: var(--density-pad-block); border-bottom: var(--rule); }
 .terminal-os [data-customize-tree] > .nav-row-action:first-child > .nav-row { color: var(--muted); }
 .terminal-os .customize-title .customize-pick-button { width: auto; flex: none; white-space: nowrap; }
@@ -34,7 +34,7 @@ export const customizeStyles = `
 .terminal-os [data-customize-tree] .nav-row-action:hover .nav-row-count, .terminal-os [data-customize-tree] .nav-row-action:focus-within .nav-row-count { opacity: 1; }
 @media (max-width: 700px) {
   .terminal-os .customize-page .customize-title { grid-template-columns: minmax(0, 1fr) auto 4.5rem; column-gap: var(--density-gap); grid-template-rows: var(--touch-target); min-height: var(--touch-target); padding: 0 var(--density-pad-inline); border: 0; background: transparent; }
-  .terminal-os .customize-page .customize-title > .settings-window-section { grid-column: 1; grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .terminal-os .customize-page .customize-title > .settings-window-section { grid-column: 1; grid-row: 1; display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .terminal-os .customize-page .customize-title > .appearance-value { grid-column: 2; grid-row: 1; width: auto; justify-content: flex-end; }
   .terminal-os .customize-page .customize-title > .appearance-trail { grid-column: 3; grid-row: 1; width: 4.5rem; }
   .terminal-os .customize-page .customize-title .button-secondary.button-secondary { min-height: var(--touch-target); height: var(--touch-target); box-sizing: border-box; }

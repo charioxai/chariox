@@ -224,3 +224,57 @@ test("the terminal screen uses the really computed pixel text size without overl
     await page.close()
   }
 })
+
+// Row 1711: Customize title line truncates with an ellipsis instead of hard-clipping, while keeping Pick from screen and Reset in place.
+test("Settings Customize title truncates with ellipsis and keeps action buttons inside narrow and phone widths", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const { appearanceStyles } = await import("@chariox/ui-shell/terminal-os/appearance/appearance-styles")
+  const { customizeStyles } = await import("@chariox/ui-shell/terminal-os/appearance/customize-styles")
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  for (const spec of [
+    { name: "phone-390-20px", viewport: { width: 390, height: 844 }, width: 390, textSize: "20px" },
+    { name: "narrow-desktop-320-20px", viewport: { width: 1440, height: 900 }, width: 320, textSize: "20px" },
+  ]) {
+    const page = await browser.newPage({ viewport: spec.viewport })
+    await page.setContent(`<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}\n${appearanceStyles}\n${customizeStyles}</style></head>
+      <body style="margin:0"><div class="terminal-os" data-look="opal-light" style="--ui-text:${spec.textSize};--ui-text-user:${spec.textSize};font-size:${spec.textSize}">
+        <div class="shell variant-a" style="display:block;width:${spec.width}px;overflow:hidden">
+          <div class="settings-window workflow-settings settings-shell appearance-page customize-page" data-customize-page style="width:${spec.width}px;box-sizing:border-box">
+            <div class="settings-kernel settings-kernel-management-row appearance-row customize-title" data-customize-title>
+              <h3 class="settings-window-section kernel-choice-name">Everything</h3>
+              <span class="appearance-value"><button type="button" class="button-secondary customize-pick-button">Pick from screen</button></span>
+              <span class="appearance-trail"><button type="button" class="button-secondary">Reset</button></span>
+            </div>
+          </div>
+        </div>
+      </div></body></html>`)
+    const report = await page.evaluate(() => {
+      const box = document.querySelector("[data-customize-page]").getBoundingClientRect()
+      const title = document.querySelector("[data-customize-title] > .settings-window-section")
+      const pick = document.querySelector(".customize-pick-button")
+      const reset = document.querySelector("[data-customize-title] > .appearance-trail > button")
+      const cs = getComputedStyle(title)
+      const tr = title.getBoundingClientRect()
+      const pr = pick.getBoundingClientRect()
+      const rr = reset.getBoundingClientRect()
+      return {
+        display: cs.display,
+        overflow: cs.overflow,
+        textOverflow: cs.textOverflow,
+        whiteSpace: cs.whiteSpace,
+        titleOverlapsPick: tr.right > pr.left + 1,
+        pickRightOverflow: Math.round(pr.right - box.right),
+        resetRightOverflow: Math.round(rr.right - box.right),
+      }
+    })
+    assert.equal(report.display, "block", `${spec.name} title must be block so text-overflow: ellipsis applies (${JSON.stringify(report)})`)
+    assert.equal(report.textOverflow, "ellipsis", `${spec.name} title must use ellipsis (${JSON.stringify(report)})`)
+    assert.equal(report.whiteSpace, "nowrap", `${spec.name} title must stay single-line (${JSON.stringify(report)})`)
+    assert.equal(report.titleOverlapsPick, false, `${spec.name} title must not overlap Pick from screen (${JSON.stringify(report)})`)
+    assert.ok(report.pickRightOverflow <= 1, `${spec.name} Pick from screen overflows (${JSON.stringify(report)})`)
+    assert.ok(report.resetRightOverflow <= 1, `${spec.name} Reset overflows (${JSON.stringify(report)})`)
+    await page.close()
+  }
+})
