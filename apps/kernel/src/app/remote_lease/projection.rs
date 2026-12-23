@@ -630,6 +630,16 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .as_ref()
             .and_then(|run| run.terminal_diagnostic())
             .is_some_and(|diagnostic| !diagnostic.trim().is_empty());
+        // A message whose program never started has no settled turn to take the failure from.
+        let failure_without_turn = provider_run
+            .as_ref()
+            .filter(|_| provider_run_failed && home_prompt_id.is_some() && !settlement_recorded)
+            .and_then(|run| {
+                run.terminal_diagnostic().map(|diagnostic| {
+                    crate::provider::TurnOutcome::classify(run.adapter_key(), diagnostic)
+                })
+            })
+            .filter(crate::provider::TurnOutcome::is_error);
         let provider_run_has_projected_output = current_batch_has_provider_output
             || latest_output_history_completion_key.is_some()
             || history_cursor.output_prompt_key.as_deref()
@@ -838,7 +848,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 completions.push(RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
-                    failure: failure.clone(),
+                    failure: failure.clone().or(failure_without_turn),
                     message_id,
                     completed_at_ms,
                     home_prompt_id: home_prompt_id.clone(),

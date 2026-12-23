@@ -137,15 +137,26 @@ impl Worker {
 
     /// Ends the run and starts another one for `agent_id`, as a finished sign-in does.
     async fn replace(&self, run_id: &str, agent_id: &str) {
+        self.end(run_id).await;
+        self.relaunch(run_id, agent_id);
+    }
+
+    async fn end(&self, run_id: &str) {
+        self.runtime
+            .retire_owned_provider_run_after_terminal_failure(
+                &self.leased.backing_session_id,
+                run_id,
+            )
+            .await;
+    }
+
+    fn relaunch(&self, run_id: &str, agent_id: &str) {
         let run = self.run(run_id);
         let request = super::provider_reload::policy_reload_launch_request(
             &run,
             agent_id,
             crate::provider::ProviderResumeState::default(),
         );
-        self.runtime
-            .retire_owned_provider_run_after_terminal_failure(run.session_id(), run_id)
-            .await;
         self.runtime
             .spawn_provider_relaunch(request, 3_600_000, Some(run_id.into()), 0);
     }
@@ -186,19 +197,9 @@ impl Worker {
             !self.workflow_turn_is_open().await,
             "the worker still holds the workflow turn open"
         );
-        let (_, event) = self
-            .runtime
-            .with_app_side_effect(|app| {
-                crate::app::RemoteLeaseRuntime::new(app)
-                    .drain_leased_runtime_projection_with_recovery(
-                        &self.leased.id,
-                        run_id,
-                        false,
-                        true,
-                    )
-            })
+        let event = self
+            .home_asks(run_id)
             .await
-            .unwrap()
             .expect("the home hears of the failed start");
         let RelayPeerEvent::LeasedRuntimeProjection {
             provider_run,
@@ -215,6 +216,25 @@ impl Worker {
             .map(|completion| completion.home_prompt_id.as_deref())
             .collect();
         assert_eq!(ended, [Some(HOME_PROMPT)]);
+        // The home may have stored the run as ended before it failed, so the completion says why.
+        let reason = &completions[0].failure.as_ref().expect("a failure").reason;
+        assert!(reason.contains(failure), "{reason}");
+    }
+
+    async fn home_asks(&self, run_id: &str) -> Option<RelayPeerEvent> {
+        self.runtime
+            .with_app_side_effect(|app| {
+                crate::app::RemoteLeaseRuntime::new(app)
+                    .drain_leased_runtime_projection_with_recovery(
+                        &self.leased.id,
+                        run_id,
+                        false,
+                        true,
+                    )
+            })
+            .await
+            .unwrap()
+            .map(|(_, event)| event)
     }
 }
 
@@ -298,6 +318,30 @@ async fn a_leased_prompt_goes_when_the_replacement_of_its_start_never_starts() {
         let worker = worker();
         let run_id = worker.submit(from_workflow).await;
         worker.replace(&run_id, "no-such-agent").await;
+        eventually("the prompt leaves the queue", async || {
+            worker.queue_is_empty().await.then_some(())
+        })
+        .await;
+        worker.assert_ended_and_gone(&run_id, "no-such-agent").await;
+    }
+}
+
+/// A reload waits before it starts the replacement, and the home asks in that time.
+#[tokio::test]
+async fn a_home_that_asked_before_the_replacement_failed_still_hears_the_reason() {
+    for from_workflow in [false, true] {
+        let worker = worker();
+        let run_id = worker.submit(from_workflow).await;
+        worker.end(&run_id).await;
+        if let Some(RelayPeerEvent::LeasedRuntimeProjection { completions, .. }) =
+            worker.home_asks(&run_id).await
+        {
+            assert!(
+                completions.is_empty(),
+                "the prompt still waits: {completions:?}"
+            );
+        }
+        worker.relaunch(&run_id, "no-such-agent");
         eventually("the prompt leaves the queue", async || {
             worker.queue_is_empty().await.then_some(())
         })
