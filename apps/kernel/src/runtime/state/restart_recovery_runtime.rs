@@ -2188,6 +2188,17 @@ impl KernelRuntimeState {
                     crate::session::DurablePromptDeliveryPhase::Delivered,
                 )?;
             } else if self.dispatched_by_this_kernel_life(operation_id) {
+                // The turn goes on in the resumed session; its record names that session too.
+                if let Some(provider_run_id) = moved_from_run {
+                    self.owned.mark_active_prompt_delivery(
+                        session_id,
+                        agent.id(),
+                        prompt.id(),
+                        delivery_phase,
+                        Some(provider_run_id),
+                        Some(provider_session_id),
+                    )?;
+                }
                 return Ok(UncertainLocalRecoveryOutcome::ContinuationInFlight);
             }
         }

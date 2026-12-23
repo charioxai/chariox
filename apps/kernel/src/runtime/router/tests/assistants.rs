@@ -1670,6 +1670,58 @@ async fn assistant_prewarm_revalidates_profile_after_credential_prep_and_does_no
     );
 }
 
+/// Gives every account of `provider` a model list with `models`, as a live read would, so a switch
+/// does not depend on what is installed or signed in on this machine.
+async fn offer_models(app: &Arc<Mutex<DaemonApp>>, provider: &str, models: &[&str]) {
+    let app = app.lock().await;
+    let family = crate::provider::canonical_provider_family(provider).unwrap();
+    let models: std::collections::BTreeMap<_, _> = models
+        .iter()
+        .map(|id| {
+            let model = crate::provider::OpenCodeProviderModel {
+                id: id.to_string(),
+                name: id.to_string(),
+                status: "active".to_string(),
+                aliases: Vec::new(),
+                limit: None,
+                variants: Default::default(),
+                service_tiers: Vec::new(),
+                default_service_tier: None,
+            };
+            (id.to_string(), model)
+        })
+        .collect();
+    let first = models.keys().next().unwrap().clone();
+    let catalog = crate::provider::OpenCodeProviderCatalog {
+        all: vec![crate::provider::OpenCodeProviderInfo {
+            id: provider.to_string(),
+            name: provider.to_string(),
+            remote_machine_aliases: Vec::new(),
+            models,
+        }],
+        default: std::collections::BTreeMap::from([(provider.to_string(), first)]),
+        connected: vec![provider.to_string()],
+    };
+    let accounts = app.provider_account_profile_registry().list_all().unwrap();
+    for account in accounts.iter().filter(|account| account.provider == family) {
+        let request = crate::local::GetProviderCatalogRequest {
+            provider: Some(provider.to_string()),
+            account_profiles: std::collections::BTreeMap::from([(
+                family.to_string(),
+                account.profile_id.clone(),
+            )]),
+            ..Default::default()
+        };
+        app.provider_catalog_projection_store().update_scoped(
+            &crate::runtime::provider_catalog_control::provider_catalog_cache_key(
+                &account.owner_user_id,
+                &request,
+            ),
+            catalog.clone(),
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn row_463_switching_assistant_provider_away_and_back_restores_conversation_link() {
     let home = crate::test_support::TestWorktree::new("row_463_assistant_provider_roundtrip");
@@ -1689,6 +1741,9 @@ async fn row_463_switching_assistant_provider_away_and_back_restores_conversatio
     else {
         panic!("expected ensured default assistant")
     };
+
+    offer_models(&app, "claude", &["opus", "sonnet"]).await;
+    offer_models(&app, "codex", &["gpt-5.5"]).await;
 
     // Put the assistant on Claude with an established conversation link.
     owner(
@@ -1772,6 +1827,8 @@ async fn row_463_switching_assistant_provider_away_and_back_restores_conversatio
         crate::test_support::bootstrap_after_test_owner_exit(config).await,
     ));
     let restarted_router = CommandRouter::with_interactive_capacity(Arc::clone(&restarted), 4);
+    offer_models(&restarted, "claude", &["opus", "sonnet"]).await;
+    offer_models(&restarted, "codex", &["gpt-5.5"]).await;
 
     owner(
         &restarted_router,
