@@ -1326,6 +1326,7 @@ fn a_starting_page_is_told_of_the_ringing_call_and_of_no_other_card() {
         let (cookie, quiet) =
             redeem_ticket(port, &mint_ticket(port, handle.owner_secret()).await).await;
         assert_eq!(quiet["ringing_calls"], serde_json::json!([]));
+        assert_eq!(quiet["screen_locked"], false);
 
         let runtime = kernel.direct.router.runtime_state();
         runtime.reconcile_calls(ModemSignal::Modems).await;
@@ -1369,6 +1370,38 @@ fn a_starting_page_is_told_of_the_ringing_call_and_of_no_other_card() {
         .await;
         assert_eq!(parse_http_status(&nonce), 200, "{nonce}");
         assert!(!nonce.contains("ringing_calls"), "{nonce}");
+        assert!(!nonce.contains("screen_locked"), "{nonce}");
+
+        // Locked: the page is told so with the call, before it draws the call's buttons.
+        for lock in [
+            crate::local::LockCommand::SetPin {
+                current_pin: None,
+                new_pin: crate::local::DevicePin::new("2580"),
+            },
+            crate::local::LockCommand::Lock,
+        ] {
+            use crate::runtime::command::{KernelCommand, KernelCommandSource};
+            let request = crate::local::LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(lock),
+            });
+            let router = &kernel.direct.router;
+            let terminal = router
+                .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal")
+                .await;
+            let command = KernelCommand::from_local_request_with_caller(
+                "lock",
+                KernelCommandSource::LocalCli,
+                terminal,
+                None,
+                None,
+                &request,
+            );
+            router.dispatch(command, request).await.unwrap();
+        }
+        let locked = get_session_with_cookie(port, &cookie).await;
+        let locked: serde_json::Value = serde_json::from_str(parse_http_body(&locked)).unwrap();
+        assert_eq!(locked["screen_locked"], true, "{locked}");
+        assert_eq!(cards(&locked), cards(&reloaded));
 
         // The caller gives up: a missed call waits in the Inbox, and a starting page hears of no call.
         modem.remote_hangup("0", &first).unwrap();

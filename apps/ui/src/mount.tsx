@@ -98,6 +98,7 @@ export async function mount(document: Document, local: Awaited<ReturnType<typeof
     localKernelId: connection.localKernelId,
     callScreenDrawn: local?.callScreenDrawn,
     ringingCalls: local?.ringingCalls,
+    startsLocked: local?.screenLocked,
     ownerViewTab: () => ownerViewTabIdentity(view),
     roomBrowser: roomBrowserHost({ open: openKernelLink, display }),
     clipboard: browserClipboard(view.navigator),

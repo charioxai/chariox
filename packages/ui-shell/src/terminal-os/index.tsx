@@ -147,7 +147,7 @@ import { NonSmsKernels, SmsKernels, useMessagesUnread } from "./data/use-message
 import { MachineServicesContext, useMachineServices } from "./data/use-machine-services.js"
 import { useActiveAgentCalls } from "./data/use-active-agent-calls.js"
 import { useInboxAnswer } from "./data/use-inbox-answer.js"
-import { useStartingCalls } from "./data/use-starting-calls.js"
+import { useStartingCalls, useStartingLock } from "./data/use-starting-calls.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
 import { ScreenBlankedContext, ScreenLockedContext } from "./screen-lock-context.js"
 import { setPageScreenBlanked } from "./page-screen-blank.js"
@@ -200,6 +200,8 @@ export type TerminalOsOptions = {
   readonly callScreenDrawn?: CallScreenDrawn
   /** The calls that rang when the page asked its machine for the first time, as Inbox cards; absent on every page another machine serves. */
   readonly ringingCalls?: unknown
+  /** Whether this device's screen was locked in the page's first answer. */
+  readonly startsLocked?: boolean | undefined
   /** Optional assistants controller override (used until Row 1134's kernel resource lands). */
   readonly assistants?: AssistantsController
 }
@@ -242,7 +244,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   }
 }
 
-function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringingCalls, assistants: providedAssistants, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
+function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringingCalls, startsLocked, assistants: providedAssistants, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
   useEffect(() => { prefetchLazySurfaces() }, [])
   useCloseShellRegistries(navigator)
   const filesRegistry = useShellFilesRegistry(navigator, data)
@@ -292,6 +294,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     () => cards.filter(entry => !entry.reconnecting && entry.card.kind === "needs_you" && entry.card.interaction.cardType === "incoming_call"),
     [cards],
   )
+  // Drawn over the lock from its first frame: its buttons must not move under a finger when the live lock arrives.
+  const startingLock = useStartingLock(startsLocked === true, local ?? null)
   const startingCalls = useStartingCalls(ringingCalls, local ?? null, outline, inboxCalls)
   const incomingCalls = startingCalls.entries.length > 0 ? startingCalls.entries : inboxCalls
   const { capable, nonSms, total: messagesUnread } = useMessagesUnread(navigator, kernelChoicesOutline)
@@ -1082,20 +1086,22 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     if (choiceId !== "decline") announce("The call was not answered. It ended or the connection was not ready in time.")
     return false
   }
-  const incomingCallSurface = (enforcedLock
-        ? (incomingCalls.some(entry => entry.kernel.id === enforcedLock.kernel.id) || activeAgentCalls.answered.some(entry => entry.kernel.id === enforcedLock.kernel.id))
+  const callLock = enforcedLock?.kernel.id ?? startingLock
+  const callOverLock = screenLocked || (startingLock !== null && !popouts.child)
+  const incomingCallSurface = (callLock
+        ? (incomingCalls.some(entry => entry.kernel.id === callLock) || activeAgentCalls.answered.some(entry => entry.kernel.id === callLock))
         : (incomingCalls.length > 0 || activeAgentCalls.entries.length > 0 || activeAgentCalls.answered.length > 0 || claimedRemoteCall !== null)
       ) ? (
         <IncomingCallSurface
-          entries={enforcedLock ? incomingCalls.filter(entry => entry.kernel.id === enforcedLock.kernel.id) : incomingCalls}
-          agentCalls={enforcedLock ? [] : activeAgentCalls.entries}
-          answered={enforcedLock ? activeAgentCalls.answered.filter(entry => entry.kernel.id === enforcedLock.kernel.id) : activeAgentCalls.answered}
-          remoteCalls={enforcedLock ? [] : activeAgentCalls.remoteCalls}
-          claimedRemoteCall={enforcedLock ? null : claimedRemoteCall}
+          entries={callLock ? incomingCalls.filter(entry => entry.kernel.id === callLock) : incomingCalls}
+          agentCalls={callLock ? [] : activeAgentCalls.entries}
+          answered={callLock ? activeAgentCalls.answered.filter(entry => entry.kernel.id === callLock) : activeAgentCalls.answered}
+          remoteCalls={callLock ? [] : activeAgentCalls.remoteCalls}
+          claimedRemoteCall={callLock ? null : claimedRemoteCall}
           onClearClaimedRemoteCall={() => setClaimedRemoteCall(null)}
           device={device}
           compact={compact}
-          locked={Boolean(enforcedLock)}
+          locked={callLock !== null}
           lockOwnedCallId={screenLocked ? lockEmergencyCall.callId : null}
           lockPlacingEmergency={screenLocked && lockEmergencyCall.placing}
           localKernelId={localKernelId}
@@ -1394,7 +1400,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       {uiSurface}
       <AgentPresenceLayer presence={uiPresence} />
       <ShellPasskeyPopup machineName={machineNameOf} />
-      {!screenLocked ? incomingCallSurface : null}
+      {!callOverLock ? incomingCallSurface : null}
       {banners ? (
         <banners.Host
           waiting={banners.waiting}
@@ -1444,7 +1450,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
         />
       </Suspense>
     ) : null}
-    {screenLocked ? incomingCallSurface : null}
+    {callOverLock ? incomingCallSurface : null}
     </CarryProvider>
     </DownloadAnnouncementContext.Provider>
     </OpenMachinesRowContext.Provider></NonSmsKernels.Provider></SmsKernels.Provider></StoreAvailable.Provider></OpenMessagesContext.Provider></OpenContactsContext.Provider></OpenPhoneContext.Provider></OpenAssistantContext.Provider></OpenAccountsContext.Provider>

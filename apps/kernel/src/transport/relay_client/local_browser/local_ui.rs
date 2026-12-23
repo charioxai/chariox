@@ -265,15 +265,21 @@ fn page_identity(direct: &LocalBrowserDirect, thumbprint: &str) -> (RelayCallerI
     (identity, account_id)
 }
 
+fn starting_page_caller(direct: &LocalBrowserDirect) -> crate::runtime::command::KernelCaller {
+    let (identity, _) = page_identity(direct, "starting-page");
+    crate::runtime::command::KernelCaller::from_relay_identity(identity)
+}
+
 /// The Inbox cards of the calls that ring now, as a locked screen gets them: a page that starts
 /// during a call shows it before its connection is there. A failed read must not stop the page:
 /// the Inbox on its connection brings the same cards.
-fn ringing_calls(direct: &LocalBrowserDirect) -> serde_json::Value {
-    let (identity, _) = page_identity(direct, "starting-page");
-    let caller = crate::runtime::command::KernelCaller::from_relay_identity(identity);
+fn ringing_calls(
+    direct: &LocalBrowserDirect,
+    caller: &crate::runtime::command::KernelCaller,
+) -> serde_json::Value {
     match crate::runtime::person_inbox::locked_incoming_call_inbox_response(
         &direct.router.runtime_state(),
-        &caller,
+        caller,
     ) {
         Ok(crate::local::LocalDaemonResponse::PersonInbox { cards, .. }) => {
             serde_json::json!(cards)
@@ -774,15 +780,18 @@ fn handle_mint_ws_nonce(
     )
 }
 
-/// What a page asks for before anything else. Only this answer names a ringing call: a page that
-/// asks for another nonce is about to get its Inbox.
+/// What a page asks for before anything else. Only this answer names a ringing call and says
+/// whether the screen is locked: a page that asks for another nonce is about to hear both.
 fn first_answer(
     direct: &LocalBrowserDirect,
     state: &LocalUiState,
     ws_nonce: Option<&str>,
 ) -> serde_json::Value {
     let mut payload = session_bootstrap_payload(direct, state, ws_nonce);
-    payload["ringing_calls"] = ringing_calls(direct);
+    let caller = starting_page_caller(direct);
+    payload["ringing_calls"] = ringing_calls(direct, &caller);
+    // A page of this server is always on this computer.
+    payload["screen_locked"] = direct.router.is_device_screen_locked(&caller, true).into();
     payload
 }
 

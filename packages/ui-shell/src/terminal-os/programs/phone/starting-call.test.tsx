@@ -4,12 +4,12 @@
 import "../../test-dom.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
-import { createDataStore, personInboxResource, type KernelEntry, type KernelRequest, type OutlineKernel } from "@chariox/terminal-domain"
+import { createDataStore, deviceLockResource, personInboxResource, type KernelEntry, type KernelRequest, type OutlineKernel } from "@chariox/terminal-domain"
 import { act, cleanup, render } from "@testing-library/react"
 
 import { DataProvider } from "../../data/data-context.js"
 import { inboxEntries, type InboxEntry } from "../../data/use-person-inbox.js"
-import { startingCallMs, useStartingCalls, type StartingCalls } from "../../data/use-starting-calls.js"
+import { startingCallMs, useStartingCalls, useStartingLock, type StartingCalls } from "../../data/use-starting-calls.js"
 import { FakeKernel, id, mount } from "../../shell-test-support.js"
 
 test.afterEach(cleanup)
@@ -39,16 +39,23 @@ const card = (callId = "c1", cardType = "incoming_call") => ({
   origin: { kind: "chariox", label: "Phone" }, delivery: "banner_and_sound", body: { needs_you: { interaction: interaction(callId, cardType) } },
 })
 
-async function startingPage(t: TestContext, ringingCalls: unknown, callScreenDrawn?: (card: string, agoMs: number) => void) {
+const lockState = (locked: boolean) => ({
+  pin_configured: true, locked, chariox_locked: locked, shell_locked: false, screen_blanked: false,
+  auto_lock_secs: 300, failed_attempts: 0, enforced_for_client: true, do_not_disturb: false,
+})
+
+async function startingPage(t: TestContext, ringingCalls: unknown, callScreenDrawn?: (card: string, agoMs: number) => void, startsLocked = false) {
   const kernel = new FakeKernel(phone)
   const entries: KernelEntry[] = [{ kernelId: phone, displayName: "Phone", machineId: "phone", machineName: "phone", issuer: "kernel", presence: "online" }]
-  const shell = await mount(t, { kernels: [kernel], entries, compact: true, localKernelId: phone, ringingCalls, ...(callScreenDrawn ? { callScreenDrawn } : {}) })
+  const shell = await mount(t, { kernels: [kernel], entries, compact: true, localKernelId: phone, ringingCalls, startsLocked, ...(callScreenDrawn ? { callScreenDrawn } : {}) })
   await settle()
   return {
     kernel, shell,
     screen: () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c1']"),
     button: (choice: string) => shell.doc.querySelector<HTMLButtonElement>(`[data-incoming-call-fullscreen] [data-choice-id='${choice}']`)!,
     tap: (choice: string) => shell.click(`[data-incoming-call-fullscreen='call-ring-c1'] [data-choice-id='${choice}']`),
+    overLock: () => shell.doc.querySelector("[data-incoming-call-fullscreen]")?.getAttribute("data-over-lock") === "true",
+    lock: async (locked: boolean) => { await act(async () => { shell.data.put(deviceLockResource, phone, undefined, lockState(locked)) }); await settle() },
     answers: () => kernel.requests.filter((request: KernelRequest) => "RespondToInteraction" in request).map(request => request.RespondToInteraction),
     connect: async () => { await act(async () => { kernel.setStatus({ state: "ready", protocol: 1051 }) }); await settle() },
   }
@@ -89,6 +96,36 @@ for (const choice of ["answer", "decline"]) test(`a tap on ${choice} before the 
   assert.ok(page.screen() === null)
 })
 
+test("on a locked phone the call is drawn over the lock from the start, and the live lock and Inbox leave it where it is", async t => {
+  const page = await startingPage(t, [card()], undefined, true)
+  const early = await appears(page.screen, "no call screen before the connection")
+  assert.ok(page.overLock(), "the buttons are where a locked screen has them")
+  await page.tap("answer")
+  await settle()
+  assert.deepEqual(page.answers(), [])
+
+  await page.lock(true)
+  assert.ok(page.screen() === early, "the lock screen comes up behind the same call screen")
+  assert.ok(page.overLock())
+  page.kernel.kernelAccessInteractions = [interaction()]
+  await page.connect()
+  await settle()
+  assert.deepEqual(page.answers(), [{ session_id: "kernel-access", interaction_id: "call-ring-c1", choice_id: "answer", custom_reply: null }])
+  assert.ok(page.screen() === null)
+})
+
+test("a phone unlocked since the first answer shows the call as an unlocked one, and one that starts unlocked never as a locked one", async t => {
+  const page = await startingPage(t, [card()], undefined, true)
+  await appears(page.screen, "no call screen before the connection")
+  await page.lock(false)
+  assert.ok(page.screen())
+  assert.equal(page.overLock(), false)
+
+  const open = await startingPage(t, [card()])
+  await appears(open.screen, "no call screen before the connection")
+  assert.equal(open.overLock(), false)
+})
+
 test("a call that ended before the connection leaves the screen, and an early tap answers nothing and says so", async t => {
   const page = await startingPage(t, [card()])
   await appears(page.screen, "no call screen before the connection")
@@ -116,7 +153,12 @@ test("a call nobody confirms goes after ten seconds and its tap is given up, als
   const data = createDataStore({ principal: "person-1", persistence: null })
   const named = [card()], kernels = [kernel]
   let calls!: StartingCalls
-  function Calls({ ringing }: { readonly ringing: readonly InboxEntry[] }) { calls = useStartingCalls(named, phone, kernels, ringing); return null }
+  let lock: string | null = null
+  function Calls({ ringing }: { readonly ringing: readonly InboxEntry[] }) {
+    calls = useStartingCalls(named, phone, kernels, ringing)
+    lock = useStartingLock(true, phone)
+    return null
+  }
   const none: readonly InboxEntry[] = []
   const page = (ringing: readonly InboxEntry[]) => <DataProvider store={data}><Calls ringing={ringing} /></DataProvider>
   const view = render(page(none))
@@ -127,9 +169,11 @@ test("a call nobody confirms goes after ten seconds and its tap is given up, als
   await act(async () => { t.mock.timers.tick(startingCallMs - 1) })
   assert.equal(calls.entries.length, 1)
   assert.equal(outcome, "waiting")
+  assert.equal(lock, phone)
   await act(async () => { t.mock.timers.tick(1) })
   assert.equal(calls.entries.length, 0)
   assert.equal(outcome, null)
+  assert.equal(lock, null, "a lock nobody confirms does not stay either")
 
   const inbox = personInboxResource.sanitize({ cards: named })!
   await act(async () => { data.put(personInboxResource, phone, undefined, inbox) })
