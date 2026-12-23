@@ -28,6 +28,7 @@ import {
   formatCount,
   pluralize,
   resolveKeyboardShortcut,
+  searchesEverywhere,
 } from './components/utils.mjs';
 
 const el = (id) => document.getElementById(id);
@@ -1112,7 +1113,8 @@ async function refreshMessages() {
   const effectiveAccount = f.accountId || (!state.unifiedInbox ? state.selectedAccountId : null);
   const effectiveFolder = f.folder || state.selectedFolder;
   if (effectiveAccount) input.accountId = effectiveAccount;
-  if (effectiveFolder) input.folder = effectiveFolder;
+  if (searchesEverywhere(state)) input.everywhere = true;
+  else if (effectiveFolder) input.folder = effectiveFolder;
   if (f.query) input.query = f.query;
   if (f.from) input.from = f.from;
   if (f.to) input.to = f.to;

@@ -345,7 +345,7 @@ export class MailActions {
 
   mailSearch(input = {}) {
     const messages = this.db.searchMessages(input).map(summarizeMessage);
-    if (!input.unreadOnly && !input.starredOnly && this.#isDraftsFolderQuery(input)) {
+    if (!input.unreadOnly && !input.starredOnly && (input.everywhere || this.#isDraftsFolderQuery(input))) {
       const drafts = this.db.listDrafts(input);
       if (drafts.length > 0) {
         const accountsById = new Map(this.db.listAccounts().map((a) => [a.id, a]));

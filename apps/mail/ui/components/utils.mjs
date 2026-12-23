@@ -166,6 +166,12 @@ export function validateMailPort(port, role = 'mail') {
  * `is:unread`, `is:starred`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`, `in:`, `account:`)
  * alongside free-text FTS5 terms.
  */
+/** A search looks in all folders, like the person expects. In Trash and Spam, or with `in:`, it stays in that folder. */
+export function searchesEverywhere({ searchFilters: f, selectedFolder }) {
+  const searching = Boolean(f?.query || f?.from || f?.to || f?.sinceMs || f?.beforeMs || f?.unreadOnly || f?.starredOnly || f?.hasAttachment);
+  return searching && !f.folder && !['trash', 'spam'].includes(selectedFolder);
+}
+
 export function parseSearchQuery(rawQuery = '') {
   const result = {
     query: '',

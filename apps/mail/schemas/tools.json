@@ -360,6 +360,7 @@
           "to": { "type": "string", "maxLength": 256 },
           "unreadOnly": { "type": "boolean" },
           "starredOnly": { "type": "boolean" },
+          "everywhere": { "type": "boolean", "description": "All folders except Trash and Spam, each mail once" },
           "hasAttachment": { "type": "boolean" },
           "sinceMs": { "type": "integer" },
           "beforeMs": { "type": "integer" },

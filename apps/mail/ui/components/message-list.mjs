@@ -1,7 +1,7 @@
 /**
  * Message List Component
  * Covers: SRC-01, SRC-02, SRC-03, LST-01..LST-08, LST-12.
- * Structured search (local FTS5 + "Search server" toggle + filters), density toggle,
+ * Structured search (local FTS5 + filters), density toggle,
  * sort keys, thread grouping, account color chips, multi-select bulk toolbar.
  */
 import { createCharioxMenu } from './menu.mjs';
@@ -13,6 +13,7 @@ import {
   formatTimestamp,
   getMonogram,
   parseSearchQuery,
+  searchesEverywhere,
 } from './utils.mjs';
 
 export const LOCAL_DRAFT_UNSUPPORTED_BULK_ACTIONS = new Set([
@@ -334,7 +335,7 @@ export function createMessageListView({
       (state.accounts ?? []).some((a) => a.status === 'syncing' && matchesScope(a.id));
 
     if (statusEl) {
-      const folderName = formatFolderDisplayName(state.selectedFolder);
+      const folderName = searchesEverywhere(state) ? 'All folders' : formatFolderDisplayName(state.searchFilters?.folder || state.selectedFolder);
       if (items.length === 0 && isSyncing) {
         statusEl.textContent = `${folderName} · Syncing…`;
       } else {

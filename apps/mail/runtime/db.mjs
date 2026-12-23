@@ -903,6 +903,10 @@ export class MailDatabase {
              WHERE m.thread_id = ? ORDER BY m.date_ms ASC`,
           )
           .all(threadId);
+    return this.#oncePerMessage(rows).map((r) => this.#hydrateMessage(r));
+  }
+
+  #oncePerMessage(rows) {
     // Gmail exposes one RFC 5322 message in multiple IMAP folders (e.g. INBOX, Sent Mail,
     // All Mail). Deduplicate by (account_id, message_id) so a single email does not render
     // as 2-3 identical stacked cards in thread view, preferring INBOX over Sent/All Mail.
@@ -932,7 +936,7 @@ export class MailDatabase {
         deduped[existingIdx] = row;
       }
     }
-    return deduped.map((r) => this.#hydrateMessage(r));
+    return deduped;
   }
 
   getMessageBody(messageId) {
@@ -992,6 +996,7 @@ export class MailDatabase {
       where.push('(f.path = ? OR f.special_use = ?)');
       params.push(filters.folder, filters.folder.toLowerCase());
     }
+    if (filters.everywhere) where.push("COALESCE(f.special_use, '') NOT IN ('trash', 'spam')");
     if (filters.from) {
       where.push('LOWER(m.from_json) LIKE ?');
       params.push(`%${filters.from.toLowerCase()}%`);
@@ -1026,10 +1031,21 @@ export class MailDatabase {
       JOIN folders f ON f.id = m.folder_id
       ${joinFts ? 'JOIN messages_fts ON messages_fts.message_pk = m.id' : ''}
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-      ORDER BY m.date_ms DESC
-      LIMIT ?
+      ORDER BY m.date_ms DESC, m.id
+      LIMIT ? OFFSET ?
     `;
-    return this.db.prepare(sql).all(...params).map((r) => this.#hydrateMessage(r));
+    const page = this.db.prepare(sql);
+    let rows = page.all(...params, 0);
+    if (filters.everywhere) {
+      // The limit counts mails, not their copies in several folders.
+      let mails = this.#oncePerMessage(rows);
+      for (let more = rows; more.length === limit && mails.length < limit; mails = this.#oncePerMessage(rows)) {
+        more = page.all(...params, rows.length);
+        rows = rows.concat(more);
+      }
+      rows = mails.slice(0, limit);
+    }
+    return rows.map((r) => this.#hydrateMessage(r));
   }
 
   #hydrateMessage(r) {
