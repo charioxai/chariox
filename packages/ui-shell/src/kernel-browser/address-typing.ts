@@ -35,7 +35,8 @@ export function typeAfterAddress(browser: HTMLElement, opened: Promise<OpenedPag
     if (event.target !== browser || event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.key === "Tab") return
     // Escape gives up the page, and with it what was typed for it.
     if (event.key === "Escape") { typed.length = 0; waiting.delete(browser); return }
-    const action = browserKeyInput(event.key)
+    // Shift stays with a key where it changes what the key does: Shift+Enter breaks a line, Shift+ArrowLeft extends a selection.
+    const action = browserKeyInput(event.key, event.shiftKey && event.key.length > 1 ? 8 : 0)
     if (!action) return
     // The copy still on screen also keeps what is typed on the window, for its own page: this key is not for that one.
     event.preventDefault(); event.stopPropagation()
