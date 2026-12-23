@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {DisplayStream} from './kernel-browser-display.mjs';
 import {MotionEncoder} from './kernel-browser-motion.mjs';
 import {displayPushCredit} from './kernel-browser-display-credit.mjs';
+import {packetChangesPage} from './kernel-browser-mirror2.mjs';
 
 // A stream with a real picture producer; `clock` is moved by hand and `sizes` are the encoded sizes in order.
 function rig({ sizes = [], masks = '[]' } = {}) {
@@ -80,4 +81,9 @@ test('row 1448 the push credit runs the upkeep and leaves the display parked', a
   const opened = []; const open = r.stream.openStandby; r.stream.openStandby = function () { opened.push(1); return open.call(this); };
   await displayPushCredit({ generation: 1, timing() {}, tabs: new Map() }, r.stream, { generation: 1, after_sequence: 1, push: {} }, undefined, { budgetMs: 5 }).catch(() => {});
   assert.deepEqual(opened, [1]); assert.equal(r.stream.parked, true);
+});
+
+test('row 1448 only a packet that carries something counts as a change of the page', () => {
+  assert.equal(packetChangesPage({ wire: 2, sequence: 7, ops: [] }), false);
+  for (const change of [{ ops: [{ op: 'attr' }] }, { tiles: [{}] }, { resources: [{}] }, { scroll: [0, 40] }, { reset: true, nodes: [] }]) assert.equal(packetChangesPage({ wire: 2, sequence: 7, ops: [], ...change }), true, JSON.stringify(change));
 });
