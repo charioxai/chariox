@@ -392,6 +392,11 @@ impl KernelRuntimeState {
         &self,
         dispatch: crate::app::KernelRemotePromptDispatch,
     ) {
+        self.end_stopped_remote_prompt_after_grace(
+            &dispatch.session_id,
+            &dispatch.agent_id,
+            &dispatch.prompt_id,
+        );
         let state = self.clone();
         tokio::spawn(async move {
             let started = std::time::Instant::now();

@@ -11,6 +11,7 @@ mod fanout_after_renewal;
 mod idle_traffic;
 mod kernel_protocol;
 mod leased_prompt_run_change;
+mod leased_prompt_stop;
 mod network_path;
 mod old_worker_terminals;
 mod ordinary_lease_caller;

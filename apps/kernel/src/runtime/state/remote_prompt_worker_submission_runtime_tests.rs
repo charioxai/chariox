@@ -1701,6 +1701,17 @@ fn a_prompt_that_cannot_start_on_a_worker_says_why() {
     );
     assert!(unreachable.retryable);
     assert!(unreachable.reason.contains("is not connected"));
+
+    let sentence = "The machine this agent works on does not answer, so this message was not sent.";
+    let stopped_run_unfinished = remote_dispatch_failure_outcome(
+        &DaemonError::LocalTransport {
+            operation: super::super::remote_prompt_stop_runtime::EARLIER_RUN_NOT_STOPPED_OPERATION,
+            message: sentence.to_string(),
+        },
+        "kernel-lab",
+    );
+    assert!(stopped_run_unfinished.retryable);
+    assert!(stopped_run_unfinished.reason.contains(sentence));
 }
 
 // MP-08/MP-10/MP-11: failed idle admission must retry through the real peer

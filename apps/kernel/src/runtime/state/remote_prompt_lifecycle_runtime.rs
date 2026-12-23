@@ -172,6 +172,11 @@ impl KernelRuntimeState {
             let Some(intent) = begin_cancellation(active_prompt.id())? else {
                 return Ok(None);
             };
+            self.end_stopped_remote_prompt_after_grace(
+                session_id,
+                target_agent_id,
+                active_prompt.id(),
+            );
             let current_session = owned.session_store.get_session(session_id)?;
             let current_prompt = owned
                 .prompt_state_owner
@@ -212,31 +217,43 @@ impl KernelRuntimeState {
             || delivered_run_id.is_none()
             || remote_execution.active_worker_provider_run_id.as_deref() != delivered_run_id
         {
-            return Err(DaemonError::LocalTransport {
-                operation: "cancel remote prompt",
-                message: "remote prompt submission acknowledgement did not bind its worker run"
-                    .to_string(),
-            });
+            // The agent's lease does not name the turn's run (renewed after its worker lost it),
+            // so no worker answer can end this turn.
+            if begin_cancellation(active_prompt.id())?.is_none() {
+                return Ok(None);
+            }
+            return self.end_stopped_remote_prompt(session_id, target_agent_id, active_prompt.id());
         }
         let Some(cancellation_intent) = begin_cancellation(active_prompt.id())? else {
             return Ok(None);
         };
+        self.end_stopped_remote_prompt_after_grace(session_id, target_agent_id, active_prompt.id());
         let Some(mut cancellation_claim) =
             self.try_claim_remote_prompt_cancellation_send(session_id, target_agent_id)
         else {
             return Ok(Some(cancellation_intent));
         };
         cancellation_claim.mark_active_prompt(active_prompt.id());
-        let cancellation = self
-            .send_remote_agent_prompt_cancellation_with_claim(
+        let stopped_here = cancellation_intent.clone();
+        let sent = tokio::time::timeout(
+            super::remote_prompt_stop_runtime::STOP_WORKER_ANSWER_GRACE,
+            self.send_remote_agent_prompt_cancellation_with_claim(
                 session_id,
                 target_agent_id,
                 attachment_id,
                 &active_prompt,
                 cancellation_intent,
                 &mut cancellation_claim,
-            )
-            .await;
+            ),
+        )
+        .await;
+        // Without the worker's word the home ends the turn; if it ended meanwhile, that counts.
+        let cancellation = match sent {
+            Ok(Ok(cancellation)) => Ok(cancellation),
+            Ok(Err(_)) | Err(_) => self
+                .end_stopped_remote_prompt(session_id, target_agent_id, active_prompt.id())
+                .map(|ended| ended.or(Some(stopped_here))),
+        };
         if cancellation_claim.release_or_restart() {
             let state = self.clone();
             let session_id = session_id.to_string();
@@ -290,6 +307,8 @@ impl KernelRuntimeState {
         else {
             return Ok(false);
         };
+        // Also a stop an earlier program of this kernel left waiting for its worker.
+        self.end_stopped_remote_prompt_after_grace(session_id, target_agent_id, active_prompt.id());
         match active_prompt.durable_delivery_phase() {
             Some(crate::session::DurablePromptDeliveryPhase::Accepted) => {
                 self.finalize_remote_prompt_cancellation_and_advance(
