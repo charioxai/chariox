@@ -1032,7 +1032,17 @@ mod tests {
         assert!(file.path.ends_with("songs/album/one.mp3"));
         for wrong in ["link.mp3", "album", "../private.mp3", "gone.mp3"] {
             assert!(root.host_file(wrong).is_err(), "{wrong}");
+            assert!(root.read_range(wrong, 0, 1).is_err(), "{wrong}");
         }
+        assert_eq!(
+            root.read_range("album/one.mp3", 1, 2).unwrap(),
+            (b"on".to_vec(), 4)
+        );
+        assert_eq!(
+            root.read_range("album/one.mp3", 3, 9).unwrap(),
+            (b"e".to_vec(), 4)
+        );
+        assert_eq!(root.read_range("album/one.mp3", 9, 9).unwrap(), (vec![], 4));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

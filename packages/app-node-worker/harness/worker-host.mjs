@@ -1170,11 +1170,13 @@ const folders = Object.freeze({
     });
     return Array.isArray(res?.entries) ? res.entries : [];
   },
-  async read(grantId, relPath) {
+  /** The whole file, or with `{ offset, length }` a part of it. */
+  async read(grantId, relPath, part = null) {
     requireContract11('folders');
     const res = await brokerCall('folders.read', {
       grantId: String(grantId),
       path: String(relPath),
+      ...(part ? { offset: toSafeInt(part.offset ?? 0, 'read.offset'), length: toSafeInt(part.length, 'read.length') } : {}),
     });
     return new Uint8Array(Buffer.from(String(res?.bytesBase64 ?? ''), 'base64'));
   },
