@@ -1704,8 +1704,10 @@ button.att-chip:hover:not(:disabled) {
   padding: 2px 7px;
   border-radius: var(--radius-full);
   border: 1px solid var(--line);
-  text-transform: uppercase;
+  white-space: nowrap;
 }
+.outbox-item-meta { font-size: var(--text-xs); color: var(--muted); overflow-wrap: anywhere; }
+.outbox-item-note { font-size: var(--text-sm); overflow-wrap: anywhere; }
 .outbox-status-badge.queued { color: var(--color-info); border-color: var(--color-done-border); background: var(--color-done-bg); }
 .outbox-status-badge.paused_rebind,
 .outbox-status-badge.uncertain,

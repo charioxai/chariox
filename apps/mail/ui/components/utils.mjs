@@ -827,34 +827,28 @@ export async function stageAttachmentChunks(callBackend, bytes, meta) {
 /**
  * Outbox status classification, counts, and recovery action mapping.
  */
+const EDIT = { id: 'edit', label: 'Edit', resolution: 'to_draft', variant: 'secondary' };
+const TO_DRAFTS = { id: 'to_drafts', label: 'Move to Drafts', resolution: 'to_draft', variant: 'secondary' };
+
 export const OUTBOX_ACTION_MAP = Object.freeze({
-  paused_rebind: Object.freeze([
-    { id: 'send_new_account', label: 'Send with new account', resolution: 'send_again', variant: 'primary' },
-    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
-  ]),
-  partial_failure: Object.freeze([
-    { id: 'retry_failed', label: 'Retry failed', resolution: 'retry_rejected', variant: 'primary' },
-    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
-  ]),
+  paused_rebind: Object.freeze([{ id: 'send_new_account', label: 'Send', resolution: 'send_again', variant: 'primary' }, EDIT, TO_DRAFTS]),
+  partial_failure: Object.freeze([{ id: 'retry_failed', label: 'Try again', resolution: 'retry_rejected', variant: 'primary' }, TO_DRAFTS]),
   uncertain: Object.freeze([
-    { id: 'mark_sent', label: 'Mark as sent', resolution: 'mark_sent', variant: 'secondary' },
+    { id: 'mark_sent', label: 'It was sent', resolution: 'mark_sent', variant: 'secondary' },
     { id: 'send_again', label: 'Send again', resolution: 'send_again', variant: 'primary' },
-    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
+    TO_DRAFTS,
   ]),
-  queued: Object.freeze([
-    { id: 'send_now', label: 'Send now', resolution: 'send_again', variant: 'primary' },
-    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
-  ]),
-  failed: Object.freeze([
-    { id: 'send_again', label: 'Send again', resolution: 'send_again', variant: 'primary' },
-    { id: 'discard', label: 'Discard', resolution: 'discard', variant: 'danger' },
-  ]),
+  queued: Object.freeze([{ id: 'send_now', label: 'Send now', resolution: 'send_again', variant: 'primary' }, EDIT, TO_DRAFTS]),
+  failed: Object.freeze([{ id: 'send_again', label: 'Send again', resolution: 'send_again', variant: 'secondary' }, { ...EDIT, variant: 'primary' }, TO_DRAFTS]),
   sending: Object.freeze([]),
 });
 
 export function getOutboxActionsForRow(row) {
   const status = row?.status || 'queued';
-  return OUTBOX_ACTION_MAP[status] ?? [];
+  const outcomes = Object.values(row?.recipientOutcomes ?? {});
+  // Who was refused for good is not asked again.
+  const nobodyLeft = outcomes.length > 0 && !outcomes.some((outcome) => outcome.status === 'rejected_retryable');
+  return (OUTBOX_ACTION_MAP[status] ?? []).filter((action) => !(action.id === 'retry_failed' && nobodyLeft));
 }
 
 export function buildOutboxReconcileInput(outboxId, actionId, status) {

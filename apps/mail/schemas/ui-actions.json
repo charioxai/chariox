@@ -520,7 +520,7 @@
         "additionalProperties": false,
         "properties": {
           "resolveOutboxId": { "type": "string", "maxLength": 128 },
-          "resolution": { "type": "string", "enum": ["mark_sent", "discard", "send_again", "retry_rejected"] }
+          "resolution": { "type": "string", "enum": ["mark_sent", "to_draft", "send_again", "retry_rejected"] }
         }
       }
     },

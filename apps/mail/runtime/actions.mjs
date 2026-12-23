@@ -96,10 +96,13 @@ export class MailActions {
       outboxPending: outbox.map((o) => ({
         id: o.id,
         accountId: o.accountId,
+        from: o.snapshot.from,
         subject: o.snapshot.subject,
         to: o.snapshot.to,
         status: o.status,
+        attempts: o.attempts,
         sendAfterMs: o.sendAfterMs || 0,
+        recipientOutcomes: o.recipientOutcomes,
         acceptedRecipients: o.acceptedRecipients,
         rejectedRecipients: o.rejectedRecipients,
         lastErrorCode: o.lastErrorCode,
@@ -918,6 +921,8 @@ export class MailActions {
     const pinnedBindingId = pinned.vaultBindingId || account?.vaultBindingId || '';
     const outboxId = `out-${randomUUID().slice(0, 12)}`;
     const rfc822MessageId = generateRfc822MessageId(pinned.from);
+    // The corrected message takes the place of the refused one.
+    if (input.draftId) this.db.settleFailedOutboxOf(input.draftId);
     const sendAfterMs =
       input.sendAfterMs != null && Number.isFinite(Number(input.sendAfterMs)) && Number(input.sendAfterMs) > 0
         ? Math.floor(Number(input.sendAfterMs))
@@ -1566,11 +1571,37 @@ export class MailActions {
     return { undone: false };
   }
 
+  /** The draft of a message in the Outbox. A scheduled one has none any more: it is made again from what was to be sent. */
+  #draftOf({ draftId, snapshot }) {
+    if (draftId && this.db.getDraft(draftId)) return draftId;
+    const { vaultBindingId: _account, from: _from, parts, ...written } = snapshot;
+    const draft = this.mailDraft({
+      ...written,
+      ...(draftId ? { draftId } : {}),
+      openCompose: false,
+      parts: parts.map(({ id, sizeBytes: _size, sha256: _sum, ...part }) => ({ stagedPartId: id, ...part })),
+    });
+    return draft.draftId;
+  }
+
   async mailOutboxReconcile({ resolveOutboxId = null, resolution = null } = {}) {
     if (resolveOutboxId && resolution) {
       const row = this.db.getOutboxRow(resolveOutboxId);
       if (!row) return { resolved: false, reason: 'not_found' };
+      if (resolution === 'to_draft') {
+        // Being sent right now: it can no longer be taken back.
+        if (row.status === 'sending' || row.status === 'sent') return { resolved: false, reason: row.status };
+        const draftId = this.#draftOf(row);
+        this.db.updateOutboxStatus(resolveOutboxId, 'drafted');
+        this.outbox?.armScheduledTimer?.();
+        this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: 'drafted' });
+        return { resolved: true, outboxId: resolveOutboxId, status: 'drafted', draftId };
+      }
       if (resolution === 'retry_rejected' || resolution === 'send_again') {
+        // The person asks again after a refusal: every recipient gets another try.
+        if (row.status === 'failed') {
+          this.db.updateOutboxStatus(resolveOutboxId, 'queued', { sendAfterMs: 0, recipientOutcomes: {}, rejectedRecipients: [] });
+        }
         const res = await this.outbox.dispatchOutboxRow(resolveOutboxId, {
           retryRejectedOnly: resolution === 'retry_rejected',
           confirmRebind: row.status === 'paused_rebind',
@@ -1583,11 +1614,10 @@ export class MailActions {
         this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: res.status });
         return { resolved: true, ...res };
       }
-      const next = resolution === 'mark_sent' ? 'sent' : 'failed';
-      this.db.updateOutboxStatus(resolveOutboxId, next, { lastErrorCode: null });
+      this.db.updateOutboxStatus(resolveOutboxId, 'sent');
       this.outbox?.armScheduledTimer?.();
-      this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: next });
-      return { resolved: true, outboxId: resolveOutboxId, status: next };
+      this.recordChange('outbox_resolved', { outboxId: resolveOutboxId, status: 'sent' });
+      return { resolved: true, outboxId: resolveOutboxId, status: 'sent' };
     }
     return { results: await this.outbox.reconcileOutbox({ retryQueued: true, ignoreBackoff: true }) };
   }

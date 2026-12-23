@@ -10,6 +10,7 @@
  */
 import { askWebAddress } from './action-modal.mjs';
 import { createCharioxMenu } from './menu.mjs';
+import { describeSending } from './outbox-words.mjs';
 import { fetchReceivedFile, listReceivedFiles } from './received-files.mjs';
 import {
   MAX_DRAFT_SNAPSHOT_BYTES,
@@ -1043,7 +1044,7 @@ export function createComposerController({
     if (outboxRows.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'list-empty';
-      empty.textContent = 'Outbox is empty — all messages delivered.';
+      empty.textContent = 'Nothing is waiting to be sent.';
       outboxListEl.replaceChildren(empty);
       return;
     }
@@ -1060,56 +1061,29 @@ export function createComposerController({
         subj.textContent = row.subject || '(no subject)';
         const badge = document.createElement('span');
         badge.className = `outbox-status-badge ${row.status}`;
-        badge.textContent = String(row.status || '').replace(/_/g, ' ');
+        const { title, text } = describeSending(row);
+        badge.textContent = title;
         head.append(subj, badge);
 
         const meta = document.createElement('div');
-        meta.style.fontSize = 'var(--text-xs)';
-        meta.style.color = 'var(--muted)';
-        meta.textContent = `To: ${(row.to ?? []).join(', ') || '(none)'} · Account: ${row.accountId}`;
-
-        card.append(head, meta);
-
-        // Status explanation
+        meta.className = 'outbox-item-meta';
+        meta.textContent = `To ${(row.to ?? []).join(', ')} · From ${row.from}`;
         const note = document.createElement('div');
-        note.style.fontSize = 'var(--text-xs)';
-        if (row.status === 'paused_rebind') {
-          note.textContent = 'Paused because account credentials were updated. Confirm sending with the new account or discard.';
-        } else if (row.status === 'partial_failure') {
-          note.textContent = 'Some recipients were accepted while others failed. Retry failed recipients or discard.';
-        } else if (row.status === 'uncertain') {
-          note.textContent = 'Delivery was interrupted after handoff. Check your Sent folder before choosing Mark as sent or Send again.';
-        } else if (row.status === 'queued') {
-          note.textContent = 'Queued for delivery (will auto-send when online).';
-        } else if (row.status === 'failed') {
-          note.textContent = `Delivery failed${row.lastErrorCode ? ` (${row.lastErrorCode})` : ''}.`;
-        }
-        if (note.textContent) card.append(note);
+        note.className = 'outbox-item-note';
+        note.textContent = text;
+        card.append(head, meta, note);
 
-        // Per-recipient breakdown (partial_failure / uncertain / failed)
-        const accepted = row.acceptedRecipients ?? [];
-        const rejected = row.rejectedRecipients ?? [];
-        if (accepted.length > 0 || rejected.length > 0) {
-          const rcptWrap = document.createElement('div');
-          rcptWrap.className = 'recipient-status-list';
-          for (const addr of accepted) {
-            const p = document.createElement('span');
-            p.className = 'rcpt-pill accepted';
-            p.textContent = `✓ ${addr}`;
-            rcptWrap.append(p);
+        // Only a message that reached some of its recipients has more to tell than the line above.
+        if (row.status === 'partial_failure' || row.status === 'uncertain') {
+          const list = document.createElement('div');
+          list.className = 'recipient-status-list';
+          for (const [address, outcome] of Object.entries(row.recipientOutcomes ?? {})) {
+            const pill = document.createElement('span');
+            pill.className = `rcpt-pill ${outcome.status}`;
+            pill.textContent = `${outcome.status === 'accepted' ? '✓ ' : outcome.status === 'pending' ? '' : '✕ '}${address}`;
+            list.append(pill);
           }
-          for (const rej of rejected) {
-            const addr = typeof rej === 'string' ? rej : rej.address;
-            const kind = typeof rej === 'object' && rej.status === 'rejected_permanent'
-              ? 'rejected_permanent'
-              : 'rejected_retryable';
-            const code = typeof rej === 'object' && rej.smtpCode ? ` (${rej.smtpCode})` : '';
-            const p = document.createElement('span');
-            p.className = `rcpt-pill ${kind}`;
-            p.textContent = `✕ ${addr}${code}`;
-            rcptWrap.append(p);
-          }
-          card.append(rcptWrap);
+          card.append(list);
         }
 
         // Action buttons
@@ -1130,8 +1104,17 @@ export function createComposerController({
             btn.addEventListener('click', async () => {
               const input = buildOutboxReconcileInput(row.id, act.id, row.status);
               if (!input) return;
-              await callBackend('mail_outbox_reconcile', input);
-              callbacks.onOutboxUpdated?.();
+              btn.disabled = true;
+              let done;
+              try {
+                done = await callBackend('mail_outbox_reconcile', input);
+              } catch (err) {
+                note.textContent = err?.message || 'That did not work.';
+                btn.disabled = false;
+                return;
+              }
+              if (act.id === 'edit' && done?.draftId) outboxModalEl?.classList.add('hidden');
+              callbacks.onOutboxUpdated?.(done, { edit: act.id === 'edit' });
             });
             btnRow.append(btn);
           }

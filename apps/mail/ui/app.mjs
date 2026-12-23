@@ -6,6 +6,7 @@
  */
 import { ask, closeActionModal, isActionModalOpen, openActionModal, tell } from './components/action-modal.mjs';
 import { createComposerController } from './components/composer.mjs';
+import { describeSending } from './components/outbox-words.mjs';
 import { createPhoneController } from './components/phone-controller.mjs';
 import {
   applyFolderSwitch,
@@ -26,7 +27,6 @@ import {
   describeAccountError,
   draftInput,
   formatCount,
-  pluralize,
   resolveKeyboardShortcut,
   searchesEverywhere,
 } from './components/utils.mjs';
@@ -263,11 +263,10 @@ function updateHealthBanner() {
     return;
   }
   const needsOutbox = state.outboxPending.filter((o) =>
-    ['paused_rebind', 'partial_failure', 'uncertain'].includes(o.status),
+    ['paused_rebind', 'partial_failure', 'uncertain', 'failed'].includes(o.status),
   );
   if (needsOutbox.length > 0) {
-    const verb = pluralize(needsOutbox.length, 'requires', 'require');
-    showGlobalBanner(`${formatCount(needsOutbox.length, 'Outbox message')} ${verb} your review before delivery.`, {
+    showGlobalBanner(needsOutbox.length === 1 ? describeSending(needsOutbox[0]).text : `${needsOutbox.length} messages were not sent.`, {
       tone: 'warn',
       actionLabel: 'Open Outbox',
       onAction: () => composer.openOutbox(state.outboxPending),
@@ -736,11 +735,23 @@ const composer = createComposerController({
       showToast('Draft discarded', { undo: async () => { if (!(await composer.bringBack(state, written))) offer(written); } });
     },
     onUnsavedChanges: (unsaved) => window.chariox?.view?.setUnsavedChanges?.(unsaved),
-    onSent: (res) => {
-      showToast(res?.sent ? 'Message sent' : `Message queued (${res?.status || 'outbox'})`);
-      void refreshAll();
+    onSent: async (res) => {
+      const { text } = describeSending(res);
+      const refused = ['partial_failure', 'uncertain', 'failed'].includes(res.status);
+      if (!refused) showToast(text);
+      await refreshAll();
+      // The bar above the list says it and stays; the same words again would only cover the buttons.
+      if (refused && el('global-banner-text').textContent !== text) showToast(text);
     },
-    onOutboxUpdated: async () => {
+    onOutboxUpdated: async (done, { edit = false } = {}) => {
+      if (edit && done?.draftId) {
+        await refreshAll();
+        await openDraftById(done.draftId);
+        return;
+      }
+      if (done?.draftId) showToast('Moved to Drafts');
+      else if (done?.status && done.status !== 'sent') showToast(describeSending(done).text);
+      else if (done?.status) showToast(done.outboxId && done.sent ? 'Message sent' : 'Noted as sent');
       await refreshAll();
       composer.renderOutboxDrawer(state.outboxPending);
     },

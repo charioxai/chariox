@@ -333,25 +333,25 @@ describe('Keyboard shortcut dispatch', () => {
 describe('Outbox state action mapping & summary counts', () => {
   it('maps paused_rebind, partial_failure, uncertain, queued, and sending to exact actions and reconcile RPCs', () => {
     const rebindActs = getOutboxActionsForRow({ status: 'paused_rebind' });
-    assert.deepEqual(rebindActs.map((a) => a.label), ['Send with new account', 'Discard']);
+    assert.deepEqual(rebindActs.map((a) => a.label), ['Send', 'Edit', 'Move to Drafts']);
     assert.deepEqual(buildOutboxReconcileInput('out-1', 'send_new_account', 'paused_rebind'), {
       resolveOutboxId: 'out-1',
       resolution: 'send_again',
     });
-    assert.deepEqual(buildOutboxReconcileInput('out-1', 'discard', 'paused_rebind'), {
+    assert.deepEqual(buildOutboxReconcileInput('out-1', 'to_drafts', 'paused_rebind'), {
       resolveOutboxId: 'out-1',
-      resolution: 'discard',
+      resolution: 'to_draft',
     });
 
     const partialActs = getOutboxActionsForRow({ status: 'partial_failure' });
-    assert.deepEqual(partialActs.map((a) => a.label), ['Retry failed', 'Discard']);
+    assert.deepEqual(partialActs.map((a) => a.label), ['Try again', 'Move to Drafts']);
     assert.deepEqual(buildOutboxReconcileInput('out-2', 'retry_failed', 'partial_failure'), {
       resolveOutboxId: 'out-2',
       resolution: 'retry_rejected',
     });
 
     const uncertainActs = getOutboxActionsForRow({ status: 'uncertain' });
-    assert.deepEqual(uncertainActs.map((a) => a.label), ['Mark as sent', 'Send again', 'Discard']);
+    assert.deepEqual(uncertainActs.map((a) => a.label), ['It was sent', 'Send again', 'Move to Drafts']);
     assert.deepEqual(buildOutboxReconcileInput('out-3', 'mark_sent', 'uncertain'), {
       resolveOutboxId: 'out-3',
       resolution: 'mark_sent',

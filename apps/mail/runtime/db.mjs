@@ -947,7 +947,7 @@ export class MailDatabase {
   stagedPartIdsInUse() {
     const kept = [
       ...this.db.prepare('SELECT parts_json AS json FROM drafts').all(),
-      ...this.db.prepare("SELECT json_extract(snapshot_json, '$.parts') AS json FROM outbox WHERE status <> 'sent'").all(),
+      ...this.db.prepare("SELECT json_extract(snapshot_json, '$.parts') AS json FROM outbox WHERE status NOT IN ('sent', 'drafted')").all(),
     ];
     return new Set(kept.flatMap(({ json }) => JSON.parse(json || '[]').map((part) => part.id)));
   }
@@ -1305,6 +1305,10 @@ export class MailDatabase {
           .all(...statuses)
       : this.db.prepare('SELECT * FROM outbox ORDER BY created_at_ms DESC LIMIT 100').all();
     return rows.map((r) => this.#hydrateOutbox(r));
+  }
+
+  settleFailedOutboxOf(draftId) {
+    this.db.prepare("UPDATE outbox SET status = 'drafted' WHERE draft_id = ? AND status = 'failed'").run(draftId);
   }
 
   updateOutboxStatus(
