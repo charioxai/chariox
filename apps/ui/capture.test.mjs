@@ -115,9 +115,11 @@ for (const { id } of themes) test(`the still glass looks like the live one (${id
   if (!page) return
   await wear(page, id)
   assert.deepEqual(await liveGlass(page), [])
+  await page.waitForTimeout(500)
   const still = await page.screenshot()
   await page.evaluate(() => document.querySelector("[data-frosted]").removeAttribute("data-frosted"))
   assert.ok((await liveGlass(page)).includes(".dock"))
+  assert.deepEqual(await page.evaluate(() => document.getAnimations().filter(animation => animation instanceof CSSTransition && animation.effect.target.matches(".dock, .agents-panel, .prompt-box")).map(animation => animation.transitionProperty)), [], "nothing fades when the glass changes")
   const live = await page.screenshot()
   const { most, visible } = await page.evaluate(async pictures => {
     const [a, b] = await Promise.all(pictures.map(async picture => {
