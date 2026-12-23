@@ -1127,12 +1127,12 @@ fn row_61_unlink_and_permanent_removal_report_browser_profile_deletion_failures(
     drop(harness);
 }
 
-fn device_start() -> serde_json::Value {
+pub(super) fn device_start() -> serde_json::Value {
     serde_json::json!({"deviceCode":"synthetic-device", "userCode":"SAFE-CODE", "verificationUrl":"https://cloud.example.test/device", "expiresAt":"2099-01-01T00:00:00Z", "intervalSeconds":1})
 }
 
 /// A Cloud that answers each expected request in order and returns the request bodies it saw.
-fn serve_cloud(
+pub(super) fn serve_cloud(
     listener: TcpListener,
     exchanges: Vec<(&'static str, &'static str, serde_json::Value)>,
 ) -> thread::JoinHandle<Vec<serde_json::Value>> {
