@@ -182,6 +182,10 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .app-install-title-group { min-width: 0; display: grid; gap: calc(var(--px) * 2); }
 .terminal-os .app-install-heading { margin: 0; font-weight: 600; color: var(--ink); line-height: 1.3; }
 .terminal-os .app-install-machine { display: block; margin: 0; color: var(--muted); }
+.terminal-os .notice-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--density-gap); }
+.terminal-os .notice-detail-source { min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
+.terminal-os .notice-detail-time { flex: none; margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+.terminal-os .notice-detail-title { margin: 0; color: var(--ink); font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
 .terminal-os .sudo-card-title { margin: 0 0 var(--density-pad-block); color: var(--ink); font-weight: 600; line-height: 1.35; }
 .terminal-os .sudo-card-labels { display: flex; flex-wrap: wrap; gap: calc(var(--density-pad-block) * 1.25); margin: 0 0 var(--density-gap); }
 .terminal-os .sudo-card-label { display: inline-flex; align-items: center; max-width: 100%; padding: calc(var(--density-pad-block) / 4) calc(var(--density-pad-block) * 1.5); border: var(--rule); border-radius: calc(var(--density-radius) * 0.75); background: color-mix(in srgb, var(--desktop) 55%, var(--panel)); color: var(--muted); line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
