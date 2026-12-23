@@ -79,9 +79,10 @@ export class VideoSink {
    // The front canvas is on the screen exactly while the sink canvas is still hidden. A hidden element measures 0x0 and
    // "not displayed", so take the place the page has already given it.
    // The page copy's frame has layer 1 and makes no layer group of its own: without a number the canvas lies under it, unseen.
+   // It keeps that layer until it leaves: the page copy is still there for two frames after the sink canvas is shown.
    if(front){
     const own=this.canvas.style;
-    Object.assign(front.style,this.canvas.hidden?{left:own.left||'0px',top:own.top||'0px',width:own.width||'100%',height:own.height||'100%',objectFit:box.objectFit,visibility:'',display:'',zIndex:box.zIndex||'1'}:box);
+    Object.assign(front.style,this.canvas.hidden?{left:own.left||'0px',top:own.top||'0px',width:own.width||'100%',height:own.height||'100%',objectFit:box.objectFit,visibility:'',display:'',zIndex:box.zIndex||'1'}:{...box,zIndex:box.zIndex||'1'});
    }
   };
   sync();
@@ -109,14 +110,19 @@ export class VideoSink {
   this.decoder.showFront(true);this.front.hidden=false;
  }
  dropFront(){
-  clearTimeout(this.frontTimer);this.frontTimer=undefined;this.frontLeaving=false;
+  clearTimeout(this.frontTimer);this.frontTimer=undefined;this.frontLeaving=false;this.frontTurn=undefined;
   if(!this.front||this.front.hidden)return;
   this.front.hidden=true;this.decoder?.showFront?.(false);
  }
+ // The page copy goes two frames after the sink canvas is shown (video-uncover.ts). The worker empties the front canvas on its
+ // own schedule, so it stays two frames longer: else the old page could be seen through it for a moment.
  dropFrontAfterPaint(){
-  const view=this.canvas.ownerDocument?.defaultView,front=this.front;this.frontLeaving=true;
+  if(this.frontLeaving)return;
+  const view=this.canvas.ownerDocument?.defaultView,front=this.front;this.frontLeaving=true;clearTimeout(this.frontTimer);this.frontTimer=undefined;
   if(!view?.requestAnimationFrame||this.canvas.ownerDocument.hidden){this.dropFront();return;}
-  view.requestAnimationFrame(()=>view.requestAnimationFrame(()=>{if(this.front===front&&!this.canvas.hidden)this.dropFront();}));
+  const mine=this.frontTurn={};let left=4;
+  const turn=()=>{if(this.front!==front||this.frontTurn!==mine)return;if(--left)view.requestAnimationFrame(turn);else this.dropFront();};
+  view.requestAnimationFrame(turn);
  }
  restoreStyle(){
   if(this.canvasPosition!==undefined){if(this.canvas.style.position==='relative')this.canvas.style.position=this.canvasPosition;this.canvasPosition=undefined;}

@@ -486,12 +486,13 @@ test('row 1448 the front canvas lies over the page copy only after a press and l
   assert.deepEqual([front.style.left,front.style.top,front.style.width,front.style.height,front.style.display],['3px','4px','8px','9px',''],'it can be seen while the video canvas is hidden');
   assert.equal(front.style.zIndex,'1','above the page copy, whose frame has layer 1');
   t.mock.timers.tick(1200);assert.equal(front.hidden,true,'a press that changes nothing');assert.deepEqual(shown,[true,false]);
-  sink.armFront();canvas.hidden=false;observe();assert.equal(front.hidden,false,'the video canvas is not on the screen yet');assert.equal(front.style.zIndex,'','with the video canvas again');
-  rafs.shift()();rafs.shift()();assert.equal(front.hidden,true);assert.deepEqual(shown,[true,false,true,false]);
+  sink.armFront();canvas.hidden=false;observe();assert.equal(front.hidden,false,'the video canvas is not on the screen yet');assert.equal(front.style.zIndex,'1','the page copy is still there: under it, the old page would be seen again');
+  rafs.shift()();rafs.shift()();assert.deepEqual([front.hidden,front.style.zIndex,shown.length],[false,'1',3],'the page copy goes in this frame, the front canvas not yet');
+  rafs.shift()();rafs.shift()();assert.equal(front.hidden,true);assert.equal(rafs.length,0);assert.deepEqual(shown,[true,false,true,false]);
   sink.armFront();assert.equal(front.hidden,true,'video is showing already');
   canvas.hidden=true;observe();sink.armFront();canvas.hidden=false;observe();assert.equal(front.hidden,false);
   canvas.hidden=true;observe();assert.equal(front.hidden,true,'the page copy is back before the front canvas had left: it does not stay over the page');
-  sink.armFront();rafs.splice(0).forEach(f=>f());rafs.splice(0).forEach(f=>f());assert.equal(front.hidden,false,'a late frame of the visit before does not take the next one away');
+  sink.armFront();for(let i=0;i<5;i++)rafs.splice(0).forEach(f=>f());assert.equal(front.hidden,false,'a late frame of the visit before does not take the next one away');
   sink.close();assert.equal(front.removed,true);
  }finally{sink.close();globalThis.MutationObserver=prior;}
 });
