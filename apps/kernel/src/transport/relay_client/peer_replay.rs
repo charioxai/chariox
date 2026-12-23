@@ -98,6 +98,7 @@ struct Sender {
     answer_bytes: usize,
 }
 
+#[allow(clippy::large_enum_variant)] // Matched at once by its caller, never kept.
 pub(super) enum Begin {
     Run(watch::Sender<Option<RelayRequestOutcome>>),
     Wait(Answer),

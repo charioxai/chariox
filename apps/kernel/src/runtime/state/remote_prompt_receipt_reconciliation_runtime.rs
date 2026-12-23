@@ -1,6 +1,5 @@
 //! Exact worker-receipt validation, reconciliation, and durable settlement decisions.
 
-use super::remote_prompt_lifecycle_runtime::REMOTE_CANCEL_WORKER_ANSWER_DEADLINE;
 use super::remote_prompt_projection_drain_runtime::same_remote_prompt_worker_binding;
 use super::remote_prompt_worker_submission_runtime::{
     persist_remote_prompt_reconciliation_pending, query_remote_prompt_worker_receipt,
@@ -369,10 +368,11 @@ impl KernelRuntimeState {
                                 .is_none_or(|run| run == expected_provider_run_id)
                     })
                 {
-                    self.finalize_remote_prompt_cancellation_and_advance(
+                    self.finalize_expected_remote_prompt_cancellation_and_advance(
                         &dispatch.session_id,
                         &dispatch.agent_id,
                         prompt.source_attachment_id(),
+                        Some(prompt.id()),
                     )?;
                 }
                 Ok(())
@@ -386,20 +386,13 @@ impl KernelRuntimeState {
     }
 
     /// A restarted home asks the worker's exact receipt again until its Ctrl+C is delivered
-    /// or settled, draining output in between. A worker that stays unreachable for
-    /// [`REMOTE_CANCEL_WORKER_ANSWER_DEADLINE`] gets its turn ended at home instead.
+    /// or settled, draining output in between. Whatever the worker answers, the home ends the turn.
     pub(super) fn spawn_delivered_remote_cancellation_resume(
         &self,
         dispatch: crate::app::KernelRemotePromptDispatch,
     ) {
-        self.end_stopped_remote_prompt_after_grace(
-            &dispatch.session_id,
-            &dispatch.agent_id,
-            &dispatch.prompt_id,
-        );
         let state = self.clone();
         tokio::spawn(async move {
-            let started = std::time::Instant::now();
             let mut attempt = 0_u32;
             loop {
                 attempt = attempt.saturating_add(1);
@@ -425,23 +418,6 @@ impl KernelRuntimeState {
                     Ok(()) | Err(DaemonError::NoActivePrompt { .. }) => return,
                     Err(error) => error,
                 };
-                if started.elapsed() >= REMOTE_CANCEL_WORKER_ANSWER_DEADLINE {
-                    if let Err(error) = state.end_remote_cancellation_the_worker_never_answered(
-                        &dispatch.session_id,
-                        &dispatch.agent_id,
-                    ) {
-                        crate::logging::warn_with_fields(
-                            "daemon.remote_prompt_dispatch",
-                            "could not end a cancellation its worker never answered",
-                            serde_json::json!({
-                                "session_id": dispatch.session_id,
-                                "agent_id": dispatch.agent_id,
-                                "error": error.to_string(),
-                            }),
-                        );
-                    }
-                    return;
-                }
                 if attempt.is_multiple_of(12) {
                     crate::logging::warn_with_fields(
                         "daemon.remote_prompt_dispatch",

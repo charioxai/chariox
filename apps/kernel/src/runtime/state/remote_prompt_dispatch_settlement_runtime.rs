@@ -42,10 +42,11 @@ impl KernelRuntimeState {
                 RemotePromptDispatchSettlement::Settled(prompt)
                     if prompt.status() == crate::session::PromptStatus::Cancelling =>
                 {
-                    self.finalize_remote_prompt_cancellation_and_advance(
+                    self.finalize_expected_remote_prompt_cancellation_and_advance(
                         &dispatch.session_id,
                         &dispatch.agent_id,
                         prompt.source_attachment_id(),
+                        Some(prompt.id()),
                     )?;
                 }
                 RemotePromptDispatchSettlement::Settled(_) => {

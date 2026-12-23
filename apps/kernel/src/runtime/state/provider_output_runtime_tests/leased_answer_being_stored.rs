@@ -33,7 +33,7 @@ fn drain_locked(app: &mut DaemonApp, leased_agent_id: &str, run: &str) -> (Strin
     }
 }
 
-/// A leased turn whose program has answered. Nothing has read the answer yet.
+/// A turn of the home whose program has answered. Nothing has read the answer yet.
 fn answered_turn() -> (DaemonApp, crate::execution_lease::LeasedAgent, String) {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.accept_remote_leases = true;
@@ -55,8 +55,32 @@ fn answered_turn() -> (DaemonApp, crate::execution_lease::LeasedAgent, String) {
             None,
         )
         .expect("leased agent");
+    // The home hears of the end by its own turn, whoever on the worker ends it.
+    RemoteLeaseRuntime::new(&mut app)
+        .begin_leased_prompt_receipt(&leased.id, "home-turn")
+        .expect("the worker takes the home's turn");
     let (run, _) = RemoteLeaseRuntime::new(&mut app)
-        .submit_leased_prompt(&leased.id, "say it", Vec::new())
+        .submit_leased_prompt_with_workflow_context(
+            &leased.id,
+            "say it",
+            Vec::new(),
+            None,
+            Some(crate::transport::relay_peer::RemoteGitTurnContext {
+                home_session_id: "home-room".into(),
+                home_agent_id: "home-agent".into(),
+                home_prompt_id: "home-turn".into(),
+                home_turn_id: "home-turn".into(),
+                source_attachment_id: None,
+                workspace_live_sync_mode: None,
+                prompt_origin: None,
+                external_provider: None,
+                external_provider_session_id: None,
+                external_provider_turn_id: None,
+                prompt_summary: "say it".into(),
+            }),
+            Vec::new(),
+            crate::extension::RemoteExtensionManifest::default(),
+        )
         .expect("leased prompt");
     app.pty_mut()
         .write_input(&run, b"the answer\n")
@@ -119,15 +143,21 @@ async fn row_1850_a_turn_does_not_end_while_its_answer_is_being_stored() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let ask = || tokio::spawn(drain(Arc::clone(&app), leased.id.clone(), run.clone()));
     let mut asked = ask();
-    // An answer home gets now would come without the text. Ending the turn stores something too,
-    // so the disk must be free again before that answer is there.
-    let _ = tokio::time::timeout(Duration::from_millis(500), &mut asked).await;
+    // Home hears at once that the turn is still open. A turn that ended now would store something
+    // too, so its end would only arrive once the disk is free again.
+    let mut heard = tokio::time::timeout(Duration::from_millis(500), &mut asked)
+        .await
+        .ok();
     drop(busy);
     disk.join().unwrap();
     let answer = tokio::time::timeout(Duration::from_secs(10), async {
         let mut answer = String::new();
         loop {
-            let (text, over) = asked.await.unwrap();
+            let (text, over) = match heard.take() {
+                Some(heard) => heard,
+                None => asked.await,
+            }
+            .unwrap();
             answer.push_str(&text);
             if over {
                 return answer;

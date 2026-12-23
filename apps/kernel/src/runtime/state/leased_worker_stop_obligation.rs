@@ -41,16 +41,17 @@ impl KernelRuntimeState {
                     worker_provider_run_id: worker_provider_run_id.to_string(),
                     attempts: 0,
                     next_attempt_ms: 0,
+                    taken: false,
                 },
             )))
             .map(|_| ())
     }
 
-    /// Asks each worker to cancel the run the home gave up on. An obligation ends
-    /// only when the worker answers: it took the stop, or no longer holds the run or
-    /// its leased agent. Until a run whose stop was taken is over, the agent's next
-    /// message still waits for it. Any other answer, including none, keeps the
-    /// obligation, spaced further apart after each failure.
+    /// Asks each worker to cancel the run the home gave up on, until it answers: it
+    /// no longer holds the run or its leased agent, which ends the obligation, or it
+    /// took the stop. A taken one stays stored, across a home restart, until the
+    /// agent's next message has seen the run's end. Any other answer, including
+    /// none, is asked again, spaced further apart after each failure.
     pub(super) async fn discharge_worker_stop_obligations(
         &self,
         now: u64,
@@ -62,6 +63,13 @@ impl KernelRuntimeState {
             .into_iter()
             .filter(|run| run.next_attempt_ms <= now && self.home_turn_is_settled(run))
             .collect();
+        let (taken, due): (Vec<_>, Vec<_>) = due.into_iter().partition(|run| run.taken);
+        for run in taken {
+            // The next message of an agent that is gone never comes.
+            if self.owned.agent_store.get_agent(&run.agent_id).is_err() {
+                self.discharge_worker_stop(run)?;
+            }
+        }
         let attempts = futures_util::future::join_all(due.into_iter().map(|run| async move {
             let asked = self.ask_worker_to_stop(&run).await;
             let answer = self
@@ -74,28 +82,23 @@ impl KernelRuntimeState {
         for (run, answer) in attempts {
             // An unknown turn is asked for once more: a worker that has just come back may still
             // restore it.
-            let over = match answer {
-                WorkerStopAnswer::Stopped => true,
-                WorkerStopAnswer::Stopping => {
-                    self.remember_taken_worker_stop(&run);
-                    true
-                }
-                WorkerStopAnswer::Absent => run.attempts > 0,
-                _ => false,
-            };
-            let mutation = if over {
-                WorkerStopMutation::Discharge(run)
-            } else {
-                let sweep = crate::durable_state::agent_lifecycle::SWEEP_MS;
-                let delay = match answer {
-                    WorkerStopAnswer::Absent => sweep,
-                    _ => sweep
-                        .saturating_mul(1 << run.attempts.min(10))
-                        .min(MAX_RETRY_DELAY_MS),
-                };
-                WorkerStopMutation::Retry {
+            let sweep = crate::durable_state::agent_lifecycle::SWEEP_MS;
+            let mutation = match answer {
+                WorkerStopAnswer::Stopped => WorkerStopMutation::Discharge(run),
+                WorkerStopAnswer::Stopping => WorkerStopMutation::Take(run),
+                WorkerStopAnswer::Absent if run.attempts > 0 => WorkerStopMutation::Discharge(run),
+                WorkerStopAnswer::Absent => WorkerStopMutation::Retry {
                     run,
-                    next_attempt_ms: now.saturating_add(delay),
+                    next_attempt_ms: now.saturating_add(sweep),
+                },
+                WorkerStopAnswer::Silent | WorkerStopAnswer::Unknown => {
+                    let delay = sweep
+                        .saturating_mul(1 << run.attempts.min(10))
+                        .min(MAX_RETRY_DELAY_MS);
+                    WorkerStopMutation::Retry {
+                        run,
+                        next_attempt_ms: now.saturating_add(delay),
+                    }
                 }
             };
             self.owned
@@ -208,34 +211,15 @@ impl KernelRuntimeState {
         }
         match receipt.phase {
             LeasedPromptReceiptPhase::Completed
-            | LeasedPromptReceiptPhase::AdmissionRejected(_)
-            | LeasedPromptReceiptPhase::WaitingForMemory => WorkerStopAnswer::Stopped,
+            | LeasedPromptReceiptPhase::AdmissionRejected(_) => WorkerStopAnswer::Stopped,
+            // A prompt that waits for memory there is not over: a copy of it may still be on its
+            // way. The stop closes its receipt.
             _ if worker_provider_run_id.is_none() => WorkerStopAnswer::Unknown,
             _ => WorkerStopAnswer::Stopping,
         }
     }
 
-    /// The next message of an agent that is gone never comes, so its run is not remembered.
-    fn remember_taken_worker_stop(&self, run: &UnstoppedWorkerRun) {
-        let mut taken = self.taken_worker_stops();
-        taken.retain(|other| {
-            !same_stop(other, run) && self.owned.agent_store.get_agent(&other.agent_id).is_ok()
-        });
-        if self.owned.agent_store.get_agent(&run.agent_id).is_ok() {
-            taken.push(run.clone());
-        }
-    }
-
-    pub(super) fn taken_worker_stops(&self) -> std::sync::MutexGuard<'_, Vec<UnstoppedWorkerRun>> {
-        self.owned
-            .taken_worker_stops
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     pub(super) fn discharge_worker_stop(&self, run: UnstoppedWorkerRun) -> Result<(), DaemonError> {
-        self.taken_worker_stops()
-            .retain(|other| !same_stop(other, &run));
         self.owned
             .durable_state_store
             .agent_lifecycle(Operation::WorkerStop(WorkerStopMutation::Discharge(run)))
@@ -279,11 +263,38 @@ pub(super) fn worker_did_not_settle(
 
 #[cfg(test)]
 impl KernelRuntimeState {
+    /// The runs whose worker still has to be told to stop them.
     pub(crate) fn unstopped_worker_runs_for_test(&self) -> usize {
         self.owned
             .durable_state_store
             .unstopped_worker_runs()
             .unwrap()
-            .len()
+            .iter()
+            .filter(|run| !run.taken)
+            .count()
+    }
+
+    /// The state of the task that `prompt_id` of a leased agent works on.
+    pub(crate) fn turn_task_state_for_test(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Option<crate::durable_state::agent_lifecycle::ExecutionState> {
+        self.owned
+            .durable_state_store
+            .agent_turn_task(room_id, agent_id, prompt_id)
+            .unwrap()
+            .map(|task| task.state)
+    }
+
+    pub(crate) fn projected_run_state_for_test(
+        &self,
+        projected_run_id: &str,
+    ) -> Option<crate::provider::ProviderRunState> {
+        self.owned
+            .provider_run_projection
+            .get(projected_run_id)
+            .map(|run| run.state())
     }
 }

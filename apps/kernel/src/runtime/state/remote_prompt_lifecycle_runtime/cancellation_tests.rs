@@ -837,6 +837,29 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
         relay.test_set_connected_sender(outgoing_tx, relay_url.clone());
         relay.remember_peer_public_key(WORKER_ID, worker_config.relay_public_key.clone());
     }
+    // A leased Codex worker holds its copy of the account since the agent's first message there.
+    let account_owner = runtime.provider_account_authority_owner_user_id(agent.owner_user_id());
+    let account = runtime
+        .owned
+        .provider_account_profiles
+        .get(&account_owner, "codex", agent.provider_account_profile())
+        .expect("the agent's account should be known");
+    runtime
+        .owned
+        .provider_account_profiles
+        .update_materialization_status(
+            &account_owner,
+            "codex",
+            &account.profile_id,
+            crate::account_profile::ProviderAccountMaterializationStatus {
+                target_kind: crate::account_profile::ProviderAccountMaterializationTargetKind::Copy,
+                target_ref: WORKER_ID.to_string(),
+                state: crate::account_profile::ProviderAccountMaterializationState::Materialized,
+                observed_at_ms: crate::session::unix_epoch_ms(),
+                last_error: None,
+            },
+        )
+        .expect("the worker's account copy should be recorded");
 
     let cancel_runtime = runtime.clone();
     let cancel_session_id = session_id.clone();
@@ -904,6 +927,12 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
     metadata_server
         .await
         .expect("worker metadata fixture should join");
+    // The fixture answers one lookup. The worker refuses the stop once more below, and a refusal
+    // makes the home forget a key it has not pinned.
+    relay_state
+        .write()
+        .await
+        .pin_peer_public_key(WORKER_ID, worker_config.relay_public_key.clone());
     assert_eq!(
         cancellation.cancellation.prompt.id(),
         home_prompt_id,
@@ -958,12 +987,13 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
             }
             // "No active prompt" may also come from a worker that has not restored the turn yet,
             // so the home asks once more what became of it before it hands over the successor.
+            // When the grace ends the turn, its ending and the successor both ask: the question of
+            // the slower one may arrive after the submission.
             RelayPeerRequest::CancelLeasedPrompt {
                 home_prompt_id: request_prompt_id,
                 ..
             } => {
                 assert_eq!(request_prompt_id, home_prompt_id);
-                assert_eq!(submit_count, 0);
                 crate::transport::relay_client::resolve_pending_peer_error_for_test(
                     &relay_state,
                     request_id,
@@ -981,7 +1011,6 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
                 ..
             } => {
                 assert_eq!(request_prompt_id, home_prompt_id);
-                assert_eq!(submit_count, 0);
                 stopped_turn_confirmed = true;
                 acknowledge_peer_request(
                     &relay_state,
@@ -1204,6 +1233,14 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
                         )
                         .await;
                     }
+                    RelayPeerRequest::CancelLeasedPrompt {
+                        home_prompt_id: request_prompt_id,
+                        ..
+                    }
+                    | RelayPeerRequest::ReconcileLeasedPromptReceipt {
+                        home_prompt_id: request_prompt_id,
+                        ..
+                    } => assert_eq!(request_prompt_id, home_prompt_id),
                     other => panic!(
                         "unexpected worker peer request during the 300 ms duplicate observation window: {other:?}"
                     ),

@@ -250,18 +250,13 @@ mod tests {
             .all(|prompt| prompt.launch_wait() == Some(WAIT)));
     }
 
-    #[tokio::test]
-    async fn provider_turn_admission_for_a_leased_worker_waits_before_provider_launch() {
-        use crate::transport::relay_peer::{
-            LeasedPromptReceiptPhase, RelayAgentExecutionProfile, RemoteGitTurnContext,
-        };
-
-        let (worker, leased) =
-            super::super::leased_agent_deadline_tests::worker_with_leased_agent();
-        let home_prompt_id = "home-prompt-waiting-for-memory";
-        let owner = &worker.owned.prompt_state_owner;
-        owner.set_provider_launch_wait(Some(WAIT.into()));
-        let outcome = worker
+    async fn offer_leased_prompt(
+        worker: &KernelRuntimeState,
+        leased: &crate::execution_lease::LeasedAgent,
+        home_prompt_id: &str,
+    ) -> Result<(String, crate::session::PromptSubmissionOutcome), DaemonError> {
+        use crate::transport::relay_peer::{RelayAgentExecutionProfile, RemoteGitTurnContext};
+        worker
             .submit_relay_leased_prompt(
                 &leased.id,
                 RelayAgentExecutionProfile {
@@ -294,6 +289,19 @@ mod tests {
                 Default::default(),
             )
             .await
+    }
+
+    #[tokio::test]
+    async fn provider_turn_admission_for_a_leased_worker_waits_before_provider_launch() {
+        use crate::transport::relay_peer::LeasedPromptReceiptPhase;
+
+        let (worker, leased) =
+            super::super::leased_agent_deadline_tests::worker_with_leased_agent();
+        let home_prompt_id = "home-prompt-waiting-for-memory";
+        let owner = &worker.owned.prompt_state_owner;
+        owner.set_provider_launch_wait(Some(WAIT.into()));
+        let outcome = offer_leased_prompt(&worker, &leased, home_prompt_id)
+            .await
             .unwrap_err();
         assert_eq!(provider_memory_wait_reason(&outcome), Some(WAIT));
         assert!(worker.owned.provider_store.list_runs().is_empty());
@@ -310,6 +318,42 @@ mod tests {
             Some(leased.lease_id.as_str())
         );
         assert!(receipt.worker_provider_run_id.is_empty());
+    }
+
+    /// Row 1890: a stop closes the receipt of a prompt that waits for memory, so a copy of it that
+    /// is still on its way starts nothing.
+    #[tokio::test]
+    async fn a_stopped_leased_prompt_that_waited_for_memory_is_not_admitted_later() {
+        use crate::transport::relay_peer::{LeasedPromptReceiptPhase, LeasedPromptRejection};
+
+        let (worker, leased) =
+            super::super::leased_agent_deadline_tests::worker_with_leased_agent();
+        let home_prompt_id = "home-prompt-stopped-while-waiting";
+        let owner = &worker.owned.prompt_state_owner;
+        owner.set_provider_launch_wait(Some(WAIT.into()));
+        offer_leased_prompt(&worker, &leased, home_prompt_id)
+            .await
+            .unwrap_err();
+
+        let stopped = worker
+            .cancel_relay_leased_prompt(&leased.id, home_prompt_id, "no-run")
+            .await
+            .unwrap_err();
+        assert!(stopped.is_no_active_prompt(), "{stopped}");
+        owner.set_provider_launch_wait(None);
+        offer_leased_prompt(&worker, &leased, home_prompt_id)
+            .await
+            .expect_err("a stopped prompt is not admitted");
+        assert!(worker.owned.provider_store.list_runs().is_empty());
+        assert_eq!(
+            worker
+                .query_relay_leased_prompt_receipt(&leased.id, home_prompt_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::NotReceived)
+        );
     }
 
     #[test]

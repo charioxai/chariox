@@ -699,6 +699,7 @@ impl KernelRuntimeOwnedState {
         Ok(settlement)
     }
 
+    #[cfg(test)]
     pub(super) fn begin_remote_prompt_cancellation(
         &self,
         session_id: &str,
@@ -842,14 +843,27 @@ impl KernelRuntimeOwnedState {
         }))
     }
 
+    /// Ends the running prompt, or only `expected` if it names one: another prompt that runs by
+    /// now is `NoActivePrompt`, and goes on. A named prompt ends although the window that sent
+    /// it is gone.
     pub(super) fn finalize_remote_prompt_cancellation_after_worker_settled(
         &self,
         session_id: &str,
         target_agent_id: &str,
         attachment_id: &str,
+        expected: Option<&str>,
     ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
-        let started =
-            self.begin_remote_prompt_cancellation(session_id, target_agent_id, attachment_id)?;
+        let started = self
+            .begin_remote_prompt_cancellation_inner(
+                session_id,
+                target_agent_id,
+                attachment_id,
+                expected,
+                false,
+            )?
+            .ok_or_else(|| DaemonError::NoActivePrompt {
+                session_id: session_id.to_string(),
+            })?;
         self.cancel_settled_remote_prompt_task(
             session_id,
             target_agent_id,
@@ -3186,6 +3200,7 @@ mod tests {
                 &session_id,
                 &agent_id,
                 &attachment_id,
+                None,
             )
             .expect("settled worker cancellation should finalize at home");
 

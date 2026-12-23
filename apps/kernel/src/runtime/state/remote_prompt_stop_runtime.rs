@@ -133,17 +133,24 @@ impl KernelRuntimeState {
                 agent_id,
                 crate::app::ProviderToolEnding::Cancelled,
             )?;
-            self.end_lost_leased_provider_run(session_id, &projected)?;
+            // The run itself may live on and take the next message: only its worker says that it
+            // ended, and an ended run stays ended here.
+            self.owned.clear_prompt_activity(&projected);
         }
         // Output of the stopped run belongs to no turn from here on.
         self.owned
             .agent_store
             .set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
-        let cancellation = self.finalize_remote_prompt_cancellation_and_advance(
+        let cancellation = match self.finalize_expected_remote_prompt_cancellation_and_advance(
             session_id,
             agent_id,
             prompt.source_attachment_id(),
-        )?;
+            Some(prompt.id()),
+        ) {
+            // Its worker's own ending came first.
+            Err(DaemonError::NoActivePrompt { .. }) => return Ok(None),
+            ended => ended?,
+        };
         // A submission or receipt question of the ended turn holds the agent's claim, and the
         // next message waits behind it.
         super::remote_prompt_claim_runtime::note_remote_prompt_ended(
@@ -245,33 +252,31 @@ impl KernelRuntimeState {
         });
     }
 
-    /// The stopped runs not known to be over, with each one whether its worker took the stop.
+    /// The stopped runs not known to be over.
     fn stops_not_over_where(
         &self,
         wanted: impl Fn(&UnstoppedWorkerRun) -> bool,
-    ) -> Result<Vec<(UnstoppedWorkerRun, bool)>, DaemonError> {
-        // Owed ones first: a sweep remembers a taken stop before it is no longer owed.
-        let owed = self.owned.durable_state_store.unstopped_worker_runs()?;
-        let taken = self.taken_worker_stops().clone();
-        let mut runs: Vec<_> = owed.into_iter().map(|run| (run, false)).collect();
-        runs.extend(taken.into_iter().map(|run| (run, true)));
-        runs.retain(|(run, _)| wanted(run));
+    ) -> Result<Vec<UnstoppedWorkerRun>, DaemonError> {
+        let mut runs = self.owned.durable_state_store.unstopped_worker_runs()?;
+        runs.retain(wanted);
         Ok(runs)
     }
 
     /// Asks until every run is over and its rest is taken. `Some`: why one of them is not, once
-    /// the patience is used up.
+    /// the patience is used up. A worker that said each time in all of it that it has no such turn
+    /// is believed: one that restores its turns has done so by then.
     async fn settle_stopped_runs(
         &self,
-        runs: Vec<(UnstoppedWorkerRun, bool)>,
+        runs: Vec<UnstoppedWorkerRun>,
         next_prompt_id: Option<&str>,
     ) -> Result<Option<&'static str>, DaemonError> {
-        let started = tokio::time::Instant::now();
-        let mut open = runs;
+        // Counted from the end of the first round, so that every run was asked for all of it.
+        let mut all_asked_at = None;
+        let mut open: Vec<_> = runs.into_iter().map(|run| (run, true)).collect();
         loop {
             let mut unfinished = Vec::new();
             let mut silent = false;
-            for (run, mut took_the_stop) in open {
+            for (mut run, mut always_absent) in open {
                 let known_over = self
                     .stops_not_over_where(|other| same_stop(other, &run))?
                     .is_empty();
@@ -284,24 +289,38 @@ impl KernelRuntimeState {
                 } else {
                     self.ask_worker_to_stop(&run).await
                 };
-                took_the_stop |= asked.answer == WorkerStopAnswer::Stopping;
+                run.taken |= asked.answer == WorkerStopAnswer::Stopping;
                 let answer = self
                     .take_rest_of_stopped_run(&run, asked, next_prompt_id)
                     .await?;
                 silent |= answer == WorkerStopAnswer::Silent;
+                always_absent &= answer == WorkerStopAnswer::Absent;
                 if answer == WorkerStopAnswer::Stopped
-                    || (answer == WorkerStopAnswer::Absent && took_the_stop)
+                    || (answer == WorkerStopAnswer::Absent && run.taken)
                 {
                     self.discharge_worker_stop(run)?;
                 } else {
-                    unfinished.push((run, took_the_stop));
+                    unfinished.push((run, always_absent));
                 }
+            }
+            let patience_is_over = all_asked_at
+                .get_or_insert_with(tokio::time::Instant::now)
+                .elapsed()
+                >= EARLIER_RUN_STOP_PATIENCE;
+            if patience_is_over {
+                let (over, rest): (Vec<_>, Vec<_>) = unfinished
+                    .into_iter()
+                    .partition(|(_, always_absent)| *always_absent);
+                for (run, _) in over {
+                    self.discharge_worker_stop(run)?;
+                }
+                unfinished = rest;
             }
             if unfinished.is_empty() {
                 return Ok(None);
             }
             open = unfinished;
-            if started.elapsed() >= EARLIER_RUN_STOP_PATIENCE {
+            if patience_is_over {
                 return Ok(Some(if silent {
                     "The machine this agent works on does not answer"
                 } else {
@@ -323,7 +342,7 @@ impl KernelRuntimeState {
         if home_prompt_ids.is_empty() {
             return Ok(());
         }
-        for (run, _) in self.stops_not_over_where(|run| {
+        for run in self.stops_not_over_where(|run| {
             run.room_id == room_id
                 && run.agent_id == agent_id
                 && home_prompt_ids.contains(&run.home_prompt_id)
@@ -390,12 +409,24 @@ impl KernelRuntimeState {
                     projection_sequence,
                 })) => {
                     let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+                        provider_run,
                         output_chunks,
                         notices,
                         prompts,
                         completions,
                         ..
                     } = event;
+                    if provider_run
+                        .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
+                    {
+                        self.end_lost_leased_provider_run(
+                            &run.room_id,
+                            &crate::provider::projected_leased_provider_run_id(
+                                &run.binding.leased_agent_id,
+                                &worker_provider_run_id,
+                            ),
+                        )?;
+                    }
                     if completions.iter().any(|completion| {
                         completion.home_prompt_id.as_deref() == Some(&run.home_prompt_id)
                     }) {
