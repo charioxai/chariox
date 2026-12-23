@@ -1,8 +1,8 @@
 {
   "docker/slice-screen.sh": "17bec597a67c9d9ed127051700efd8e5441c18a11034c226aeeb721195272af3",
   "docker/browser-cdp.mjs": "0d8364f7db46fa07b0ce3b60c57b08ac694bd4968a5a34503b969dd10ec222f3",
-  "docker/browser-lifecycle.py": "738ff534a18a10d7e7196a4c8b3c672507612025c672af7b8e2ea17c11278e82",
-  "docker/browser-upload-store.py": "89bad398f0c93a2699072bf5330cc863eaf4a2bf32865ad616a3acff919968d6",
+  "docker/browser-lifecycle.py": "3efa687bb9800783f5e45c7577cba4e929e0f9c2c690f6dfa13cfeda563fad5d",
+  "docker/browser-upload-store.py": "234f2b17266e589fe571cdc3187e454ce918262191bf27977f3dd6643f63da05",
   "docker/browser-controller-actions.mjs": "28b33c4dcee57c12b04d454966fb0fb9c54b2d0fcb3a874027e8833528687936",
   "docker/browser-controller-artifacts.mjs": "cb8f747d0c229f1d367cc5d352c531ac25df6efa9fd3a4a7d36f36aacccee97f",
   "docker/browser-controller-bar.mjs": "f9c2f5b1a4beea186d04eb75a7a1a94fcab41903f887cc3ee03d8fac01853c5d",
