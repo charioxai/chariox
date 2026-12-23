@@ -78,6 +78,11 @@ test("row 1888 a folder of the machine's own data is refused in plain words, how
   }
   assert.equal(plainKernelFailure("`/home/me` holds this kernel's own state or Vault, which Files never replaces or deletes (code=file_state_protected retryable=false)"),
     "Files does not replace or delete this folder: Chariox keeps its own data and the Vault in it.")
+  // Of several items the person still reads how many and which one; an upload still says what to do.
+  assert.equal(plainKernelFailure("local transport `trash files` failed: None of the 3 items could be done; /home/me/data: `/home/me/data` holds this kernel's own state or Vault, which Files never replaces or deletes (code=file_state_protected retryable=false)"),
+    "None of the 3 items could be done. data: Files does not replace or delete this folder: Chariox keeps its own data and the Vault in it.")
+  assert.equal(plainKernelFailure("The upload for /home/me/a.txt overlaps the kernel's own state or Vault. Choose another file path. (code=file_state_protected retryable=false)"),
+    "Chariox keeps its own data and the Vault there. Choose another file path.")
   // Another refusal of Files keeps its own sentence.
   assert.equal(plainKernelFailure("`/home/me/a` is not a folder (code=file_not_a_directory retryable=false)"), "`/home/me/a` is not a folder.")
 })

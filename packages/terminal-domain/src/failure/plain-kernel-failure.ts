@@ -9,6 +9,9 @@ const wrapped = /(?:kernel|local) transport `[^`]*` failed:|relay transport `[^`
 /** Files refuses the folders of the machine's own data. The kernel's sentence names the path and itself; a person needs the reason. */
 function protectedPlace(message: string): string | null {
   if (!/\(code=file_state_protected\b|with code `file_state_protected`|\bown state or Vault\b/i.test(message)) return null
+  if (/\boverlaps the kernel's own state\b/i.test(message)) return "Chariox keeps its own data and the Vault there. Choose another file path."
+  const none = /\bNone of the (\d+) items could be done; (.+?): (?=`)/i.exec(message)
+  if (none) return `None of the ${none[1]} items could be done. ${none[2]!.replace(/\/+$/, "").split("/").at(-1)}: ${protectedPlace(message.slice(none.index + none[0].length))}`
   if (/\bnever replaces or deletes\b/i.test(message)) return "Files does not replace or delete this folder: Chariox keeps its own data and the Vault in it."
   return "Files does not show this folder: Chariox keeps its own data and the Vault here."
 }
