@@ -789,6 +789,91 @@ mod tests {
     }
 
     #[test]
+    fn redacts_contact_data() {
+        let contact = [
+            "Ana",
+            "García",
+            "612 345",
+            "ana@example.org",
+            "harbour",
+            "Harbour",
+            "ana1",
+            "SECRETPHOTO",
+        ];
+        let details = serde_json::json!({
+            "name": "Ana García",
+            "phones": [{"number": "+34 612 345 678", "label": "mobile"}],
+            "emails": [{"address": "ana@example.org"}],
+            "aliases": ["Ana"],
+            "handles": [{"namespace": "example.chat", "value": "ana1"}],
+            "note": "met at the harbour",
+            "organization": "Harbour Ltd",
+            "photo": "SECRETPHOTO",
+            "favorite": true,
+            "is_me": false,
+        });
+        let card = "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+34 612 345 678\r\nEND:VCARD";
+        for (command, told) in [
+            (
+                serde_json::json!({"action": "create", "contact": details}),
+                serde_json::json!({"action": "create", "contact": "[redacted]"}),
+            ),
+            (
+                serde_json::json!({"action": "update", "id": "one", "was": details, "now": details}),
+                serde_json::json!({"action": "update", "id": "one", "contact": "[redacted]"}),
+            ),
+            (
+                serde_json::json!({"action": "list", "query": "García", "limit": 20}),
+                serde_json::json!({"action": "list", "query": "[redacted]", "limit": 20, "offset": null}),
+            ),
+            (
+                serde_json::json!({"action": "list", "offset": 50}),
+                serde_json::json!({"action": "list", "query": null, "limit": null, "offset": 50}),
+            ),
+            (
+                serde_json::json!({"action": "get", "id": "one"}),
+                serde_json::json!({"action": "get", "id": "one"}),
+            ),
+            (
+                serde_json::json!({"action": "by_number", "number": "+34 612 345 678"}),
+                serde_json::json!({"action": "by_number", "number": "[redacted]"}),
+            ),
+            (
+                serde_json::json!({"action": "delete", "id": "one"}),
+                serde_json::json!({"action": "delete", "id": "one"}),
+            ),
+            (
+                serde_json::json!({"action": "preview_import", "vcard_text": card}),
+                serde_json::json!({"action": "preview_import", "source": "[redacted]"}),
+            ),
+            (
+                serde_json::json!({"action": "import_vcard", "path": "/home/Ana/García/harbour.vcf"}),
+                serde_json::json!({"action": "import_vcard", "source": "[redacted]"}),
+            ),
+            (
+                serde_json::json!({"action": "undo_import", "batch_id": "imp-1"}),
+                serde_json::json!({"action": "undo_import", "batch_id": "imp-1"}),
+            ),
+            (
+                serde_json::json!({"action": "export_vcard", "ids": ["one"]}),
+                serde_json::json!({"action": "export_vcard", "ids_count": 1, "offset": null}),
+            ),
+        ] {
+            let request: LocalDaemonRequest =
+                serde_json::from_value(serde_json::json!({"PersonContacts": {"command": command}}))
+                    .unwrap();
+            let command = KernelCommand::from_local_request("contacts-1", None, None, &request);
+
+            assert_eq!(command.command_type, "person_contacts");
+            assert_eq!(command.payload["PersonContacts"]["command"], told);
+            let debug = format!("{request:?} {command:?}");
+            for word in contact {
+                assert!(!debug.contains(word), "{word} in {debug}");
+            }
+        }
+    }
+
+    #[test]
     fn redacts_contacts_in_the_debug_text_of_a_reply() {
         let response: crate::local::LocalDaemonResponse =
             serde_json::from_value(serde_json::json!({
