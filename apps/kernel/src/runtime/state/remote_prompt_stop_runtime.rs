@@ -270,7 +270,8 @@ impl KernelRuntimeState {
         runs: Vec<UnstoppedWorkerRun>,
         next_prompt_id: Option<&str>,
     ) -> Result<Option<&'static str>, DaemonError> {
-        let started = tokio::time::Instant::now();
+        // Counted from the end of the first round, so that every run was asked for all of it.
+        let mut all_asked_at = None;
         let mut open: Vec<_> = runs.into_iter().map(|run| (run, true)).collect();
         loop {
             let mut unfinished = Vec::new();
@@ -302,7 +303,10 @@ impl KernelRuntimeState {
                     unfinished.push((run, always_absent));
                 }
             }
-            let patience_is_over = started.elapsed() >= EARLIER_RUN_STOP_PATIENCE;
+            let patience_is_over = all_asked_at
+                .get_or_insert_with(tokio::time::Instant::now)
+                .elapsed()
+                >= EARLIER_RUN_STOP_PATIENCE;
             if patience_is_over {
                 let (over, rest): (Vec<_>, Vec<_>) = unfinished
                     .into_iter()
