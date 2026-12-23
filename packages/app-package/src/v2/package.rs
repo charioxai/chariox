@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    display,
+    agent_actions, display,
     manifest::{
         ManifestV2, RuntimeV2, BROKER_CONTRACT_1_0, BROKER_CONTRACT_1_1, BROKER_CONTRACT_1_2,
     },
@@ -446,7 +446,7 @@ pub fn verify<'a>(bytes: &'a [u8], policy: &PolicyV2) -> Result<VerifiedPackageV
     })
 }
 
-fn read_documents(
+pub(super) fn read_documents(
     manifest: &ManifestV2,
     files: &BTreeMap<String, &[u8]>,
     limits: &Limits,
@@ -477,6 +477,9 @@ fn read_documents(
         Some(path) => read_ui_actions(files[path.as_str()], limits)?,
         None => Vec::new(),
     };
+    if !manifest.agent_actions.is_empty() {
+        agent_actions::check_groups(&manifest.agent_actions, &declarations, &ui_actions)?;
+    }
     Ok((declarations, ui_actions))
 }
 

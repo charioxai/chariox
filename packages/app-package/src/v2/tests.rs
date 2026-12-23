@@ -7,6 +7,7 @@ use std::{
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 
+mod agent_actions;
 pub(crate) mod components;
 mod display;
 

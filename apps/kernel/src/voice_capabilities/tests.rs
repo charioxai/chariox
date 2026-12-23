@@ -58,6 +58,7 @@ fn manifest_with_voice(voice: Vec<VoiceCapability>, features: Vec<RequiredFeatur
         events: None,
         actions: None,
         ui_actions: None,
+        agent_actions: Vec::new(),
         capabilities: Capabilities {
             voice,
             ..Capabilities::default()

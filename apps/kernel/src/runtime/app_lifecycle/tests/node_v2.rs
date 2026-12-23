@@ -87,6 +87,7 @@ fn signed_node_v2_package() -> (Vec<u8>, TrustedPublisher) {
         events: None,
         actions: None,
         ui_actions: None,
+        agent_actions: Vec::new(),
         capabilities: Capabilities::default(),
         migrations: None,
         idempotent_tools: vec!["list".into()],
@@ -469,6 +470,7 @@ fn node_v2_app_exercises_brokered_folders_and_harnesses_with_revocation() {
         events: None,
         actions: None,
         ui_actions: None,
+        agent_actions: Vec::new(),
         capabilities: Capabilities {
             external_files: vec![chariox_app_package::ExternalFileAccess::UserFolder],
             harnesses: Some(chariox_app_package::HarnessAccess {

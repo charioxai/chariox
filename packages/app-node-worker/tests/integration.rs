@@ -183,6 +183,7 @@ impl InstalledNodeApp {
             events: None,
             actions: None,
             ui_actions: None,
+            agent_actions: Vec::new(),
             capabilities,
             migrations: None,
         };

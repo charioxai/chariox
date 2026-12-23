@@ -172,6 +172,21 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
   (`browser-app-view-actions.mjs`, injected by the App bridge). A registration
   has the `UiActionDeclaration` shape; there is no second format. The page
   grants nothing: the kernel compares and decides.
+- **What the actions do (`agentActions` in `app.json`).** Every backend function and view
+  action an agent can use stands in exactly one group; packing refuses the App and names the
+  ones that are missing. A group has an `id`, the `name` a person reads beside its switch,
+  `does` (`read` or `change`), the `labels` that are true and its `actions`:
+  `{"id": "send", "name": "Send invoices", "does": "change", "labels": ["reaches_people"], "actions": ["send_invoice"]}`.
+  Labels: `private` returns messages, health, money, identity papers or where someone has
+  been; `reaches_people` someone else receives or sees it; `spends` costs money; `permanent`
+  the App cannot undo it; `security` changes accounts, access or secrets. An action that only
+  prepares something which later goes out by itself carries the labels of what goes out.
+  Optional: `"start": "ask"` when people should be asked at first (an App can suggest nothing
+  looser), and `per`, the text inputs that limit a lasting permission, for example to one
+  account. Functions with different facts go into different groups. An App never writes when
+  to ask, and nothing about devices. `view_actions`, `view_state`, `view_changes`,
+  `view_account` and the functions named as `confirmationView` are Chariox's own and stand in
+  no group.
 - `check_registration(declared, registered)` (A2: at registration and before each
   invocation) refuses an undeclared action or one whose effect, approval reason,
   input/output schema or description differs. `check_agreement(declared,
