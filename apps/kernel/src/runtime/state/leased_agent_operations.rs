@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 /// Serialize remote lease updates, prompt admission, and owner-scoped account
-/// provisioning without blocking unrelated leases or account families.
+/// provisioning without blocking unrelated leases or account families. At the home
+/// it keeps the "send now" messages of one agent in order (its key is the home's agent id).
 #[derive(Clone, Default)]
 pub(super) struct LeasedAgentOperations {
     lanes: Arc<Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>>>,

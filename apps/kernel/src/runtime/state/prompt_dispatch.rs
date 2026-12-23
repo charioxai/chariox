@@ -86,12 +86,14 @@ impl KernelRuntimeState {
         let owned = &self.owned;
         let admitted = self
             .with_app_side_effect(|app| {
-                owned.clear_remote_queued_prompt_steer_uncertainty(
-                    session_id,
-                    agent_id,
-                    &reserved_prompt,
-                    reservation_id,
-                )?;
+                if reserved_prompt.remote_steer_outcome_uncertainty().is_some() {
+                    owned.clear_remote_queued_prompt_steer_uncertainty(
+                        session_id,
+                        agent_id,
+                        &reserved_prompt,
+                        reservation_id,
+                    )?;
+                }
                 if !reserved_prompt.release_remote_steer(reservation_id) {
                     return Err(DaemonError::LocalTransport {
                         operation: "release rejected remote queued prompt steer",
@@ -1493,29 +1495,48 @@ impl KernelRuntimeState {
                 operation: "steer remote queued prompt",
                 message: format!("agent `{target_agent_id}` is no longer remote"),
             })?;
-        let remote_prompt = prepared.prompt.prompt().to_string();
-        let prompt_attachments = prepared.prompt.attachments().to_vec();
-        let attachments = tokio::task::spawn_blocking(move || {
-            crate::app::serialize_remote_prompt_attachments(&prompt_attachments)
-        })
-        .await
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "serialize remote steering prompt attachments",
-            message: error.to_string(),
-        })??;
-        let payload = RemoteQueuedPromptSteerPayload {
-            steer_id: prepared.prompt.id().to_string(),
-            target_home_prompt_id: prepared.target_active_prompt_id.clone(),
-            prompt: remote_prompt,
-            hidden_system_context: prepared.prompt.hidden_system_context().to_string(),
-            attachments,
-        };
+        // Before the first wait, so in the order of the agent's line: the message is taken out of
+        // ordinary promotion, then it waits until the worker has answered for the ones before it.
+        let reservation_guard = RemoteQueuedPromptSteerReservation::new(
+            prepared.prompt.clone(),
+            owned.reserve_remote_queued_prompt_steer(
+                session_id,
+                target_agent_id,
+                attachment_id,
+                prompt_id,
+                &prepared,
+            )?,
+        );
+        let reservation_id = reservation_guard.id();
+        let _turn = self.leased_agent_operations.lock(target_agent_id).await;
         let session_id = session_id.to_string();
         let target_agent_id = target_agent_id.to_string();
         let attachment_id = attachment_id.to_string();
         let prompt_id = prompt_id.to_string();
-        let (mut remote_execution, mut relay_config, reservation_guard) = self
-            .with_app_side_effect(|app| {
+        let ready = async {
+            // The wait may have been long: what counts is the turn and the binding of now.
+            let prepared = owned
+                .prepare_remote_queued_prompt_steer(
+                    &session_id,
+                    &target_agent_id,
+                    &attachment_id,
+                    &prompt_id,
+                    Some(reservation_id),
+                )?
+                .ok_or_else(|| DaemonError::LocalTransport {
+                    operation: "steer remote queued prompt",
+                    message: format!("agent `{target_agent_id}` is no longer remote"),
+                })?;
+            let prompt_attachments = prepared.prompt.attachments().to_vec();
+            let attachments = tokio::task::spawn_blocking(move || {
+                crate::app::serialize_remote_prompt_attachments(&prompt_attachments)
+            })
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "serialize remote steering prompt attachments",
+                message: error.to_string(),
+            })??;
+            self.with_app_side_effect(|app| {
                 self.authorize_prompt_command(authority)?;
                 let current = owned
                     .prepare_remote_queued_prompt_steer(
@@ -1523,13 +1544,13 @@ impl KernelRuntimeState {
                         &target_agent_id,
                         &attachment_id,
                         &prompt_id,
-                        None,
+                        Some(reservation_id),
                     )?
                     .ok_or_else(|| DaemonError::LocalTransport {
                         operation: "steer remote queued prompt",
                         message: format!("agent `{target_agent_id}` is no longer remote"),
                     })?;
-                if current.target_active_prompt_id != payload.target_home_prompt_id
+                if current.target_active_prompt_id != prepared.target_active_prompt_id
                     || current.remote_execution != prepared.remote_execution
                     || current.prompt != prepared.prompt
                 {
@@ -1540,38 +1561,45 @@ impl KernelRuntimeState {
                                 .to_string(),
                     });
                 }
-                let reservation = owned.reserve_remote_queued_prompt_steer(
-                    &session_id,
-                    &target_agent_id,
-                    &attachment_id,
-                    &prompt_id,
-                    &prepared,
-                )?;
                 let remote_execution = current.remote_execution;
-                if let Err(error) = owned.mark_remote_queued_prompt_steer_uncertain(
+                owned.mark_remote_queued_prompt_steer_uncertain(
                     &session_id,
                     &target_agent_id,
                     &current.prompt,
-                    reservation,
-                    current.target_active_prompt_id.clone(),
+                    reservation_id,
+                    current.target_active_prompt_id,
                     remote_execution.active_worker_provider_run_id.clone(),
                     remote_execution.worker_kernel_id.clone(),
                     remote_execution.worker_machine_id.clone(),
                     remote_execution.execution_lease_id.clone(),
                     remote_execution.leased_agent_id.clone(),
-                ) {
-                    let _ = current.prompt.release_remote_steer(reservation);
-                    return Err(error);
-                }
+                )?;
                 let relay_config = app.relay_config_for_remote_execution(&remote_execution);
-                Ok((
-                    remote_execution,
-                    relay_config,
-                    RemoteQueuedPromptSteerReservation::new(current.prompt, reservation),
-                ))
+                Ok((prepared, attachments, remote_execution, relay_config))
             })
-            .await?;
-        let reservation_id = reservation_guard.id();
+            .await
+        }
+        .await;
+        let (prepared, attachments, mut remote_execution, mut relay_config) = match ready {
+            Ok(ready) => ready,
+            Err(error) => {
+                // Nothing was sent. The turn may have ended while the message waited for its place.
+                self.release_failed_remote_steer_and_advance_if_idle(
+                    &session_id,
+                    &target_agent_id,
+                    reservation_guard,
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        let payload = RemoteQueuedPromptSteerPayload {
+            steer_id: prepared.prompt.id().to_string(),
+            target_home_prompt_id: prepared.target_active_prompt_id.clone(),
+            prompt: prepared.prompt.prompt().to_string(),
+            hidden_system_context: prepared.prompt.hidden_system_context().to_string(),
+            attachments,
+        };
         let mut last_sent_remote_execution = remote_execution.clone();
 
         self.authorize_prompt_command(authority)?;
