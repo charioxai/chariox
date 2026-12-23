@@ -230,7 +230,7 @@ impl DurableKernelStateStore {
     /// Removes what older versions left of deleted texts in free and half-used pages. Only a new
     /// file is sure to be free of it, so the file is written anew, once, on a machine that had
     /// texts. The running kernel does this in the background; with `give_way` a write that
-    /// comes in ends the try and goes first.
+    /// comes in while the copy is built ends the try and goes first.
     pub(crate) fn finish_removing_left_words(
         &self,
         give_way: bool,

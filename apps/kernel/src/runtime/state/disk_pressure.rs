@@ -20,8 +20,9 @@ const STORAGE_COMPACT_EVERY: Duration = Duration::from_secs(60);
 const PRESSURE_IDLE: Duration = Duration::from_secs(60);
 /// A volume that stays below its floor is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
-/// Row 1935: the one rewrite of the state file gives way to every other write this many times,
-/// about half an hour, and then goes through; a failed one is tried again after the pause.
+/// Row 1935: the one rewrite of the state file gives way to a write that arrives while SQLite
+/// builds the copy, in this many passes, and then goes through; a failed one is tried again
+/// after the pause.
 const REWRITES_THAT_GIVE_WAY: u32 = 30;
 const REWRITE_AFTER_FAILURE: Duration = Duration::from_secs(60 * 60);
 

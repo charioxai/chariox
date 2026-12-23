@@ -98,10 +98,11 @@ There is one exception to the rule against a full vacuum. Older versions left th
 words of deleted texts in the log, in notices and in free or half-used pages. The
 start clears the log and the notices, a step bounded by the number of texts. The
 running kernel then writes the state file anew once, only on a machine that has had
-texts. This never delays readiness. It needs free space of twice the file, and it
-gives way to every write that arrives: such a try changes nothing and is repeated a
-minute later. After 30 tries that gave way, one goes through and other writes wait
-for it. A failed try is repeated after an hour.
+texts. This never delays readiness. It needs free space of twice the file. While
+SQLite builds the copy, a write that arrives ends the try; nothing changes then, and
+the next upkeep pass tries again. Once the copy is written back, or after 30 tries
+that gave way, the rewrite goes through and other writes wait for its end. This
+happens once. A failed try is repeated after an hour.
 
 ## Configuration
 
