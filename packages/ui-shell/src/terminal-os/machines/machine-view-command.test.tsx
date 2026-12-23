@@ -3,7 +3,7 @@
 import "../test-dom.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
-import { act, useRef, useState } from "react"
+import { act, useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { createDataStore, type KernelsState, type Navigator } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
@@ -30,6 +30,15 @@ function Window({ asks = false, phone = false }: { readonly asks?: boolean; read
   const [tab, setTab] = useState<MachinesTab>("images")
   useMachineCommands(root, envelope => runMachinesTabCommand(envelope, root.current!.ownerDocument, { tabs: ["machines", "images"], shown: () => root.current!.dataset.tab as MachinesTab, select: next => { if (!asks) setTab(next) } }))
   return <div ref={root} data-tab={tab}>{(phone || tab === "machines") && <Table hidden={tab !== "machines"}/>}</div>
+}
+
+/** A table that is there a moment after its tab, as on a busy machine. */
+function LateWindow() {
+  const root = useRef<HTMLDivElement>(null)
+  const [tab, setTab] = useState<MachinesTab>("images"), [table, setTable] = useState(false)
+  useMachineCommands(root, envelope => runMachinesTabCommand(envelope, root.current!.ownerDocument, { tabs: ["machines", "images"], shown: () => root.current!.dataset.tab as MachinesTab, select: setTab }))
+  useEffect(() => { if (tab === "machines") { const timer = setTimeout(() => setTable(true), 120); return () => clearTimeout(timer) } }, [tab])
+  return <div ref={root} data-tab={tab}>{table && <Table/>}</div>
 }
 
 async function show(t: TestContext, view: React.ReactNode) {
@@ -121,6 +130,12 @@ for (const phone of [false, true]) test(`a tab and a row in one command: the tab
   assert.equal(code(await machines.view({ tab: "machines", expand: "Nowhere" })), "node_not_found")
   assert.equal(code(await machines.view({ tab: "images", expand: "Studio" })), "invalid_input")
   assert.deepEqual(await machines.view({ tab: "images" }), { ok: true, detail: { tab: "images" } })
+})
+
+test("a table that is there a moment after its tab still gets the command", async t => {
+  const machines = await show(t, <LateWindow/>)
+  assert.deepEqual(await machines.view({ tab: "machines", toggle: "Studio" }), { ok: true, detail: { tab: "machines", toggle: "Studio" } })
+  assert.ok(machines.shown().includes("k-studio"))
 })
 
 test("on a phone a row opens as its own page, and the Images tab closes it", async t => {
