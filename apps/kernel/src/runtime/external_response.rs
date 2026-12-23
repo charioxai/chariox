@@ -164,6 +164,7 @@ response_policies! {
     ],
     Withhold => [
         MachineRoomResources,
+        NativeProviderServer,
         OwnerViewStatus,
         OwnerVault,
         CredentialVaultKeySealed,
