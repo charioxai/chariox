@@ -3,25 +3,9 @@
 // An App install, update or reinstall waiting for its owner: the kernel's signed review as readable lines, and the outcome after the owner approves.
 
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
+import { record, text, type AppInstallOperation, type AppInstallPrompt } from "./app-install-wire.js"
 
-export type AppInstallOperation = "install" | "update" | "reinstall"
-
-/** What the kernel established about the App from its verified package; nothing else is shown. */
-export interface AppInstallPrompt {
-  /** The operation to read for the outcome once the owner approves. */
-  readonly requestId: string
-  readonly operation: AppInstallOperation
-  readonly review: Readonly<Record<string, unknown>>
-}
-
-const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value)
-const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0
-
-export function appInstallFromWire(value: unknown): AppInstallPrompt | undefined {
-  if (!record(value) || !text(value["request_id"]) || !record(value["review"]) || !text(value["review"]["appId"])) return undefined
-  const operation = value["operation"]
-  return operation === "install" || operation === "update" || operation === "reinstall" ? { requestId: value["request_id"], operation, review: value["review"] } : undefined
-}
+export { appInstallFromWire, type AppInstallOperation, type AppInstallPrompt } from "./app-install-wire.js"
 
 export interface AppInstallSummary {
   /** "Install Notes", "Update Notes" or "Reinstall Notes". */

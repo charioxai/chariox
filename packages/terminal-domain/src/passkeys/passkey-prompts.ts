@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { kernelAccessRequester, type KernelAccessRequester } from "./kernel-access-requester.js"
-import { appInstallFromWire, type AppInstallPrompt } from "./app-install.js"
+import { appInstallFromWire, type AppInstallPrompt } from "./app-install-wire.js"
 export const multidomainMinimumProtocol = 443
 import { kernelAccessRequesterMinimumProtocolVersion, kernelAccessTermMinimumProtocolVersion, kernelAccessMinimumProtocolVersion, kernelScopedAccessMinimumProtocolVersion, kernelSudoMinimumProtocolVersion, supportsKernelAccessProtocol } from "@chariox/kernel-transport/kernel-access-protocol"
 /** The wire feed was introduced at mapped KA protocol403; this client needs412.
