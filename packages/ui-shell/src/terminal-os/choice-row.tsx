@@ -27,6 +27,7 @@ const marks: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   "Room agent tools": { "data-room-agent-tool-loading-choice": "" },
   "For every Room in this project": { "data-remote-job-policy": "project" },
   "Auto-lock": { "data-lock-auto-lock": "" },
+  "Talk while locked": { "data-lock-talk-while-locked": "" },
 }
 
 /** `action` is the catalogue action that sets this row, when one does; a row no action sets stays unlabelled (lint counts it). */

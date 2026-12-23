@@ -12,6 +12,7 @@ import {
   IconLock,
   IconMessage,
   IconMicrophone,
+  IconPlayerStop,
   IconPhone,
   IconPhoneOff,
   IconUrgent,
@@ -178,13 +179,26 @@ function talkStatus(state: LockTalk["state"]): string {
   if (state === "listening") return "Listening"
   if (state === "understanding") return "Understanding…"
   if (state === "heard") return "You said"
+  if (state === "thinking") return "Thinking…"
+  if (state === "answering" || state === "answered") return "Answer"
+  if (state === "waits_for_unlock") return "Unlock the phone to go on."
   if (state === "nothing_heard") return "Nothing heard."
   if (state === "no_microphone") return "The microphone gives no sound. Check that it is not muted."
   if (state === "no_speech_model") return "Unlock, then set up speech recognition in Settings → Voice."
+  if (state === "no_agent") return "There is nobody to talk to yet. Unlock, then create an Assistant."
+  if (state === "turned_off") return "Unlock, then turn on Talk while locked in Settings → Lock screen."
   return "That did not work."
 }
 
-/** Tells the phone, once this is on the glass, that the screen says "Listening". */
+/** From the double press until the answer was said. */
+const talkRunsIn = (state: LockTalk["state"] | undefined) =>
+  state === "listening" || state === "understanding" || state === "heard" || state === "thinking" || state === "answering"
+
+/** The person has to do something first: talking again would only say the same. */
+const talkNeedsUnlock = (state: LockTalk["state"]) =>
+  state === "no_speech_model" || state === "no_agent" || state === "turned_off" || state === "waits_for_unlock"
+
+/** Tells the phone, once this is on the glass, that the screen says what it does: it stays lit meanwhile. */
 function ListensMark() {
   useOnGlass("listens")
   return null
@@ -193,9 +207,8 @@ function ListensMark() {
 const talkBars = 36
 const restingLevels: readonly number[] = Array.from({ length: talkBars }, () => 0)
 
-function LockTalkPanel({ talk, agentName, time, asked, onPhone, onStop }: {
+function LockTalkPanel({ talk, time, asked, onPhone, onStop }: {
   readonly talk: LockTalk
-  readonly agentName: string
   readonly time: string
   /** What the person pressed last, until the phone does it. */
   readonly asked: string | null
@@ -203,10 +216,14 @@ function LockTalkPanel({ talk, agentName, time, asked, onPhone, onStop }: {
   readonly onStop: () => void
 }) {
   const listening = talk.state === "listening"
+  const answers = talk.state === "thinking" || talk.state === "answering"
+  const text = useRef<HTMLDivElement>(null)
+  // What is said now is in view.
+  useLayoutEffect(() => { if (text.current) text.current.scrollTop = talk.answer ? text.current.scrollHeight : 0 }, [talk.answer])
   const levels = useMemo(() => talk.levels?.length ? talk.levels.map(level => level / 100) : restingLevels, [talk.levels])
   return (
     <div className="device-lock-talk" data-lock-talk={talk.state}>
-      {listening ? <ListensMark /> : null}
+      {talkRunsIn(talk.state) ? <ListensMark /> : null}
       <header className="device-lock-talk-top">
         <div className="device-lock-glyph" role="img" aria-label="Locked"><IconLock size={16} stroke={2} /></div>
         <span className="device-lock-talk-time" data-lock-clock>{time}</span>
@@ -215,20 +232,23 @@ function LockTalkPanel({ talk, agentName, time, asked, onPhone, onStop }: {
         type="button"
         className="device-lock-talk-mic"
         data-action="lock-talk-stop"
-        aria-label="Stop listening"
-        disabled={!listening || asked !== null}
+        aria-label={answers ? "Stop" : "Stop listening"}
+        disabled={!(listening || answers) || asked !== null}
         onClick={onStop}
       >
-        <IconMicrophone size={28} stroke={1.8} aria-hidden="true" />
+        {answers ? <IconPlayerStop size={28} stroke={1.8} aria-hidden="true" /> : <IconMicrophone size={28} stroke={1.8} aria-hidden="true" />}
       </button>
-      {agentName ? <h1 className="device-lock-talk-agent">{agentName}</h1> : null}
+      {talk.agent ? <h1 className="device-lock-talk-agent">{talk.agent}</h1> : null}
       <p className="device-lock-talk-status" role="status">{asked ?? talkStatus(talk.state)}</p>
       <div className="device-lock-talk-level" aria-hidden="true">
         {listening ? <DictationWaveform phase="listening" levels={levels} /> : null}
       </div>
-      <p className="device-lock-talk-words" data-lock-talk-words>{talk.words}</p>
+      <div ref={text} className="device-lock-talk-text" data-has-answer={talk.answer ? "true" : undefined}>
+        <p className="device-lock-talk-words" data-lock-talk-words>{talk.words}</p>
+        <p className="device-lock-talk-words" data-lock-talk-answer aria-live="polite">{talk.answer}</p>
+      </div>
       <small className="device-lock-talk-hint">
-        {!listening ? null : onPhone ? "Press the power button or tap the microphone to stop." : "Tap the microphone to stop."}
+        {answers ? onPhone ? "Press the power button or tap to stop." : "Tap to stop." : !listening ? null : onPhone ? "Press the power button or tap the microphone to stop." : "Tap the microphone to stop."}
       </small>
     </div>
   )
@@ -240,7 +260,6 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   machineName: _machineName,
   initialState,
   notificationTargets,
-  talkAgentName = "",
   onPhone = false,
   onOpenCamera,
   onUnlocked,
@@ -252,8 +271,6 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   readonly machineName: string
   readonly initialState: DeviceLockState
   readonly notificationTargets?: LockNotificationTargetHandlers | undefined
-  /** The agent the person talks to after a double press of the power key. */
-  readonly talkAgentName?: string | undefined
   /** The page runs on a phone's own screen: there is a power button to press. */
   readonly onPhone?: boolean | undefined
   /** Opens Row 1157's Camera app once registered; omitted until then so the button stays hidden. */
@@ -319,7 +336,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
     const timer = window.setTimeout(() => setTalkAsked(null), TALK_ANSWER_MS)
     return () => window.clearTimeout(timer)
   }, [talkAsked])
-  const talkRuns = talk?.state === "listening" || talk?.state === "understanding"
+  const talkRuns = talkRunsIn(talk?.state)
   const blanked = !emergencyActive && (idleBlanked || (state.screen_blanked && !localWokeKernelBlank))
 
   // Follow kernel display power state: screen_blanked=true blanks immediately and clears partial PIN;
@@ -857,7 +874,6 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
           {talk && !shellOnlyLock ? (
             <LockTalkPanel
               talk={talk}
-              agentName={talkAgentName}
               time={clock.time}
               asked={talkAsked}
               onPhone={onPhone}
@@ -983,7 +999,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                 <IconUrgent size={20} stroke={1.8} aria-hidden="true" />
               </button>
 
-              {talk && (talkRuns || talk.state === "no_speech_model") ? <span /> : talk && !shellOnlyLock ? (
+              {talk && (talkRuns || talkNeedsUnlock(talk.state)) ? <span /> : talk && !shellOnlyLock ? (
                 <button
                   type="button"
                   className="device-lock-shortcut-pill"

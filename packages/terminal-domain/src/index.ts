@@ -318,6 +318,7 @@ export {
   deviceLockStateOf,
   kernelRefusesDeviceLock,
   kernelSupportsDeviceLock,
+  kernelTalksWhileLocked,
   parseDeviceLockState,
   startKernelDeviceLock,
   type DeviceLockCommand,

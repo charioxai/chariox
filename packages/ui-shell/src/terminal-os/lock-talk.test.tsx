@@ -42,14 +42,14 @@ async function lockedPhone(t: TestContext) {
     })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
   }
-  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1062 }))
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1063 }))
   await shell.openRoom()
   await shell.kernel.pushResources()
   await says(locked)
   for (let i = 0; i < 40 && !shell.doc.querySelector("[data-device-lock-screen]"); i++) await says(locked)
   assert.ok(shell.doc.querySelector("[data-lock-cover]"))
   const text = (selector: string) => shell.doc.querySelector(selector)?.textContent ?? null
-  const hears = (state: string, words = "", levels?: readonly number[]) => says({ ...locked, talk: shown = { state, words, ...(levels ? { levels } : {}) } })
+  const hears = (state: string, words = "", levels?: readonly number[], answer?: string) => says({ ...locked, talk: shown = { state, words, agent: "Sol", ...(levels ? { levels } : {}), ...(answer ? { answer } : {}) } })
   return { ...shell, says, hears, text, asked }
 }
 
@@ -58,7 +58,7 @@ test("the locked phone says that it listens, shows the words, and nothing else o
   assert.equal(phone.text("[data-lock-talk]"), null)
   await phone.hears("listening")
   assert.equal(phone.text(".device-lock-talk-status"), "Listening")
-  assert.ok(phone.text(".device-lock-talk-agent"), "the agent's name is on top")
+  assert.equal(phone.text(".device-lock-talk-agent"), "Sol", "the agent's name is on top")
   assert.equal(phone.text(".device-lock-talk-hint"), "Tap the microphone to stop.", "this page has no power button")
   assert.match(phone.text(".device-lock-talk-top [data-lock-clock]") ?? "", /^\d\d:\d\d$/, "the clock stays")
   assert.ok(phone.doc.querySelector(".device-lock-talk-top [aria-label='Locked']"), "the lock sign stays")
@@ -138,4 +138,37 @@ test("the PIN pad opened meanwhile still says that the phone listens, and a new 
   await phone.hears("listening")
   assert.equal(phone.doc.querySelector("[data-lock-pin-panel]"), null)
   assert.equal(phone.text(".device-lock-talk-status"), "Listening")
+})
+
+test("after the words the locked phone says what the agent does, and shows its answer below them", async t => {
+  const phone = await lockedPhone(t)
+  const words = () => phone.text("[data-lock-talk-words]")
+  await phone.hears("thinking", "Add milk to my todos")
+  assert.equal(phone.text(".device-lock-talk-status"), "Thinking…")
+  assert.equal(words(), "Add milk to my todos", "what was said stays")
+  assert.equal(phone.doc.querySelector("[data-action='lock-talk-again']"), null)
+  assert.equal(phone.doc.querySelector("[data-action='lock-talk-stop']")?.getAttribute("aria-label"), "Stop")
+
+  await phone.hears("answering", "Add milk to my todos", undefined, "Milk is on your list.")
+  assert.equal(phone.text("[data-lock-talk-answer]"), "Milk is on your list.")
+  assert.equal(words(), "Add milk to my todos")
+  await phone.click("[data-action='lock-talk-stop']")
+  assert.deepEqual(phone.asked.at(-1), { op: "lock", action: "talk", on: false }, "a tap makes it quiet")
+
+  await phone.hears("answered", "Add milk to my todos", undefined, "Milk is on your list.")
+  assert.ok(phone.doc.querySelector("[data-action='lock-talk-again']"))
+})
+
+test("what the person has to do first is said, and talking again is not offered", async t => {
+  const phone = await lockedPhone(t)
+  for (const [state, says] of [
+    ["waits_for_unlock", "Unlock the phone to go on."],
+    ["no_agent", "There is nobody to talk to yet. Unlock, then create an Assistant."],
+    ["turned_off", "Unlock, then turn on Talk while locked in Settings → Lock screen."],
+  ] as const) {
+    await phone.hears(state)
+    assert.equal(phone.text(".device-lock-talk-status"), says)
+    assert.equal(phone.doc.querySelector("[data-action='lock-talk-again']"), null, state)
+    assert.ok(phone.doc.querySelector("[data-action='lock-swipe-unlock']"), state)
+  }
 })

@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -93,11 +93,44 @@ impl Drop for Decode {
     }
 }
 
+/// PipeWire's player, taking raw sound. It falls silent when this is dropped.
+pub(crate) struct Speaker {
+    sound: tokio::process::ChildStdin,
+    process: tokio::process::Child,
+}
+
+impl Speaker {
+    pub(crate) fn start(player: &Path, runtime_dir: &Path, rate: u32) -> std::io::Result<Self> {
+        let mut process = crate::process_spawn::async_command(player)
+            .args(["--raw", "--rate", &rate.to_string(), "--channels", "1"])
+            .args(["--format", "s16", "--latency", "40ms", "-"])
+            .env("XDG_RUNTIME_DIR", runtime_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let sound = process.stdin.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+        Ok(Self { sound, process })
+    }
+
+    pub(crate) async fn say(&mut self, sound: &[u8]) -> std::io::Result<()> {
+        self.sound.write_all(sound).await?;
+        self.sound.flush().await
+    }
+
+    /// Waits until everything was heard.
+    pub(crate) async fn finish(mut self) {
+        drop(self.sound);
+        // A failure: the answer is still on the screen.
+        let _ = self.process.wait().await;
+    }
+}
+
 fn talk(state: LockTalkState, words: &str) -> LockTalk {
     LockTalk {
-        state,
         words: words.to_owned(),
-        levels: Vec::new(),
+        ..LockTalk::new(state)
     }
 }
 

@@ -121,6 +121,7 @@ import { usePhoneKeyboard } from "./use-phone-keyboard.js"
 import { LocalDeviceKernelContext } from "./use-dictation.js"
 import { startTalkEvent, unfoldPromptEvent } from "./use-phone-prompt.js"
 import { dockApp } from "./dock-apps.js"
+import { useTalkWhileLocked } from "./talk-while-locked.js"
 import { useDeviceAutoLock, useEnforcedDeviceLock, useEnforcedScreenBlanked } from "./data/use-lock-enforcement.js"
 import { deviceKind, deviceKindKey, usePersonLayout } from "./person-layout.js"
 import { useFullscreen } from "./use-fullscreen.js"
@@ -990,6 +991,10 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     // it records that choice (assistants-window.tsx) at once.
     return navTab && featureId(navTab) === "assistants" ? focus(selectedAssistantKey(navTab) ?? (assistantRows.length ? assistantKey(defaultAssistantOf(assistantRows)!) : null)) : null
   }, [navTab, assistantRows, floating, phoneAssistant])
+  const talkingTo = assistantFocus?.row?.session_id && assistantFocus.row.agent_id
+    ? { kernelId: assistantFocus.row.kernel_id, sessionId: assistantFocus.row.session_id, agentId: assistantFocus.row.agent_id }
+    : promptWindow?.kind === "room" && focusedAgentId ? { kernelId: promptWindow.room.kernelId, sessionId: promptWindow.room.sessionId, agentId: focusedAgentId } : null
+  const asksAboutTalk = useTalkWhileLocked(navigator, kernelChoicesOutline, kiosk ? localKernelId : null, talkingTo)
   const [pendingLockCard, setPendingLockCard] = useState<{
     readonly kernelId: KernelId
     readonly cardId: string
@@ -1396,6 +1401,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
           targets={bannerTargets}
         />
       ) : null}
+      {asksAboutTalk && localKernelId && session.status === "ready" ? <Suspense fallback={null}><LazyTalkQuestion navigator={navigator} kernelId={localKernelId} /></Suspense> : null}
       <ShellToasts
         host={host}
         navigator={navigator}
@@ -1423,7 +1429,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
             },
           }}
           onPhone={Boolean(kiosk)}
-          talkAgentName={assistantFocus?.row?.name || (promptWindow?.kind === "room" && agents[promptWindow.room.kernelId]?.[promptWindow.room.sessionId]?.find(agent => agent.id === focusedAgentId)?.name) || assistantRows.find(row => row.is_default)?.name || ""}
           onOpenCamera={cameraBuiltIn ? () => actions.openApp(cameraBuiltIn.id) : undefined}
           onEmergencyCallChange={handleLockEmergencyCallChange}
           onUnlocked={({ startTalk: wantsTalk }) => {
@@ -1460,6 +1465,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
 
 const PhoneStatusBar = lazy(() => withWindowDecoders(import("./phone-status-bar.js")))
 const LazyBrowserAudioPill = lazy(() => import("./browser-audio-indicator.js").then(m => ({ default: m.BrowserAudioPill })))
+const LazyTalkQuestion = lazy(() => import("./talk-question.js"))
 const LazyDeviceLockScreen = lazy(() => import("./lock-screen.js"))
 const UninstallAppConfirm = lazy(() => import("./uninstall-app-confirm.js"))
 const phoneAssistantHost = deferredChunk("phone-assistant-host", () => import("./phone-assistant-host.js"))

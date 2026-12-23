@@ -141,6 +141,18 @@ impl CommandRouter {
                         false,
                     ));
                 }
+                // Which agent the person sees is said by the device's own screen, and only while they can use it.
+                if matches!(
+                    request.command,
+                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::TalkTo { .. })
+                ) && !from_device_screen
+                {
+                    return Err(crate::voice::refuse(
+                        "device_screen_only",
+                        "Only the device's own screen says which agent is open on it.",
+                        false,
+                    ));
+                }
                 let mut result = self
                     .runtime_state
                     .device_request_for_caller_arc(

@@ -24,6 +24,11 @@ export function kernelSupportsDeviceLock(kernel: OutlineKernel): boolean {
     && (kernel.connectivity.protocol ?? 0) >= deviceLockMinimumProtocolVersion
 }
 
+/** Local 1063: a double press of the phone's power button talks to an agent. */
+export function kernelTalksWhileLocked(kernel: OutlineKernel): boolean {
+  return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1063
+}
+
 /** True only when the kernel is connected and explicitly speaks an older protocol below 1040. */
 export function kernelRefusesDeviceLock(kernel: OutlineKernel): boolean {
   return kernel.connectivity.state === "connected"
@@ -76,6 +81,8 @@ function parseTalk(value: unknown): LockTalk | undefined {
   return {
     state: value.state as LockTalk["state"],
     ...(typeof value.words === "string" ? { words: value.words } : {}),
+    ...(typeof value.agent === "string" ? { agent: value.agent } : {}),
+    ...(typeof value.answer === "string" ? { answer: value.answer } : {}),
     ...(Array.isArray(value.levels) ? { levels: value.levels.filter(level => typeof level === "number") } : {}),
   }
 }
@@ -130,6 +137,7 @@ export function parseDeviceLockState(value: unknown): DeviceLockState | null {
     ...(notifications !== undefined ? { notifications } : {}),
     ...(value.cards !== undefined && value.cards !== null ? { cards: value.cards } : {}),
     ...(talk ? { talk } : {}),
+    ...(typeof value.talk_while_locked === "boolean" ? { talk_while_locked: value.talk_while_locked } : {}),
   }
 }
 
@@ -196,6 +204,7 @@ export interface KernelDeviceLock {
   lock(): Promise<DeviceLockState>
   unlock(pin: string): Promise<DeviceLockState>
   talk(on: boolean): Promise<DeviceLockState>
+  setTalkWhileLocked(on: boolean): Promise<DeviceLockState>
   setPin(params: { readonly currentPin?: string; readonly newPin: string }): Promise<DeviceLockState>
   clearPin(currentPin: string): Promise<DeviceLockState>
   setAutoLock(seconds: number | null): Promise<DeviceLockState>
@@ -213,6 +222,7 @@ export function startKernelDeviceLock(send: DeviceLockSender): KernelDeviceLock 
     lock: () => call({ action: "lock" }),
     unlock: pin => call({ action: "unlock", pin }),
     talk: on => call({ action: "talk", on }),
+    setTalkWhileLocked: on => call({ action: "set_talk_while_locked", on }),
     setPin: ({ currentPin, newPin }) => call({
       action: "set_pin",
       ...(currentPin !== undefined ? { current_pin: currentPin } : {}),

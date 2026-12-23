@@ -563,6 +563,14 @@ pub enum LockCommand {
     ClearPin { current_pin: DevicePin },
     /// Starts or stops listening on this device's own locked screen, as a double press of its power key does.
     Talk { on: bool },
+    /// Which agent the person sees on this device's own screen, so that a double press of the power key talks to it.
+    /// `None`: the default Assistant.
+    TalkTo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<LockTalkAgent>,
+    },
+    /// Whether a double press of the power key talks to an agent, also while the device is locked.
+    SetTalkWhileLocked { on: bool },
     /// Sets the idle/screen-off auto-lock delay in seconds (`None` = manual lock only).
     SetAutoLock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1225,6 +1233,16 @@ pub struct LockState {
     /// What the phone hears after a double press of its power key. Only for this device's own locked screen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub talk: Option<LockTalk>,
+    /// Whether a double press of the power key talks to an agent. `None`: the person was not asked yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk_while_locked: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockTalkAgent {
+    pub session_id: String,
+    pub agent_id: String,
 }
 
 /// Talking to the locked phone, from the double press until the screen goes dark or the phone is unlocked.
@@ -1238,6 +1256,24 @@ pub struct LockTalk {
     /// How loud it was, 0 to 100, the newest last. Empty in silence, and when the microphone is off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub levels: Vec<u8>,
+    /// The name of the agent that listens and answers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+    /// What it has answered so far, as it is said.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+}
+
+impl LockTalk {
+    pub fn new(state: LockTalkState) -> Self {
+        Self {
+            state,
+            words: String::new(),
+            levels: Vec::new(),
+            agent: String::new(),
+            answer: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1248,12 +1284,20 @@ pub enum LockTalkState {
     /// The person stopped; the last words are being worked out. The microphone is off, as in every later state.
     Understanding,
     Heard,
+    /// The agent has the words; its answer has not begun.
+    Thinking,
+    Answering,
+    Answered,
     /// The agent wants to do something that waits for the unlock.
     WaitsForUnlock,
     NothingHeard,
     NoMicrophone,
     /// The speech recognition model is not on this device.
     NoSpeechModel,
+    /// There is no agent to talk to.
+    NoAgent,
+    /// The person has not turned talking while locked on.
+    TurnedOff,
     Failed,
 }
 

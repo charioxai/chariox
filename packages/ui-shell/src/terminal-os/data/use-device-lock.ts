@@ -42,6 +42,7 @@ export interface DeviceLockController {
   readonly unlock: (pin: string) => Promise<DeviceLockMutationResult>
   /** Starts or stops listening on the locked screen. It never makes the PIN field wait. */
   readonly talk: (on: boolean) => Promise<DeviceLockMutationResult>
+  readonly setTalkWhileLocked: (on: boolean) => Promise<DeviceLockMutationResult>
   readonly setPin: (params: { readonly currentPin?: string; readonly newPin: string }) => Promise<DeviceLockMutationResult>
   readonly clearPin: (currentPin: string) => Promise<DeviceLockMutationResult>
   readonly setAutoLock: (seconds: number | null) => Promise<DeviceLockMutationResult>
@@ -160,6 +161,9 @@ export function useDeviceLock(
   const talkAction = useAction("device.lock.talk", async (on: boolean) => {
     latestTalk.current = await runMutation(api => api.talk(on))
   })
+  const talkWhileLockedAction = useAction("device.lock.talk_while_locked", async (on: boolean) => {
+    latestResult.current = await runMutation(api => api.setTalkWhileLocked(on))
+  })
   const setPinAction = useAction("device.lock.set_pin", async (params: { readonly currentPin?: string; readonly newPin: string }) => {
     latestResult.current = await runMutation(api => api.setPin(params))
   })
@@ -172,7 +176,7 @@ export function useDeviceLock(
 
   const state = view.state === "data" ? view.data : null
   const loading = Boolean(active && kernelId && state === null && error === null)
-  const busy = refreshAction.busy || lockAction.busy || unlockAction.busy || setPinAction.busy || clearPinAction.busy || autoLockAction.busy
+  const busy = refreshAction.busy || lockAction.busy || unlockAction.busy || setPinAction.busy || clearPinAction.busy || autoLockAction.busy || talkWhileLockedAction.busy
 
   return {
     state,
@@ -194,6 +198,11 @@ export function useDeviceLock(
       latestTalk.current = { ok: false }
       await talkAction.run(on)
       return latestTalk.current
+    },
+    setTalkWhileLocked: async on => {
+      latestResult.current = { ok: false }
+      await talkWhileLockedAction.run(on)
+      return latestResult.current
     },
     setPin: async params => {
       latestResult.current = { ok: false }

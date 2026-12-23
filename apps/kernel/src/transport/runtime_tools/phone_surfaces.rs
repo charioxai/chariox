@@ -552,6 +552,8 @@ fn parse_settings(rest: &[String]) -> Result<Value, DaemonError> {
                 | LockCommand::SetPin { .. }
                 | LockCommand::ClearPin { .. }
                 | LockCommand::Talk { .. }
+                | LockCommand::TalkTo { .. }
+                | LockCommand::SetTalkWhileLocked { .. }
         )
     ) {
         return Err(invalid(

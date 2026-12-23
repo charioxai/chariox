@@ -4,7 +4,9 @@
 // Lazy-loaded when a connected >= 1035 kernel exists and the person opens Lock screen.
 // PIN inputs are uncontrolled refs cleared immediately on submit — never stored in React state, DataStore, or browser storage.
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
-import type { ClientStorage, Navigator, OutlineKernel } from "@chariox/terminal-domain"
+import { kernelTalksWhileLocked, type ClientStorage, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { kioskWindow } from "./kiosk-links.js"
+import { talkWhileLockedRisk } from "./talk-while-locked.js"
 import { ChoiceRow } from "./choice-row.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
@@ -18,6 +20,11 @@ const lockSettingsStyles = `
 .terminal-os .vault-unlock-form > .device-lock-sheet-notice { min-height: calc(var(--ui-text) * 3); margin: 0; color: var(--danger); }
 `
 warmHeadStyle("lock-settings", lockSettingsStyles)
+
+const talkOptions = [
+  { value: "off", label: "Off" },
+  { value: "on", label: "On" },
+] as const
 
 const autoLockOptions = [
   { value: "off", label: "Off" },
@@ -152,6 +159,12 @@ export const LockSettingsPage = memo(function LockSettingsPage({
     }
   }
 
+  const handleTalkChange = async (value: string) => {
+    setStatusNote(null)
+    const result = await lock.setTalkWhileLocked(value === "on")
+    if (!result.ok && result.refusal) setStatusNote(result.refusal.message)
+  }
+
   const handleAutoLockChange = async (value: string) => {
     setStatusNote(null)
     const seconds = value === "off" ? null : Number(value)
@@ -244,6 +257,19 @@ export const LockSettingsPage = memo(function LockSettingsPage({
         disabled={lock.busy || lock.loading}
         change={value => { void handleAutoLockChange(value) }}
       />
+
+      {kernelTalksWhileLocked(host.kernel) && (state?.talk_while_locked !== undefined || kioskWindow(window, window.location.href)) ? <>
+        <ChoiceRow
+          label="Talk while locked"
+          value={state?.talk_while_locked ? "on" : "off"}
+          options={talkOptions}
+          disabled={lock.busy || lock.loading}
+          change={value => { void handleTalkChange(value) }}
+        />
+        <p className="settings-note" data-lock-talk-note>
+          Press the power button twice to talk to your agent. {talkWhileLockedRisk}
+        </p>
+      </> : null}
 
       <div className="device-lock-settings-row">
         <div className="device-lock-settings-copy">

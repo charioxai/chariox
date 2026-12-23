@@ -40,6 +40,9 @@ struct PersistedLockRecord {
     auto_lock_secs: Option<u64>,
     #[serde(default)]
     chariox_locked: bool,
+    /// `None`: the person was not asked yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    talk_while_locked: Option<bool>,
     #[serde(default)]
     screen_thumbprints: BTreeSet<String>,
 }
@@ -85,6 +88,8 @@ struct LockInner {
     talk_press: tokio::sync::watch::Sender<Option<u64>>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk: Mutex<Option<crate::local::LockTalk>>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    talk_to: Mutex<Option<crate::local::LockTalkAgent>>,
 }
 
 #[derive(Clone)]
@@ -116,6 +121,8 @@ impl LockController {
             talk_press: tokio::sync::watch::channel(None).0,
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk: Mutex::new(None),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            talk_to: Mutex::new(None),
         }))
     }
 
@@ -141,6 +148,21 @@ impl LockController {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    /// The agent on this device's screen when it was used last.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn talk_to(&self) -> Option<crate::local::LockTalkAgent> {
+        self.0
+            .talk_to
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn talks_while_locked(&self) -> bool {
+        self.lock_runtime().persisted.talk_while_locked == Some(true)
     }
 
     /// Returns whether the lock screen has something new to show.
@@ -365,6 +387,29 @@ impl LockController {
                 });
                 #[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
                 let _ = on;
+                Ok(self.snapshot())
+            }
+            LockCommand::TalkTo { agent } => {
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                {
+                    *self
+                        .0
+                        .talk_to
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = agent;
+                }
+                #[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
+                let _ = agent;
+                Ok(self.snapshot())
+            }
+            LockCommand::SetTalkWhileLocked { on } => {
+                let to_save = {
+                    let mut guard = self.lock_runtime();
+                    guard.persisted.talk_while_locked = Some(on);
+                    guard.persisted.clone()
+                };
+                self.persist(to_save).await?;
+                self.notify_state_change();
                 Ok(self.snapshot())
             }
             LockCommand::Lock => {
@@ -598,6 +643,7 @@ fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
         do_not_disturb: false,
         cards: Vec::new(),
         talk: None,
+        talk_while_locked: guard.persisted.talk_while_locked,
     }
 }
 
@@ -795,12 +841,12 @@ impl UnusedSince {
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(super) mod linux {
     use super::super::{
-        display, log_debug, log_info, signals, uncached, Bus, DeviceEnvironment, Tell, LOGIND,
+        Bus, DeviceEnvironment, LOGIND, Tell, display, log_debug, log_info, signals, uncached,
     };
     use super::{LockController, ScreenUse};
     use std::path::Path;
-    use zbus::zvariant::OwnedObjectPath;
     use zbus::Connection;
+    use zbus::zvariant::OwnedObjectPath;
 
     pub(in crate::device) const SCREENSAVER: (&str, &str) =
         ("org.gnome.ScreenSaver", "ScreenSaver");

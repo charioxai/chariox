@@ -768,14 +768,27 @@ impl DeviceServices {
         self.lock.lock_from_power_or_sleep().await;
     }
 
-    /// PipeWire's recorder and where it finds this device's sound, or `None` without one.
-    pub(crate) fn sound_recorder(&self) -> Option<(PathBuf, PathBuf)> {
+    pub(crate) fn talk_to(&self) -> Option<crate::local::LockTalkAgent> {
+        self.lock.talk_to()
+    }
+
+    pub(crate) fn talks_while_locked(&self) -> bool {
+        self.lock.talks_while_locked()
+    }
+
+    pub(crate) fn is_pin_configured(&self) -> bool {
+        self.lock.is_pin_configured()
+    }
+
+    /// PipeWire's own recorder (`pw-record`) or player (`pw-play`) and where it finds this device's sound, or `None`
+    /// without one.
+    pub(crate) fn sound_tool(&self, name: &str) -> Option<(PathBuf, PathBuf)> {
         let runtime_dir = self.environment.runtime_dir.clone()?;
         let tools = self.environment.tool_path.as_deref()?;
-        let recorder = std::env::split_paths(tools)
-            .map(|dir| dir.join("pw-record"))
+        let tool = std::env::split_paths(tools)
+            .map(|dir| dir.join(name))
             .find(|file| file.is_file())?;
-        Some((recorder, runtime_dir))
+        Some((tool, runtime_dir))
     }
 
     #[cfg(test)]

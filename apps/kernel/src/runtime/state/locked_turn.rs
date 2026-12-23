@@ -55,13 +55,12 @@ impl super::KernelRuntimeState {
         };
         let device = self.device_services();
         let shown = device.talk();
+        let waits = crate::local::LockTalkState::WaitsForUnlock;
         device.show_talk(Some(crate::local::LockTalk {
-            state: crate::local::LockTalkState::WaitsForUnlock,
-            words: shown
-                .as_ref()
-                .map(|talk| talk.words.clone())
-                .unwrap_or_default(),
-            levels: Vec::new(),
+            state: waits,
+            ..shown
+                .clone()
+                .unwrap_or_else(|| crate::local::LockTalk::new(waits))
         }));
         let mut locked = device.subscribe_lock_changes();
         let turn_ended = async {

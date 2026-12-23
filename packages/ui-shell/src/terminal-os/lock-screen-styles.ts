@@ -415,11 +415,20 @@ export const lockScreenStyles = `
   display: flex;
   height: calc(var(--px) * 24);
 }
+.terminal-os .device-lock-talk-text {
+  align-self: stretch;
+  width: 100%;
+  overflow-y: auto;
+  display: grid;
+  align-content: start;
+  gap: calc(var(--density-gap) * 2);
+}
 .terminal-os .device-lock-screen .device-lock-talk-words {
   color: var(--ink);
-  align-self: stretch;
-  overflow-y: auto;
   line-height: 1.4;
+}
+.terminal-os .device-lock-screen .device-lock-talk-text[data-has-answer] > [data-lock-talk-words] {
+  color: var(--glass-secondary);
 }
 .terminal-os .device-lock-talk-hint {
   min-height: calc(var(--ui-text) * 1.5);
