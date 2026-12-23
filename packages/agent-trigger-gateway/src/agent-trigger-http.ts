@@ -41,6 +41,30 @@ export type HttpTriggerRequest = {
 /** `visitor` is for the browser that sent the request; it never stands in the body. */
 export type HttpTriggerResponse = { status: number; headers: Record<string, string>; body: unknown; visitor?: string }
 
+const VISITOR_COOKIE = "chariox_visitor"
+
+/** The value the kernel gave this browser. It stays in the cookie: the page's own script never sees it. */
+export function visitorOfCookies(cookies: string | undefined): string | undefined {
+  for (const pair of (cookies ?? "").split(";")) {
+    const [name, value] = pair.trim().split("=", 2)
+    if (name === VISITOR_COOKIE && value && /^[\w.-]{1,256}$/.test(value)) return value
+  }
+  return undefined
+}
+
+/** The cookies of a request without that value, for whoever else reads them. */
+export function cookiesWithoutVisitor(cookies: string): string {
+  return cookies.split(";").map(pair => pair.trim()).filter(pair => pair && pair.split("=", 1)[0]!.trim() !== VISITOR_COOKIE).join("; ")
+}
+
+/**
+ * Keeps the value for one address and a year. Lax: a link to the page still opens the visitor's own conversation;
+ * another website's request does not carry it. An address on the internet is `secure`: only HTTPS carries it.
+ */
+export function visitorCookie(visitor: string, path: string, secure = false): string {
+  return `${VISITOR_COOKIE}=${visitor}; Path=${path}; Max-Age=31536000; HttpOnly;${secure ? " Secure;" : ""} SameSite=Lax`
+}
+
 /** The answer, or what is left of it, belongs to somebody else's conversation. */
 export function answeredElsewhere(text: string): string {
   return [text.trimEnd(), "Answered in another conversation."].filter(Boolean).join("\n\n")
@@ -74,8 +98,10 @@ export async function invokeHttpTrigger(request: HttpTriggerRequest, kernel: Htt
   if (!(options.methods as string[]).includes(request.method)) return json(405, { error: `use ${options.methods.join(" or ")}` }, { allow: options.methods.join(", ") })
   if (!enabled) return json(403, { error: "trigger disabled" })
   let input: unknown
+  // A webhook's headers are part of what the agent reads; a browser's cookies say who it is and are not.
+  const { cookie: _cookie, ...headers } = request.headers
   try {
-    input = await parseAndValidateRequest({ method: request.method, url: request.path + request.search, headers: request.headers, body: request.body, query: request.query, raw: request.raw }, { parser: options.parser })
+    input = await parseAndValidateRequest({ method: request.method, url: request.path + request.search, headers, body: request.body, query: request.query, raw: request.raw }, { parser: options.parser })
   } catch (error) {
     return json(400, { error: error instanceof Error ? error.message : "invalid request" })
   }

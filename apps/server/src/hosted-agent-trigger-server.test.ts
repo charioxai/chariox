@@ -130,3 +130,124 @@ test("AT-30: the hosted ingress honours the trigger's route, methods, parser and
     assert.deepEqual(paths.requests.map(request => (request as {InvokeAgentTrigger: {visitor?: string}}).InvokeAgentTrigger.visitor), [undefined, ""], "a program, then a visitor of a page")
   } finally {await paths.close()}
 })
+
+/** An ingress whose kernel, like the real one, decides who a visitor is: it knows only the values it gave out itself, each for one trigger. */
+async function visitorFixture() {
+  const known = new Map<string, {trigger: string; turns: Array<{prompt_id: string; text: string}>}>(), senders: string[] = [], admissionCookies: Array<string | undefined> = [], page = (turns: Array<{prompt_id: string; text: string}>) => ({
+    ingress_id: "in", agent_id: "agent", agent_alias: "Desk", enabled: true, online: true, next_before: null,
+    turns: turns.map((turn, index) => ({position: index, prompt_id: turn.prompt_id, input: {prompt: turn.text}, sent_at_ms: 1, state: "done", finished_at_ms: 2, answers: [{text: `Answer to ${turn.text}`, at_ms: 2}], answered_elsewhere: false, not_confirmed: false, images: []})),
+  })
+  let sends = 0
+  const app = buildHostedAgentTriggerServer({publicOrigin: "https://cloud.example", admission: {forwardedHeaders: ["cookie"], admit: async call => {
+    admissionCookies.push(call.headers.cookie)
+    return {status: 200, headers: {}, cookies: call.thumbprint ? [] : ["cloud=session; HttpOnly; Secure; Path=/"], value: {deployment: {id: call.deploymentId, kernelId: "kernel", sessionId: "session", triggerId: `trigger-${call.deploymentId}`}, ...(call.thumbprint ? {bootstrap: {} as never} : {})}}
+  }}, connect: (async (_kernel: string, bootstrap: (key: string) => Promise<unknown>) => {
+    await bootstrap("a".repeat(64))
+    return {send: async (value: Record<string, {trigger_id: string; visitor?: string; input?: {prompt: string}}>) => {
+      const [kind, request] = Object.entries(value)[0]!
+      const own = request.visitor === undefined ? undefined : known.get(request.visitor), visitor = own?.trigger === request.trigger_id ? own : undefined
+      if (kind === "ReadAgentTriggerHttpOptions") return {AgentTriggerHttpOptionsRead: {enabled: true, options: {route: "/", methods: ["GET", "POST"], parser: {kind: "json"}, mode: "async"}}}
+      if (kind === "ReadAgentTriggerTranscript") return {AgentTriggerTranscript: {page: page(visitor?.turns ?? [])}}
+      assert.equal(kind, "InvokeAgentTrigger")
+      const name = visitor ? request.visitor! : `given-${known.size + 1}.sig`, entry = visitor ?? {trigger: request.trigger_id, turns: []}
+      known.set(name, entry); senders.push(name)
+      entry.turns.push({prompt_id: `prompt-${++sends}`, text: request.input!.prompt})
+      return {AgentTriggerInvoked: {invocation: {status: "accepted", prompt_id: `prompt-${sends}`, outcome: "queued", visitor: name}}}
+    }, close: async () => {}}
+  }) as never})
+  /** Keeps cookies the way a browser does: by name and path, sent back only below that path. */
+  const browser = () => {
+    const jar = new Map<string, {pair: string; path: string}>()
+    return {jar, request: async (method: "GET" | "POST", url: string, prompt?: string) => {
+      const path = url.split("?")[0]!
+      const cookie = [...jar.values()].filter(item => item.path === "/" || path === item.path || path.startsWith(item.path.replace(/\/$/, "") + "/")).map(item => item.pair).join("; ")
+      const response = await app.inject({method, url, headers: {accept: "text/html,application/json", "content-type": "application/json", ...(cookie ? {cookie} : {})}, ...(prompt === undefined ? {} : {payload: JSON.stringify({prompt})})})
+      for (const line of [response.headers["set-cookie"] ?? []].flat()) {
+        const pair = line.split(";")[0]!, at = /; Path=([^;]+)/.exec(line)![1]!
+        jar.set(`${pair.split("=")[0]} ${at}`, {pair, path: at})
+      }
+      return response
+    }}
+  }
+  return {app, browser, senders, admissionCookies}
+}
+const visitorLine = (response: {headers: Record<string, unknown>}) => ([response.headers["set-cookie"] ?? []].flat() as string[]).filter(line => line.startsWith("chariox_visitor="))
+
+test("row 2056: two messages from one browser reach the same visitor, who reads the answers back", async () => {
+  const f = await visitorFixture(), ada = f.browser()
+  try {
+    const first = await ada.request("POST", "/agent-triggers/desk/send", "ADA_ONE")
+    assert.equal(first.statusCode, 202)
+    assert.deepEqual(visitorLine(first), ["chariox_visitor=given-1.sig; Path=/agent-triggers/desk; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax"])
+    assert(([first.headers["set-cookie"]].flat() as string[]).some(line => line.startsWith("cloud=session")), "the sign-in's own cookie stays")
+    assert.doesNotMatch(first.body, /given-/, "the page never holds the value")
+    const second = await ada.request("POST", "/agent-triggers/desk/", "ADA_TWO")
+    assert.equal(second.statusCode, 303)
+    assert.deepEqual(visitorLine(second), [], "a known visitor keeps the value")
+    assert.deepEqual(f.senders, ["given-1.sig", "given-1.sig"])
+    const read = await ada.request("GET", "/agent-triggers/desk/history")
+    assert.equal(read.statusCode, 200);assert.equal(read.headers["cache-control"], "no-store")
+    assert.deepEqual(read.json().entries.map((entry: {text: string}) => entry.text), ["ADA_ONE", "Answer to ADA_ONE", "ADA_TWO", "Answer to ADA_TWO"])
+    assert.doesNotMatch(read.body, /given-/)
+    assert(f.admissionCookies.some(cookie => cookie?.includes("cloud=session")))
+    assert(f.admissionCookies.every(cookie => !cookie?.includes("chariox_visitor")), "admission never learns which visitor it is")
+  } finally {await f.app.close()}
+})
+
+test("row 2056: two browsers never read each other's texts, and a value says nothing at another address", async () => {
+  const f = await visitorFixture(), ada = f.browser(), ben = f.browser()
+  try {
+    await ada.request("POST", "/agent-triggers/desk/send", "ADA_ASKS");await ben.request("POST", "/agent-triggers/desk/send", "BEN_ASKS")
+    assert.deepEqual(f.senders, ["given-1.sig", "given-2.sig"])
+    const adaReads = (await ada.request("GET", "/agent-triggers/desk/history")).body, benReads = (await ben.request("GET", "/agent-triggers/desk/history")).body
+    assert.match(adaReads, /Answer to ADA_ASKS/);assert.doesNotMatch(adaReads, /BEN_/)
+    assert.match(benReads, /Answer to BEN_ASKS/);assert.doesNotMatch(benReads, /ADA_/)
+    assert.deepEqual((await f.browser().request("GET", "/agent-triggers/desk/history")).json().entries, [], "a browser without a value reads nothing")
+    // The other address starts with the same letters; neither the browser nor the kernel takes the value there.
+    await ada.request("POST", "/agent-triggers/desk-two/send", "ADA_ELSEWHERE")
+    assert.equal(f.senders.at(-1), "given-3.sig")
+    const carried = await f.app.inject({url: "/agent-triggers/desk-two/history", headers: {cookie: "chariox_visitor=given-1.sig"}})
+    assert.deepEqual(carried.json().entries, [])
+  } finally {await f.app.close()}
+})
+
+test("row 2056: a changed or invented value becomes a new visitor, never somebody else", async () => {
+  const f = await visitorFixture(), ada = f.browser()
+  try {
+    await ada.request("POST", "/agent-triggers/desk/send", "ADA_ASKS")
+    for (const [index, value] of ["given-1.sih", "invented"].entries()) {
+      const cookie = `chariox_visitor=${value}`
+      assert.deepEqual((await f.app.inject({url: "/agent-triggers/desk/history", headers: {cookie}})).json().entries, [], value)
+      const sent = await f.app.inject({method: "POST", url: "/agent-triggers/desk/send", headers: {cookie, "content-type": "application/json"}, payload: JSON.stringify({prompt: "STRANGER"})})
+      assert.match(visitorLine(sent)[0]!, new RegExp(`^chariox_visitor=given-${index + 2}\\.sig;`), value)
+    }
+    assert.doesNotMatch((await ada.request("GET", "/agent-triggers/desk/history")).body, /STRANGER/)
+  } finally {await f.app.close()}
+})
+
+test("row 2056: reading takes no message's place, and a bad cursor or method is refused", async () => {
+  const f = await visitorFixture(), ada = f.browser()
+  try {
+    for (let i = 0; i < 5; i++) assert.equal((await ada.request("GET", "/agent-triggers/desk/history")).statusCode, 200)
+    for (let i = 0; i < 3; i++) assert.equal((await ada.request("POST", "/agent-triggers/desk/send", "x")).statusCode, 202)
+    assert.equal((await ada.request("POST", "/agent-triggers/desk/send", "x")).statusCode, 429)
+    assert.equal((await ada.request("GET", "/agent-triggers/desk/history?before=-1")).statusCode, 400)
+    assert.equal((await ada.request("POST", "/agent-triggers/desk/history", "x")).statusCode, 405)
+    let last = 200
+    for (let i = 0; i < 40 && last === 200; i++) last = (await ada.request("GET", "/agent-triggers/desk/history")).statusCode
+    assert.equal(last, 429)
+    for (const path of ["events", "resend"]) assert.equal((await ada.request("GET", `/agent-triggers/desk/${path}`)).statusCode, 410)
+  } finally {await f.app.close()}
+})
+
+test("row 2056: a webhook's headers reach the agent without the browser's cookies", async () => {
+  const f = await fixture({route: "/", methods: ["POST"], parser: {kind: "webhook"}, mode: "async"})
+  try {
+    const sent = await f.app.inject({method: "POST", url: "/agent-triggers/deployment/", payload: JSON.stringify({ref: "main"}),
+      headers: {accept: "text/html", "content-type": "application/json", "x-event": "push", cookie: "chariox_visitor=given.sig; cloud=session"}})
+    assert.equal(sent.statusCode, 303)
+    const request = (f.requests[0] as {InvokeAgentTrigger: {visitor: string; input: {headers: Record<string, string>}}}).InvokeAgentTrigger
+    assert.equal(request.visitor, "given.sig");assert.equal(request.input.headers["x-event"], "push")
+    assert.doesNotMatch(JSON.stringify(request.input), /given\.sig|cloud=session/)
+  } finally {await f.close()}
+})

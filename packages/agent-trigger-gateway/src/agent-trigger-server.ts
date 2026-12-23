@@ -8,7 +8,7 @@ import { AgentTriggerClient } from "./agent-trigger-client.js"
 import { installRawBodyParsers } from "./publication-raw-body-parsers.js"
 import { agentTriggerPage, agentTriggerErrorPage } from "./agent-trigger-page.js"
 import { foreignRequestReason } from "./agent-trigger-origin-guard.js"
-import { invocationPath, invokeHttpTrigger, sendPageMessage, type HttpTriggerKernel, type HttpTriggerResponse } from "./agent-trigger-http.js"
+import { invocationPath, invokeHttpTrigger, sendPageMessage, visitorCookie, visitorOfCookies, type HttpTriggerKernel, type HttpTriggerResponse } from "./agent-trigger-http.js"
 
 export function loopbackHost(value: string): string {
   if (value !== "127.0.0.1" && value !== "::1") throw Error("agent HTTP triggers bind to loopback only")
@@ -17,16 +17,7 @@ export function loopbackHost(value: string): string {
 
 /** While an answer is being written, a page is read this often at most. */
 const PAGE_READ_MS = 250
-const VISITOR_COOKIE = "chariox_visitor"
-
-/** The value the kernel gave this browser. It stays in the cookie: the page's own script never sees it. */
-function visitorCookie(request: FastifyRequest): string | undefined {
-  for (const pair of (request.headers.cookie ?? "").split(";")) {
-    const [name, value] = pair.trim().split("=", 2)
-    if (name === VISITOR_COOKIE && value && /^[\w.-]{1,256}$/.test(value)) return value
-  }
-  return undefined
-}
+const visitorOf = (request: FastifyRequest) => visitorOfCookies(request.headers.cookie)
 
 export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "ingress" | "open" | "options" | "subscribe" | "invoke" | "reply" | "resend" | "conversation" | "picture" | "onChange" | "close">, host: string, options: { base?: string; localOriginGuard?: boolean; csrfToken?: string } = {}) {
   loopbackHost(host)
@@ -89,9 +80,8 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     return { error }
   }
   const kernel: HttpTriggerKernel = { options: () => client.options(), invoke: (input, http, visitor) => client.invoke(input, http, visitor), reply: (id, visitor) => client.reply(id, visitor) }
-  // Lax: a link to this page still opens the visitor's own conversation; another website's request does not carry it.
   const remember = (request: FastifyRequest, reply: FastifyReply, visitor: string | undefined) => {
-    if (visitor && visitor !== visitorCookie(request)) reply.header("Set-Cookie", `${VISITOR_COOKIE}=${visitor}; Path=${base}; Max-Age=31536000; HttpOnly; SameSite=Lax`)
+    if (visitor && visitor !== visitorOf(request)) reply.header("Set-Cookie", visitorCookie(visitor, base))
   }
   const respond = (request: FastifyRequest, reply: FastifyReply, result: HttpTriggerResponse) => {
     remember(request, reply, result.visitor)
@@ -109,7 +99,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     const raw = Buffer.from((request.raw as { charioxRawBody?: string }).charioxRawBody ?? "", "utf8")
     return respond(request, reply, await invokeHttpTrigger({ method: request.method, path: url.pathname.slice(base.length - 1), search: url.search,
       query: request.query as Record<string, unknown>, headers: request.headers, body: request.body ?? null, raw,
-      contentType: String(request.headers["content-type"] ?? "text/plain"), visitor: visitorCookie(request) }, kernel, base, limit))
+      contentType: String(request.headers["content-type"] ?? "text/plain"), visitor: visitorOf(request) }, kernel, base, limit))
   }
   app.addHook("onRequest", async (request, reply) => {
     const reason = options.localOriginGuard === false ? null : foreignRequestReason(request, base)
@@ -126,7 +116,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     return reply.type(type).send(bytes)
   })
   const viewer = async (request: FastifyRequest, reply: FastifyReply) => {
-    const visitor = request.method === "HEAD" ? undefined : await client.open(visitorCookie(request))
+    const visitor = request.method === "HEAD" ? undefined : await client.open(visitorOf(request))
     const conversation = await client.conversation(visitor)
     remember(request, reply, visitor)
     if (!conversation.online) reply.header("Retry-After", "5")
@@ -147,7 +137,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     const prompt = (request.body as { prompt?: unknown } | null)?.prompt
     if (typeof prompt !== "string" || !prompt.trim()) return failure(request, reply, 400, "invalid request body")
     if (!admit()) { reply.header("Retry-After", "10"); return failure(request, reply, 429, "too many requests; retry shortly") }
-    const result = await sendPageMessage(prompt, kernel, visitorCookie(request))
+    const result = await sendPageMessage(prompt, kernel, visitorOf(request))
     if (result.status === 503) limit.refund()
     return respond(request, reply, result)
   })
@@ -156,7 +146,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     if (typeof promptId !== "string" || !promptId) return failure(request, reply, 400, "invalid request body")
     if (!admit()) { reply.header("Retry-After", "10"); return failure(request, reply, 429, "too many requests; retry shortly") }
     // The kernel sends a firing again once; a second click or an old page finds it already handled.
-    try { await client.resend(promptId, visitorCookie(request) ?? "") } catch { return failure(request, reply, 409, "this message is no longer waiting to be sent again") }
+    try { await client.resend(promptId, visitorOf(request) ?? "") } catch { return failure(request, reply, 409, "this message is no longer waiting to be sent again") }
     reply.header("Cache-Control", "no-store")
     return reply.code(202).send({ prompt_id: promptId })
   })
@@ -164,7 +154,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
   app.get(base + "workspace-image", async (request, reply) => {
     const { prompt_id: promptId, image } = request.query as { prompt_id?: unknown; image?: unknown }
     if (typeof promptId !== "string" || !promptId || typeof image !== "string" || !/^\d{1,4}$/.test(image)) return reply.code(400).send({ error: "invalid picture" })
-    const visitor = visitorCookie(request)
+    const visitor = visitorOf(request)
     const picture = visitor === undefined ? null : await client.picture(promptId, Number(image), visitor).catch(() => null)
     if (!picture) return reply.code(404).header("Cache-Control", "no-store").send({ error: "image unavailable" })
     return reply.header("Cache-Control", "no-store").header("X-Content-Type-Options", "nosniff").type(picture.mime).send(picture.bytes)
@@ -173,13 +163,13 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
     const cursor = (request.query as { before?: string }).before
     const before = cursor === undefined ? null : Number(cursor)
     if (before !== null && (!Number.isSafeInteger(before) || before < 0)) return reply.code(400).send({ error: "invalid history cursor" })
-    return reply.header("Cache-Control", "no-store").send(await client.conversation(visitorCookie(request), before))
+    return reply.header("Cache-Control", "no-store").send(await client.conversation(visitorOf(request), before))
   })
   app.get(base + "events", (request, reply) => {
     reply.hijack()
     reply.raw.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-store", Connection: "keep-alive" })
     reply.raw.write(": connected\n\n")
-    const viewer: Viewer = { response: reply.raw, visitor: visitorCookie(request), sent: "", working: false, blocked: false, pending: false, reading: false }
+    const viewer: Viewer = { response: reply.raw, visitor: visitorOf(request), sent: "", working: false, blocked: false, pending: false, reading: false }
     viewers.add(viewer)
     const heartbeat = setInterval(() => { if (!reply.raw.destroyed) reply.raw.write(": keepalive\n\n") }, 15_000)
     request.raw.once("close", () => { clearInterval(heartbeat); viewers.delete(viewer); clearTimeout(viewer.timer) })
