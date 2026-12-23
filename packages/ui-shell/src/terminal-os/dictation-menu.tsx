@@ -13,14 +13,21 @@ export const DictationMenu = memo(function DictationMenu({ trigger, label, close
   const compact = useCompact()
   useMenuKeys(trigger, menu, close)
   useFastTouchTap(menu, compact, "button:not(:disabled)", ".provider-menu")
-  // A step with fewer lines keeps the size of the one before it and its last line keeps its place. Before the menu is placed, so it is placed by that size.
+  // A step with fewer lines keeps the size of the one before it, and its last line its place. The size is taken at the press that
+  // leads to the next step, when the menu has long been drawn, so opening a menu measures nothing; and a line that goes without a
+  // press lets the menu shrink. This runs before the menu is placed, so it is placed by the size it keeps.
   const tallest = useRef(0), held = useRef<HTMLElement | null>(null), shown = useRef(false)
   useLayoutEffect(() => {
+    const panel = menu.current
+    const pressed = () => { tallest.current = panel!.offsetHeight }
+    panel?.addEventListener("click", pressed, true)
+    return () => panel?.removeEventListener("click", pressed, true)
+  }, [])
+  useLayoutEffect(() => {
     const panel = menu.current, last = panel?.lastElementChild as HTMLElement | null | undefined
-    if (!panel || !last) return
+    if (!panel || !last || !tallest.current) return
     if (held.current) held.current.style.marginTop = ""
     const height = panel.offsetHeight
-    tallest.current = Math.max(tallest.current, height)
     held.current = height < tallest.current ? last : null
     if (held.current) last.style.marginTop = `${tallest.current - height}px`
   }, [children])
@@ -91,7 +98,7 @@ export const DictationMenu = memo(function DictationMenu({ trigger, label, close
     const active = doc?.activeElement
     if (!panel || !doc || active !== doc.body && !(active && panel.contains(active) && active.matches(":disabled"))) return
     if (!shown.current && isPhoneSheetMenu(panel)) return
-    // The keyboard stays in the menu when the pressed line goes or is locked: on the last line, which leaves the menu and is there in every step.
+    // The keyboard stays in the menu when the pressed line goes or is locked: on the last line, which in a menu with steps leaves it and is there in every step.
     const free = panel.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")
     free[shown.current ? free.length - 1 : 0]?.focus()
   }, [children])
