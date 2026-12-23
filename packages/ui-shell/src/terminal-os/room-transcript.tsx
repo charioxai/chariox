@@ -555,10 +555,12 @@ function isHiddenKernelWakePrompt(turn: SessionHistoryOutlineTurn, rawText: stri
 }
 
 /** A person's prompt, the same bubble wherever it sits: a turn's first prompt, or one sent into the running turn, which only adds the "Steered" tag. */
-const UserPrompt = memo(function UserPrompt({ entry, system = false, turnStart = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly turnStart?: boolean }) {
+const UserPrompt = memo(function UserPrompt({ entry, system: systemTurn = false, turnStart = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly turnStart?: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const library = useMarkdownLibrary()
   const steered = entry.promptRole === "steering"
+  // A trigger's request steered into a running turn has no turn of its own that says so; its origin does.
+  const system = systemTurn || entry.promptOrigin === "http"
   const note = (entry.sourceText ?? entry.text).trim() === noteOnlyPrompt && entry.attachments?.some(attachment => attachment.kind === "note")
   const shown = note ? { ...entry, text: "", sourceText: "" } : entry
   const plain = !system && !entry.attachments?.length && promptHasCode(entry.text)

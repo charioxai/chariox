@@ -24,6 +24,24 @@ export function triggerRequest(prompt: string): TriggerRequest | null {
   } catch { return null }
 }
 
+/** The request a trigger's prompt carries, for a place that shows and edits only the request; null for any other prompt. */
+export function triggerRequestText(prompt: string): string | null {
+  const framed = triggerRequest(prompt)
+  return framed && (framed.request.trim() || "Empty request")
+}
+
+/**
+ * The same prompt with an edited request. The frame stays, whatever the text says: the agent must go on reading it as data.
+ * An unchanged request keeps every byte; an edited one drops the raw copy of the body, which would contradict it.
+ */
+export function withTriggerRequest(prompt: string, request: string): string {
+  const match = frame.exec(prompt), before = triggerRequestText(prompt)
+  if (!match || before === null) return request
+  if (request.trim() === before) return prompt
+  const line = JSON.stringify({ input: { prompt: request } }).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e")
+  return `${match[1]}<chariox-trigger-input kind="${match[2]}">\n${line}\n</chariox-trigger-input>`
+}
+
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 const isEmpty = (value: unknown) => value === null || value === undefined || value === "" || (typeof value === "object" && Object.keys(value).length === 0)
 

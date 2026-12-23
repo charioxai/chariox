@@ -3,6 +3,7 @@
 import type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-transport/room-display-types"
 export type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-transport/room-display-types"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
+import { triggerRequestText } from "@chariox/kernel-client/trigger-request"
 import { readTurnOutcome, turnOutcomeFailed, type TurnOutcome } from "./turn-outcome.js"
 import { agentStatusState, type AgentStatus } from "../agent-status.js"
 import { parseVaultUnlockDuration, type VaultUnlockDuration } from "../vault/unlock-duration.js"
@@ -452,7 +453,7 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
       const control = record(record(activity?.queued_prompt_controls)?.[text(queued.id)])
       const launchWait = text(queued.launch_wait)
       if (text(queued.prompt) && text(queued.id)) banners.push({
-        id: `queue:${queued.id}`, label: "Queued", text: text(queued.prompt), queuedPromptId: text(queued.id),
+        id: `queue:${queued.id}`, label: "Queued", text: (queued.prompt_origin === "http" ? triggerRequestText(text(queued.prompt)) : null) ?? text(queued.prompt), queuedPromptId: text(queued.id),
         ...(launchWait ? { launchWait } : {}),
         canSteer: control?.can_steer === true, canCancel: control ? control.can_cancel === true : true,
       })

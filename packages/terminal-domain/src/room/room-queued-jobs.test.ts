@@ -99,3 +99,12 @@ test("OF-33 a waiting command's stripe says when the kernel began holding it", (
   assert.equal(read({ kind: "held", reason: "memory", position: 1, need_bytes: GIB, free_bytes: 0, command_line: "make", since_ms: 1_700_000_000_000 }).waitingSinceMs, 1_700_000_000_000)
   assert.equal(read({ kind: "paused", reason: "memory", command_line: "make" }).waitingSinceMs, undefined, "a command the kernel did not time says nothing")
 })
+
+test("a waiting request of an HTTP trigger reads as the request, a person's own words stay", () => {
+  const prompt = "Answer guests.\n\n<chariox-trigger-input kind=\"http\">\n{\"input\":{\"prompt\":\"A room\\nfor two\"}}\n</chariox-trigger-input>"
+  const snapshot = readRoomSnapshot({ SessionState: {
+    session: { id: "room", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: [{ id: "q1", prompt, prompt_origin: "http" }, { id: "q2", prompt, prompt_origin: "chariox" }] } } },
+    agent_activity: {},
+  } }, "room")
+  assert.deepEqual(snapshot.agents[0]!.banners.map(banner => banner.text), ["A room\nfor two", prompt])
+})

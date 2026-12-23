@@ -83,7 +83,7 @@ function renderFreeformMessage(
     const header = promptAuthor
       ? `<header class="freeform-agent-message-header">Prompt from <strong>${context.escapeHtml(promptAuthor)}</strong></header>`
       : agentMessage ? `<header class="freeform-agent-message-header">agent <strong>${context.escapeHtml(agentMessage.alias)}</strong> message:</header>`
-      : request?.kind === "http" ? `<header class="freeform-agent-message-header"><strong>HTTP trigger</strong></header>`
+      : request?.kind === "http" ? `<header class="freeform-agent-message-header"><strong>HTTP trigger</strong>${options.steered ? ` · ${steeredTag}` : ""}</header>`
       : options.systemPrompt ? `<header class="freeform-agent-message-header"><strong>System</strong> prompt:</header>`
       : options.steered ? `<header class="freeform-agent-message-header">${steeredTag}</header>` : ""
     const attachmentStrip = attachments.length

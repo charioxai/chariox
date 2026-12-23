@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { withTriggerRequest } from "@chariox/kernel-client/trigger-request"
 import { currentRoomStateReadOrder } from "../room/room-state-read-order.js"
 import type { AgentRef, PromptTarget, RoomRef } from "../prompt-target.js"
 import type { NewRoomOptions } from "../launch/new-room-form.js"
@@ -665,6 +666,12 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
       if (confirmed?.session_id !== agent.sessionId || record(confirmed?.prompt)?.id !== promptId) throw new Error("The machine did not confirm the queued prompt change. Refresh the queue before retrying.")
     })
   })
+  /** What an edited queued prompt is sent as: the queue shows a trigger's request without its frame, and the agent gets it back in the frame. */
+  const editedPrompt = async (agent: AgentRef, promptId: string, prompt: string) => {
+    const queued = (state: unknown) => records(record(record(record(state)?.prompt_states)?.[agent.agentId])?.queued_prompts).find(item => item.id === promptId)
+    const row = queued(record(record(heldState(agent.kernelId, agent.sessionId))?.SessionState)?.session) ?? queued(await use(agent.kernelId, link => session(link, agent.sessionId)))
+    return row?.prompt_origin === "http" ? withTriggerRequest(text(row.prompt), prompt) : prompt
+  }
   const confirmConfiguration = async (agent: AgentRef, request: import("../platform/kernel-link.js").KernelRequest, result: "AgentConfigUpdated" | "AgentProfileUpdated") => use(agent.kernelId, async link => {
     const reply = await link.send<Record<string, unknown>>(request)
     const value = record(reply[result])
@@ -1107,7 +1114,7 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
         return records(record(record(state.prompt_states)?.[agent.agentId])?.queued_prompts).map(item => ({ id: text(item.id), prompt: text(item.prompt) }))
       })
     },
-    updateQueued: (agent, promptId, prompt) => changeQueue(agent, promptId, "edit", () => queueCommand(agent, "UpdateQueuedPrompt", promptId, prompt), prompt),
+    updateQueued: (agent, promptId, prompt) => changeQueue(agent, promptId, "edit", async () => queueCommand(agent, "UpdateQueuedPrompt", promptId, await editedPrompt(agent, promptId, prompt)), prompt),
     cancelQueued: (agent, promptId) => changeQueue(agent, promptId, "cancel", async () => {
       await queueCommand(agent, "CancelQueuedPrompt", promptId)
       pending.update(rows => rows.some(row => row.promptId === promptId) ? rows.filter(row => row.promptId !== promptId) : rows)

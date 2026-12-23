@@ -646,6 +646,22 @@ test("O6 another client never shows a setting that is pending or refused on this
   await other.close(); await h.service.close()
 })
 
+// Row 1856: the queue shows the request of an HTTP trigger as normal text; what is sent keeps the frame the agent reads it by.
+for (const held of [true, false]) test(`an edited trigger request is sent inside its frame, ${held ? "with the Room open" : "read from the machine first"}`, async () => {
+  const h = harness()
+  const framed = (request: string) => `Answer guests.\n\n<chariox-trigger-input kind="http">\n${JSON.stringify({ input: { prompt: request } })}\n</chariox-trigger-input>`
+  const state = { session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { queued_prompts: [{ id: "q", prompt: framed("A room"), prompt_origin: "http" }, { id: "own", prompt: framed("typed by the owner"), prompt_origin: "chariox" }] } } } }
+  h.snapshot(state)
+  if (held) h.held({ SessionState: state })
+  const sent = async (id: string, text: string) => {
+    await h.service.updateQueued(agent, id, text).catch(() => {})
+    return (h.requests.filter(request => "UpdateQueuedPrompt" in request).at(-1)!.UpdateQueuedPrompt as { prompt: string }).prompt
+  }
+  assert.equal(await sent("q", "Two rooms"), framed("Two rooms"))
+  assert.equal(await sent("own", "Two rooms"), "Two rooms", "a person's own prompt is sent as typed")
+  await h.service.close()
+})
+
 // UI-OPTIMISTIC-01 (view-action baseline: room-work cancelQueued, sendQueued, updateQueued): a queued prompt that is removed, steered
 // or edited shows that at once; a refusal takes the row back to what the kernel has and says so.
 test("queued prompts: remove, steer and edit show at once, and a refusal brings the row back with a product-words line", async () => {

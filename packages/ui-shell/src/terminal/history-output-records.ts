@@ -262,6 +262,8 @@ function terminalHistoryEntryPromptOrigin(
   sourceAttachmentId: string | null | undefined,
   text: string,
 ): string | null {
+  // An outside request may quote any of the words below.
+  if (record.prompt_origin === "http") return "http"
   if (terminalSourceAttachmentImpliesCharioxPromptOrigin(sourceAttachmentId)) {
     return CHARIOX_PROMPT_ORIGIN
   }

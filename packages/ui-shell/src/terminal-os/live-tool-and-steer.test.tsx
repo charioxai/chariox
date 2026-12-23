@@ -127,3 +127,23 @@ test("a settled turn keeps the message nobody confirmed and says so in full righ
     if (answer) assert.match(html, /ap-final/, "the answer is still the answer")
   }
 })
+
+test("a request of an HTTP trigger that reaches the agent during its turn reads as normal text, also with code in it", () => {
+  const now = Date.now()
+  const framed = (request: string) => `Answer guests.\n\n<chariox-trigger-input kind="http">\n${JSON.stringify({ http: { body_base64: "e30=" }, input: { prompt: request } }).replaceAll("<", "\\u003c")}\n</chariox-trigger-input>`
+  const show = (request: string, origin: string) => renderToStaticMarkup(<RoomTranscript
+    agentId="a1"
+    transcript={{ turns: [{
+      turn_id: "turn-1", started_at_ms: now - 60_000, lifecycle: "open",
+      user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Initial task" } },
+      entries: [{ entry_index: 2, entry: { kind: "user_prompt", text: framed(request), prompt_origin: origin, merge_key: "steering-prompt:steer-1" } }],
+    } as unknown as SessionHistoryOutlineTurn], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+    session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+  />)
+  for (const request of ["A room for two", "Run `npm test` please", "What does <workflow-level-prompt> mean?"]) {
+    const html = show(request, "http")
+    assert.doesNotMatch(html, /chariox-trigger-input|body_base64|e30=/, request)
+    assert.ok(html.includes("HTTP trigger") && html.includes("Steered") && html.includes("Answer guests."), "where it comes from and that it was steered")
+  }
+  assert.match(show("A room for two", "chariox"), /chariox-trigger-input/, "a person who typed the same words keeps them")
+})
