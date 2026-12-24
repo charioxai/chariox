@@ -2897,6 +2897,102 @@ async fn row_1845_scattered_noise_of_the_caller_never_drops_a_waiting_answer() {
     );
 }
 
+/// What the service or the phone took for the caller's voice can have been a noise, and a reply without a sound is no
+/// answer: with neither words nor a new answer the waiting one is played, whole and a little later (row 1845).
+#[tokio::test]
+async fn row_1845_a_waiting_answer_outlives_a_long_noise_and_a_reply_without_a_sound() {
+    for (service, name) in [
+        (Service::TalksWithoutMarks, "row1845-live-long-noise"),
+        (Service::Talks, "row1845-live-false-start"),
+    ] {
+        let voice = LoopbackVoice::start(service).await;
+        let (phone, call_id, conversation, ear) = talking_with_an_ear(name, &voice).await;
+        let line = Arc::clone(&phone.voice.sink);
+        let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+        let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+        phone.mute(&call_id, true).await;
+        voice.says("Yes, it is hot.", 300);
+        pause().await;
+        if service == Service::Talks {
+            for kind in ["speech_started", "speech_stopped"] {
+                let frame = json!({"type": format!("input_audio_buffer.{kind}")});
+                voice.send.send(frame).unwrap();
+            }
+            for kind in ["created", "done"] {
+                let frame = json!({"type": format!("response.{kind}")});
+                voice.send.send(frame).unwrap();
+            }
+        } else {
+            phone.voice.speech(40);
+            phone.voice.silence(10);
+        }
+        pause().await;
+        phone.mute(&call_id, false).await;
+        pause().await;
+        assert_eq!(
+            line.total_bytes_written(),
+            sent,
+            "{name}: in doubt at first"
+        );
+
+        until("the caller hears the answer whole", || {
+            line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+        })
+        .await;
+        assert!(
+            about(line.total_bytes_written() - sent, 300),
+            "{name}: the whole answer: {}",
+            line.total_bytes_written() - sent
+        );
+        assert_eq!(
+            ear.total_bytes_written() - heard,
+            line.total_bytes_written() - sent,
+            "{name}: both hear it"
+        );
+        let lines = phone.agent_lines(&call_id);
+        assert!(
+            lines.ends_with(&["Yes, it is hot.".to_owned()]),
+            "{name}: {lines:?}"
+        );
+    }
+}
+
+/// Recognised words make the waiting answer outdated for good, also when the new one takes long (row 1845).
+#[tokio::test]
+async fn row_1845_recognised_words_take_the_waiting_answer_away() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let (phone, call_id, conversation, _ear) =
+        talking_with_an_ear("row1845-live-words", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let sent = line.total_bytes_written();
+
+    phone.mute(&call_id, true).await;
+    voice.says("Yes, it is hot.", 300);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for frame in [
+        json!({"type": "input_audio_buffer.speech_started"}),
+        json!({"type": "input_audio_buffer.speech_stopped"}),
+        json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": "With cheese?"}),
+    ] {
+        voice.send.send(frame).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    phone.mute(&call_id, false).await;
+    tokio::time::sleep(super::live_voice::DOUBT + Duration::from_millis(300)).await;
+    assert_eq!(line.total_bytes_written(), sent, "the old answer is gone");
+
+    voice.says("Yes, with cheese.", 300);
+    until("the caller hears the new answer", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(about(line.total_bytes_written() - sent, 300));
+    let lines = phone.agent_lines(&call_id);
+    assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
+    assert_eq!(lines.last().unwrap(), "Yes, with cheese.");
+}
+
 /// The service starts its next reply while the one before still plays, as after a look at something: the mute lets the
 /// first go on for the person and holds the second for both (row 1845).
 #[tokio::test]
