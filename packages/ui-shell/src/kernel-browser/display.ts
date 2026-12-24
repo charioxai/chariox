@@ -138,6 +138,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
  const module=loadPresenter?await loadPresenter():await loadModule<PresenterModule>(new URL(__CHARIOX_BROWSER_DISPLAY_PRESENTER_URL__,canvas.ownerDocument.location.href).href)
  const document=canvas.ownerDocument,abort=new AbortController()
  let documentId: string | undefined
+ let unsaidPause:{op?:string;paused?:boolean}|undefined
  let closed=false,skipRemoteClose=false,remoteRetired=false,paint=0,acknowledged=0,viewport: BrowserViewport | null = null,closing: Promise<void> | undefined
  // A paint wakes a waiting next() at once; the short poll only notices errors and the deadline.
  let painted:(()=>void)|undefined
@@ -206,9 +207,14 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   displayEventEncoding:"CXD1",
   request:async(request:{KernelBrowser?:{command?:{op?:string;paused?:boolean}}})=>{
    // Row 2033: a paused display counts as unwatched, and the machine then stops the page's sound. Without the word the kernel
-   // hears of no presented frame and falls back to one picture every two seconds, which nobody decodes.
+   // hears of no presented picture and falls back to a short burst about every four seconds, which nobody decodes.
    const command=request.KernelBrowser?.command
-   if(command?.op==="display_ack"&&command.paused&&callbacks?.keptInDark?.()){const {paused:_paused,...listening}=command;request={KernelBrowser:{command:listening}}}
+   let unsaid: typeof command
+   if(command?.op==="display_ack"){
+    if(command.paused&&callbacks?.keptInDark?.()){const {paused:_paused,...listening}=command;unsaidPause=command;request={KernelBrowser:{command:listening}}}
+    else if(command.paused)unsaidPause=undefined
+    else unsaid=unsaidPause
+   }
    // legacy credits pause while hidden. The shared presenter
    // bounds ACK requests and keeps the pushed relay lease alive.
    if(request.KernelBrowser?.command?.op==="display_next")await visible()
@@ -218,6 +224,9 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
    const lifecycle=op==="display_subscribe"||op==="display_resume"||op==="display_suspend"||op==="display_park"||op==="unsubscribe"
    let response: unknown
    try {
+    // Watched again: said now, the pause makes the kernel forget the bursts nobody took. Otherwise it waits for them, up to four
+    // seconds, before it sends the picture this acknowledgement asks for.
+    if(unsaid){await client.send({KernelBrowser:{command:unsaid}},{timeoutMs:30_000,retryOnTimeout:false});unsaidPause=undefined}
     response=await client.send(request,{timeoutMs:30_000,retryOnTimeout:false,...(lifecycle?{expectedFailure:isRetiredBrowserLifecycleFailure}:{})})
    } catch (error) {
     if ((op==="display_next"||op==="display_ack"||op==="display_park"||op==="display_focus"||op==="display_input")&&isRetiredDisplayReference(error)) {

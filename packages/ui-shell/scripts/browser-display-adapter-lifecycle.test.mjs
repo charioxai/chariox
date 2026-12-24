@@ -218,11 +218,21 @@ test("Row 2033: in the dark the kernel is told of no pause, so the sound of a pa
   await request({ KernelBrowser: { command: pause } })
   dark = true
   const answer = await request({ KernelBrowser: { command: pause } })
-  await request({ KernelBrowser: { command: { ...plain, lost: true } } })
+  assert.deepEqual(sent, [pause, plain], "only the pause of the page kept in the dark changes")
+  assert.equal(answer.KernelBrowser.result.push, "running", "the answer reaches the presenter as before")
+  // The kernel holds bursts nobody took. The pause it hears of now makes it forget them, so the picture comes at once.
+  sent.length = 0; dark = false
+  const wake = { ...plain, lost: true }
+  await request({ KernelBrowser: { command: wake } })
+  assert.deepEqual(sent, [pause, wake], "the screen is on again: the pause is said once, before the picture is asked for")
+  await request({ KernelBrowser: { command: plain } })
+  assert.deepEqual(sent.slice(2), [plain], "and only once")
+  sent.length = 0; dark = true
+  await request({ KernelBrowser: { command: pause } })
   dark = false
   await request({ KernelBrowser: { command: pause } })
-  assert.deepEqual(sent, [pause, plain, { ...plain, lost: true }, pause], "only the pause of the page kept in the dark changes")
-  assert.equal(answer.KernelBrowser.result.push, "running", "the answer reaches the presenter as before")
+  await request({ KernelBrowser: { command: wake } })
+  assert.deepEqual(sent, [plain, pause, wake], "out of view when the screen comes on: it pauses as before, nothing is said twice")
   await page.close(); sent.length = 0
   const other = await attach({})
   await request({ KernelBrowser: { command: pause } })
