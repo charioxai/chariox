@@ -1,11 +1,12 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import test from "node:test"
 import { buildFeed, FEED_SCHEMA, verifyFeed, verifyFeedBytes } from "./release-feed.mjs"
+import { kernelUpdateLimits } from "./release-limits.mjs"
 
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex")
 
@@ -112,4 +113,17 @@ test("C1042-1: release-feed builds multi-platform feed (linux-x64, linux-arm64, 
     bundles: [rogueBundle],
   }), /signature/)
   assert.equal(sha256(feedBytes), summary.feedSha256)
+})
+
+test("Row 2306: a release whose archive passes half of what the Update button downloads gets no feed", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-release-feed-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const key = generateEd25519()
+  const bundle = await makeSignedBundleFixture(dir, { version: "0.19.0", platform: "linux-x64", privateKey: key.privateKey })
+  const { archiveBytes } = await kernelUpdateLimits()
+  await truncate(bundle.archivePath, archiveBytes / 2 + 1)
+  await assert.rejects(
+    buildFeed({ version: "0.19.0", publishedAt: "2026-12-11T15:00:00Z", publicKeyHex: key.pubHex, bundles: [bundle] }),
+    /archiveBytes 1073741825, more than half .*Update button/,
+  )
 })

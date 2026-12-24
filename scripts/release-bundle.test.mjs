@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createMinimalLinuxElfFixture } from './lib/linux-elf-fixture.mjs';
 import { SLICE_CONTEXT, SLICE_PROVISIONER, assemble, exportSliceBuildContext, parseArgs, signBundle, verifyBundle } from './release-bundle.mjs';
+import { assertRoomInKernelUpdate, kernelUpdateLimits } from './release-limits.mjs';
 import { SLICE_DOCKERFILE } from './slice-build-context.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -504,4 +505,29 @@ exit 0
   assert.equal((await stat(join(userHome, '.local/lib/chariox/start-kernel.sh'))).mode & 0o777, 0o755);
   assert.ok(await stat(join(userHome, '.config/systemd/user/chariox-kernel.service')));
   assert.ok(await stat(join(userHome, '.local/lib/chariox/display-codecs/libavcodec.so.61')));
+});
+
+test('Row 2306: a bundle with this repository\'s real slice build context has room in the Update button\'s limits', async (context) => {
+  const { root, options } = await fixture(context);
+  options.sliceBuildContext = join(root, 'real-slice-build-context');
+  await exportSliceBuildContext(repository, execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), options.sliceBuildContext);
+  const { files } = await assemble(options);
+  const manifestBytes = (await lstat(join(options.output, 'manifest.json'))).size;
+  assert.ok(files > 5_700 && manifestBytes > 1_400_000, `the shape of a release: ${files} files, ${manifestBytes} bytes of manifest`);
+});
+
+test('Row 2306: a bundle that passes half of an Update button limit is refused and leaves nothing behind', async (context) => {
+  const limits = await kernelUpdateLimits();
+  assert.deepEqual(Object.keys(limits), ['manifestBytes', 'archiveBytes', 'unpackedBytes', 'files']);
+  for (const [key, limit] of Object.entries(limits)) {
+    await assertRoomInKernelUpdate({ [key]: limit / 2 });
+    await assert.rejects(assertRoomInKernelUpdate({ [key]: limit / 2 + 1 }), new RegExp(`${key} ${limit / 2 + 1}, more than half`));
+  }
+  const { options } = await fixture(context);
+  const directory = join(options.sliceBuildContext, 'many');
+  await mkdir(directory);
+  for (let index = 0; index <= limits.files / 2; index += 500)
+    await Promise.all(Array.from({ length: 500 }, (_, step) => writeFile(join(directory, String(index + step)), '')));
+  await assert.rejects(assemble(options), /files 25\d\d\d, more than half .*Update button/);
+  await assert.rejects(lstat(options.output), /ENOENT/);
 });

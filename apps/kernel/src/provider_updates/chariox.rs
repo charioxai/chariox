@@ -41,11 +41,14 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FEED_BYTES: u64 = 256 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 1024;
-const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_INSTALL_MARKER_BYTES: u64 = 64 * 1024;
-const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_ARCHIVE_FILES: usize = 4096;
+// Row 2306: scripts/release-limits.mjs reads these four and refuses to build a release that passes
+// half of one. An installed kernel keeps the values it was built with, so raising them here does
+// not let it install a bigger release.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_UNPACKED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_ARCHIVE_FILES: usize = 50_000;
 const MIN_SETUP_PROTOCOL: u64 = 479;
 
 /// A verified Setup-installed Chariox kernel on disk.

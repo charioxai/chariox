@@ -31,6 +31,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { relativeFile, sha256, stableJson } from './release-files.mjs';
+import { assertRoomInKernelUpdate } from './release-limits.mjs';
 import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs';
 import { SLICE_DOCKERFILE, sliceDockerfileInputs, sliceInputRoot, validateSliceBuildContext } from './slice-build-context.mjs';
 
@@ -316,8 +317,11 @@ export async function assemble(options) {
       kernelProtocol: await kernelProtocolOf(sourceRoot),
       macosSigning,
     });
+    const manifestBytes = await readFile(join(output, 'manifest.json'));
+    await assertRoomInKernelUpdate({ manifestBytes: manifestBytes.length, files: manifest.files.length,
+      unpackedBytes: manifest.files.reduce((sum, file) => sum + file.size, manifestBytes.length) });
     return { output, version: manifest.version, platform: manifest.platform, files: manifest.files.length,
-      manifestSha256: sha256(await readFile(join(output, 'manifest.json'))), };
+      manifestSha256: sha256(manifestBytes), };
   } catch (error) {
     await rm(output, { recursive: true, force: true });
     throw error;

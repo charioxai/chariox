@@ -7,6 +7,7 @@ import { lstat, mkdir, readFile, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { publicKeyFromHex, SCHEMA as BUNDLE_SCHEMA } from "./release-bundle.mjs"
+import { assertRoomInKernelUpdate } from "./release-limits.mjs"
 
 export const FEED_SCHEMA = "chariox.latest-release.v1"
 export const SIGN_REQUEST_SCHEMA = "chariox.latest-release-sign-request.v1"
@@ -83,6 +84,7 @@ export async function buildFeed({ version, publishedAt, releaseBase = DEFAULT_RE
       }
     }
 
+    await assertRoomInKernelUpdate({ archiveBytes: archiveStat.size, manifestBytes: manifestBytes.length, files: manifest.files.length })
     const archiveBytes = await readFile(bundle.archivePath)
     const prefix = `v${version}/chariox-${version}-${bundle.platform}`
     platforms[bundle.platform] = {
