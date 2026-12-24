@@ -22,7 +22,7 @@ function workflowCodeRebuildReason(error: unknown): string | null {
 
 type WorkflowRun = NonNullable<RuntimeSessionSummary["workflow_runs"]>[number]
 
-const endedWithRoom = (failure: unknown): boolean => (failure as { readonly kind?: unknown } | null)?.kind === "room_ended"
+const endedWithRoom = (failure: unknown): boolean => (failure as { readonly cause?: unknown } | null)?.cause === "room_ended"
 
 /** A run that stopped because its Room was ended says so, and starts again with the same input: a new run, the stopped one stays in the list (row 2135). */
 const RoomEndedRun = memo(function RoomEndedRun({ stopped, roomId, controller, run }: { readonly stopped: WorkflowRun; readonly roomId: string; readonly controller: WorkflowSession; readonly run: (action: () => Promise<unknown>) => void }) {

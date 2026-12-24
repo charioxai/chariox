@@ -7,12 +7,12 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { WorkflowSurface } from "./workflow-surfaces.js"
 
-const stopped = (id: string, kind: string) => ({ id, workflow_id: "w1", endpoint_id: "e1", queue_ref: "q1", status: "Stopped", invocation_prompt: `Check ${id}`, invocation_source: "manual", node_runs: [], failure_events: [{ kind, source_node_run_id: "n", edge_ids: [], message: "kernel words", timestamp_ms: 1 }] })
+const stopped = (id: string, cause?: string) => ({ id, workflow_id: "w1", endpoint_id: "e1", queue_ref: "q1", status: "Stopped", invocation_prompt: `Check ${id}`, invocation_source: "manual", node_runs: [], failure_events: [{ kind: "run_stopped", ...(cause ? { cause } : {}), source_node_run_id: "n", edge_ids: [], message: "kernel words", timestamp_ms: 1 }] })
 
 async function runs(t: { after(fn: () => Promise<void>): void }, answer: () => Promise<Record<string, unknown>>) {
   const asked: Record<string, unknown>[] = [], failed: unknown[] = []
   const controller = { request: (request: Record<string, unknown>) => { asked.push(request); return answer() } }
-  const session = { workflow_runs: [stopped("r1", "room_ended"), stopped("r2", "run_stopped")] }
+  const session = { workflow_runs: [stopped("r1", "room_ended"), stopped("r2")] }
   const host = document.createElement("div")
   document.body.appendChild(host)
   const root = createRoot(host)
