@@ -2410,7 +2410,12 @@ fn clean_after_commit(connection: &Connection, batch: &[DurableWriteRequest]) {
         DurableWriteOperation::Call(
             calls::CallWrite::Delete { .. } | calls::CallWrite::Lock { .. },
         ) => true,
-        DurableWriteOperation::Event { kind, .. } => messages::takes_words_away(kind),
+        DurableWriteOperation::Event {
+            kind, subject_id, ..
+        } => {
+            messages::takes_words_away(kind)
+                || person_inbox::changes_sms_notice(kind, subject_id.as_deref())
+        }
         _ => false,
     });
     let rewrites = batch.iter().any(|request| {
