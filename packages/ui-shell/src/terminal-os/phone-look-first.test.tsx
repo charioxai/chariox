@@ -13,7 +13,8 @@ test("a phone's own rules come after the shell's, also when they load before the
   Object.assign(window, { matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }) })
   t.after(() => { Object.assign(window, { matchMedia: real }); for (const sheet of document.head.querySelectorAll("style")) sheet.remove() })
   await prepareTerminalOs(document)
-  const sheets = [...document.head.querySelectorAll("style")], phone = sheets.findIndex(sheet => sheet.dataset.charioxSheet === "phone-shell"), shell = sheets.findIndex(sheet => sheet.textContent?.includes(".settings-view"))
+  // The shell's own sheets carry no name; the last of them has to come before the phone's.
+  const sheets = [...document.head.querySelectorAll("style")], phone = sheets.findIndex(sheet => sheet.dataset.charioxSheet === "phone-shell"), shell = sheets.map(sheet => sheet.dataset.charioxSheet).lastIndexOf(undefined)
   assert.ok(phone >= 0 && shell >= 0, `phone ${phone}, shell ${shell}`)
   assert.ok(shell < phone, `shell ${shell}, phone ${phone}`)
   const count = sheets.length
