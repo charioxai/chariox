@@ -29,6 +29,18 @@ impl Desk {
             .lock()
             .unwrap()
             .insert(session.clone());
+        // A visitor's agent is started like the trigger's: with the stand-in, which says nothing.
+        runtime
+            .owned
+            .agent_store
+            .set_agent_runtime_profile(
+                &agent,
+                "dev-stub",
+                Some("native-tui-idle".into()),
+                None,
+                Default::default(),
+            )
+            .unwrap();
         let trigger = new_trigger(&runtime, &session, &agent, 32140, policy);
         Self {
             _root: root,
