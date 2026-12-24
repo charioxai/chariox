@@ -365,6 +365,7 @@ fn local_daemon_protocol_agent_trigger_shape_is_versioned() {
         busy_policy: Some(crate::session::AgentTriggerBusyPolicy::Queue),
         prompt: None,
         enabled: Some(false),
+        visitor_access: None,
     });
     let delete = LocalDaemonRequest::DeleteAgentTrigger(crate::local::DeleteAgentTriggerRequest {
         session_id: "session-1".into(),
@@ -1467,6 +1468,35 @@ fn local_daemon_protocol_http_agent_trigger_shape_is_versioned() {
         .unwrap(),
         serde_json::json!({"AgentTriggerInvoked":{"invocation":{"status":"visitors_refused"}}})
     );
+    // Local 1091: what visitors' agents may use, by name; the names a machine offers stand in its triggers.
+    let update = serde_json::json!({"UpdateAgentTrigger":{"session_id":"s1","trigger_id":"h1","visitor_access":{"change_files":true}}});
+    let read: LocalDaemonRequest = serde_json::from_value(update.clone()).unwrap();
+    assert_eq!(serde_json::to_value(read).unwrap(), update);
+    let trigger = crate::session::AgentTrigger::http(
+        "h1".into(),
+        "a1",
+        "local",
+        std::num::NonZeroU16::new(32140).unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "route":"/","methods":["POST"],"parser":{"kind":"json"},"mode":"async"
+        }))
+        .unwrap(),
+        crate::session::AgentTriggerBusyPolicy::Queue,
+        String::new(),
+        1,
+    );
+    let mut stored = serde_json::to_value(&trigger).unwrap();
+    assert_eq!(
+        stored["source"]["visitor_access"],
+        serde_json::json!({"change_files":false})
+    );
+    // One stored before 1091 allows nothing.
+    stored["source"]
+        .as_object_mut()
+        .unwrap()
+        .remove("visitor_access");
+    let old: crate::session::AgentTrigger = serde_json::from_value(stored).unwrap();
+    assert_eq!(old, trigger);
     for refused in [
         None,
         Some("this agent works on another computer".to_string()),

@@ -187,16 +187,34 @@ impl KernelRuntimeState {
             caller_user_id,
             "update agent trigger",
         )?;
-        let trigger = self.owned.session_store.write().update_agent_trigger(
-            &request.session_id,
-            &request.trigger_id,
-            request.busy_policy,
-            request.prompt,
-            request.enabled,
-        )?;
+        let trigger = {
+            let mut store = self.owned.session_store.write();
+            // First: it refuses as a whole, before anything else has changed.
+            if let Some(changes) = &request.visitor_access {
+                store.change_agent_trigger_visitor_access(
+                    &request.session_id,
+                    &request.trigger_id,
+                    changes,
+                )?;
+            }
+            store.update_agent_trigger(
+                &request.session_id,
+                &request.trigger_id,
+                request.busy_policy,
+                request.prompt,
+                request.enabled,
+            )?
+        };
         let session = self
             .owned
             .persist_agent_trigger_session(&request.session_id, "agent_trigger_updated")?;
+        if request.visitor_access.is_some() {
+            self.keep_visitors_agents_to_the_owners_choice(
+                &request.session_id,
+                &request.trigger_id,
+            )
+            .await?;
+        }
         Ok(crate::local::LocalDaemonResponse::AgentTriggerUpdated { trigger, session })
     }
 
@@ -3628,6 +3646,7 @@ pub(super) mod tests {
                             busy_policy: None,
                             prompt: None,
                             enabled: Some(enabled),
+                            visitor_access: None,
                         },
                         owner.owner_user_id(),
                     )
@@ -3673,6 +3692,7 @@ pub(super) mod tests {
                         busy_policy: Some(AgentTriggerBusyPolicy::Queue),
                         prompt: None,
                         enabled: None,
+                        visitor_access: None,
                     },
                     owner.owner_user_id(),
                 )
@@ -3696,6 +3716,7 @@ pub(super) mod tests {
                             busy_policy: None,
                             prompt: None,
                             enabled: Some(enabled),
+                            visitor_access: None,
                         },
                         owner.owner_user_id(),
                     )

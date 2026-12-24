@@ -34,7 +34,7 @@ async function pane(t: TestContext, options: { readonly phone?: boolean; readonl
       if (request.ReadAgentVisitorAccess) return { AgentVisitorAccessRead: { refused: options.refused ?? null } }
       const { visitor_access } = request.UpdateAgentTrigger
       changes.push(visitor_access)
-      return options.change ? options.change(request.UpdateAgentTrigger) : { AgentTriggerUpdated: { trigger: { visitor_access: { ...off, ...visitor_access } } } }
+      return options.change ? options.change(request.UpdateAgentTrigger) : { AgentTriggerUpdated: { trigger: { source: { visitor_access: { ...off, ...visitor_access } } } } }
     },
   } as unknown as Navigator
   const show = (banner: RoomBanner) => act(async () => root.render(<RoomWork navigator={navigator} agent={agent} name="desk" banners={[banner]} readOnly={options.readOnly === true} />))
@@ -58,7 +58,7 @@ test("the address opens with everything off, and one press turns on one thing at
 
 test("a second switch pressed before the machine answered the first keeps both", async t => {
   const answers: Array<() => void> = []
-  const { show, changes } = await pane(t, { change: request => new Promise(done => answers.push(() => done({ AgentTriggerUpdated: { trigger: { visitor_access: { ...off, ...request.visitor_access } } } }))) })
+  const { show, changes } = await pane(t, { change: request => new Promise(done => answers.push(() => done({ AgentTriggerUpdated: { trigger: { source: { visitor_access: { ...off, ...request.visitor_access } } } } }))) })
   await show(address(off))
   await press("[data-action=address-visitors]")
   await press("[data-visitor-permission=apps]")
@@ -71,7 +71,7 @@ test("a second switch pressed before the machine answered the first keeps both",
 })
 
 test("a switch goes back when the machine refuses, or answers without having done it", async t => {
-  for (const change of [async () => { throw Error("offline") }, async () => ({ AgentTriggerUpdated: { trigger: { visitor_access: off } } }), async () => ({ AgentTriggerUpdated: { trigger: {} } })]) await t.test(change.toString(), async inner => {
+  for (const change of [async () => { throw Error("offline") }, async () => ({ AgentTriggerUpdated: { trigger: { source: { visitor_access: off } } } }), async () => ({ AgentTriggerUpdated: { trigger: {} } })]) await t.test(change.toString(), async inner => {
     const { show } = await pane(inner, { change })
     await show(address(off))
     await press("[data-action=address-visitors]")

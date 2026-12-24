@@ -941,10 +941,13 @@ impl PromptAssemblyService {
         if let Some(shared) =
             crate::provider::visitor_place::shared_folder(run.provider_config_overrides())
         {
+            crate::provider::visitor_place::ensure_still_allowed(run)?;
             let base = crate::provider::visitor_place::instructions(
                 shared,
                 run.working_directory()
                     .map_or(std::path::Path::new(""), |files| files.as_path()),
+                crate::provider::visitor_place::started_with(run.provider_config_overrides())
+                    .change_files,
             );
             // A note is something the owner attached for this agent.
             let (attachments, notes) =

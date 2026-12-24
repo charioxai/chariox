@@ -58,12 +58,46 @@ pub enum AgentTriggerNotificationSource {
     },
 }
 
+/// What the owner lets the agents of an HTTP trigger's visitors do beyond reading the shared
+/// folder. Everything is off until the owner turns it on, and only what this kernel keeps to is
+/// named here: the page offers exactly these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisitorAccess {
+    /// Change the files of the shared folder.
+    #[serde(default)]
+    pub change_files: bool,
+}
+
+impl VisitorAccess {
+    /// Changes what `changes` names; with an unknown name nothing changes.
+    pub(crate) fn with(
+        mut self,
+        changes: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<Self, String> {
+        for (name, allowed) in changes {
+            match name.as_str() {
+                "change_files" => self.change_files = *allowed,
+                _ => return Err(format!("this machine cannot let visitors use `{name}`")),
+            }
+        }
+        Ok(self)
+    }
+
+    /// Whether something `other` allows is not allowed here.
+    pub(crate) fn allows_less_than(self, other: Self) -> bool {
+        other.change_files && !self.change_files
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentTriggerSource {
     Http {
         ingress_id: String,
         port: std::num::NonZeroU16,
+        /// Protocol 1091; a trigger stored before it allows nothing.
+        #[serde(default)]
+        visitor_access: VisitorAccess,
         #[serde(flatten)]
         options: super::AgentHttpOptions,
     },
@@ -294,6 +328,7 @@ impl AgentTrigger {
             source: AgentTriggerSource::Http {
                 ingress_id: id,
                 port,
+                visitor_access: VisitorAccess::default(),
                 options,
             },
             busy_policy: policy,
@@ -594,6 +629,27 @@ impl AgentTrigger {
         match &self.source {
             AgentTriggerSource::Http { options, .. } => Some(options),
             _ => None,
+        }
+    }
+
+    /// What visitors' agents may use; none for a trigger no visitor can reach.
+    pub fn visitor_access(&self) -> Option<VisitorAccess> {
+        match &self.source {
+            AgentTriggerSource::Http { visitor_access, .. } => Some(*visitor_access),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn change_visitor_access(
+        &mut self,
+        changes: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<(), String> {
+        match &mut self.source {
+            AgentTriggerSource::Http { visitor_access, .. } => {
+                *visitor_access = visitor_access.with(changes)?;
+                Ok(())
+            }
+            _ => Err("only an HTTP trigger has visitors".to_string()),
         }
     }
 

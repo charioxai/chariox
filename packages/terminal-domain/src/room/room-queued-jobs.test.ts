@@ -102,7 +102,7 @@ test("OF-33 a waiting command's stripe says when the kernel began holding it", (
 
 test("row 1997: an address carries what its visitors' agents may use only when the machine offers it, and only true is on", () => {
   const read = (visitorAccess: unknown) => readRoomSnapshot({ SessionState: { session: { id: "room", agents: [{ id: "a" }], agent_triggers: [
-    { id: "http", agent_id: "a", enabled: true, source: { kind: "http", route: "/", methods: ["GET"] }, ...(visitorAccess === undefined ? {} : { visitor_access: visitorAccess }) },
+    { id: "http", agent_id: "a", enabled: true, source: { kind: "http", route: "/", methods: ["GET"], ...(visitorAccess === undefined ? {} : { visitor_access: visitorAccess }) } },
   ] }, agent_activity: {} } }, "room").agents[0]!.banners[0]!
   for (const none of [undefined, null, {}, [], "all", { not_known_here: true }]) assert.equal(Object.hasOwn(read(none), "visitorAccess"), false, JSON.stringify(none))
   assert.deepEqual(read({ browser: "true", change_files: true, apps: false, vault: 1, not_known_here: true }).visitorAccess, { change_files: true, apps: false, browser: false, vault: false })

@@ -259,6 +259,25 @@ impl SessionService {
         Ok(trigger.clone())
     }
 
+    /// Lets the agents of this trigger's visitors do more or less; an unknown name changes nothing.
+    pub(crate) fn change_agent_trigger_visitor_access(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+        changes: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<(), DaemonError> {
+        self.agent_trigger_session_mut(session_id)?
+            .agent_triggers_mut()
+            .iter_mut()
+            .find(|trigger| trigger.id() == trigger_id)
+            .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?
+            .change_visitor_access(changes)
+            .map_err(|message| DaemonError::LocalTransport {
+                operation: "agent trigger update",
+                message,
+            })
+    }
+
     /// Sets the availability of each listed notification trigger; true when any changed.
     pub(crate) fn set_notification_trigger_availability(
         &mut self,

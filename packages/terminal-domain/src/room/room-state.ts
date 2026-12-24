@@ -471,7 +471,7 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
     const fired = Number(trigger.fired) || 0, skipped = Number(trigger.coalesced) || 0
     const done = typeof source.max_runs === "number" && fired >= source.max_runs
     const counts = done ? "Done" : `${fired} fired${skipped ? ` · ${skipped} skipped` : ""}`
-    const visitorAccess = readVisitorPermissions(trigger.visitor_access)
+    const visitorAccess = readVisitorPermissions(source.visitor_access)
     if (source.kind === "http") banners.push({ ...row, label: "HTTP", text: `${(Array.isArray(source.methods) ? source.methods.map(text) : []).join(" and ")} ${text(source.route)}`, counts, ...(visitorAccess ? { visitorAccess } : {}) })
 
   }

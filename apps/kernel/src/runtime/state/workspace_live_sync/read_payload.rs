@@ -89,7 +89,7 @@ mod tests {
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
             ),
-            "e276cea96e9ae5c04cc709b5cbe96169eff176848fed18ab22147be7d432c1e5"
+            "89e1552461ce538ce3a70668df5869ac54145d9207113d153c2784fe458c0f02"
         );
         let args: crate::transport::runtime_tools::WorkspaceLiveSyncReadArtifactArgs =
             serde_json::from_value(snapshot["arguments"].clone()).unwrap();

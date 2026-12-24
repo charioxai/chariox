@@ -33,7 +33,7 @@ export function readAgentVisitorAccessRequest(roomId: string, agentId: string) {
   return { ReadAgentVisitorAccess: { session_id: roomId, agent_id: agentId } }
 }
 
-/** Row 1997: what the owner can let the agents of an address's visitors use. A new address allows nothing. */
+/** Protocol 1091: what the owner can let the agents of an address's visitors use. A new address allows nothing. */
 export const visitorPermissions = ["change_files", "apps", "connectors", "mcp_servers", "browser", "vault", "other_rooms", "other_machines"] as const
 export type VisitorPermission = typeof visitorPermissions[number]
 /** The machine names only what it can keep to, so a switch that would do nothing is never shown. */
@@ -49,8 +49,8 @@ export function readVisitorPermissions(value: unknown): VisitorPermissions | und
 /** Changes only the one named, and is done only when the machine's own answer says so. */
 export async function requestVisitorAccess(machine: { requestKernel(kernelId: KernelId, request: Record<string, unknown>): Promise<Record<string, unknown>> }, kernelId: KernelId, roomId: string, triggerId: string, permission: VisitorPermission, allowed: boolean): Promise<void> {
   const reply = await machine.requestKernel(kernelId, { UpdateAgentTrigger: { session_id: roomId, trigger_id: triggerId, visitor_access: { [permission]: allowed } } })
-  const { trigger } = (reply.AgentTriggerUpdated ?? {}) as { trigger?: { visitor_access?: unknown } }
-  if (readVisitorPermissions(trigger?.visitor_access)?.[permission] !== allowed) throw new Error("The machine did not confirm the change.")
+  const { trigger } = (reply.AgentTriggerUpdated ?? {}) as { trigger?: { source?: { visitor_access?: unknown } } }
+  if (readVisitorPermissions(trigger?.source?.visitor_access)?.[permission] !== allowed) throw new Error("The machine did not confirm the change.")
 }
 
 /** Protocol 1007: an agent schedule trigger with the Workflows panel's schedule; `maxRuns` undefined keeps the default. */

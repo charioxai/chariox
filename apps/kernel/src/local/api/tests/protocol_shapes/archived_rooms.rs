@@ -7,7 +7,7 @@ fn archived_rooms_1041_snapshot_and_hash() {
     let bytes = include_bytes!("archived-rooms-1041.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "eaf51d533c92b749abd67c827cc26404e0a34dba96fd2c7af260347614ae1133"
+        "6fb6a63704212e7a3c00f0eb1d1647963539cee288cc0dce2ec5518d4027db45"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

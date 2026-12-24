@@ -410,3 +410,190 @@ async fn the_visitors_agents_and_their_folders_go_with_the_address() {
         .is_empty());
     crate::provider::visitor_place::remove_room(&desk.session);
 }
+
+async fn change(
+    desk: &Desk,
+    names: &[(&str, bool)],
+    prompt: Option<&str>,
+) -> Result<AgentTrigger, DaemonError> {
+    let request = crate::local::UpdateAgentTriggerRequest {
+        session_id: desk.session.clone(),
+        trigger_id: desk.trigger.clone(),
+        busy_policy: None,
+        prompt: prompt.map(str::to_string),
+        enabled: None,
+        visitor_access: Some(
+            names
+                .iter()
+                .map(|(name, on)| (name.to_string(), *on))
+                .collect(),
+        ),
+    };
+    match desk.runtime.update_agent_trigger(request, "local").await? {
+        LocalDaemonResponse::AgentTriggerUpdated { trigger, .. } => Ok(trigger),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn live_run(desk: &Desk, id: &str) -> Option<(String, VisitorAccess)> {
+    let runs = desk.runtime.owned.live_runs_of(&agent(desk, id));
+    assert!(runs.len() < 2, "one process at a time");
+    runs.first().map(|run| {
+        (
+            run.id().to_string(),
+            started_with(run.provider_config_overrides()),
+        )
+    })
+}
+
+fn working_on(desk: &Desk, id: &str) -> Option<String> {
+    let owned = &desk.runtime.owned;
+    let session = owned.session_store.get_session(&desk.session).unwrap();
+    owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, id)
+        .map(|prompt| prompt.id().to_string())
+}
+
+const CHANGE_FILES: VisitorAccess = VisitorAccess { change_files: true };
+
+#[tokio::test]
+async fn what_visitors_may_use_is_off_until_the_owner_turns_it_on() {
+    let desk = Desk::open(AgentTriggerBusyPolicy::Queue).await;
+    let (ada, off) = (desk.visitor(None), VisitorAccess::default());
+    let id = own_agent(&desk, &ada).await;
+    let place = VisitorPlace::of(&desk.session, &id);
+    assert_eq!(place.allowed(), off);
+
+    // An unknown name refuses the whole request, also what else it carries.
+    for names in [
+        &[("change_files", true), ("everything", true)][..],
+        &[("vault", true)],
+    ] {
+        let refused = change(&desk, names, Some("Other words")).await.unwrap_err();
+        assert!(refused.to_string().contains("cannot let visitors use"));
+    }
+    let same = change(&desk, &[], None).await.unwrap();
+    assert_eq!(same.visitor_access(), Some(off));
+    assert_ne!(same.prompt(), "Other words");
+    assert_eq!(place.allowed(), off);
+
+    // Neither may a visitor's agent ask for it.
+    let request = crate::local::LocalDaemonRequest::UpdateAgentTrigger(
+        crate::local::UpdateAgentTriggerRequest {
+            session_id: desk.session.clone(),
+            trigger_id: desk.trigger.clone(),
+            busy_policy: None,
+            prompt: None,
+            enabled: None,
+            visitor_access: Some([("change_files".to_string(), true)].into()),
+        },
+    );
+    assert!(desk
+        .runtime
+        .authorize_room_agent_request(&id, &request)
+        .is_err());
+
+    let on = change(&desk, &[("change_files", true)], None)
+        .await
+        .unwrap();
+    assert_eq!(on.visitor_access(), Some(CHANGE_FILES));
+    assert_eq!(place.allowed(), CHANGE_FILES);
+    let ben = own_agent(&desk, &desk.visitor(None)).await;
+    assert_eq!(
+        VisitorPlace::of(&desk.session, &ben).allowed(),
+        CHANGE_FILES,
+        "a new visitor gets what is allowed now"
+    );
+    crate::provider::visitor_place::remove_room(&desk.session);
+}
+
+/// A request that read the trigger before the owner's change must not bring the old choice back.
+#[tokio::test]
+async fn a_late_request_does_not_bring_back_what_the_owner_took_away() {
+    let desk = Desk::open(AgentTriggerBusyPolicy::Queue).await;
+    let ada = desk.visitor(None);
+    change(&desk, &[("change_files", true)], None)
+        .await
+        .unwrap();
+    let id = own_agent(&desk, &ada).await;
+    let owned = &desk.runtime.owned;
+    let session = owned.session_store.get_session(&desk.session).unwrap();
+    let before = session
+        .agent_triggers()
+        .iter()
+        .find(|trigger| trigger.id() == desk.trigger)
+        .unwrap()
+        .clone();
+    change(&desk, &[("change_files", false)], None)
+        .await
+        .unwrap();
+    let visitor = owned
+        .durable_state_store
+        .trigger_visitor(&desk.session, &desk.trigger, &ada)
+        .unwrap()
+        .unwrap();
+    desk.runtime
+        .agent_for_visitor(&desk.session, &before, &visitor)
+        .await
+        .unwrap();
+    assert_eq!(
+        VisitorPlace::of(&desk.session, &id).allowed(),
+        VisitorAccess::default()
+    );
+    crate::provider::visitor_place::remove_room(&desk.session);
+}
+
+#[tokio::test]
+async fn what_the_owner_takes_away_ends_in_the_middle_of_an_answer() {
+    let desk = Desk::open(AgentTriggerBusyPolicy::Queue).await;
+    let ada = desk.visitor(None);
+    let (first, ..) = desk.send(Some(&ada), "ada-one").await;
+    let id = desk.agent_of(&first);
+    let (with_nothing, access) = live_run(&desk, &id).expect("ada's agent runs");
+    assert_eq!(access, VisitorAccess::default());
+
+    // Given: the answer goes on undisturbed, and the next turn starts a process that has it.
+    change(&desk, &[("change_files", true)], None)
+        .await
+        .unwrap();
+    assert_eq!(live_run(&desk, &id).unwrap().0, with_nothing);
+    assert_eq!(working_on(&desk, &id), Some(first));
+    // Taken back before that: this process never had it, so its answer still goes on.
+    change(&desk, &[("change_files", false)], None)
+        .await
+        .unwrap();
+    assert_eq!(live_run(&desk, &id).unwrap().0, with_nothing);
+    change(&desk, &[("change_files", true)], None)
+        .await
+        .unwrap();
+    let owned = &desk.runtime.owned;
+    let session = owned.session_snapshot(&desk.session).unwrap();
+    owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &id)
+        .expect("ada's turn ran");
+    let (second, ..) = desk.send(Some(&ada), "ada-two").await;
+    let (with_files, access) = live_run(&desk, &id).expect("ada's agent runs again");
+    assert_ne!(with_files, with_nothing);
+    assert_eq!(access, CHANGE_FILES);
+    assert_eq!(working_on(&desk, &id), Some(second.clone()));
+
+    // Taken away: that process and its answer end before the owner's request is answered.
+    change(&desk, &[("change_files", false)], None)
+        .await
+        .unwrap();
+    assert_ne!(
+        live_run(&desk, &id).map(|(run, _)| run),
+        Some(with_files.clone())
+    );
+    assert_ne!(working_on(&desk, &id), Some(second));
+    assert_eq!(
+        owned.provider_store.get_run(&with_files).unwrap().state(),
+        crate::provider::ProviderRunState::Ended
+    );
+    let (third, ..) = desk.send(Some(&ada), "ada-three").await;
+    assert_eq!(desk.agent_of(&third), id, "she keeps her agent");
+    assert_eq!(live_run(&desk, &id).unwrap().1, VisitorAccess::default());
+    crate::provider::visitor_place::remove_room(&desk.session);
+}
