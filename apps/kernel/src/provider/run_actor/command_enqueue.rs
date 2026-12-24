@@ -4,6 +4,56 @@ const PROVIDER_RUN_TERMINATE_COMPLETION_TIMEOUT: Duration = Duration::from_secs(
 #[cfg(test)]
 const PROVIDER_RUN_TERMINATE_COMPLETION_TEST_TIMEOUT: Duration = Duration::from_millis(50);
 
+/// A provider program that was told to stop. A program that hangs does not answer, so the wait can
+/// take up to 15 s: no shared lock may be held across it.
+#[must_use = "the program is only stopped for sure once `wait` returned"]
+pub(in crate::provider) struct RunStop {
+    mailbox: ProviderRunActorMailbox,
+    provider_run_id: String,
+    answer: Option<mpsc::Receiver<()>>,
+}
+
+impl RunStop {
+    pub(in crate::provider) fn wait(self) {
+        let Some(answer) = &self.answer else { return };
+        let run_id = &self.provider_run_id;
+        if let Err(error) = answer.recv_timeout(self.mailbox.terminate_completion_timeout()) {
+            crate::logging::error_with_fields(
+                "daemon.provider_run_actor",
+                "provider run actor terminate command did not complete before cleanup",
+                serde_json::json!({
+                    "provider_run_id": run_id,
+                    "error": error.to_string(),
+                }),
+            );
+            // The structured runtime owns persistent provider children. If its
+            // worker cannot acknowledge termination, dropping the runtime slot
+            // is the final teardown authority and prevents an orphan process.
+            self.mailbox.clear_runtime(run_id);
+        }
+    }
+
+    pub(in crate::provider) fn provider_run_id(&self) -> &str {
+        &self.provider_run_id
+    }
+}
+
+/// Marks a run whose program is being stopped. It travels with the stop itself, so the mark stays
+/// for as long as the stop takes, also when nobody waits for it any more.
+pub(super) struct StoppingRun {
+    runs: Arc<Mutex<BTreeSet<String>>>,
+    provider_run_id: String,
+}
+
+impl Drop for StoppingRun {
+    fn drop(&mut self) {
+        self.runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.provider_run_id);
+    }
+}
+
 impl ProviderRunActorMailbox {
     #[cfg(not(test))]
     fn terminate_completion_timeout(&self) -> Duration {
@@ -17,6 +67,40 @@ impl ProviderRunActorMailbox {
         } else {
             PROVIDER_RUN_TERMINATE_COMPLETION_TEST_TIMEOUT
         }
+    }
+
+    /// The run is ended, but its program may still live and answer: it gets nothing new to do.
+    fn refuse_work_for_a_stopping_program(
+        &self,
+        operation: &'static str,
+        provider_run_id: &str,
+    ) -> Result<(), DaemonError> {
+        if self.is_stopping(provider_run_id) {
+            return Err(provider_actor_enqueue_error(
+                operation,
+                provider_run_id,
+                "its program is being stopped".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(in crate::provider) fn is_stopping(&self, provider_run_id: &str) -> bool {
+        self.stopping_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(provider_run_id)
+    }
+
+    /// Test seam: the run's program hangs until the returned lane is dropped.
+    #[cfg(test)]
+    pub(in crate::provider) fn hang_program_for_test(&self, provider_run_id: &str) -> impl Send {
+        let (sender, lane) = tokio_mpsc::channel(1);
+        self.workers
+            .lock()
+            .expect("provider run actor worker map poisoned")
+            .insert(provider_run_id.to_string(), sender);
+        lane
     }
 
     pub(crate) fn publish_claude_plan(
@@ -73,6 +157,10 @@ impl ProviderRunActorMailbox {
         run: RuntimeProviderRun,
         envelope: PromptEnvelope,
     ) -> Result<tokio::sync::oneshot::Receiver<ProviderPromptSubmitReceipt>, DaemonError> {
+        self.refuse_work_for_a_stopping_program(
+            "enqueue structured prompt submit",
+            &provider_run_id,
+        )?;
         let (acceptance, receipt) = tokio::sync::oneshot::channel();
         // A planned reload that accepted its safe point admits no new work until the
         // successor serves; the guard keeps the probe and this mark in one order.
@@ -155,6 +243,7 @@ impl ProviderRunActorMailbox {
         admission: Option<crate::provider::ProviderUtilityAdmission>,
         stop: Option<crate::provider::UtilityStop>,
     ) -> Result<std::sync::mpsc::Receiver<Result<String, DaemonError>>, DaemonError> {
+        self.refuse_work_for_a_stopping_program("enqueue provider utility", &provider_run_id)?;
         let reload_admission = crate::hot_reload::admit_provider_work().map_err(|reason| {
             provider_actor_enqueue_error(
                 "enqueue provider utility",
@@ -244,12 +333,20 @@ impl ProviderRunActorMailbox {
         }
     }
 
-    pub(crate) fn spawn_terminate(
+    pub(in crate::provider) fn spawn_terminate(
         &self,
         provider_run_id: String,
         run: RuntimeProviderRun,
         ending: super::RunEnding,
-    ) {
+    ) -> RunStop {
+        self.stopping_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(provider_run_id.clone());
+        let stopping = StoppingRun {
+            runs: self.stopping_runs.clone(),
+            provider_run_id: provider_run_id.clone(),
+        };
         self.operation_lanes.forget(&provider_run_id);
         let sender = {
             let mut workers = self
@@ -268,23 +365,14 @@ impl ProviderRunActorMailbox {
             ending,
             completion: completion_tx,
             publication,
+            stopping,
         }) {
             Ok(()) => {
                 self.operation_lanes.record_command_enqueued();
-                if let Err(error) = completion_rx.recv_timeout(self.terminate_completion_timeout())
-                {
-                    crate::logging::error_with_fields(
-                        "daemon.provider_run_actor",
-                        "provider run actor terminate command did not complete before cleanup",
-                        serde_json::json!({
-                            "provider_run_id": provider_run_id,
-                            "error": error.to_string(),
-                        }),
-                    );
-                    // The structured runtime owns persistent provider children. If its
-                    // worker cannot acknowledge termination, dropping the runtime slot
-                    // is the final teardown authority and prevents an orphan process.
-                    self.clear_runtime(&provider_run_id);
+                RunStop {
+                    mailbox: self.clone(),
+                    provider_run_id,
+                    answer: Some(completion_rx),
                 }
             }
             Err(error) => {
@@ -299,6 +387,11 @@ impl ProviderRunActorMailbox {
                         "error": error.to_string(),
                     }),
                 );
+                RunStop {
+                    mailbox: self.clone(),
+                    provider_run_id,
+                    answer: None,
+                }
             }
         }
     }
@@ -657,11 +750,13 @@ mod tests {
         let mailbox = ProviderRunActorMailbox::default();
         let run = runtime_run("run-terminate");
 
-        mailbox.spawn_terminate(
-            "run-terminate".to_string(),
-            run,
-            super::super::RunEnding::Ended,
-        );
+        mailbox
+            .spawn_terminate(
+                "run-terminate".to_string(),
+                run,
+                super::super::RunEnding::Ended,
+            )
+            .wait();
 
         assert!(!mailbox
             .workers
@@ -682,11 +777,13 @@ mod tests {
         mailbox.mark_structured_prompt_io_in_flight("run-timeout".to_string());
         assert!(mailbox.mark_structured_output_poll_in_flight("run-timeout".to_string()));
 
-        mailbox.spawn_terminate(
-            "run-timeout".to_string(),
-            runtime_run("run-timeout"),
-            super::super::RunEnding::Ended,
-        );
+        mailbox
+            .spawn_terminate(
+                "run-timeout".to_string(),
+                runtime_run("run-timeout"),
+                super::super::RunEnding::Ended,
+            )
+            .wait();
 
         assert!(!mailbox.structured_prompt_io_in_flight("run-timeout"));
         assert!(!mailbox.structured_output_poll_in_flight("run-timeout"));
@@ -740,11 +837,13 @@ mod tests {
         mailbox.wait_for_terminate_like_production_in_tests();
         mailbox.insert_claude_runtime(run.id().to_string(), binding.state);
 
-        mailbox.spawn_terminate(
-            run.id().to_string(),
-            run.clone(),
-            super::super::RunEnding::Ended,
-        );
+        mailbox
+            .spawn_terminate(
+                run.id().to_string(),
+                run.clone(),
+                super::super::RunEnding::Ended,
+            )
+            .wait();
 
         let published = mailbox
             .drain_finished_output_polls_for_run(run.id())

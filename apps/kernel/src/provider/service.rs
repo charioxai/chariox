@@ -6,8 +6,8 @@ mod run_lifecycle;
 mod runtime_io;
 mod store;
 pub(crate) use outcomes::{
-    ProviderRunEndedOutcome, ProviderRunLivenessReconciliation, ProviderRunStartedOutcome,
-    ProviderSessionRunsTerminatedOutcome,
+    EndingRuns, ProviderRunEndedOutcome, ProviderRunLivenessReconciliation,
+    ProviderRunStartedOutcome, ProviderSessionRunsTerminatedOutcome,
 };
 #[doc(hidden)]
 pub use outcomes::{ProviderRunParkedOutcome, ProviderRunResumedOutcome};
