@@ -86,7 +86,7 @@ pub(crate) fn redact_response_for_caller(
                 session: redact_session(session)?,
             }
         }
-        LocalDaemonResponse::AgentTriggerTranscript { mut page } if for_agent => {
+        LocalDaemonResponse::AgentTriggerTranscript { mut page } if reader.for_agent => {
             page.ingress_id.clear();
             LocalDaemonResponse::AgentTriggerTranscript { page }
         }
