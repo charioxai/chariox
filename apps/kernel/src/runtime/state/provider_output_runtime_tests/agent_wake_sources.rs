@@ -6415,6 +6415,53 @@ async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_
     }
 }
 
+/// Decision 221: a message of a guest's agent that starts a turn of the person's agent makes it a turn of the guest, also
+/// when the person writes into it later.
+#[tokio::test]
+async fn row_1936_a_turn_that_a_guests_agent_began_has_no_words_of_calls() {
+    use crate::session::PromptWriter;
+    for guest in [false, true] {
+        let f = fixture(&format!("began-by-a-guests-agent-{guest}"), true).await;
+        f.runtime
+            .owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let mut sender = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
+        if guest {
+            sender = sender.with_owner_user_id("guest");
+        }
+        let agents = &f.runtime.owned.agent_store;
+        let sender = agents.create_agent_for_session(sender, &session).unwrap();
+        let mut event = crate::durable_state::agent_lifecycle::occurrence(
+            &f.room,
+            &f.agent,
+            sender.id(),
+            "message-1",
+            "message",
+            serde_json::json!({ "message": "What did Mia say?", "sender_agent_id": sender.id() }),
+        );
+        event.urgent = true;
+        f.store().agent_lifecycle(Operation::Occur(event)).unwrap();
+        f.runtime
+            .deliver_agent_inbox(&f.room, &f.agent)
+            .await
+            .unwrap();
+
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let asked = || f.runtime.person_asked_at(&session, &f.agent).is_some();
+        assert!(!asked(), "guest {guest}: the person did not begin it");
+        assert_eq!(
+            f.runtime.a_guest_wrote_in_the_turn(&session, &f.agent),
+            guest
+        );
+        f.runtime
+            .note_someone_writes(&f.room, &f.agent, Ok((PromptWriter::Person, None)))
+            .expect("the message began a turn");
+        assert_eq!(asked(), !guest, "guest {guest}: the person wrote into it");
+    }
+}
+
 /// What an agent of the person sends from a turn that a guest wrote in is the guest's too, also once that turn ended.
 #[tokio::test]
 async fn row_1936_a_message_sent_from_a_turn_a_guest_wrote_in_counts_as_the_guests() {
@@ -6456,7 +6503,7 @@ async fn row_1936_a_message_sent_from_a_turn_a_guest_wrote_in_counts_as_the_gues
 }
 
 /// Decision 221: an agent started in a turn that a guest wrote in is the guest's for its whole life, and so is one that it
-/// starts itself. The person's own agents start agents of the person.
+/// starts itself or several at once. The person's own agents start agents of the person.
 #[tokio::test]
 async fn row_1936_an_agent_started_in_a_guests_turn_stays_the_guests() {
     for guest in [false, true] {
@@ -6473,13 +6520,23 @@ async fn row_1936_an_agent_started_in_a_guests_turn_stays_the_guests() {
             f.runtime.spawn_agent(request).await.unwrap()
         };
         let started = start(&f.agent).await;
+        let batch = || {
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
+                .with_parent_agent_id(&f.agent)
+        };
+        let user = crate::session::DEFAULT_LOCAL_USER_ID;
+        let together = f
+            .runtime
+            .spawn_agents(vec![batch(), batch()], user, &[None, None])
+            .await
+            .unwrap();
         f.runtime
             .owned
             .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
             .unwrap();
         let next = start(started.id()).await;
         let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
-        for agent in [&started, &next] {
+        for agent in [&started, &next].into_iter().chain(&together) {
             assert_eq!(
                 f.runtime.sends_for_a_guest(&session, agent),
                 guest,

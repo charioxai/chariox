@@ -940,6 +940,7 @@ mod call_read;
 mod call_room;
 mod call_text_lock;
 mod call_texts;
+pub(crate) use call_texts::is_started_for_a_guest;
 mod call_tools;
 pub(crate) mod calls_runtime;
 mod declined_workspace_trust_runtime;

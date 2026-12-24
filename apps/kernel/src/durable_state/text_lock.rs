@@ -95,7 +95,7 @@ impl Opener {
 /// The words of a call, each part locked for itself: a summary can be added while the Vault is closed.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SealedCall {
+pub(crate) struct SealedCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked: Option<SealedText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

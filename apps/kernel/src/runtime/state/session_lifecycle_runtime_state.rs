@@ -607,7 +607,6 @@ impl KernelRuntimeState {
         mut request: crate::agent::CreateAgentRequest,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         self.authorize_current_external_command()?;
-        request.works_for_a_guest |= self.is_started_for_a_guest(&request);
         request.kernel_ref = self.settle_kernel_ref(request.kernel_ref.take()).await?;
         if request.kernel_ref.is_none() {
             self.check_child_directory(&request)?;
