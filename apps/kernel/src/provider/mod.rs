@@ -43,6 +43,7 @@ mod codex_client;
 mod codex_runtime;
 mod command_catalog;
 mod descriptors;
+pub(crate) mod endpoint_holder;
 pub(crate) use descriptors::{
     deserialize_optional_provider_harness, deserialize_provider_harness,
     lease_account_uses_tracked_copy, provider_default_rank, provider_descriptor,

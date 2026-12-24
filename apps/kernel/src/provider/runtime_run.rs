@@ -162,6 +162,9 @@ pub struct RuntimeProviderRun {
     // holder of the run.
     #[serde(skip)]
     process_started_at_ms: ProcessStart,
+    // Clones share it: the launch records the process, the handshake reads it.
+    #[serde(skip)]
+    launched_process: LaunchedProcess,
     last_activity_at_ms: u64,
     /// When the provider last wrote output; the run's start until it does.
     /// Kept in memory only: a restarted kernel counts a turn's quiet from its start.
@@ -271,6 +274,7 @@ impl RuntimeProviderRun {
             unwritten_prompt_to_redispatch: None,
             started_at_ms: now,
             process_started_at_ms: ProcessStart::default(),
+            launched_process: LaunchedProcess::default(),
             last_activity_at_ms: now,
             last_output_at_ms: now,
         }
@@ -350,6 +354,7 @@ impl RuntimeProviderRun {
             unwritten_prompt_to_redispatch: None,
             started_at_ms: now,
             process_started_at_ms: ProcessStart::default(),
+            launched_process: LaunchedProcess::default(),
             last_activity_at_ms: now,
             last_output_at_ms: now,
         }
@@ -1133,6 +1138,10 @@ impl RuntimeProviderRun {
         self.process_started_at_ms.clone()
     }
 
+    pub(crate) fn launched_process(&self) -> &LaunchedProcess {
+        &self.launched_process
+    }
+
     pub fn last_activity_at_ms(&self) -> u64 {
         self.last_activity_at_ms
     }
@@ -1271,6 +1280,42 @@ impl PartialEq for ProcessStart {
 }
 
 impl Eq for ProcessStart {}
+
+/// The process the kernel started for the run; none for a server it did not start.
+#[derive(Clone, Default)]
+pub(crate) struct LaunchedProcess(crate::runtime::kernel_access::process::ProcessIdentitySlot);
+
+impl LaunchedProcess {
+    pub(crate) fn record(
+        &self,
+        identity: Option<crate::runtime::kernel_access::process::ProcessIdentity>,
+    ) {
+        *self.lock() = identity;
+    }
+
+    pub(crate) fn identity(
+        &self,
+    ) -> Option<crate::runtime::kernel_access::process::ProcessIdentity> {
+        self.lock().clone()
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<crate::runtime::kernel_access::process::ProcessIdentity>>
+    {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl PartialEq for LaunchedProcess {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Eq for LaunchedProcess {}
 
 pub(crate) fn projected_leased_provider_run_id(
     leased_agent_id: &str,

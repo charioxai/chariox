@@ -156,6 +156,7 @@ impl<'a> ProviderProcessTracker<'a> {
                 .ok()
                 .map(|(identity, _)| identity)
         });
+        run.launched_process().record(identity.clone());
         let mut tracking = self.app.provider_process_tracking.write();
         let entry = tracking
             .processes
@@ -207,7 +208,7 @@ impl<'a> ProviderProcessTracker<'a> {
                 .as_ref()
                 .zip(run.structured_endpoint())
                 .and_then(|(launcher, endpoint)| {
-                    super::provider_endpoint_identity::capture(launcher, endpoint)
+                    crate::provider::endpoint_holder::capture(launcher, endpoint)
                 });
         }
     }

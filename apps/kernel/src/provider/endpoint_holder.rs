@@ -1,12 +1,88 @@
 //! MP-08/MP-10/MP-11: bind a server behind a spawn launcher before any turn.
 //! An endpoint holder must be unique and belong to the recorded launch tree.
+use super::RuntimeProviderRun;
+use crate::error::DaemonError;
 #[cfg(target_os = "macos")]
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 use crate::runtime::kernel_access::process::{ancestry, inspect, ProcessIdentity};
 use std::net::IpAddr;
 use std::net::SocketAddr;
 
-pub(super) fn capture(launcher: &ProcessIdentity, endpoint: &str) -> Option<ProcessIdentity> {
+/// Which program answers at the port a provider was told to listen on.
+#[derive(Debug, PartialEq, Eq)]
+enum Holder {
+    Launched(ProcessIdentity),
+    /// Another program got the port between the kernel's choice and the provider's start.
+    Other,
+    /// The OS does not say, or nothing listens there.
+    Unconfirmed,
+}
+
+pub(crate) fn capture(launcher: &ProcessIdentity, endpoint: &str) -> Option<ProcessIdentity> {
+    match holder(launcher, endpoint) {
+        Holder::Launched(owner) => Some(owner),
+        Holder::Other | Holder::Unconfirmed => None,
+    }
+}
+
+/// Before the kernel sends a provider anything: another agent's or another kernel's server on
+/// the run's port would take the message, its folder and its conversation as its own.
+pub(super) fn refuse_other_program(
+    run: &RuntimeProviderRun,
+    endpoint: &str,
+) -> Result<(), DaemonError> {
+    let Some(launcher) = run.launched_process().identity() else {
+        return Ok(());
+    };
+    match holder(&launcher, endpoint) {
+        Holder::Launched(_) => Ok(()),
+        Holder::Other => Err(DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "provider_port_taken",
+            message: format!(
+                "another program took `{endpoint}` before {} could listen there; nothing was sent to it. Try again: the next start uses another port",
+                run.provider()
+            ),
+        }),
+        Holder::Unconfirmed => {
+            crate::logging::warn_with_fields(
+                "daemon.provider",
+                "could not confirm which program answers at the provider's port",
+                serde_json::json!({ "provider_run_id": run.id(), "endpoint": endpoint }),
+            );
+            Ok(())
+        }
+    }
+}
+
+fn holder(launcher: &ProcessIdentity, endpoint: &str) -> Holder {
+    let Some(address) = loopback_address(endpoint) else {
+        return Holder::Unconfirmed;
+    };
+    let Some(candidates) = listener_identities(address) else {
+        return Holder::Unconfirmed;
+    };
+    let [owner] = candidates.as_slice() else {
+        return Holder::Unconfirmed;
+    };
+    let Ok(ancestry) = ancestry(owner) else {
+        return Holder::Unconfirmed;
+    };
+    // exec may change the executable, but never the birth identity.
+    if !ancestry
+        .iter()
+        .any(|ancestor| ancestor.same_process(launcher))
+    {
+        return Holder::Other;
+    }
+    if owner.uid == launcher.uid && owner.alive() {
+        Holder::Launched(owner.clone())
+    } else {
+        Holder::Unconfirmed
+    }
+}
+
+fn loopback_address(endpoint: &str) -> Option<SocketAddr> {
     let url = url::Url::parse(endpoint).ok()?;
     let ip = match url.host()? {
         url::Host::Ipv4(ip) => IpAddr::V4(ip),
@@ -14,25 +90,7 @@ pub(super) fn capture(launcher: &ProcessIdentity, endpoint: &str) -> Option<Proc
         url::Host::Domain(_) => return None,
     };
     let address = SocketAddr::new(ip, url.port()?);
-    if !address.ip().is_loopback() {
-        return None;
-    }
-    let candidates = listener_identities(address)?;
-    let [owner] = candidates.as_slice() else {
-        return None;
-    };
-    if owner.uid != launcher.uid
-        || !ancestry(owner).ok()?.iter().any(|ancestor| {
-            // exec may change the executable, but never the birth identity.
-            ancestor.pid == launcher.pid
-                && ancestor.uid == launcher.uid
-                && ancestor.start == launcher.start
-        })
-        || !owner.alive()
-    {
-        return None;
-    }
-    Some(owner.clone())
+    address.ip().is_loopback().then_some(address)
 }
 
 #[cfg(target_os = "linux")]
@@ -170,14 +228,15 @@ mod tests {
             .spawn()
             .unwrap();
         let sibling_identity = inspect(sibling.id()).unwrap().0;
-        let outside_tree = capture(&sibling_identity, &endpoint);
+        let outside_tree = holder(&sibling_identity, &endpoint);
         sibling.wait().unwrap();
-        assert!(
-            outside_tree.is_none(),
+        assert_eq!(
+            outside_tree,
+            Holder::Other,
             "an unrelated listener is never a launch root"
         );
         assert!(capture(&launched, "https://example.com:443").is_none());
         drop(listener);
-        assert!(capture(&launched, &endpoint).is_none());
+        assert_eq!(holder(&launched, &endpoint), Holder::Unconfirmed);
     }
 }

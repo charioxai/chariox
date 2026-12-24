@@ -63,6 +63,34 @@ fn wait_for_terminal_output(
     }
 }
 
+fn materialize_empty_codex_profile_for_test(app: &DaemonApp, owner_user_id: &str) {
+    app.provider_account_profile_registry()
+        .materialize_replica(
+            owner_user_id,
+            &crate::account_profile::ProviderAccountMaterialization {
+                profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                    provider_account_id: None,
+                    owner_user_id: owner_user_id.to_string(),
+                    provider: "codex".to_string(),
+                    profile_id: "default".to_string(),
+                    label: "Default".to_string(),
+                    origin: crate::account_profile::ProviderAccountProfileOrigin::Default,
+                    is_default: true,
+                },
+                files: Vec::new(),
+                generated_at_ms: crate::session::unix_epoch_ms(),
+            },
+        )
+        .expect("test worker should materialize the selected Codex profile");
+    crate::test_support::authenticate_provider_account(
+        &app.provider_account_profile_registry(),
+        owner_user_id,
+        "codex",
+        "default",
+    )
+    .expect("synthetic worker account should be authenticated");
+}
+
 mod app_lifecycle;
 mod architecture_boundaries;
 mod capability_boundaries;

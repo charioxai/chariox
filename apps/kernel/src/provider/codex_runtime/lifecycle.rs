@@ -45,6 +45,7 @@ pub fn initialize_codex_runtime(
         }
         sleep(Duration::from_millis(100));
     }
+    crate::provider::endpoint_holder::refuse_other_program(run, &endpoint)?;
     if let Some(checkpoint) = run.native_checkpoint() {
         checkpoint
             .import(run)

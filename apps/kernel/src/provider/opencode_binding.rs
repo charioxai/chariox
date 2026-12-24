@@ -77,6 +77,7 @@ pub(crate) fn initialize_opencode_runtime(
         }),
     );
     client.wait_until_healthy(Duration::from_secs(30))?;
+    crate::provider::endpoint_holder::refuse_other_program(run, &base_url)?;
     crate::logging::info_with_fields(
         "daemon.provider.opencode",
         "opencode became healthy",
@@ -624,6 +625,7 @@ pub(crate) fn run_opencode_utility_prompt(
         .to_string();
     let client = OpenCodeClient::new(run.id(), &base_url)?;
     client.wait_until_healthy(Duration::from_secs(30))?;
+    crate::provider::endpoint_holder::refuse_other_program(run, &base_url)?;
     let allow_native_writes = opencode_workspace_live_sync_native_writes_allowed(run);
     let session_permission = if policy.is_metadata_only() {
         Some(serde_json::json!([{ "permission": "*", "pattern": "*", "action": "deny" }]))
