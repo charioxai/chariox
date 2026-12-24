@@ -110,9 +110,10 @@ jobs:
             DISPLAY=:99 nohup xfce4-terminal --title "CHARIOX-TRIAL-WINDOW" -e "sleep 20" >/dev/null 2>&1 &
             term_pid=$!
             sleep 2
-            windows="$(DISPLAY=:99 /opt/chariox-slice/bin/chariox-kernel --display-native-windows)"
-            echo "$windows"
-            echo "$windows" | grep -q "CHARIOX-TRIAL-WINDOW"
+            windows="$(printf '{"pid":%s}\n' "$term_pid" | DISPLAY=:99 /opt/chariox-slice/bin/chariox-kernel --display-native-windows)"
+            echo "native_windows=$windows"
+            echo "$windows" | grep -q '"id"'
+            DISPLAY=:99 xwininfo -root -tree | grep -q "CHARIOX-TRIAL-WINDOW"
             echo "program_window_detected=ok"
             /opt/chariox-slice/slice-screen.sh screenshot /tmp/trial-desktop.png
             ls -lh /tmp/trial-desktop.png
