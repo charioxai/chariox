@@ -40,7 +40,17 @@ fi
   await put(join(root, 'ldconfig'), `#!/bin/sh\n[ -e '${state}' ] && printf '%s\\n' ${sonames.filter(name => name !== missing).map(name => `'\t${name} (libc6,x86-64) => /usr/lib/${name}'`).join(' ')}\nexit 0\n`)
   return { root, calls, ldconfig: join(root, 'ldconfig') }
 }
-const run = f => spawnSync('bash', [script], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', CHARIOX_LOCAL_INSTALL_ROOT: f.root, CHARIOX_LOCAL_INSTALL_LDCONFIG: f.ldconfig } })
+const run = (f, ...args) => spawnSync('bash', [script, ...args], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', CHARIOX_LOCAL_INSTALL_ROOT: f.root, CHARIOX_LOCAL_INSTALL_LDCONFIG: f.ldconfig } })
+
+test('--check only looks: it says what is missing by its exit code and calls no package manager', async () => {
+  for (const [state, status] of [[{ desktop: true, libraries: true }, 0], [{ desktop: false, libraries: true }, 1], [{ desktop: true, libraries: false }, 1]]) {
+    const f = await fixture(state)
+    try {
+      assert.equal(run(f, '--check').status, status, JSON.stringify(state))
+      assert(!existsSync(f.calls))
+    } finally { await rm(f.root, { recursive: true, force: true }) }
+  }
+})
 
 test('a fresh server image with the desktop tools but no Chromium libraries and empty APT lists installs them (t64 names resolved after update)', async () => {
   const f = await fixture({ desktop: true, libraries: false })

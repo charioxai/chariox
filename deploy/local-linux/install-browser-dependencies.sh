@@ -4,6 +4,8 @@
 # kernel Chromium (kernel-browser-chromium.lock.json) needs its own shared libraries,
 # which a fresh server image lacks (it fails with "libatk-1.0.so.0: cannot open").
 set -euo pipefail
+# --check changes nothing and needs no root: exit 0 only if everything is there.
+check=0; [[ ${1:-} != --check ]] || check=1
 root=${CHARIOX_LOCAL_INSTALL_ROOT:-}
 python=$root/usr/bin/python3
 apt=$root/usr/bin/apt-get
@@ -46,6 +48,7 @@ if probe && probe_libraries && probe_system_browser; then
   printf '[chariox-install] unchanged system browser dependencies\n'
   exit 0
 fi
+(( ! check )) || exit 1
 if [[ ! -x "$apt" ]]; then
   if (( require_system_browser )) && ! probe_system_browser; then
     printf '[chariox-install] system Chromium missing: install chromium (/usr/bin/chromium, /usr/bin/chromium-browser, or /usr/bin/google-chrome) and browser dependencies, then re-run Setup\n' >&2

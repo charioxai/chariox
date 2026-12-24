@@ -1,14 +1,17 @@
 // MP-07 / MP-08 / MP-11: what Setup needs from the administrator of a Linux system, done in one step.
 import { spawn } from "node:child_process"
 import { closeSync, openSync } from "node:fs"
-import { lstat, readFile, readdir, realpath } from "node:fs/promises"
-import { userInfo } from "node:os"
+import { lstat, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
+import { tmpdir, userInfo } from "node:os"
 import { dirname, join } from "node:path"
 
 import { command } from "./remote.mjs"
 
 const PROFILES = "/etc/apparmor.d", PROFILE = "chariox-bwrap"
 const RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+// The Browser's files are the ones of the root installer; Setup carries them and lists nothing a second time.
+export const BROWSER_FILES = ["install-root.sh", "install-browser-dependencies.sh", "kernel-browser-chromium.lock.json", "chariox-app-bwrap.apparmor"]
+const SETUP_BROWSER = "/var/lib/chariox-local-install/setup-browser"
 const UNUSED = "No enrollment code was consumed."
 const fail = message => { throw new Error(message) }
 
@@ -28,6 +31,7 @@ export const attachment = (path, space) => `^${space}*(profile${space}+([^{]+${s
 
 // Every step an administrator must take, as one program behind one sudo, so sudo asks at most once.
 // "-" leaves a step out. Its exit codes start at 40: sudo itself ends with 1 when it refuses.
+// The Browser comes last and has its own code, 46: everything before it is done then, and Setup goes on.
 export const PREPARE = `
 umask 022
 PATH="$PATH:/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL=C DEBIAN_FRONTEND=noninteractive
@@ -68,19 +72,36 @@ if [ "$bwrap" != - ]; then
   fi
 fi
 [ "$linger" = - ] || loginctl enable-linger "$linger" >&2 || exit 44
+[ "\${8:--}" != - ] || exit 0
+kit=$(mktemp -d) || exit 46
+trap 'rm -rf "$log" "$kit"' EXIT
+printf '%s' "$8" >"$kit/${BROWSER_FILES[0]}" && printf '%s' "$9" >"$kit/${BROWSER_FILES[1]}" &&
+  printf '%s' "\${10}" >"$kit/${BROWSER_FILES[2]}" && printf '%s' "\${11}" >"$kit/${BROWSER_FILES[3]}" || exit 46
+say "System packages for the Browser (about 110 MB on a new system)"
+run bash "$kit/${BROWSER_FILES[1]}" || exit 46
+exec 3>&2
+CHARIOX_INSTALL_PROGRESS=3 run bash "$kit/${BROWSER_FILES[0]}" install-browser || exit 46
+say "The Browser has what it needs."
 exit 0
 `
-// The profile goes with the last Chariox install of any user, and only while it is what Setup wrote.
+// The profile and the Browser go with the last Chariox install of any user, and only while they are what Setup wrote.
 export const WITHDRAW = `
 PATH="$PATH:/usr/sbin:/usr/bin:/sbin:/bin"
 file=$1 text=$2
-[ "$(cat "$file")" = "$text" ] || exit 0
 used=$(getent passwd | cut -d: -f6 | sort -u | while read -r home; do
   for marker in "$home"/.local/share/chariox/machines/*/install.json; do [ ! -e "$marker" ] || echo yes; done
 done)
 [ -z "$used" ] || exit 0
-apparmor_parser -R "$file" >&2
-rm -f "$file"
+result=0
+if [ "$file" != - ] && [ "$(cat "$file")" = "$text" ]; then
+  apparmor_parser -R "$file" >&2
+  rm -f "$file" || result=1
+fi
+if [ "\${3:--}" != - ]; then
+  kit=$(mktemp) && printf '%s' "$3" >"$kit" && bash "$kit" uninstall-browser >&2 || result=1
+  rm -f "$kit"
+fi
+exit $result
 `
 function terminal() {
   // sudo reads the password from the terminal itself, also when Setup came through a pipe (curl | sh).
@@ -100,11 +121,34 @@ function elevate([program, ...args]) {
 }
 const system = () => ({
   invoke: command, uid: process.getuid(), user: userInfo().username, path: process.env.PATH, profiles: PROFILES,
-  terminal, elevate, notice: message => process.stderr.write(`${message}\n`),
+  browserMark: SETUP_BROWSER, browserReady, terminal, elevate, notice: message => process.stderr.write(`${message}\n`),
   restricted: () => readFile(RESTRICTION, "utf8").then(value => value.trim() === "1", () => false),
 })
 // A system without sudo has an administrator who works as root.
 const sudoPrefix = async host => await onPath("sudo", host.path) ? "sudo " : ""
+/** The root installer's own look: is everything there that the Browser needs? It changes nothing. */
+async function browserReady(files) {
+  const kit = await mkdtemp(join(tmpdir(), "chariox-browser-"))
+  try {
+    for (const name of BROWSER_FILES) await writeFile(join(kit, name), files[name], { mode: 0o600 })
+    await command("bash", [join(kit, BROWSER_FILES[0]), "install-browser", "--check"])
+    return true
+  } catch { return false } finally { await rm(kit, { recursive: true, force: true }) }
+}
+/** What stands between this system and a working Browser: null when nothing does, else "apt" when Setup can bring it. */
+async function browserNeed(host) {
+  const { browser, notice } = host
+  // Setup looks twice in one run; the Browser gets one try and one message.
+  if (!browser?.files || browser.done) return null
+  if (await host.browserReady(browser.files)) return null
+  if (browser.platform === "linux-x64" && await onPath("apt-get", host.path)) return "apt"
+  browser.done = true
+  notice(browser.platform === "linux-x64"
+    ? "Setup can bring what the Browser needs only on Ubuntu and Debian, so the Browser will not start on this system. Everything else works."
+    : "This version of Chariox brings no Browser for ARM computers. Everything else works.")
+  return null
+}
+const LATER = "Everything else works. When it can be done, run ~/.local/bin/chariox-setup --browser. An administrator can also do it from their own account: the same Setup command with --browser, once for the whole system."
 async function onPath(name, path = "") {
   for (const directory of path.split(":").filter(entry => entry.startsWith("/"))) {
     const found = await realpath(join(directory, name)).catch(() => null)
@@ -173,39 +217,64 @@ export async function prepareHost(overrides = {}) {
       fail(`Bubblewrap is installed, but this system does not let it make a sandbox${foreign ? `; the AppArmor profile in ${foreign} covers it and Setup leaves that as it is` : ""}. Agents run inside that sandbox. Setup does not switch protections off: ask the administrator to allow user namespaces for ${found}, then start Setup again. ${UNUSED}`)
     }
   }
-  if (!needs.manager && !needs.bwrap && !needs.linger) return
+  const required = Boolean(needs.manager || needs.bwrap || needs.linger)
+  const browser = await browserNeed(host)
+  if (!required && !browser) return
   const why = list([
     ...(needs.manager ? ["install Bubblewrap, which keeps agents away from Chariox's secrets"] : []),
     ...(needs.bwrap ? ["let Bubblewrap make its sandbox on this system"] : []),
     ...(needs.linger ? ["keep Chariox running after you log out"] : []),
+    ...(browser ? ["bring Chrome and the system packages the Browser needs (about 310 MB, a few minutes)"] : []),
   ])
   notice(`Setup needs administrator rights once, to ${why}.${uid !== 0 && host.terminal() ? " If sudo asks for your password, only sudo reads it." : ""}`)
   const code = await administrator(host, PREPARE, [
     needs.manager ?? "-", needs.bwrap ?? "-", needs.linger ?? "-", profiles,
     needs.bwrap ? bubblewrapProfile(needs.bwrap) : "", needs.bwrap ? attachment(needs.bwrap, "[[:space:]]") : "", "600",
+    ...(browser ? BROWSER_FILES.map(name => host.browser.files[name]) : []),
   ])
+  if (browser) host.browser.done = true
+  if (code === 46 || (code !== 0 && !required)) {
+    notice(code === 46
+      ? `The Browser could not be prepared; the lines above say why. ${LATER}`
+      : `Setup did not get administrator rights, so the Browser will not start on this system yet. ${LATER}`)
+    if (!required) return
+  }
   const sudo = await sudoPrefix(host)
   const commands = `\n\n${commandsFor(needs, sudo)}\n`
   if (code === 40) fail(`This system was still busy with its own updates after 10 minutes. Start Setup again when they are done. ${UNUSED}`)
   if (code === 41) fail(`The package bubblewrap could not be installed; the lines above say why. Start Setup again when that is solved. ${UNUSED}`)
   if (code !== 0 && code < 40) fail(`Setup did not get administrator rights. Ask an administrator of this system to run the lines below${sudo ? "" : " as root"}, then start Setup again. ${UNUSED}${commands}`)
-  if (code !== 0) fail(`A step that needs administrator rights did not work; the lines above say why. An administrator can run the steps by hand, then start Setup again. ${UNUSED}${commands}`)
+  if (code !== 0 && code !== 46) fail(`A step that needs administrator rights did not work; the lines above say why. An administrator can run the steps by hand, then start Setup again. ${UNUSED}${commands}`)
   if (!await confines()) fail(`Bubblewrap is installed, but this system still does not let it make a sandbox, and agents run inside it. Ask the administrator to allow user namespaces for ${await onPath("bwrap", host.path) ?? "bwrap"}, then start Setup again. ${UNUSED}`)
   if (!await lingers()) fail(`Chariox would stop when you log out. Ask the administrator to run "loginctl enable-linger ${user}", then start Setup again. ${UNUSED}`)
   notice("That is done. Setup goes on.")
+}
+/** Only the Browser's part, for the whole system: chariox-setup --browser. True when the Browser has what it needs. */
+export async function prepareBrowser(overrides = {}) {
+  const host = { ...system(), ...overrides }
+  if (await host.browserReady(host.browser.files)) return true
+  if (await browserNeed(host) !== "apt") return false
+  host.notice(`Setup needs administrator rights once, to bring Chrome and the system packages the Browser needs (about 310 MB, a few minutes).${host.uid !== 0 && host.terminal() ? " If sudo asks for your password, only sudo reads it." : ""}`)
+  const code = await administrator(host, PREPARE, ["-", "-", "-", host.profiles, "", "", "600", ...BROWSER_FILES.map(name => host.browser.files[name])])
+  if (code === 0) return true
+  host.notice(code === 46 || code === 40 ? "The Browser could not be prepared; the lines above say why. Start this again when that is solved." : "Setup did not get administrator rights. An administrator can do this from their own account, once for the whole system.")
+  return false
 }
 /** After an uninstall: take back the permission Setup gave, never one that somebody else wrote or changed. */
 export async function withdrawHost(home, overrides = {}) {
   const host = { ...system(), ...overrides }
   const file = join(host.profiles, PROFILE), text = await readFile(file, "utf8").catch(() => null)
   const path = text?.match(/^profile \S+ (\S+) /m)?.[1]
-  if (!path || text !== bubblewrapProfile(path)) return
+  const profile = Boolean(path) && text === bubblewrapProfile(path)
+  const browser = host.browser?.files && await lstat(host.browserMark).then(() => true, () => false)
+  if (!profile && !browser) return
   const machines = join(home, ".local/share/chariox/machines")
   for (const name of await readdir(machines).catch(() => [])) {
     if (await lstat(join(machines, name, "install.json")).catch(() => null)) return
   }
-  host.notice("Setup needs administrator rights once, to take back the permission it gave to Bubblewrap.")
-  if (await administrator(host, WITHDRAW, [file, text.trimEnd()]) === 0) return
+  host.notice(`Setup needs administrator rights once, to ${list([...(profile ? ["take back the permission it gave to Bubblewrap"] : []), ...(browser ? ["remove the Browser's Chrome"] : [])])}.`)
+  if (await administrator(host, WITHDRAW, [profile ? file : "-", profile ? text.trimEnd() : "", ...(browser ? [host.browser.files[BROWSER_FILES[0]]] : [])]) === 0) return
   const sudo = await sudoPrefix(host)
-  host.notice(`Chariox is removed, but that permission is still there. An administrator can remove it${sudo ? "" : " as root"}:\n${sudo}apparmor_parser -R ${file}\n${sudo}rm ${file}`)
+  if (profile) host.notice(`Chariox is removed, but that permission is still there. An administrator can remove it${sudo ? "" : " as root"}:\n${sudo}apparmor_parser -R ${file}\n${sudo}rm ${file}`)
+  if (browser) host.notice("Chariox is removed, but the Browser's Chrome is still there. An administrator can remove it:\nsudo rm -r /usr/lib/chariox/browser")
 }

@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { BROWSER_FILES } from "../apps/setup/machine/host.mjs"
 import { defaultControlPlaneUrl } from "./lib/default-control-plane-url.mjs"
 const LINUX_SETUP_PLATFORMS = { "linux-x64": "Linux x86_64", "linux-arm64": "Linux arm64" }
 const ALL_SETUP_PLATFORMS = { ...LINUX_SETUP_PLATFORMS, "darwin-arm64": "Signed macOS" }
@@ -81,8 +82,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const buildToolchainLock = options.target === "linux-x64"
       ? await readFile(join(repository, "apps/setup/build-toolchain-linux-x64.lock"), "utf8")
       : undefined
+    const browserFiles = options.target.startsWith("linux-")
+      ? Object.fromEntries(await Promise.all(BROWSER_FILES.map(async name => [name, await readFile(join(repository, "deploy/local-linux", name), "utf8")])))
+      : undefined
     const entry = join(scratch, "entry.mjs")
-    await writeFile(entry, `import { runSetup } from ${JSON.stringify(join(repository, "apps/setup/main.mjs"))};\nrunSetup(${JSON.stringify({ ...build, extractorSource: source, providerArtifacts, buildToolchainLock })}).catch(error => {process.stderr.write("Setup failed: " + (error instanceof Error ? error.message : "unknown installation failure") + "\\n");process.exitCode=1});\n`)
+    await writeFile(entry, `import { runSetup } from ${JSON.stringify(join(repository, "apps/setup/main.mjs"))};\nrunSetup(${JSON.stringify({ ...build, extractorSource: source, providerArtifacts, buildToolchainLock, browserFiles })}).catch(error => {process.stderr.write("Setup failed: " + (error instanceof Error ? error.message : "unknown installation failure") + "\\n");process.exitCode=1});\n`)
     const result = spawnSync("bun", ["build", "--compile", `--target=bun-${options.target}`, entry, "--outfile", join(output, "chariox-setup")], { stdio: "inherit" })
     if (result.status !== 0) throw new Error("unsigned Setup compilation failed")
     await writeFile(join(output, "install.sh"), script, { mode: 0o755 })

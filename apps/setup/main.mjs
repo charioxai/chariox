@@ -2,17 +2,24 @@
 import { createInterface } from "node:readline/promises"
 import { stdin, stdout } from "node:process"
 import { hostname } from "node:os"
-import { completionText, installLocal, openPage, publicUrl, webAppUrl } from "./installer.mjs"
+import { completionText, installLocal, openPage, publicUrl, targetPlatform, webAppUrl } from "./installer.mjs"
+import { prepareBrowser } from "./machine/host.mjs"
 import { buildToolchainHelp, runBuildToolchain } from "./build-toolchain.mjs"
 
 export async function runSetup(build, argv = process.argv.slice(2)) {
+  if (argv[0] === "--browser" && argv.length === 1) {
+    if (!build.browserFiles) throw new Error("this is only for Linux; on a Mac the Browser uses the installed Chrome")
+    if (!await prepareBrowser({ browser: { files: build.browserFiles, platform: targetPlatform() } })) process.exitCode = 1
+    else stdout.write("The Browser can start now. Open it again.\n")
+    return
+  }
   if (argv[0] === "build-toolchain") return runBuildToolchain(argv.slice(1), build.buildToolchainLock)
   const options = { ...build, apiUrl: build.controlPlaneUrl }
   let login = false, enroll = false
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === "--version") { stdout.write(`Chariox Setup ${build.version}\n`); return }
-    if (arg === "--help") { stdout.write("Chariox Setup [--repair|--upgrade|--uninstall] [--enroll] [--install-only --login] [--id ID --port PORT]\n--enroll reads a single-use code from stdin or a hidden terminal prompt; codes are never accepted in argv.\n"); stdout.write(buildToolchainHelp); return }
+    if (arg === "--help") { stdout.write("Chariox Setup [--repair|--upgrade|--uninstall|--browser] [--enroll] [--install-only --login] [--id ID --port PORT]\n--enroll reads a single-use code from stdin or a hidden terminal prompt; codes are never accepted in argv.\n--browser brings only what the Browser needs on Linux, once for the whole system.\n"); stdout.write(buildToolchainHelp); return }
     if (arg === "--enroll") { enroll = true; continue }
     if (arg === "--login") { login = true; continue }
     if (arg === "--install-only") { options.installOnly = true; continue }

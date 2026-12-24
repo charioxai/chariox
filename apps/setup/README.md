@@ -27,6 +27,15 @@ an administrator. The permission is one AppArmor profile, `/etc/apparmor.d/chari
 one `bwrap` program and only for user namespaces; it stays over a restart. Setup leaves a profile
 that already covers that program as it is, and never switches a protection of the system off.
 `--uninstall` takes its own profile out again after the last Chariox install of any user.
+The same step brings what the machine's Browser needs on Ubuntu and Debian (x86_64): the pinned Chrome,
+owned by root, its system packages (`Xvfb`, `openbox`, Python parts, libraries), and an AppArmor
+permission for exactly that Chrome and its launcher. Setup carries the files of the root installer for
+that (`deploy/local-linux/install-root.sh install-browser`) and has no list of its own. About 310 MB are
+loaded on a new system; Setup says so before and shows how far it is. The Browser never stops the
+installation of Chariox: without rights, network or a supported system Setup says in one sentence what
+is missing and how to try again (`chariox-setup --browser`, by any administrator, once for the whole
+system). Linux arm64 gets no Browser yet: the lockfile pins only the x86_64 Chrome. The last uninstall
+takes Chrome and its permission out again if Setup brought them; the system packages stay.
 When the machine is ready, Setup says so with the machine's name and the address of the web app of
 the Cloud it signed in to, and opens that page if the person has a screen (not over SSH). One more
 line tells an agent how to start. What Setup prints carries no internal codes; no program reads it,

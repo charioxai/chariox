@@ -385,3 +385,30 @@ z.close()`, armArchive])
     await rm(h.base, { recursive: true, force: true })
   }
 })
+
+// Row 2295: Chariox Setup uses only the Browser's part of this installer.
+test("install-browser brings only the Browser, --check sees it without root, and only Setup's own copy is taken back", { skip: !linux }, async () => {
+  const h = await harness()
+  try {
+    const check = () => h.run(["install-browser", "--check"], { HARNESS_UID: "1001" })
+    const files = ["usr/lib/chariox/browser/chariox-browser-unshare", "usr/lib/chariox/browser/chromium/1.2.3/chrome-linux64/chrome", "etc/apparmor.d/chariox-app-bwrap"]
+    assert.equal(check().status, 1)
+    assert.ok(!existsSync(p(h, "usr/lib/chariox")), "a look changes nothing")
+    assert.notEqual(h.run(["install-browser"], { HARNESS_UID: "1001" }).status, 0)
+    const done = h.run(["install-browser"])
+    assert.equal(done.status, 0, done.out)
+    for (const file of files) assert.ok(existsSync(p(h, file)), file)
+    assert.equal(await h.log("systemctl") + await h.log("loginctl"), "", "nothing but the Browser")
+    assert.equal(check().status, 0, check().out)
+    assert.match(h.run(["install-browser"]).out, /unchanged/)
+    await rm(p(h, files[2]))
+    assert.equal(check().status, 1, "without its permission the Browser cannot start")
+    assert.equal(h.run(["install-browser"]).status, 0)
+    assert.equal(h.run(["uninstall-browser"]).status, 0)
+    for (const file of files) assert.ok(!existsSync(p(h, file)), file)
+    assert.equal(h.install(["alice"]).status, 0)
+    assert.equal(h.run(["install-browser"]).status, 0)
+    assert.equal(h.run(["uninstall-browser"]).status, 0)
+    for (const file of files) assert.ok(existsSync(p(h, file)), "the administrator's own installation stays")
+  } finally { await rm(h.base, { recursive: true, force: true }) }
+})

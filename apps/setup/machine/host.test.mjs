@@ -5,7 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { PREPARE, WITHDRAW, attachment, bubblewrapProfile, prepareHost, withdrawHost } from "./host.mjs"
+import { BROWSER_FILES, PREPARE, WITHDRAW, attachment, bubblewrapProfile, prepareBrowser, prepareHost, withdrawHost } from "./host.mjs"
 
 async function folder(t) {
   const dir = await mkdtemp(join(process.env.CHARIOX_BYOM_TEST_STATE ?? tmpdir(), "setup-host-"))
@@ -190,4 +190,86 @@ test("an uninstall takes back only Setup's own permission, and only with the las
   await tool(s.bin, "sudo", "exit 1")
   await withdrawHost(home, { ...host, elevate: async () => 1 })
   assert.match(notices.at(-1), /can remove it:\nsudo apparmor_parser -R .*\nsudo rm /)
+})
+// Row 2295: a new customer's Browser needs Chrome and system packages that only an administrator can bring.
+const files = Object.fromEntries(BROWSER_FILES.map(name => [name, `the text of ${name}`]))
+test("a bare Ubuntu gets the Browser behind the same one sudo, and is told how much it loads", async t => {
+  let ready = false
+  const m = await machine(t, { browser: { files, platform: "linux-x64" }, browserReady: async given => { assert.equal(given, files); return ready } })
+  await prepareHost(m.host)
+  assert.equal(m.elevated.length, 1)
+  assert.deepEqual(m.args().slice(0, 3), ["apt-get", "/usr/bin/bwrap", "kim"])
+  assert.deepEqual(m.args().slice(7), Object.values(files))
+  assert.match(m.notices[0], /and bring Chrome and the system packages the Browser needs \(about 310 MB, a few minutes\)\. If sudo asks/)
+  ready = true
+  await prepareHost({ ...m.host, browser: { files, platform: "linux-x64" } })
+  assert.equal(m.elevated.length, 1, "nothing is missing any more")
+})
+test("whatever happens to the Browser, Chariox itself still gets installed, with one try and one message", async t => {
+  const works = { sandbox: true, linger: true }, browserReady = async () => false
+  for (const [code, state, says] of [
+    [1, works, /did not get administrator rights, so the Browser will not start on this system yet\. Everything else works\. .*chariox-setup --browser/],
+    [46, works, /could not be prepared; the lines above say why\. Everything else works\. .*chariox-setup --browser/],
+  ]) {
+    const m = await machine(t, { code, state, browser: { files, platform: "linux-x64" }, browserReady })
+    await prepareHost(m.host)
+    await prepareHost(m.host) // Setup looks a second time before it starts the kernel
+    assert.equal(m.elevated.length, 1)
+    assert.equal(m.notices.length, 2)
+    assert.match(m.notices[1], says)
+  }
+  let done = false
+  const partly = await machine(t, {
+    browser: { files, platform: "linux-x64" }, browserReady,
+    invoke: async (program, args) => { if (!done && (program === "bwrap" || !args.includes("show-user"))) throw Error("refused"); return done ? "yes\n" : "no\n" },
+    elevate: async () => { done = true; return 46 },
+  })
+  await prepareHost(partly.host)
+  assert.match(partly.notices[1], /The Browser could not be prepared/, "Bubblewrap and lingering were done before the Browser failed")
+  for (const [platform, manager, says] of [["linux-arm64", "apt-get", /no Browser for ARM computers/], ["linux-x64", "dnf", /only on Ubuntu and Debian/]]) {
+    const m = await machine(t, { manager, state: works, browser: { files, platform }, browserReady })
+    await prepareHost(m.host); await prepareHost(m.host)
+    assert.deepEqual(m.elevated, [])
+    assert.equal(m.notices.length, 1)
+    assert.match(m.notices[0], says)
+  }
+})
+test("chariox-setup --browser brings only the Browser and says when it could not", async t => {
+  let ready = false
+  const m = await machine(t, { browser: { files, platform: "linux-x64" }, browserReady: async () => ready })
+  assert.equal(await prepareBrowser(m.host), true)
+  assert.deepEqual(m.args(), ["-", "-", "-", m.profiles, "", "", "600", ...Object.values(files)])
+  const refused = await machine(t, { code: 1, browser: { files, platform: "linux-x64" }, browserReady: async () => false })
+  assert.equal(await prepareBrowser(refused.host), false)
+  assert.match(refused.notices.at(-1), /did not get administrator rights/)
+  ready = true
+  assert.equal(await prepareBrowser(m.host), true)
+  assert.equal(m.elevated.length, 1)
+})
+test("the administrator's step runs the root installer's own files, last, and shows what it loads", async t => {
+  const s = await steps(t, "exit 0"), log = join(s.dir, "calls")
+  const text = { ...files, "install-browser-dependencies.sh": `echo packages >>${log}; echo noise`, "install-root.sh": `echo "root $* $(ls "$(dirname "$0")" | wc -l)" >>${log}; echo noise; echo "Chrome for the Browser: 99 of 198 MB" >&3` }
+  const args = ["apt-get", "-", "kim", s.profiles, "", "", "600"], given = change => BROWSER_FILES.map(name => ({ ...text, ...change })[name])
+  const good = s.run(PREPARE, [...args, ...given()])
+  assert.equal(good.status, 0, good.stderr)
+  assert.deepEqual((await s.calls()).slice(-3), ["loginctl enable-linger kim", "packages", "root install-browser 4"])
+  assert.equal(good.stderr, "System packages for the Browser (about 110 MB on a new system)\nChrome for the Browser: 99 of 198 MB\nThe Browser has what it needs.\n")
+  for (const change of [{ "install-browser-dependencies.sh": "echo no package >&2; exit 1" }, { "install-root.sh": "echo no download >&2; exit 1" }]) {
+    const bad = s.run(PREPARE, [...args, ...given(change)])
+    assert.equal(bad.status, 46)
+    assert.match(bad.stderr, /no (package|download)/)
+    assert.doesNotMatch(bad.stderr, /has what it needs/)
+  }
+})
+test("an uninstall takes the Browser out only where Setup brought it", async t => {
+  const s = await steps(t, "exit 0"), home = join(s.dir, "home"), mark = join(s.dir, "setup-browser"), elevated = [], notices = []
+  const own = { ...files, "install-root.sh": `echo "root $*" >>${join(s.dir, "calls")}` }
+  const host = { uid: 1001, profiles: s.profiles, browser: { files: own }, browserMark: mark, terminal: () => true, notice: message => notices.push(message), elevate: async argv => { elevated.push(argv); return s.run(argv[4], argv.slice(6)).status } }
+  await withdrawHost(home, host)
+  assert.deepEqual(elevated, [])
+  await writeFile(mark, "")
+  await withdrawHost(home, host)
+  assert.equal(elevated.length, 1)
+  assert.deepEqual(notices, ["Setup needs administrator rights once, to remove the Browser's Chrome."])
+  assert.deepEqual(await s.calls(), ["root uninstall-browser"])
 })
