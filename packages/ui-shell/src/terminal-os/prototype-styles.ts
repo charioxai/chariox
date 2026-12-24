@@ -464,13 +464,17 @@ export const prototypeStyles = `
 .terminal-os .shortcut-row:last-child { border-bottom: 0; }
 .terminal-os .system-divider + .system-divider, .terminal-os .system-accounts:empty + .system-divider { display: none; }
 @media (max-width: 680px){ .terminal-os { --density-row: var(--top-h); --density-row-compact: var(--top-h); } .terminal-os .bar-button { width: var(--top-h); height: var(--top-h); } .terminal-os .room-setup-row { grid-template-columns: calc(var(--nav-compact-icon-size) + var(--density-pad-block) / 2) calc(var(--density-row) * 3) minmax(0, 1fr) var(--nav-compact-icon-size); } .terminal-os .new-room-popup .room-setup-row { min-height: var(--touch-target); grid-template-columns: calc(var(--nav-compact-icon-size) + var(--density-pad-block) / 2) minmax(calc(var(--density-row) * 3.6), max-content) minmax(0, 1fr) var(--nav-compact-icon-size); column-gap: calc(var(--density-gap) * 1.5); } .terminal-os .new-room-popup .room-setup-row[data-row="publish"] > span { grid-column: 2 / 4; white-space: normal; } .terminal-os .new-room-popup .room-setup-row[data-row="publish"] .new-room-check { grid-column: 4; justify-self: end; } .terminal-os .system-bar { padding-inline: 10px; } .shell-overlay { padding: 10px; } .terminal-os .desktop-home { padding: 18px; } .terminal-os .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .terminal-os .app-popup-body { padding: calc(var(--density-gap) * 2); gap: calc(var(--density-gap) * 1.25); } .terminal-os .work-editor-field { gap: calc(var(--density-pad-block) * 1.5); margin-bottom: calc(var(--density-gap) * 1.5); } .terminal-os .work-editor-field input { min-height: calc(var(--density-row) + var(--density-gap)); padding: var(--density-gap) calc(var(--density-pad-inline) + var(--density-pad-block)); } .terminal-os .work-editor-field textarea { padding: calc(var(--density-gap) * 1.25) calc(var(--density-pad-inline) + var(--density-pad-block)); } .terminal-os .work-editor-field select { padding-left: calc(var(--density-pad-inline) + var(--density-pad-block)); } .terminal-os .vault-unlock-form .work-editor-field:last-of-type { margin-bottom: var(--density-pad-block); } .terminal-os .vault-unlock-form > .workflow-settings-notice { margin: 0 0 var(--density-gap); min-height: 1.25em; line-height: 1.35; } .terminal-os .work-editor-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--density-gap); padding-top: calc(var(--density-gap) * 1.5); } .terminal-os .work-editor-actions button { justify-content: center; min-height: calc(var(--density-row) + var(--density-pad-block)); padding: var(--density-gap) calc(var(--density-pad-inline) + var(--density-pad-block)); white-space: nowrap; } .terminal-os .work-editor-actions .work-editor-delete { margin-right: 0; border-color: color-mix(in srgb, var(--danger) 38%, var(--line)); } .terminal-os .work-editor-actions > button:only-child, .terminal-os .work-editor-actions > .work-editor-save:is(:nth-child(n+3), :nth-last-child(n+3), :nth-child(n+2):nth-last-child(n+2)) { grid-column: 1 / -1; } }
+.call-layer,
 .device-lock-screen,
 .shell { font-size: var(--ui-text); }
-.terminal-os :is(.shell, .device-lock-screen) { line-height: 1.43; }
+.terminal-os :is(.shell, .device-lock-screen, .call-layer) { line-height: 1.43; }
+.call-layer :where(*),
 .device-lock-screen :where(*),
 .shell :where(:not(:is(.agent-pane, .carry-panel, .center-talk) *)) { font-size: inherit !important; }
+.call-layer :where(*),
 .device-lock-screen :where(*),
 .shell :where(:not(.agent-terminal, .agent-terminal *)) { font-family: var(--ui-font) !important; }
+.call-layer :is(small, time),
 .device-lock-screen :is(.device-lock-date, .device-lock-machine, .device-lock-notice, .device-lock-key-action, .device-lock-shell-only),
 .shell :is(
   .sub-agent-reason,
@@ -546,7 +550,7 @@ export const prototypeStyles = `
   line-height: 1.33;
 }
 .terminal-os .incoming-call-screen-caller { margin: 0; min-width: 0; line-height: 1.2; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.shell .incoming-call-screen-caller { font-size: max(var(--ui-text-small) * 1.8, var(--ui-text) * var(--caller-scale)) !important; }
+:is(.shell, .call-layer) .incoming-call-screen-caller { font-size: max(var(--ui-text-small) * 1.8, var(--ui-text) * var(--caller-scale)) !important; }
 .shell :is(.agent-pane, .carry-panel, .center-talk) :where(:not(.agent-terminal, .agent-terminal *)) { font-size: var(--ap-small) !important; }
 .shell :is(.agent-pane, .carry-panel, .center-talk) :is(small, time, .agent-config) { font-size: var(--ap-meta) !important; }
 .terminal-os .shell :is(.agent-pane, .carry-panel, .center-talk) :is(.agent-work-stack, .agent-work-stack *) { font-size: var(--ap-small) !important; }

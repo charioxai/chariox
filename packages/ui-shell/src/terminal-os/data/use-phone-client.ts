@@ -127,6 +127,8 @@ export interface PhoneDataState {
   readonly forgetCall: (callId: string) => void
   /** Reads the phone's status again from the kernel (after a call moved on); resolves once it is shown. */
   readonly resync: () => Promise<void>
+  /** Reads status once to show the true call state after a refusal without incrementing `syncCount`. */
+  readonly refreshStatusOnly: () => Promise<PhoneStatus | null>
   readonly clearReadError: () => void
   /** Counts the status reads that succeeded, so a view can drop a failure the fresh status replaced. */
   readonly syncCount: number
@@ -270,6 +272,18 @@ export function usePhoneData(
     }
   }, [client, status?.voice_capable])
 
+  const refreshStatusOnly = useCallback(async (): Promise<PhoneStatus | null> => {
+    if (!client) return null
+    try {
+      const reply = await client.status()
+      publishStatus(reply)
+      setActiveCall(reply.open_calls.find(call => call.state !== "ended") ?? null)
+      return reply
+    } catch {
+      return null
+    }
+  }, [client, publishStatus])
+
   const clearReadError = useCallback(() => setReadError(null), [])
 
   const applyOutcome = useCallback((outcome: PhoneActionOutcome): string | null => {
@@ -312,6 +326,7 @@ export function usePhoneData(
     applyOutcome,
     forgetCall,
     resync: refresh,
+    refreshStatusOnly,
     clearReadError,
     syncCount,
   }
