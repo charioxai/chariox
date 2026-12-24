@@ -41,7 +41,7 @@ test("room.job from an agent neither orders a machine nor stops the command when
   } as unknown as OutlineKernel
   const done: string[] = []
   const context = {
-    state: initialShellState, change: () => {}, outline: [kernel], currentKernel: kernel,
+    state: initialShellState(), change: () => {}, outline: [kernel], currentKernel: kernel,
     navigator: { requestKernel: async (_kernel: KernelId, request: object) => { done.push(Object.keys(request)[0]!); return { SessionProcessesStopped: {} } } },
     startRemoteJob: async () => { done.push("ordered a machine") },
   } as unknown as ShellUiContext
