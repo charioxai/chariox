@@ -47,17 +47,18 @@ impl FilesAfter {
     }
 
     /// Whether a file without content is deleted. An untracked file is also missing in the picture
-    /// once git ignores it, so there only a clear no from git counts.
+    /// once git ignores it or names only its folder, so there it must be gone from the disk too.
     fn is_gone(self, after: &GitTurnSnapshot, path: &str) -> bool {
         self == Self::InWorktree
             || after.workspace_live_sync_file_snapshots.contains_key(path)
-            || crate::process_spawn::command("git")
-                .arg("-C")
-                .arg(&after.repo_root)
-                .args(["check-ignore", "--quiet", "--"])
-                .arg(path)
-                .bounded_output()
-                .is_ok_and(|output| output.status.code() == Some(1))
+            || std::fs::symlink_metadata(Path::new(&after.worktree_path).join(path)).is_err_and(
+                |error| {
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    )
+                },
+            )
     }
 }
 
