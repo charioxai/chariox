@@ -26,9 +26,11 @@ export async function startRustBin(binaryName, { delegated = false } = {}) {
   const inputs = [
     path.join(repoRoot, "Cargo.toml"),
     path.join(repoRoot, "Cargo.lock"),
+    path.join(repoRoot, ".cargo/config.toml"),
     path.join(kernelDir, "Cargo.toml"),
     path.join(relayDir, "Cargo.toml"),
     ...await collectFiles(path.join(kernelDir, "src"), [".rs", ".md"]),
+    ...await collectFiles(path.join(kernelDir, "speech"), [".c", ".cmake"]),
     ...await collectFiles(path.join(relayDir, "src"), [".rs"]),
   ]
 

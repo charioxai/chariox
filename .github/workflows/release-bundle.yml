@@ -168,6 +168,15 @@ jobs:
         run: |
           node scripts/build-chariox-setup.mjs --version "$VERSION" --public-key "$SETUP_PUBLIC_KEY" --target ${{ matrix.platform }} --output "$RUNNER_TEMP/setup"
           cp "$RUNNER_TEMP/setup/chariox-setup" unsigned/bin/
+      - name: Check the programs run on other processors than this one
+        run: |
+          files=(unsigned/bin/*)
+          if [[ "${{ matrix.platform }}" == linux-* ]]; then
+            # The video libraries are handed out without names; these are the same ones before their names were taken out.
+            files+=("$RUNNER_TEMP"/display-codecs/with-names/*)
+            sudo apt-get install -y --no-install-recommends qemu-user
+          fi
+          node scripts/check-program-processor.mjs "${files[@]}"
       - name: Check Linux release ELF portability across distros
         run: |
           node scripts/lib/linux-elf-portability.mjs \
