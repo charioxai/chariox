@@ -121,6 +121,11 @@ profile=$(cat "$dir/card.profile")
 state=SUSPENDED
 [ -f "$dir/sink.open" ] && state=RUNNING
 case "${1:-} ${2:-}" in
+"get-sink-volume "*)
+	volume=$(cat "$dir/sink.volume" 2>/dev/null || echo 65536)
+	echo "Volume: front-left: $volume /  1% / -1.00 dB,   front-right: $volume /  1% / -1.00 dB"
+	echo "        balance 0.00"
+	;;
 "suspend-sink "*)
 	# The sound server lets go of the sound card, or may open it again.
 	if [ "$3" = 1 ] && [ ! -f "$dir/sink-stays-open" ]; then rm -f "$dir/sink.open"; fi
@@ -1320,6 +1325,7 @@ const PACAT: &str = r#"#!/bin/bash
 dir=$(dirname "$0")
 for arg in "$@"; do case $arg in --device=*) sink=${arg#--device=} ;; esac; done
 echo "$sink" >> "$dir/pacat.log"
+echo "$*" >> "$dir/pacat.args"
 [ -f "$dir/busy-$sink" ] && { echo "Stream error: No such entity" >&2; exit 1; }
 touch "$dir/sink.open"
 exec cat >> "$dir/heard-$sink"
@@ -1664,6 +1670,32 @@ fn row_2237_the_output_changes_only_after_the_sound_server_let_go_of_it() {
     }
 }
 
+/// The phone's volume keys set the codec and the sink. The agent passes both and the caller only the codec, so the
+/// sink's part is taken out of the agent's stream (real PipeWire 1.4.2: 30 % of the sink becomes a factor of 1.000).
+#[test]
+fn row_2237_the_agent_at_the_ear_is_as_loud_as_the_calls_volume() {
+    for (sink, stream) in [
+        (19_661, Some(218_451)),
+        (65_536, None),
+        (0, None),
+        (1_000, Some(655_360)),
+    ] {
+        let phone = Phone::new("q6-ear-loud", &card_with_person_output("on"), "b true\n");
+        std::fs::write(phone.dir.path().join("sink.volume"), sink.to_string()).unwrap();
+        let bridge = agent_bridge(&phone);
+        let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+        let person = bridge.open_person_output(&handle).unwrap();
+        person.write_16khz_pcm(&[1; 640]).unwrap();
+        wait_until("the ear plays", || heard(&phone, EAR_SINK).len() == 640);
+        let started = phone.log("pacat.args").remove(0);
+        let given = started
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("--volume=")?.parse::<u64>().ok());
+        assert_eq!(given, stream, "sink at {sink}: {started}");
+        bridge.stop_bridge("7").unwrap();
+    }
+}
+
 /// Without a call sink the agent's voice would come out of the sound server's other output, the loudspeaker.
 #[test]
 fn row_2237_without_a_call_sink_the_agent_is_heard_by_the_caller_only() {
@@ -1683,6 +1715,37 @@ fn row_2237_without_a_call_sink_the_agent_is_heard_by_the_caller_only() {
     bridge.stop_bridge("7").unwrap();
     assert_eq!(phone.log("pacat.log"), [""; 0]);
     assert_eq!(phone.mixer(), before);
+}
+
+/// A chip that refuses the caller's side for good is a failure within seconds, after a few tries with rests between
+/// them, and never a call that counts words nobody hears. A chip that is well again after the first try costs a moment.
+#[test]
+fn row_2237_a_refused_line_is_a_failure_and_a_short_refusal_is_not() {
+    for well_again in [false, true] {
+        let phone = Phone::new("q6-line-refused", PATCHED_CARD, "b true\n");
+        let busy = phone.dir.path().join(format!("busy-{CALL_PLAYBACK_PCM}"));
+        std::fs::write(&busy, "").unwrap();
+        let bridge = agent_bridge(&phone);
+        let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+        let line = bridge.players.open_sink(&handle).unwrap();
+        let started = std::time::Instant::now();
+        let mut failed = false;
+        while !failed && started.elapsed() < std::time::Duration::from_secs(5) {
+            failed = line.write_16khz_pcm(&[1; 640]).is_err();
+            if well_again && phone.log("aplay.log").len() == 1 {
+                let _ = std::fs::remove_file(&busy);
+            }
+            if heard(&phone, CALL_PLAYBACK_PCM).len() >= 6400 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(failed, !well_again);
+        let starts = phone.log("aplay.log").len();
+        assert_eq!(starts, if well_again { 2 } else { 3 });
+        drop(line);
+        bridge.stop_bridge("7").unwrap();
+    }
 }
 
 /// The modem of [`MockModemBackend`], writing what it does with a call into the log of the sound card's switches, so that

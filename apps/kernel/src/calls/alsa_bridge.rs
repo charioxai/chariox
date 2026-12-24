@@ -38,6 +38,11 @@ const WRITER_QUEUE_CAPACITY: usize = 48;
 const DRAIN_LIMIT: Duration = Duration::from_millis(1_000);
 /// Poll cadence while draining so caller barge-in interrupts `aplay` within <= 10 ms.
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// A player that ends by itself sooner than this did not play what it was given.
+const PLAYER_PLAYED: Duration = Duration::from_secs(1);
+/// The rests before a player that ended by itself is started again. After one more such end in a row the output has
+/// failed: its writes are refused, so nothing more counts as said.
+const PLAYER_RESTS: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(500)];
 
 /// The streams of one call: the PCMs and format of its [`BridgeHandle`] and the ALSA tools that move the audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +67,10 @@ pub enum CallPlayer {
     /// `aplay` on a PCM of the card that nothing else plays on.
     Card,
     /// The sound server, on the sink `playback_device` names: it alone holds the card's PCM behind that sink.
-    SoundServer { pacat_binary: String },
+    SoundServer {
+        pacat_binary: String,
+        pactl_binary: String,
+    },
 }
 
 impl AlsaCallConfig {
@@ -180,11 +188,13 @@ impl AlsaCallBridge {
         &self,
         handle: &BridgeHandle,
         sink: String,
+        pactl_binary: &str,
     ) -> Result<AlsaCallConfig, DaemonError> {
         let mut config = self.streams(handle)?;
         config.playback_device = sink;
         config.player = CallPlayer::SoundServer {
             pacat_binary: self.pacat_binary.clone(),
+            pactl_binary: pactl_binary.to_string(),
         };
         config.validate()?;
         Ok(config)
@@ -313,6 +323,7 @@ impl Drop for AlsaCallCapture {
 
 struct ActivePlayback {
     child: Child,
+    started: Instant,
     stdin: ChildStdin,
     stderr_reader: Option<JoinHandle<()>>,
     written: bool,
@@ -389,7 +400,11 @@ enum WriterCommand {
 
 /// The program that plays, and its command: raw PCM from its standard input until that closes.
 fn player_command(config: &AlsaCallConfig) -> (&str, std::process::Command) {
-    if let CallPlayer::SoundServer { pacat_binary } = &config.player {
+    if let CallPlayer::SoundServer {
+        pacat_binary,
+        pactl_binary,
+    } = &config.player
+    {
         let mut command = crate::process_spawn::command(pacat_binary);
         command
             .arg("--playback")
@@ -404,6 +419,18 @@ fn player_command(config: &AlsaCallConfig) -> (&str, std::process::Command) {
             .arg("--client-name=Chariox")
             .arg("--stream-name=Agent in a phone call")
             .arg(format!("--device={}", config.playback_device));
+        // The phone sets a call's volume twice: at the codec, for the caller too, and as the sink's own volume, which
+        // only streams of the sound server pass. The second one is taken out here, else the agent is far quieter than
+        // the caller. The server would limit that to 20 dB, and remember it for later streams.
+        if let Some(volume) = super::speaker_profile::volume_that_undoes_the_sinks(
+            pactl_binary,
+            &config.playback_device,
+        ) {
+            command
+                .arg(format!("--volume={volume}"))
+                .arg("--property=channelmix.max-volume=1000")
+                .arg("--property=state.restore-props=false");
+        }
         return (pacat_binary, command);
     }
     let mut command = crate::process_spawn::command(&config.aplay_binary);
@@ -475,10 +502,37 @@ fn spawn_aplay_process(
     });
     Ok(ActivePlayback {
         child,
+        started: Instant::now(),
         stdin,
         stderr_reader,
         written: false,
     })
+}
+
+/// Players that ended by themselves, one after the other.
+#[derive(Default)]
+struct PlayerLosses {
+    in_a_row: usize,
+    rest_until: Option<Instant>,
+}
+
+impl PlayerLosses {
+    fn note(&mut self, lived: Duration) {
+        if lived >= PLAYER_PLAYED {
+            self.in_a_row = 0;
+        }
+        let rest = PLAYER_RESTS.get(self.in_a_row);
+        self.rest_until = rest.map(|rest| Instant::now() + *rest);
+        self.in_a_row += 1;
+    }
+
+    fn failed(&self) -> bool {
+        self.in_a_row > PLAYER_RESTS.len()
+    }
+
+    fn resting(&self) -> bool {
+        self.rest_until.is_some_and(|until| Instant::now() < until)
+    }
 }
 
 fn kill_active_playback(active: Option<ActivePlayback>) {
@@ -544,13 +598,29 @@ fn run_aplay_writer(
     last_error: Arc<Mutex<Option<String>>>,
 ) {
     let mut active: Option<ActivePlayback> = None;
-    let ensure_ready = |active: &mut Option<ActivePlayback>| -> Result<(), String> {
+    let mut losses = PlayerLosses::default();
+    // `Ok` without a player: it ended by itself a moment ago and rests, so what comes now is not played.
+    let mut ensure_ready = |active: &mut Option<ActivePlayback>| -> Result<(), String> {
         if let Some(proc) = active.as_mut() {
             if proc.child.try_wait().ok().flatten().is_some() {
+                losses.note(proc.started.elapsed());
                 kill_active_playback(active.take());
+                if losses.failed() {
+                    crate::logging::warn_with_fields(
+                        "calls.audio",
+                        "a sound output of the call stopped working",
+                        serde_json::json!({ "output": config.playback_device }),
+                    );
+                }
             }
         }
-        if active.is_none() {
+        if losses.failed() {
+            return Err(format!(
+                "The phone's sound output `{}` stopped working.",
+                config.playback_device
+            ));
+        }
+        if active.is_none() && !losses.resting() {
             pauses.reset();
             match spawn_aplay_process(&config, &underruns, &pauses, epoch) {
                 Ok(proc) => {
