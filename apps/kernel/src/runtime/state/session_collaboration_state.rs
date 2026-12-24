@@ -35,7 +35,7 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        self.change_members(session_id, "invite_created", |sessions| {
+        self.change_room(session_id, "invite_created", |sessions| {
             sessions.create_session_invite(
                 session_id,
                 invite_id,
@@ -47,9 +47,9 @@ impl KernelRuntimeState {
         })
     }
 
-    /// Changes who belongs to a Room or may join it, and stores the Room before anyone sees the
-    /// change: a restart must neither forget a member nor bring a revoked invitation back.
-    fn change_members<T>(
+    /// Changes a Room and stores it before anyone sees the change, or changes nothing: a restart
+    /// must neither forget what a person was told is done nor bring back what they took away.
+    fn change_room<T>(
         &self,
         session_id: &str,
         reason: &'static str,
@@ -90,7 +90,7 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        self.change_members(session_id, "invite_joined", |sessions| {
+        self.change_room(session_id, "invite_joined", |sessions| {
             sessions.join_session_invite(session_id, invite_id, user_id, now_ms)
         })
     }
@@ -106,7 +106,7 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        self.change_members(session_id, "invite_revoked", |sessions| {
+        self.change_room(session_id, "invite_revoked", |sessions| {
             sessions.revoke_session_invite(session_id, invite_ref)
         })
     }
