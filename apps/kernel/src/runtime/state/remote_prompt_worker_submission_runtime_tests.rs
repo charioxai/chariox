@@ -782,6 +782,44 @@ async fn a_prompt_that_never_arrived_is_sent_again_on_the_workers_word() {
     assert!(world.requests.try_recv().is_err(), "sent once more");
 }
 
+/// The worker may need nearly the whole retry window to say that the prompt never arrived. A
+/// passing refusal of the second try is then still retried, not shown as a failed message.
+#[tokio::test]
+async fn a_second_try_after_a_long_question_has_its_own_time_to_retry() {
+    let mut world = NoRoomWorker::new().await;
+    let prompt_id = world.lose_the_submission().await;
+    tokio::time::pause();
+    let asked_at = tokio::time::Instant::now();
+    loop {
+        let (id, request) = world.request().await;
+        assert!(asks_whether_it_arrived(&request, &prompt_id), "{request:?}");
+        if asked_at.elapsed() >= std::time::Duration::from_secs(27) {
+            world.answer_receipt(id, None).await;
+            break;
+        }
+        world.fail(id, "target_not_connected").await;
+        // Longer than the longest pause between two questions, shorter than a question's limit.
+        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+    }
+    let (id, request) = world.request().await;
+    assert_eq!(submitted_prompt(request).0, prompt_id);
+    tokio::time::advance(std::time::Duration::from_secs(4)).await;
+    assert!(remote_prompt_transport_retry_window_expired(
+        asked_at.elapsed()
+    ));
+    world.fail(id, "target_not_connected").await;
+
+    let (id, request) = tokio::select! {
+        next = receive_fake_worker_request(&mut world.requests, &world.worker.relay_private_key) => next,
+        ended = &mut world.submission => panic!("the refused second try ended the message: {ended:?}"),
+    };
+    let (again, prompt) = submitted_prompt(request);
+    assert_eq!(again, prompt_id);
+    world.accept(id, prompt, "run-third-send").await;
+    let run = world.submission.await.unwrap().unwrap();
+    assert_eq!(run.as_deref(), Some("run-third-send"));
+}
+
 #[tokio::test]
 async fn a_prompt_that_arrived_is_not_sent_again_when_its_answer_is_lost() {
     let mut world = NoRoomWorker::new().await;

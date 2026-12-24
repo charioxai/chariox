@@ -5209,13 +5209,19 @@ prompt id because the worker fences a rejected one.
 row 787) is the mutating reconciliation: the worker answers with its receipt for the exact home prompt
 under the home binding's execution lease, and when it has none it records `AdmissionRejected(not_received)`
 under the admission lock, so a submit that arrives later is refused and the home settles the turn once
-with that reason (no automatic replay). A worker that no longer holds the leased agent (a restart, a
+with that reason (no automatic replay, except once right after a broken direct link, below). A worker that no longer holds the leased agent (a restart, a
 dropped lease) and kept no receipt of the prompt answers `not_received` for that lease too, once the
 caller's retained binding authorizes it. Its admission of a prompt the restart interrupted, left
 `Dispatching` or waiting for memory, it settles durably too: `not_received` before the prompt's provider
 run was bound, `interrupted` after, when the turn may have started. The home settles only on this encrypted answer after its usual
 receipt checks; a relay error, which the relay reports before the worker's key is checked, keeps the
 prompt in reconciliation.
+When the direct link broke before the answer to a submit and the relay did not repeat it, the home first asks
+the worker, for up to 30 s, with `GetLeasedPromptReceipt`. It sends the prompt once more, under the same
+prompt id, only on the worker's own word that it never arrived: the worker holds the leased agent and has no
+receipt, or, when that agent is gone, it answers `not_received` to `ReconcileLeasedPromptReceipt`; the home
+then renews the agent first. No answer, any other answer or a second broken link sends nothing and leaves
+the prompt in reconciliation.
 `GetLeasedPromptReceipt` stays read-only; the lease probe relies on it changing nothing. A leased turn's completion
 settles the home task as a local turn does, so delegators wake, and a leased
 run's `chariox.events.*` calls are forwarded home over `ForwardMetaRuntimeTool`

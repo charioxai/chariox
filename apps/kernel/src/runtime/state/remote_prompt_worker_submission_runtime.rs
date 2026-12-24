@@ -84,7 +84,7 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
     let mut account_reinstall_used = false;
     let mut binding_refresh_used = false;
     let mut unanswered_resend_used = false;
-    let transport_retry_started_at = tokio::time::Instant::now();
+    let mut transport_retry_started_at = tokio::time::Instant::now();
     #[cfg(test)]
     super::remote_prompt_dispatch_execution_runtime::record_remote_prompt_dispatch_test_stage(
         &dispatch.prompt_id,
@@ -254,6 +254,8 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
                     match said {
                         UnansweredRemotePrompt::NeverArrived => {
                             clear_reconciliation_pending_or_defer(state, dispatch)?;
+                            // Asking may have used up the retry window; the second try gets its own.
+                            transport_retry_started_at = tokio::time::Instant::now();
                             continue;
                         }
                         UnansweredRemotePrompt::NeverArrivedAndAgentGone
@@ -263,6 +265,7 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
                             binding_refresh_used = true;
                             refresh_remote_prompt_binding(state, dispatch).await?;
                             remote_prompt_account_if_needed(state, dispatch).await?;
+                            transport_retry_started_at = tokio::time::Instant::now();
                             continue;
                         }
                         UnansweredRemotePrompt::NeverArrivedAndAgentGone
