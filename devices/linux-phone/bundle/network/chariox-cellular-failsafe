@@ -312,7 +312,11 @@ class NmFailsafeSystem:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.info("cellular-failsafe: watching (auto-restore wwan+modem+wifi after %ds outage)", FAILSAFE_SECS)
-    watch = ConnectivityWatch()
+    try:
+        watch = ConnectivityWatch()
+    except Exception as exc:  # no PyGObject or no system bus; the service starts the program again
+        logging.error("cellular-failsafe: cannot listen to NetworkManager on the system bus: %s", exc)
+        return 1
     failsafe = Failsafe(NmFailsafeSystem(watch))
     while True:
         watch.wait(failsafe.tick().connectivity)

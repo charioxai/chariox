@@ -11,6 +11,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bundle" / "network" / "chariox-cellular-failsafe"
 loader = importlib.machinery.SourceFileLoader("chariox_cellular_failsafe", str(SCRIPT))
@@ -122,6 +123,33 @@ class ConnectivityWatchTest(unittest.TestCase):
         system = mod.NmFailsafeSystem(FakeWatch("full"))
         system._run = lambda *argv, **_: self.fail(f"started {argv}")
         self.assertTrue(system.observe().healthy)
+
+
+class StartTest(unittest.TestCase):
+    def start(self, gi):
+        names = ("gi", "gi.repository")
+        saved = {name: sys.modules.get(name) for name in names}
+
+        def restore():
+            for name, module in saved.items():
+                sys.modules.pop(name, None)
+                if module is not None:
+                    sys.modules[name] = module
+
+        self.addCleanup(restore)
+        sys.modules["gi"], sys.modules["gi.repository"] = gi, gi
+        with self.assertLogs(level=logging.ERROR) as logs:
+            self.assertEqual(mod.main(), 1)
+        return logs.output[-1]
+
+    def test_a_missing_bus_library_ends_the_program_with_the_reason(self):
+        self.assertRegex(self.start(None), "cannot listen to NetworkManager.*gi")
+
+    def test_a_missing_system_bus_ends_the_program_with_the_reason(self):
+        gi = mock.MagicMock()
+        gi.repository = gi
+        gi.Gio.DBusProxy.new_for_bus_sync.side_effect = RuntimeError("Could not connect: No such file or directory")
+        self.assertIn("Could not connect: No such file or directory", self.start(gi))
 
 
 class CellularFailsafeTest(unittest.TestCase):
