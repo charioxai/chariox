@@ -597,7 +597,7 @@ pub(crate) fn refresh_opencode_account_for_usage(
         &updated.profile_id,
         observed.services,
     )?;
-    if observed.go_usage_unavailable {
+    if matches!(observed.go_usage, OpenCodeGoUsage::Unavailable) {
         return Ok(
             crate::account_profile::ProviderAccountUsageSnapshot::unavailable(
                 &profile.profile_id,
@@ -605,7 +605,12 @@ pub(crate) fn refresh_opencode_account_for_usage(
             ),
         );
     }
-    Ok(observed.usage)
+    Ok(opencode_usage_snapshot(
+        &profile.profile_id,
+        &environment,
+        observed.go_usage,
+        observed_at_ms,
+    ))
 }
 
 fn saved_claude_token_observation(
@@ -752,13 +757,19 @@ fn refresh_provider_account_profile_observation(
                 sync_opencode_companion,
             )?;
             opencode_services = Some(observed.services);
-            preserve_existing_usage = observed.go_usage_unavailable
+            preserve_existing_usage = matches!(observed.go_usage, OpenCodeGoUsage::Unavailable)
                 && profile
                     .usage
                     .meters
                     .iter()
                     .any(|meter| meter.source == "opencode.go_usage");
-            (observed.status, observed.usage)
+            let usage = opencode_usage_snapshot(
+                &profile.profile_id,
+                &environment,
+                observed.go_usage,
+                observed_at_ms,
+            );
+            (observed.status, usage)
         }
         Some("antigravity") => {
             if reload_codex_endpoint {
@@ -1048,8 +1059,9 @@ fn run_opencode_auth_list(
 struct ObservedOpenCodeProfile {
     status: ProviderAuthStatus,
     services: Vec<crate::account_profile::ProviderAccountService>,
-    usage: crate::account_profile::ProviderAccountUsageSnapshot,
-    go_usage_unavailable: bool,
+    /// What the account's plan reports. Local token counts are read only for a usage request
+    /// (`opencode_usage_snapshot`): they start OpenCode once more.
+    go_usage: OpenCodeGoUsage,
 }
 
 fn observe_opencode_profile(
@@ -1150,13 +1162,10 @@ fn observe_opencode_profile(
         &services,
         go_probe.identity.as_deref(),
     )?;
-    let go_usage_unavailable = matches!(go_probe.usage, OpenCodeGoUsage::Unavailable);
-    let usage = opencode_usage_snapshot(profile_id, environment, go_probe.usage, observed_at_ms);
     Ok(ObservedOpenCodeProfile {
         status,
         services,
-        usage,
-        go_usage_unavailable,
+        go_usage: go_probe.usage,
     })
 }
 

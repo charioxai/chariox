@@ -469,3 +469,58 @@ fn row1435_authenticated_login_recheck_uses_10_minute_cadence() {
         "unknown login checks immediately"
     );
 }
+
+/// Every start of OpenCode costs a phone seconds of full processor load, so the look for logins
+/// at a kernel start asks only what it needs. The token counts stay with a usage request.
+#[test]
+fn looking_for_logins_does_not_start_opencode_for_token_counts() {
+    crate::test_support::isolated_env_test!();
+    let machine = Machine::new("opencode-starts");
+    let calls = machine.home.join("opencode-calls");
+    let opencode = machine.home.join("fake-bin").join("opencode");
+    std::fs::write(
+        &opencode,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$1" in
+  stats) printf '{{"tokens":1234,"cost":0.42}}\n' ;;
+  --version) printf '1.19.0\n' ;;
+esac
+"#,
+            calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("CHARIOX_OPENCODE_BIN", &opencode);
+    let read_calls = || {
+        std::fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let registry = machine.open_registry();
+    machine.discover(&registry);
+
+    assert_eq!(read_calls(), ["auth list", "--version"]);
+
+    let profile = registry.get(OWNER, "opencode", "default").unwrap();
+    assert_eq!(profile.detected_provider_version.as_deref(), Some("1.19.0"));
+    crate::local::provider_requests::refresh_provider_account_profile_with_config(
+        &registry,
+        OWNER,
+        "opencode",
+        &profile.profile_id,
+        &DaemonConfig::for_tests(),
+    )
+    .unwrap();
+    assert!(read_calls().contains(&"stats --format json".to_owned()));
+    let usage = registry.get(OWNER, "opencode", "default").unwrap().usage;
+    assert!(usage
+        .meters
+        .iter()
+        .any(|meter| meter.meter_id == "local/tokens" && meter.used == Some(1234.0)));
+}
