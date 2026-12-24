@@ -59,7 +59,7 @@ fn open(desk: &Desk, open: bool) {
         .owned
         .session_store
         .write()
-        .open_agent_trigger_to_everybody(&desk.session, &desk.trigger, open)
+        .open_agent_trigger_to_everybody(&desk.session, &desk.trigger, open, None)
         .unwrap();
 }
 
@@ -387,7 +387,7 @@ async fn sending_again_answers_with_the_visitors_page_and_only_at_their_own_addr
         .owned
         .session_store
         .write()
-        .open_agent_trigger_to_everybody(&desk.session, &other, true)
+        .open_agent_trigger_to_everybody(&desk.session, &other, true, None)
         .unwrap();
     let elsewhere = address(&desk.session, &other);
     assert!(ask_at(&desk, &elsewhere, "ada-key", again(&ada))

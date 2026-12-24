@@ -233,6 +233,10 @@ pub struct AgentTrigger {
     /// turns it on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     open_to_everybody: bool,
+    /// Protocol 1096: the address strangers open, as Cloud gave it out. It stays the same when the
+    /// owner shuts it and opens it again; a machine that is not linked has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_url: Option<String>,
     #[serde(skip)]
     dispatch_in_flight: bool,
     #[serde(skip)]
@@ -275,6 +279,7 @@ impl AgentTrigger {
             responsible_for: None,
             replaced_listener: None,
             open_to_everybody: false,
+            public_url: None,
         })
     }
 
@@ -315,6 +320,7 @@ impl AgentTrigger {
             responsible_for: None,
             replaced_listener: None,
             open_to_everybody: false,
+            public_url: None,
         }
     }
 
@@ -358,6 +364,7 @@ impl AgentTrigger {
             responsible_for: None,
             replaced_listener: None,
             open_to_everybody: false,
+            public_url: None,
         }
     }
 
@@ -599,6 +606,14 @@ impl AgentTrigger {
 
     pub fn open_to_everybody(&self) -> bool {
         self.open_to_everybody
+    }
+
+    pub fn public_url(&self) -> Option<&str> {
+        self.public_url.as_deref()
+    }
+
+    pub(crate) fn set_public_url(&mut self, url: Option<String>) {
+        self.public_url = url;
     }
 
     /// Only an HTTP trigger has an address to open.

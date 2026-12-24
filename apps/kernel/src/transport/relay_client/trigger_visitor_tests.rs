@@ -57,7 +57,7 @@ impl Address {
                 .id()
                 .to_string();
             sessions
-                .open_agent_trigger_to_everybody(session.id(), &trigger, open)
+                .open_agent_trigger_to_everybody(session.id(), &trigger, open, None)
                 .unwrap();
             trigger
         };

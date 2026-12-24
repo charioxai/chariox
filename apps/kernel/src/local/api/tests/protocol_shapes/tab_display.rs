@@ -60,7 +60,7 @@ fn row487_display_resize_rebind_1015_shape_is_pinned() {
     let bytes = include_bytes!("browser-display-resize-rebind-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "d6c652273a2a6ab8bcd3f9d4050ae991a1bdd214233d951da90ebbfb5c5bce72"
+        "5a91955e62ee41ff6c3f1727d6f9580ff08ee4ae946395a2eabca926cd236bfc"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
