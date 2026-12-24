@@ -47,10 +47,10 @@ export const lockScreenStyles = `
   pointer-events: none;
   background: linear-gradient(var(--body-glass), transparent 38%, var(--body-glass));
 }
-/* The words are read on the same ground as the passcode page, whatever the wallpaper shows there. */
 .terminal-os .device-lock-screen[data-lock-talk-shown="true"]::before,
 .terminal-os .device-lock-screen[data-lock-stage="pin"]::before,
 .terminal-os .device-lock-screen[data-lock-stage="emergency"]::before {
+  /* The words are read on the same ground as the passcode page, whatever the wallpaper shows there. */
   background: var(--body-glass);
   backdrop-filter: var(--frost);
   -webkit-backdrop-filter: var(--frost);
