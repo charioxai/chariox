@@ -64,7 +64,7 @@ export const PhoneInCall = memo(function PhoneInCall({
   readonly handOverUnavailable?: CallAgentUnavailable | null | undefined
   /** The agent is starting; the person still talks. */
   readonly handingOver?: boolean | undefined
-  /** The phone is locked: the button alone, no line for the agent. */
+  /** The phone is locked: the button alone, no line for the agent. Its place stays empty, so nothing moves with the lock. */
   readonly locked?: boolean | undefined
   readonly kernelId?: KernelId | undefined
   readonly onLeaveCall?: (() => void) | undefined
@@ -153,6 +153,7 @@ export const PhoneInCall = memo(function PhoneInCall({
             onChange={event => setInstruction(event.currentTarget.value)} />
         </form>
       ) : null}
+      {canHandOver && !handingOver && locked ? <div className="phone-hand-over" aria-hidden="true" /> : null}
 
       <div className={isRingingIn ? "phone-incall-primary" : "phone-incall-primary phone-conversation-actions"}>
         {isRingingIn ? (

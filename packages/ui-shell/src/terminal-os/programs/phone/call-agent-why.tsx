@@ -20,7 +20,7 @@ export const callAgentWhyStyles = `
 .terminal-os [data-hand-over-instruction]::placeholder { color: var(--muted); opacity: 1; }
 .terminal-os [data-hand-over-instruction]:focus-visible { outline: calc(var(--px) * 2) solid var(--pane-focus-border); outline-offset: var(--px); }
 /* As high as the line for the agent in the ringing screen: the buttons stay where they are when one replaces the other. */
-.terminal-os :is(.incoming-call-screen, .phone-incall) .call-agent-why, .terminal-os .phone-incall .phone-hand-over > input[data-hand-over-instruction][data-hand-over-instruction] { height: auto; min-height: calc(var(--px) * 58); }
+.terminal-os :is(.incoming-call-screen, .phone-incall) .call-agent-why, .terminal-os .phone-incall > div.phone-hand-over, .terminal-os .phone-incall .phone-hand-over > input[data-hand-over-instruction][data-hand-over-instruction] { height: auto; min-height: calc(var(--px) * 58); }
 `
 
 export const CallAgentConnecting = memo(function CallAgentConnecting() {
