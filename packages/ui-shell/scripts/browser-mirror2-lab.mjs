@@ -32,19 +32,19 @@ if (process.argv[2] !== 'child') {
   await chmod(root, 0o755); await mkdir(output, { recursive: true });
   let code = 1;
   try {
-    const repo = path.join(here, '../..');
+    const repo = path.join(here, '../../..');
     const source = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
     const dirty = execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: repo, encoding: 'utf8' }).trim();
     await cp(path.join(here, 'browser-mirror2-lab.mjs'), path.join(root, 'run.mjs'));
-    await cp(path.join(here, 'browser-mirror-metrics.mjs'), path.join(root, 'browser-mirror-metrics.mjs'));
+    await cp(path.join(here, '../../kernel-client/browser-mirror-metrics.mjs'), path.join(root, 'browser-mirror-metrics.mjs'));
     if (process.env.MIRROR_LAB_SCENARIOS) await cp(process.env.MIRROR_LAB_SCENARIOS, path.join(root, 'scenarios.mjs'));
     await mkdir(path.join(root, 'controller'));
     const docker = path.join(repo, 'apps/kernel/slice-linux-docker/docker');
     for (const name of await readdir(docker)) if (name.endsWith('.mjs') && !name.includes('.test.')) await cp(path.join(docker, name), path.join(root, 'controller', name));
     await mkdir(path.join(root, 'client'));
-    execFileSync(process.env.MIRROR_LAB_ESBUILD ?? path.join(tools, '.bin/esbuild'), [path.join(here, 'src/browser-mirror2.ts'), '--bundle', '--format=esm', '--target=es2022', `--outfile=${path.join(root, 'client/mirror2.js')}`], { stdio: 'inherit' });
-    execFileSync(process.env.MIRROR_LAB_ESBUILD ?? path.join(tools, '.bin/esbuild'), [path.join(here, 'src/browser-mirror.ts'), '--bundle', '--format=esm', '--target=es2022', `--outfile=${path.join(root, 'client/mirror1.js')}`], { stdio: 'inherit' });
-    execFileSync(process.env.MIRROR_LAB_ESBUILD ?? path.join(tools, '.bin/esbuild'), [path.join(here, 'src/browser-mirror2-security.ts'), '--bundle', '--format=esm', '--platform=node', `--outfile=${path.join(root, 'client/security.mjs')}`], { stdio: 'inherit' });
+    execFileSync(process.env.MIRROR_LAB_ESBUILD ?? path.join(tools, '.bin/esbuild'), [path.join(here, '../src/kernel/browser-mirror2.ts'), '--alias:@chariox/kernel-transport=' + path.join(here, '../../kernel-transport/src'), '--bundle', '--format=esm', '--target=es2022', `--outfile=${path.join(root, 'client/mirror2.js')}`], { stdio: 'inherit' });
+    execFileSync(process.env.MIRROR_LAB_ESBUILD ?? path.join(tools, '.bin/esbuild'), [path.join(here, '../../kernel-client/src/browser-mirror.ts'), '--bundle', '--format=esm', '--target=es2022', `--outfile=${path.join(root, 'client/mirror1.js')}`], { stdio: 'inherit' });
+    execFileSync(process.env.MIRROR_LAB_ESBUILD ?? path.join(tools, '.bin/esbuild'), [path.join(here, '../src/kernel/browser-mirror2-security.ts'), '--bundle', '--format=esm', '--platform=node', `--outfile=${path.join(root, 'client/security.mjs')}`], { stdio: 'inherit' });
     const playwright = path.dirname(execFileSync('node', ['-e', 'console.log(require.resolve("playwright-core/package.json"))'], { cwd: path.dirname(tools), encoding: 'utf8' }).trim());
     await cp(playwright, path.join(root, 'node_modules/playwright-core'), { recursive: true, dereference: true });
     for (const name of ['home', 'evidence']) { await mkdir(path.join(root, name), { mode: 0o700 }); await chown(path.join(root, name), labUid, labUid); }

@@ -7,7 +7,7 @@ import { browserDialogMinimumProtocol, browserRoomOwnershipMinimumProtocol, kern
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import { Mirror2Retention } from "../kernel/browser-mirror2-retention.js"
 import type { BrowserResizeCache } from "./browser-resize.js"
-import { browserDeviceScaleFactor, browserMuteMinimumProtocol, supportsBrowserMirror, supportsBrowserMirror2, supportsBrowserMute } from "./mirror-policy.js"
+import { browserDeviceScaleFactor, browserMuteMinimumProtocol, supportsBrowserMirror2, supportsBrowserMute } from "./mirror-policy.js"
 import { browserHomeUrl } from "./omnibox.js"
 import { browserBeingRestarted, browserFailureReason } from "./diagnostics.js"
 import type { DisplayReadiness } from "./display-readiness.js"
@@ -147,7 +147,7 @@ export class KernelBrowserController {
     if (retained.some(view => view.tab.tab_id === tabId && view.generation === this.generation)) return
     this.clearWarmRetryTimer()
     const view: BrowserView = { tab, generation: this.generation, client: this.guarded(client, this.binding), warming: true,
-      deviceScaleFactor: supportsBrowserMirror(client.localDaemonProtocolVersion) ? browserDeviceScaleFactor() : 1, attachmentRevision: ++this.revision }
+      deviceScaleFactor: browserDeviceScaleFactor(), attachmentRevision: ++this.revision }
     this.recent = this.warm([view, ...retained.filter(other => other.tab.tab_id !== tabId)], this.current.deviceScaleFactor)
     this.publish()
   }
@@ -655,7 +655,7 @@ export class KernelBrowserController {
     this.error = null; this.actionError = null
     const previous = this.current, retain = supportsBrowserMirror2(client.localDaemonProtocolVersion)
     this.releaseUnusedSubscription(previous)
-    const deviceScaleFactor: 1 | 2 = supportsBrowserMirror(client.localDaemonProtocolVersion) ? browserDeviceScaleFactor() : 1
+    const deviceScaleFactor: 1 | 2 = retain ? browserDeviceScaleFactor() : 1
     const retained = retain ? this.retained : []
     const kept = retain && !force ? retained.find(view => view.tab.tab_id === tab.tab_id && view.generation === generation && view.deviceScaleFactor === deviceScaleFactor) : undefined
     this.recent = retain ? this.warm([...(previous && !force ? [previous] : []), ...retained].filter(view => view !== kept && view.tab.tab_id !== tab.tab_id), kept?.deviceScaleFactor ?? deviceScaleFactor) : []
@@ -666,7 +666,7 @@ export class KernelBrowserController {
   syncDeviceScaleFactor(next?: 1 | 2): boolean {
     this.sync()
     const current = this.current
-    if (!current || !supportsBrowserMirror(current.client.localDaemonProtocolVersion)) return false
+    if (!current || !supportsBrowserMirror2(current.client.localDaemonProtocolVersion)) return false
     const scale: 1 | 2 = next ?? browserDeviceScaleFactor()
     const filtered = this.recent.filter(view => view.deviceScaleFactor === scale)
     if (current.deviceScaleFactor === scale) {
@@ -1247,43 +1247,18 @@ export class KernelBrowserController {
     this.publish()
     const guarded = this.guarded(client, binding, op === "open" ? undefined : target!.tab_id)
     try {
-      const mirror = supportsBrowserMirror(client.localDaemonProtocolVersion)
       // Without geometry negotiation the native host retains its default grid.
-      let deviceScaleFactor = old?.deviceScaleFactor ?? (mirror ? browserDeviceScaleFactor() : 1)
+      const deviceScaleFactor = old?.deviceScaleFactor ?? (v2 ? browserDeviceScaleFactor() : 1)
       // Protocol 1024: attach Mirror2 options inline on foreground desktop open so the kernel returns
       // the subscription and initial snapshot in one round trip (narrow mobile panes still negotiate layout).
       const mobileLayout = typeof window !== "undefined" && window.innerWidth < 1280
       const inlineMirror = op === "open" && v2 && !mobileLayout && (client.localDaemonProtocolVersion ?? 0) >= 1024
         ? { device_scale_factor: deviceScaleFactor, wire: 2 as const, navigation_preview: true as const, font_requirements: true as const, font_absent: true as const, viewport_first: true as const, visited_links: true as const, layout_delta: true as const, inline_initial_packet: true as const }
         : undefined
-      let response = await guarded.send<{ KernelBrowser: { result: Result } }>({ KernelBrowser: { command: {
-        op, ...(op === "open" ? {} : { tab_id: target!.tab_id, generation: op === "close" ? this.generation : old!.generation }), ...(url !== undefined ? { url: op === "open" && mirror && !v2 ? "about:blank" : url } : {}), ...(inlineMirror ? { mirror_subscribe: inlineMirror } : {}),
+      const response = await guarded.send<{ KernelBrowser: { result: Result } }>({ KernelBrowser: { command: {
+        op, ...(op === "open" ? {} : { tab_id: target!.tab_id, generation: op === "close" ? this.generation : old!.generation }), ...(url !== undefined ? { url } : {}), ...(inlineMirror ? { mirror_subscribe: inlineMirror } : {}),
       } } })
       // A v2 Tab opens on its page in one round trip; the view attaches while it loads.
-      if (op === "open" && mirror && !v2) {
-        // Before v2 the viewer's density was selected on the blank page before navigation.
-        const opened = response.KernelBrowser?.result
-        if (!opened?.tab_id || !Number.isSafeInteger(opened.generation)) throw new Error("Browser tab unavailable.")
-        const target = { tab_id: opened.tab_id, generation: opened.generation }
-        let subscription: string | undefined, negotiatedDisplay = false
-        try {
-          try {
-            const prepared = await guarded.send<{KernelBrowser:{result:{subscription_id:string}}}>({KernelBrowser:{command:{op:"mirror_subscribe",...target,device_scale_factor:deviceScaleFactor}}})
-            subscription = prepared.KernelBrowser.result.subscription_id
-          } catch {
-            // A protocol-capable kernel can have mirroring disabled. The shared
-            // display path also selects geometry before navigation.
-            negotiatedDisplay = true
-            const prepared = await guarded.send<{KernelBrowser:{result:{subscription_id:string}}}>({KernelBrowser:{command:{op:"display_subscribe",...target,device_scale_factor:deviceScaleFactor,codecs:["png"],bitrate:4_000_000}}}).catch(() => null)
-            subscription = prepared?.KernelBrowser.result.subscription_id
-            if(!prepared)deviceScaleFactor=1 // no negotiation: native host keeps its default pixel grid
-          }
-          response = await guarded.send({KernelBrowser:{command:{op:"navigate",...target,url}}})
-          response.KernelBrowser.result.tab_id = opened.tab_id
-        } finally {
-          if (subscription) await guarded.send({KernelBrowser:{command:{op:negotiatedDisplay ? "unsubscribe" : "mirror_close",subscription_id:subscription,generation:target.generation}}}).catch(() => {})
-        }
-      }
       const result = response.KernelBrowser?.result
       const inlineSubscription = op === "open" && result?.mirror_subscription && typeof result.mirror_subscription === "object" ? result.mirror_subscription : undefined
       const closeInlineSubscription = () => {

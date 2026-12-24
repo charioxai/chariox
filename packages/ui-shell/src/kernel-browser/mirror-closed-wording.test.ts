@@ -4,7 +4,6 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { browserFailureReason } from "./diagnostics.js"
 import { browserViewInterrupted } from "./failure-wording.js"
-import { MirrorFlowClosed } from "./mirror-transport.js"
 
 // The mirrors now throw their fixed "closed" messages without the "MP-08: " tracker prefix; older builds sent them with
 // the prefix. Either way a closed mirror or region reads as the page view being closed, not as an unexpected problem.
@@ -26,10 +25,6 @@ for (const message of messages) {
     assert.equal(browserViewInterrupted(`MP-08: ${message}`), closed)
   })
 }
-
-test("a closed mirror flow reads as the page view being closed", () => {
-  assert.equal(browserViewInterrupted(browserFailureReason(new MirrorFlowClosed(new Error("socket reset at https://example.test/private")))), closed)
-})
 
 test("only the fixed closed wording passes through; other text stays redacted", () => {
   for (const message of ["mirror closed at https://example.test/private", "region surface retired for https://example.test/private", "mirror closed during private-step"]) {

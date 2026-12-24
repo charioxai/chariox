@@ -113,7 +113,6 @@
     "./room-workflows": "./dist/room-workflows.js",
     "./room-workflows-controller": "./dist/room-workflows-controller.js",
     "./browser-mirror": "./dist/browser-mirror.js",
-    "./browser-mirror2": "./dist/browser-mirror2.js",
     "./agent-task-state": "./dist/agent-task-state.js",
     "./ipc-runtime-identity-requests": "./dist/ipc-runtime-identity-requests.js",
     "./context-transfer-types": "./dist/context-transfer-types.js",

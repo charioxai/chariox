@@ -89,7 +89,6 @@ test("Row 1449: hidden prefetched background tabs do not preload or open a parke
     onError() {},
     onMirror() {},
   }, {
-    mirror: async () => { throw Error("v1 unused") },
     mirror2: async (_client, _container, _binding, callbacks) => {
       const mirror = {
         renderer: { frame: fakeFrame, painted: true, documentId: "doc-1" },
@@ -148,7 +147,6 @@ test("Row 1449: hiding a foreground tab before the 200ms warm timer fires cancel
     onError() {},
     onMirror() {},
   }, {
-    mirror: async () => { throw Error("v1 unused") },
     mirror2: async (_client, _container, _binding, callbacks) => {
       const mirror = {
         renderer: { frame: fakeFrame, painted: true, documentId: "doc-1" },
@@ -199,7 +197,6 @@ test("row 1524: only a video that moves in the shown page holds the screen, neve
     container, canvas, watched: makeWatched(true), onMode() {}, onError() {}, onMirror() {},
     onMediaPlaying: value => { playing = value }, onVideoMoving: value => { moving = value },
   }, {
-    mirror: async () => { throw Error("v1 unused") },
     mirror2: async (_client, _container, _binding, callbacks) => {
       mirror = callbacks as Callbacks
       return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } as never

@@ -38,7 +38,10 @@ test('Row 1449: BrowserMirror2Renderer.apply() batches multi-resource restyles a
       remove: () => {},
       replaceWith: () => {},
       childNodes: [],
+      children: [],
       matches: () => false,
+      querySelector: () => null,
+      querySelectorAll: () => [],
     }
     attrsByNode.set(el, attrs)
     if (tag === 'style') {
@@ -69,6 +72,7 @@ test('Row 1449: BrowserMirror2Renderer.apply() batches multi-resource restyles a
     body: makeEl('body'),
     activeElement: null,
     adoptedStyleSheets: [],
+    getAnimations: () => [],
     createElement: (tag: string) => { const el = makeEl(tag); el.ownerDocument = fakeDoc; return el },
     createTextNode: (text: string) => ({ nodeType: 3, textContent: text }),
     createDocumentFragment: () => ({ nodeType: 11, appendChild: () => {}, childNodes: [] }),
@@ -92,6 +96,8 @@ test('Row 1449: BrowserMirror2Renderer.apply() batches multi-resource restyles a
   const container = {
     ownerDocument: iframe.ownerDocument,
     append: () => {},
+    children: [],
+    toggleAttribute: () => {},
   }
 
   const renderer = new BrowserMirror2Renderer(container as unknown as HTMLElement, async () => {})

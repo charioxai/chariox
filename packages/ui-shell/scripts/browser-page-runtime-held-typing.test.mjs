@@ -114,7 +114,6 @@ test("Row 1449: navigation preview paint immediately flushes held canvas typing 
       onMirror: () => {},
     },
     {
-      mirror: async () => { throw new Error("unused v1") },
       preloadDisplay: () => {},
       mirror2: async (_transport, _container, _binding, hooks) => {
         mirrorHooks = hooks
@@ -217,7 +216,6 @@ test("Row 1449: mirror paint clears stale held canvas typing so 15s video drop e
       onMirror: () => {},
     },
     {
-      mirror: async () => { throw new Error("unused v1") },
       preloadDisplay: () => {},
       mirror2: async (_transport, _container, _binding, hooks) => {
         mirrorHooks = hooks

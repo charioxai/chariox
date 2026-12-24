@@ -8,21 +8,19 @@ import { browserInputRefused, browserVideoInterrupted, browserViewInterrupted } 
 import { type BrowserViewport } from "./input.js"
 import { browserReadCadence } from "./read-cadence.js"
 import { watchElement, type Watched } from "./watched.js"
-import { attachBrowserMirror } from "../kernel/browser-mirror.js"
 import { attachBrowserMirror2, type Mirror2Packet } from "../kernel/browser-mirror2.js"
 import { Mirror2Retention } from "../kernel/browser-mirror2-retention.js"
 import type { Mirror2Action, Mirror2ContextMenuRequest } from "../kernel/browser-mirror2-types.js"
 import { browserWindowDisplayMinimumProtocol, type attachBrowserDisplay, type BrowserBinding } from "./display.js"
-import { mirrorRequiresVideo, supportsBrowserLiveResize, supportsBrowserMirror, supportsBrowserMirror2 } from "./mirror-policy.js"
+import { supportsBrowserLiveResize, supportsBrowserMirror2 } from "./mirror-policy.js"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
-import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
+import { isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
 import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type TypingAction } from "../kernel/mirror-typing-hold.js"
 import { captureRecoveryTyping, type RecoveryCapture } from "./recovery-typing.js"
 import { staysOnSite, type ShownPage } from "../kernel/mirror-input-page.js"
 import { LinkProbe } from "@chariox/kernel-transport/link-probe"
 import { Mirror2RegionConsumer, pageRegionMinimumProtocolVersion, type Mirror2RegionBinding } from '../kernel/browser-mirror2-regions.js'
-import { BrowserMirrorFlow, MirrorAttachmentChanged, MirrorFlowClosed } from "./mirror-transport.js"
 
 const UNWATCHED="unwatched"
 export type BrowserPaintMode = "mirror" | "video" | "recovering" | "unavailable"
@@ -31,9 +29,6 @@ export type BrowserPaintMode = "mirror" | "video" | "recovering" | "unavailable"
 export const paintNotice=(mode:BrowserPaintMode|null,preview:boolean):string|null=>mode==="video"&&!preview?"Video fallback":null
 /** kernels from 454 serve protected video; their errors recover in place. */
 export const browserVideoRecoveryMinimumProtocol = 454
-/** from 516 the kernel orders a mirror read behind the viewer's
- * earlier mirror input, so a read written right behind a key carries its echo. */
-export const browserMirrorOrderedReadMinimumProtocol = 516
 // A teardown step that never answers (a display attach still in flight, a close behind a stalled relay request)
 // must not stop the viewer from re-binding to the native document: the late step releases itself when it settles.
 async function bounded(work:Promise<unknown>|undefined,ms:number):Promise<void>{
@@ -91,7 +86,7 @@ const RESIZE_RECONNECT_MS=3000,RESIZE_RETRY_MS=40,RESIZE_RETRIES=40
 const RESIZE_APPLIED=Error("resize applied")
 export function startBrowserPage(options: {
   client: UserAppKernelClient; binding: BrowserBinding; container: HTMLElement; canvas: HTMLCanvasElement
-  onMode(mode: BrowserPaintMode, preview?: string): void; onError(message: string): void; onMirror(mirror: Mirror, wire: 1 | 2): void
+  onMode(mode: BrowserPaintMode, preview?: string): void; onError(message: string): void; onMirror(mirror: Mirror): void
   /** A visible change, excluding empty mirror heartbeats; hosts may retain an idle preview. */
   onChanged?(): void
   /** Row 487: the video put a frame of a new page size on screen. The host places the canvas for it in the same frame: a kept
@@ -138,8 +133,8 @@ export function startBrowserPage(options: {
   displayReady?: DisplayReadiness
   /** Row 668: initial backoff before standalone display-readiness `state` probes (default 1000 ms). */
   displayReadyProbeMs?: number
-}, adapters: {mirror:typeof attachBrowserMirror;mirror2?:typeof attachBrowserMirror2;display:(...args:Parameters<typeof attachBrowserDisplay>)=>Promise<Display>;preloadDisplay?:(document:Document)=>void} = {mirror:attachBrowserMirror,mirror2:attachBrowserMirror2,display:attachOptionalDisplay,preloadDisplay:preloadOptionalDisplay}) {
-  let active=true, mirror: Awaited<ReturnType<typeof attachBrowserMirror>>|undefined, mirror2: Mirror2|undefined, display: Display|undefined
+}, adapters: {mirror2?:typeof attachBrowserMirror2;display:(...args:Parameters<typeof attachBrowserDisplay>)=>Promise<Display>;preloadDisplay?:(document:Document)=>void} = {mirror2:attachBrowserMirror2,display:attachOptionalDisplay,preloadDisplay:preloadOptionalDisplay}) {
+  let active=true, mirror2: Mirror2|undefined, display: Display|undefined
   let pendingSubscription: Record<string, unknown> | undefined = options.initialMirrorSubscription
   const closePendingSubscription = () => {
     const unused = pendingSubscription; pendingSubscription = undefined
@@ -150,7 +145,6 @@ export function startBrowserPage(options: {
   const retryAbort=new AbortController()
   const displayReady=options.displayReady
   const ownWatch=options.watched?undefined:watchElement(options.displayRoot??options.container),watched:Watched=options.watched??ownWatch!
-  let flow: BrowserMirrorFlow | undefined
   const cadence=browserReadCadence(options.canvas.ownerDocument)
   const started=performance.now()
   const diagnostic=(stage:string,error:unknown,extra:Partial<BrowserPageDiagnostic>={})=>{
@@ -158,7 +152,6 @@ export function startBrowserPage(options: {
     const event={stage,reason,elapsed_ms:Math.round(performance.now()-started),...(detail?{detail}:{}),...extra}
     options.onDiagnostic?.(event);emitBrowserDiagnostic(options.container,event)
   }
-  let signature:string|undefined
   let mirrorViewport:BrowserViewport|null=null
   let mirrorPixels:{width:number;height:number}|null=null
   let transition:BrowserNavigationTransition|undefined
@@ -423,7 +416,7 @@ export function startBrowserPage(options: {
       // The renderer advances its sequence offscreen until content is visible.
       if (mirror2?.renderer.painted === false) { mirrorSelection=undefined; return }
       if (mirror2 && paintedFrame !== mirror2.renderer.frame) {
-        paintedFrame=mirror2.renderer.frame;options.onMirror(mirror2,2)
+        paintedFrame=mirror2.renderer.frame;options.onMirror(mirror2)
       }
       const selected=packet.selection
       mirrorSelection=selected===undefined?undefined:!!selected&&(selected.anchor_id!==selected.focus_id||selected.anchor_offset!==selected.focus_offset)
@@ -513,7 +506,7 @@ export function startBrowserPage(options: {
       if (!bgMode) {
         mirror2=attached
         paintedFrame=attached.renderer.frame
-        options.onMirror(attached,2)
+        options.onMirror(attached)
       } else if (pendingBgPacket && attached.renderer.painted !== false) {
         present(pendingBgPacket)
       }
@@ -627,59 +620,6 @@ export function startBrowserPage(options: {
         }
       }
       return
-    }
-    if (supportsBrowserMirror(options.client.localDaemonProtocolVersion)) {
-      let staleRefusals=0, retry=false
-      do {
-        if(displayReady&&!displayReady.value){await waitForReadiness(displayReady,retryAbort.signal);if(!active)return}
-        retry=false
-        let failed: unknown
-        const orderedRead=(options.client.localDaemonProtocolVersion??0)>=browserMirrorOrderedReadMinimumProtocol
-        const attachmentFlow:BrowserMirrorFlow=flow=new BrowserMirrorFlow(async r=>{
-          const input=(r as {KernelBrowser?:{command?:{op?:string}}}).KernelBrowser?.command?.op==="mirror_input"
-          if(input&&options.inputAllowed?.()===false)return {KernelBrowser:{result:{}}}
-          // The echo read follows the key onto the wire (queued behind any read in
-          // flight); older kernels read after the reply.
-          const result=await options.client.send(r,{timeoutMs:8000,retryOnTimeout:false,...(input&&orderedRead?{beforeSend:()=>queueMicrotask(()=>{cadence.wake();attachmentFlow.readBehind()})}:{})})
-          if(input&&!orderedRead)cadence.wake()
-          return result
-        },options=>mirror!.next(options))
-        try {
-          mirror=await adapters.mirror({protocolVersion:options.client.localDaemonProtocolVersion!,request:r=>attachmentFlow.request(r)},options.container,options.binding,error=>{failed=error})
-          if (!active) return
-          options.onMirror(mirror,1)
-          while (active) {
-            if (failed) throw failed
-            const packet=await attachmentFlow.advance()
-            if (!active) return
-            if (mirrorRequiresVideo(packet)) break
-            staleRefusals=0
-            mirrorViewport={width:packet.css_width,height:packet.css_height}
-            mirrorPixels={width:mirrorViewport.width*packet.device_scale_factor,height:mirrorViewport.height*packet.device_scale_factor}
-            options.onMode("mirror")
-            const next=packet.hash ? JSON.stringify([packet.hash,packet.tiles]) : undefined
-            const changed=next===undefined||next!==signature;signature=next
-            if(changed)options.onChanged?.()
-            await cadence.pause(changed)
-          }
-        } catch (error) {
-          const failure=failed??error
-          const refusal=failure instanceof MirrorFlowClosed?failure.cause:failure
-          if (active && ((displayReady && !displayReady.value) || isDisplayUnavailableError(refusal))) {
-            attachmentFlow.close();await mirror?.close().catch(()=>{});mirror=undefined
-            await waitUntilDisplayReady({client:options.client,ready:displayReady,signal:retryAbort.signal,active:()=>active,probeDelayMs:options.displayReadyProbeMs})
-            retry=active
-          } else {
-          // Refresh read-only state after a structured stale reference or host refusal.
-          // Closing the renderer drops queued gestures; no input is replayed.
-          retry=active&&(refusal instanceof MirrorAttachmentChanged||refusal instanceof BrowserKernelRequestError
-            &&(refusal.code==="user_domain_stale_reference"
-              ||refusal.code==="local_transport_error"&&(/\bMP-11: stale mirror input epoch\b/.test(refusal.message)
-                ||/\bkernel_browser_failed: MD-2: (?:host browser operation failed; refresh state or check host browser readiness|browser operation failed:)/.test(refusal.message))))
-            &&++staleRefusals<=2
-          }
-        } finally {attachmentFlow.close();await mirror?.close().catch(()=>{});mirror=undefined}
-      } while (active&&retry)
     }
     await video()
     if(videoUnavailable!==undefined&&active){options.onMode("unavailable");options.onError(browserViewInterrupted(browserFailureReason(videoUnavailable)))}
@@ -847,7 +787,7 @@ export function startBrowserPage(options: {
     shownPage.document_id=videoDocument()??shownPage.document_id
     if(!heldTyping.length){clearTimeout(heldTimer);heldTimer=undefined}
   }
-  const done=run().finally(async()=>{releaseHeld();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{})})
+  const done=run().finally(async()=>{releaseHeld();await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{})})
   return {
     /** Snapshot the current navigation commit epoch so stale history replies cannot overwrite newer commits. */
     historyEpoch(): number | undefined { return active ? previewHistoryEpoch?.() : undefined },
@@ -880,8 +820,8 @@ export function startBrowserPage(options: {
     /** The native document this view shows right now, when it shows one. */
     get documentId():string|undefined {return transition?.showing?transition.shownDocument:mirror2?.renderer.documentId||display?.documentId},
     get hasSelection():boolean|undefined {return mirrorSelection},
-    get pixelSize(): {width:number;height:number}|null {if(transition?.showing)return {width:options.canvas.width,height:options.canvas.height};if(mirror2?.renderer.painted===false)return null;return mirror||mirror2||heldMirror ? mirrorPixels : display&&options.canvas.width>1 ? {width:options.canvas.width,height:options.canvas.height} : null},
-    get viewport(): BrowserViewport | null {if(transition?.showing)return transition.viewport;if(mirror2?.renderer.painted===false)return null;return mirror||mirror2||heldMirror ? mirrorViewport : display?.viewport ?? null},
+    get pixelSize(): {width:number;height:number}|null {if(transition?.showing)return {width:options.canvas.width,height:options.canvas.height};if(mirror2?.renderer.painted===false)return null;return mirror2||heldMirror ? mirrorPixels : display&&options.canvas.width>1 ? {width:options.canvas.width,height:options.canvas.height} : null},
+    get viewport(): BrowserViewport | null {if(transition?.showing)return transition.viewport;if(mirror2?.renderer.painted===false)return null;return mirror2||heldMirror ? mirrorViewport : display?.viewport ?? null},
     async settleSelection() {
       if(transition?.showing)await Promise.all([...displayInputs])
       else if(mirror2){await mirror2.settleInput();await typing.drained(SELECTION_DRAIN_MS)}
@@ -915,6 +855,6 @@ export function startBrowserPage(options: {
       if(!display&&!transition?.showing){if(active)options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)
     },
-    async close() {active=false;closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
+    async close() {active=false;closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();cadence.close();await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
   }
 }

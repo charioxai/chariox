@@ -76,7 +76,7 @@ drill: try {
  relayFraming=ts.transpileModule(framingSource,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ES2022}}).outputText;
  receipt.relay_framing_sha256=createHash('sha256').update(framingSource).digest('hex');
  if(workload==='layout'){
-  const source=await readFile(path.resolve(here,'../../packages/kernel-client/src/browser-mirror2-security.ts'),'utf8');
+  const source=await readFile(path.resolve(here,'../../packages/ui-shell/src/kernel/browser-mirror2-security.ts'),'utf8');
   mirrorValidator=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ES2022}}).outputText;
   receipt.mirror_validator_sha256=createHash('sha256').update(source).digest('hex');
  }

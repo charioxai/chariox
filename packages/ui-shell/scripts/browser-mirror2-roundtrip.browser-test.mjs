@@ -9,7 +9,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {inflateRawSync,constants as zlib} from 'node:zlib';
 import {execFileSync} from 'node:child_process';
-import {KernelBrowserHost} from '../../apps/kernel/slice-linux-docker/docker/kernel-browser-host.mjs';
+import {KernelBrowserHost} from '../../../apps/kernel/slice-linux-docker/docker/kernel-browser-host.mjs';
 const tools=process.env.MIRROR_LAB_NODE_MODULES;
 assert(tools&&path.isAbsolute(tools),'MP-10: public Playwright/esbuild tool directory required');
 const {chromium}=createRequire(path.join(tools,'x.js'))('playwright-core');
@@ -18,11 +18,11 @@ const fontBytes=await readFile(process.env.MIRROR_LAB_FONT??'/usr/share/fonts/tr
 before(async()=>{
   scratch=await mkdtemp(path.join(tmpdir(),'mirror2-roundtrip-'));
   const outfile=path.join(scratch,'renderer.js');
-  execFileSync(path.join(tools,'.bin/esbuild'),[new URL('./src/browser-mirror2.ts',import.meta.url).pathname,'--bundle','--format=iife','--global-name=Mirror2','--target=es2022',`--outfile=${outfile}`]);
+  execFileSync(path.join(tools,'.bin/esbuild'),[new URL('../src/kernel/browser-mirror2.ts',import.meta.url).pathname,'--alias:@chariox/kernel-transport='+new URL('../../kernel-transport/src',import.meta.url).pathname,'--bundle','--format=iife','--global-name=Mirror2','--target=es2022',`--outfile=${outfile}`]);
   const bundle=await readFile(outfile);
   viewerServer=createServer((req,res)=>{res.setHeader('Content-Type',req.url==='/renderer.js'?'text/javascript':'text/html');res.end(req.url==='/renderer.js'?bundle:'<!doctype html><div id="viewer"></div><script src="/renderer.js"></script>');});
   await new Promise(r=>viewerServer.listen(0,'127.0.0.1',r));viewerUrl=`http://127.0.0.1:${viewerServer.address().port}`;
-  browser=await chromium.launch({executablePath:process.env.MIRROR_LAB_CHROME??'/opt/google/chrome/chrome',headless:true,chromiumSandbox:true});
+  browser=await chromium.launch({executablePath:process.env.MIRROR_LAB_CHROME??'/opt/google/chrome/chrome',headless:true,chromiumSandbox:process.getuid?.()!==0});
 });
 after(async()=>{await browser?.close();if(viewerServer)await new Promise(r=>viewerServer.close(r));if(scratch)await rm(scratch,{recursive:true,force:true});});
 async function roundtrip(html,child,run,{dpr=1}={}){
@@ -172,7 +172,7 @@ for(const tag of ['canvas','x-opaque'])test(`MP-10: opaque ${tag} preserves auth
 
 test('MP-08/MP-10: ordinary typing invokes the native page keyboard contract',()=>roundtrip(
   '<input id="field"><script>window.keys=[];document.addEventListener("keydown",e=>window.keys.push(e.key))</script>','',async({page,next,apply,evaluate})=>{
-    await apply(await next()); const field=page.frameLocator('iframe[title="Mirrored kernel browser page"]:not([inert])').locator('#field');
+    await apply(await next()); const field=page.frameLocator('#viewer iframe:not([inert])').locator('#field');
     await field.click(); await page.waitForTimeout(150);await page.keyboard.type('Chariox',{delay:60});
     for(let i=0;i<30&&await evaluate('document.querySelector("#field").value')!=='Chariox';i++){await apply(await next());await page.waitForTimeout(25);}
     assert.deepEqual(await evaluate('window.keys'),[...'Chariox'],'ordinary keys must reach native keydown listeners');
@@ -207,10 +207,12 @@ test('MP-10 M2: the renderer paints the prefix and retains it while ordinary chi
     assert.equal(await page.evaluate(()=>window.r.frame.contentDocument.getElementById('first')?.textContent),'Viewport first');
   }));
 
+// The width and the fill of an image, in the page and in the viewer (whose bytes are Blob URLs).
+const look=`(async image=>{const source=image?.currentSrc??'';return image?.complete&&source?[image.getBoundingClientRect().width,/fill="#(\\w+)"/.exec(await (await fetch(source)).text())?.[1]]:null;})`;
 // A density-2 viewer draws a srcset image from its 2x candidate at that candidate's intrinsic size (the kernel's page draws at 1).
 test('MP-10: a density-2 viewer draws the 2x srcset candidate at its density-2 size',()=>roundtrip(
   '<!doctype html><img id="x" srcset="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMCIgaGVpZ2h0PSI0MCI+PHBhdGggZmlsbD0iI2ZmMDAwMCIgZD0iTTAgMGgzMHY0MEgweiIvPjwvc3ZnPg== 1x, data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2MCIgaGVpZ2h0PSI4MCI+PHBhdGggZmlsbD0iIzAwMDBmZiIgZD0iTTAgMGg2MHY4MEgweiIvPjwvc3ZnPg== 2x">','',async({page,next,apply})=>{
-    const drawn=()=>page.evaluate(()=>{const image=window.r.frame.contentDocument.getElementById('x');const source=image?.currentSrc??'';return image?.complete&&source?[image.getBoundingClientRect().width,/fill="#(\w+)"/.exec(atob(source.slice(source.indexOf(',')+1)))?.[1]]:null;});
+    const drawn=()=>page.evaluate(`${look}(window.r.frame.contentDocument.getElementById('x'))`);
     for(let n=0;n<20&&JSON.stringify(await drawn())!==JSON.stringify([30,'0000ff']);n++)await apply(await next());
     assert.deepEqual(await drawn(),[30,'0000ff']);
   },{dpr:2}));
@@ -219,10 +221,9 @@ test('MP-10: a density-2 viewer draws the 2x srcset candidate at its density-2 s
 const wideSvg=(width,fill)=>`data:image/svg+xml;base64,${Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="10"><path fill="#${fill}" d="M0 0h${width}v10H0z"/></svg>`).toString('base64')}`;
 for(const dpr of [1,2])test(`MP-10: a density-${dpr} viewer draws a min() source-size image at the page's size`,()=>roundtrip(
   `<!doctype html><img id="x" srcset="${wideSvg(600,'ff0000')} 600w, ${wideSvg(1200,'0000ff')} 1200w" sizes="min(100vw, 600px)">`,'',async({page,next,apply,evaluate})=>{
-    const look=`(image=>{const source=image?.currentSrc??'';return image?.complete&&source?[image.getBoundingClientRect().width,/fill="#(\\w+)"/.exec(atob(source.slice(source.indexOf(',')+1)))?.[1]]:null;})`;
     const drawn=()=>page.evaluate(`${look}(window.r.frame.contentDocument.getElementById('x'))`);
-    // The page's own drawing (its candidate at its density); a density-2 viewer draws the 2x candidate at the page's size.
-    const [width,color]=await evaluate(`${look}(document.getElementById('x'))`),expected=[width,dpr===2?'0000ff':color];
+    // The page's size, and the candidate for this viewer's density, whatever the density of the page itself.
+    const [width]=await evaluate(`${look}(document.getElementById('x'))`),expected=[width,dpr===2?'0000ff':'ff0000'];
     assert.equal(width,600,"the page sizes the image by its min() source size");
     for(let n=0;n<20&&JSON.stringify(await drawn())!==JSON.stringify(expected);n++)await apply(await next());
     assert.deepEqual(await drawn(),expected);
@@ -230,9 +231,8 @@ for(const dpr of [1,2])test(`MP-10: a density-${dpr} viewer draws a min() source
 // A font-relative source size (ch, ex) is read at the initial font, as the page's browser reads it, not as the viewport width.
 for(const dpr of [1,2])for(const sizes of ['75ch','80ex'])test(`MP-10: a density-${dpr} viewer draws a ${sizes} source-size image at the page's size`,()=>roundtrip(
   `<!doctype html><style>html{font:40px monospace}</style><img id="x" srcset="${wideSvg(600,'ff0000')} 600w, ${wideSvg(1200,'0000ff')} 1200w" sizes="${sizes}">`,'',async({page,next,apply,evaluate})=>{
-    const look=`(image=>{const source=image?.currentSrc??'';return image?.complete&&source?[image.getBoundingClientRect().width,/fill="#(\\w+)"/.exec(atob(source.slice(source.indexOf(',')+1)))?.[1]]:null;})`;
     const drawn=()=>page.evaluate(`${look}(window.r.frame.contentDocument.getElementById('x'))`);
-    const [width,color]=await evaluate(`${look}(document.getElementById('x'))`),expected=[width,dpr===2?'0000ff':color];
+    const [width]=await evaluate(`${look}(document.getElementById('x'))`),expected=[width,dpr===2?'0000ff':'ff0000'];
     assert(width>300&&width<900&&width!==await evaluate('innerWidth'),`the page sizes the image by its ${sizes} source size at the initial font (${width} px)`);
     for(let n=0;n<20&&JSON.stringify(await drawn())!==JSON.stringify(expected);n++)await apply(await next());
     assert.deepEqual(await drawn(),expected);

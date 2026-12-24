@@ -46,13 +46,15 @@ function makeFakeHost(initialStyle: Record<string, [string, string]>, computedPo
 }
 
 test('paintTileInk restores prior overflow and position inline styles when cleared', () => {
-  const host = makeFakeHost({ overflow: ['hidden', 'important'] }, 'static')
+  const host = makeFakeHost({ 'overflow-x': ['hidden', 'important'], 'overflow-y': ['scroll', ''] }, 'static')
   const box = { x: -10, y: 0, width: 120, height: 80 }
 
   paintTileInk(host, box, 'blob:first')
   assert.equal(Array.from(host.children).some(isTileInk), true)
-  assert.equal(host.style.getPropertyValue('overflow'), 'visible')
-  assert.equal(host.style.getPropertyPriority('overflow'), 'important')
+  for (const overflow of ['overflow-x', 'overflow-y']) {
+    assert.equal(host.style.getPropertyValue(overflow), 'visible')
+    assert.equal(host.style.getPropertyPriority(overflow), 'important')
+  }
   assert.equal(host.style.getPropertyValue('position'), 'relative')
   assert.equal(host.style.getPropertyPriority('position'), 'important')
 
@@ -60,21 +62,25 @@ test('paintTileInk restores prior overflow and position inline styles when clear
   paintTileInk(host, box, 'blob:second')
   paintTileInk(host, box, null)
   assert.equal(Array.from(host.children).some(isTileInk), false)
-  assert.equal(host.style.getPropertyValue('overflow'), 'hidden')
-  assert.equal(host.style.getPropertyPriority('overflow'), 'important')
+  assert.equal(host.style.getPropertyValue('overflow-x'), 'hidden')
+  assert.equal(host.style.getPropertyPriority('overflow-x'), 'important')
+  assert.equal(host.style.getPropertyValue('overflow-y'), 'scroll')
+  assert.equal(host.style.getPropertyPriority('overflow-y'), '')
   assert.equal(host.style.getPropertyValue('position'), '')
   assert.equal(host.style.getPropertyPriority('position'), '')
 })
 
 test('paintTileInk does not overwrite subsequent author style updates when cleared', () => {
-  const host = makeFakeHost({ overflow: ['hidden', ''] }, 'static')
+  const host = makeFakeHost({ 'overflow-x': ['hidden', ''], 'overflow-y': ['hidden', ''] }, 'static')
   const box = { x: -10, y: 0, width: 120, height: 80 }
 
   paintTileInk(host, box, 'blob:first')
   // Page subsequently sets its own overflow/position style.
-  host.style.setProperty('overflow', 'clip', '')
+  host.style.setProperty('overflow-x', 'clip', '')
+  host.style.setProperty('overflow-y', 'clip', '')
   host.style.setProperty('position', 'fixed', '')
   paintTileInk(host, box, null)
-  assert.equal(host.style.getPropertyValue('overflow'), 'clip')
+  assert.equal(host.style.getPropertyValue('overflow-x'), 'clip')
+  assert.equal(host.style.getPropertyValue('overflow-y'), 'clip')
   assert.equal(host.style.getPropertyValue('position'), 'fixed')
 })

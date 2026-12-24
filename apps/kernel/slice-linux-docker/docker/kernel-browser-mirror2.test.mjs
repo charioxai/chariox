@@ -2143,11 +2143,11 @@ test('T3: a cover skips the region under it only while its sent still is proven 
 });
 
 // YM-C1 review 4: the viewer recognises the kernel's clear still by its exact bytes and paints nothing for it (the author's
-// background shows): the kernel-client's literal is the kernel's CLEAR_STILL.
-test('YM-C1: the kernel-client knows the kernel clear still by its exact bytes', async () => {
+// background shows): the viewer's literal is the kernel's CLEAR_STILL.
+test('YM-C1: the viewer knows the kernel clear still by its exact bytes', async () => {
   const {encodePng} = await import('./kernel-browser-pixels.mjs'), {readFileSync} = await import('node:fs');
   assert.match(readFileSync(new URL('./kernel-browser-mirror2.mjs', import.meta.url), 'utf8'), /^const CLEAR_STILL = encodePng\(1, 1, Buffer\.alloc\(4\)\);$/m);
-  const viewer = readFileSync(new URL('../../../../packages/kernel-client/src/browser-mirror2.ts', import.meta.url), 'utf8');
+  const viewer = readFileSync(new URL('../../../../packages/ui-shell/src/kernel/browser-mirror2.ts', import.meta.url), 'utf8');
   assert.equal(/^const CLEAR_STILL = '([^']+)'$/m.exec(viewer)?.[1], encodePng(1, 1, Buffer.alloc(4)));
 });
 // Row 426: a region operation (a lease check, once per region video frame) ends the mirror's long polls so it is not held
@@ -2459,7 +2459,7 @@ test('mirrorTarget preserves newer reconciled URL after same-document navigation
 
 test('navigation_preview and reset omit oversized redirect URLs (>8192 chars) so client validation succeeds', async () => {
  const { KernelBrowserHost } = await import('./kernel-browser-host.mjs');
- const { validateMirror2Packet } = await import('../../../../packages/kernel-client/dist/browser-mirror2-security.js');
+ const { validateMirror2Packet } = await import('../../../../packages/ui-shell/dist/kernel/browser-mirror2-security.js');
  const longUrl = `https://long.example/?q=${'a'.repeat(9000)}`;
  const host = Object.create(KernelBrowserHost.prototype);
  host.generation = 1;

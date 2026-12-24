@@ -47,7 +47,10 @@ test('Row 1449: BrowserMirror2Renderer.apply() preserves painted <img> and SVG <
       remove: () => {},
       replaceWith: () => {},
       childNodes: [],
+      children: [],
       matches: () => false,
+      querySelector: () => null,
+      querySelectorAll: () => [],
     }
     attrsByNode.set(el, attrs)
     return el
@@ -71,6 +74,7 @@ test('Row 1449: BrowserMirror2Renderer.apply() preserves painted <img> and SVG <
     body: makeEl('body'),
     activeElement: null,
     adoptedStyleSheets: [],
+    getAnimations: () => [],
     createElement: (tag: string) => { const el = makeEl(tag); el.ownerDocument = fakeDoc; return el },
     createElementNS: (ns: string, tag: string) => { const el = makeEl(tag, ns); el.ownerDocument = fakeDoc; return el },
     createTextNode: (text: string) => ({ nodeType: 3, textContent: text }),
@@ -92,7 +96,7 @@ test('Row 1449: BrowserMirror2Renderer.apply() preserves painted <img> and SVG <
     addEventListener: () => {},
     removeEventListener: () => {},
   }
-  const container = { ownerDocument: iframe.ownerDocument, append: () => {} }
+  const container = { ownerDocument: iframe.ownerDocument, append: () => {}, children: [], toggleAttribute: () => {} }
 
   const renderer = new BrowserMirror2Renderer(container as unknown as HTMLElement, async () => {})
   const internal = renderer as unknown as {
@@ -161,10 +165,10 @@ test('Row 1449: BrowserMirror2Renderer.apply() preserves painted <img> and SVG <
   })
 
   assert.equal(attrsByNode.get(img)?.get('src'), initialImgSrc, 'img must retain previous painted src while r2 is in flight')
-  assert.equal(attrsByNode.get(img)?.get('srcset'), undefined, 'img must not set 2x srcset on old 1x blob')
+  assert.equal(attrsByNode.get(img)?.get('srcset'), undefined, 'img must not set a denser srcset on the old 1x blob')
   assert.equal(attrsByNode.get(svgImg)?.get('href'), initialSvgHref, 'svg <image> must retain previous href while r2 is in flight')
 
-  // 3) r2 bytes arrive -> atomic swap to 2x srcset and new svg href
+  // 3) r2 bytes arrive -> atomic swap to the denser srcset and new svg href
   await renderer.apply({
     ...basePacket,
     reset: false,
@@ -176,8 +180,9 @@ test('Row 1449: BrowserMirror2Renderer.apply() preserves painted <img> and SVG <
 
   const finalSrcset = attrsByNode.get(img)?.get('srcset') ?? ''
   const finalSvgHref = attrsByNode.get(svgImg)?.get('href') ?? ''
-  assert.ok(finalSrcset.startsWith('blob:') && finalSrcset.endsWith(' 2x'), `expected 2x srcset, got ${finalSrcset}`)
-  assert.equal(attrsByNode.get(img)?.get('src'), undefined)
+  // At density 2 the new bytes are the 20000w candidate of a 10000px size, and `src` stays set beside it.
+  assert.match(finalSrcset, /^blob:\S+ 20000w$/)
+  assert.equal(attrsByNode.get(img)?.get('src'), finalSrcset.split(' ')[0])
   assert.ok(finalSvgHref.startsWith('blob:') && finalSvgHref !== initialSvgHref, 'svg <image> updated to r2')
 
   // 4) Explicit removal (res: null) still clears both

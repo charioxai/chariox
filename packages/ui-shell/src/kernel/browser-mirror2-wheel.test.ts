@@ -84,10 +84,12 @@ test('Mirror2Wheel walks assignedSlot into scrollable Shadow DOM container befor
 
   const wheel = new Mirror2Wheel(() => 1, () => {})
   const taken = wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, slotted as unknown as Element, 100)
-  // Immediate follow-up frame-rate step commits immediately (tau = 0).
+  // The first step starts to ease at once; a follow-up at frame rate commits immediately.
+  const eased = innerScroller.scrollTop
+  assert.ok(eased > 0 && eased < 120)
   wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 10 } as WheelEvent, slotted as unknown as Element, 116)
-  assert.equal(taken, true)
-  assert.equal(innerScroller.scrollTop, 10)
+  assert.equal(taken, 'scrolled')
+  assert.ok(Math.abs(innerScroller.scrollTop - eased - 10) < 0.01)
   assert.equal(doc.defaultView.scrollY, 0)
   wheel.close()
 })
@@ -100,22 +102,21 @@ test('Mirror2Wheel respects CSS Containment 2 body overflow propagation and inde
   const child = makeEl({}, { parentElement: doc.body })
 
   const wheel = new Mirror2Wheel(() => 1, () => {})
-  assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 100), true)
+  assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 100), 'scrolled')
   wheel.close()
 
-  // When html is not contained, body overflow-y:hidden propagates to the viewport and wheel returns false.
+  // When html is not contained, body overflow-y:hidden propagates to the viewport, nothing scrolls, and the wheel belongs to the page.
   styles.set(doc.documentElement, { overflowX: 'visible', overflowY: 'visible', contain: 'none' })
   const wheel2 = new Mirror2Wheel(() => 1, () => {})
-  assert.equal(wheel2.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 100), false)
+  assert.equal(wheel2.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 100), 'page')
   wheel2.close()
 
-  // An independent scrollable body (a contained html keeps its overflow) scrolls itself, not the window.
+  // An independent scrollable body (a contained html keeps its overflow) is left to native scrolling: neither the window nor the page takes it.
   styles.set(doc.documentElement, { overflowX: 'visible', overflowY: 'visible', contain: 'layout' })
   styles.set(doc.body, { overflowY: 'auto' })
+  const windowY = doc.defaultView.scrollY
   const wheel3 = new Mirror2Wheel(() => 1, () => {})
-  assert.equal(wheel3.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 100), true)
-  wheel3.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 10 } as WheelEvent, child as unknown as Element, 116)
-  assert.equal(doc.body.scrollTop, 10)
-  assert.equal(doc.defaultView.scrollY, 0)
+  assert.equal(wheel3.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 100), 'native')
+  assert.equal(doc.defaultView.scrollY, windowY)
   wheel3.close()
 })

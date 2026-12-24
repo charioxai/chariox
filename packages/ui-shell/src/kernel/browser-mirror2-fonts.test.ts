@@ -64,5 +64,6 @@ test('mirror2DocumentFontsReady handles missing doc.fonts and indexes required d
   assert.deepEqual(ok, { ready: true, checkRendered: false })
 
   const missing = await mirror2DocumentFontsReady(doc, ['0000'], new Set())
-  assert.deepEqual(missing, { ready: false, checkRendered: false })
+  assert.equal(missing.ready, false)
+  assert.equal(missing.checkRendered, false)
 })

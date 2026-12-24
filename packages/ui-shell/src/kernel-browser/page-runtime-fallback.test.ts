@@ -56,7 +56,6 @@ test("MP-08/MP-10 persistent byte_budget with viewport-first partial paint keeps
       onMirror() {},
     },
     {
-      mirror: async () => assert.fail("v2 required"),
       mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
         const index = ++mirrors
         handlers.push(h)
@@ -154,7 +153,6 @@ test("MP-08/MP-10 transient byte_budget recovery probes in background, drains vi
       onMirror() {},
     },
     {
-      mirror: async () => assert.fail("v2 required"),
       mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
         const index = ++mirrors
         handlers.push(h)
@@ -269,7 +267,6 @@ test("MP-08/MP-10 runtime.close() during an active background probe closes both 
       onMirror() {},
     },
     {
-      mirror: async () => assert.fail("v2 required"),
       mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
         const index = ++mirrors
         handlers.push(h)
@@ -323,7 +320,6 @@ for (const site of ["same", "other", "unknown"] as const) test(`row 1667: typing
       binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError: message => { if (message) lost.push(message) }, onMirror() {},
     },
     {
-      mirror: async () => assert.fail("v2 required"),
       mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
         handlers ??= h
         return { renderer: { frame: { focus() {} }, painted: true, documentId: "kept-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
@@ -363,7 +359,6 @@ for (const [name, before, arrives] of [["a tab that showed no page yet: its firs
       shownPage: shownPageOfTab(`tab-${name}`), onMode() {}, onError: message => { if (message) lost.push(message) }, onMirror() {},
     },
     {
-      mirror: async () => assert.fail("a 432 machine never mirrors"),
       display: (async () => ({
         viewport: { width: 910, height: 460 }, get documentId() { return document },
         next: () => new Promise<boolean>(resolve => { release = resolve }),
@@ -393,7 +388,6 @@ test("row 1667: the document the person sees is the copy's, and the video's once
   const runtime = startBrowserPage(
     { client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) }, binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError() {}, onMirror() {} },
     {
-      mirror: async () => assert.fail("v2 required"),
       mirror2: (async (_t: any, _c: any, _b: any, h: any) => { handlers ??= h; return { renderer, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } }) as any,
       display: (async () => ({ tabDisplay: true, viewport: { width: 910, height: 460 }, documentId: "seen-video", park: async () => {}, next: () => new Promise<boolean>(resolve => { frames.push(resolve) }), input: async () => {}, close: async () => {} })) as any,
     },

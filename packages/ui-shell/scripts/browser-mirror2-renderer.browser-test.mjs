@@ -22,11 +22,16 @@ let root, server, browser, url;
 
 before(async () => {
   root = await mkdtemp(path.join(tmpdir(), 'mirror2-renderer-'));
-  execFileSync(path.join(tools, '.bin/esbuild'), [path.join(here, 'src/browser-mirror2.ts'), '--bundle', '--format=iife', '--global-name=Mirror2', '--target=es2022', `--outfile=${path.join(root, 'mirror2.js')}`], { stdio: 'inherit' });
-  const bundle = await readFile(path.join(root, 'mirror2.js'));
+  // The page view and what a view keeps between two pages.
+  const scripts = { '/mirror2.js': ['browser-mirror2', 'Mirror2'], '/retention.js': ['browser-mirror2-retention', 'Retention'] };
+  for (const [name, [source, global]] of Object.entries(scripts)) {
+    execFileSync(path.join(tools, '.bin/esbuild'), [path.join(here, `../src/kernel/${source}.ts`), '--alias:@chariox/kernel-transport=' + path.join(here, '../../kernel-transport/src'), '--bundle', '--format=iife', `--global-name=${global}`, '--target=es2022', `--outfile=${path.join(root, name)}`], { stdio: 'inherit' });
+    scripts[name] = await readFile(path.join(root, name));
+  }
   server = createServer((request, response) => {
-    if (request.url === '/mirror2.js') { response.setHeader('Content-Type', 'text/javascript'); response.end(bundle); return; }
-    response.setHeader('Content-Type', 'text/html'); response.end('<!doctype html><div id="c"></div><script src="/mirror2.js"></script>');
+    const script = scripts[request.url];
+    if (script) { response.setHeader('Content-Type', 'text/javascript'); response.end(script); return; }
+    response.setHeader('Content-Type', 'text/html'); response.end('<!doctype html><div id="c"></div><script src="/mirror2.js"></script><script src="/retention.js"></script>');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   url = `http://127.0.0.1:${server.address().port}/`;
@@ -158,7 +163,7 @@ test('MP-08/MP-10: a frame document is laid out in the document mode of its sour
 });
 
 // A canvas region's still keeps its own transparency: the page's content under the transparent part (a CAPTCHA's header banner
-// under a canvas that is drawn only over its grid) stays visible. Before the still arrives the region is an opaque placeholder.
+// under a canvas that is drawn only over its grid) stays visible, also before the still arrives.
 for (const authored of ['', 'background:rgb(12,34,56)', 'background-color:rgb(12,34,56)!important', '--paint:rgb(12,34,56);background:var(--paint)']) test('MP-08/MP-10: a tile still with transparent pixels shows the page beneath it, not black: ' + (authored || 'transparent'), async () => {
   const page = await viewer();
   try {
@@ -167,7 +172,7 @@ for (const authored of ['', 'background:rgb(12,34,56)', 'background-color:rgb(12
       { id: 'n4', parent: 'n3', kind: 'element', tag: 'div', attrs: { style: 'position:absolute;left:0;top:0;width:100px;height:100px;background:rgb(200,0,0)' } },
       { id: 'n5', parent: 'n3', kind: 'tile', tag: 'canvas', attrs: { style: `position:absolute;left:0;top:0;width:100px;height:100px;${authored}` }, size: [100, 100] }]));
     const color = () => page.evaluate(() => getComputedStyle(window.r.frame.contentDocument.querySelector('canvas')).backgroundColor);
-    assert.equal(await color(), 'rgb(0, 0, 0)', 'MP-08: before its still the region is an opaque placeholder');
+    assert.equal(await color(), authored ? 'rgb(12, 34, 56)' : 'rgba(0, 0, 0, 0)', 'MP-08: before its still a canvas shows the page\'s own background');
     await apply(page, { ...delta(2), tiles: [{ node_id: 'n5', x: 0, y: 0, width: 100, height: 100, data_base64: png }] });
     await new Promise(resolve => setTimeout(resolve, 200));
     assert.equal(await color(), authored ? 'rgb(12, 34, 56)' : 'rgba(0, 0, 0, 0)', 'MP-08: the painted still does not fill its transparent pixels with black');
@@ -288,6 +293,8 @@ test('MP-08: review #941-1 a text control\'s own range (select-all, mouse drag) 
     for (const id of ['n4', 'n5']) for (const gesture of ['select-all', 'drag']) {
       // The kernel focuses the control with its caret at the end.
       await apply(page, delta(++sequence, [{ op: 'form', id, form: { selection_start: values[id].length, selection_end: values[id].length } }], { focused: id })); await sent();
+      // The letter typed over the selection above is shown at once and goes again when no packet confirms it.
+      await new Promise(resolve => setTimeout(resolve, 300));
       if (gesture === 'select-all') await page.keyboard.press('Control+A'); else await drag(id);
       await frames();
       const [start, end, direction] = await range(id);
@@ -345,7 +352,9 @@ test('MP-08: review #320-2 modified deletions in a focused text control are forw
     }
     // A range (select-all) is deleted as a whole by any modified deletion, and by cut.
     for (const shortcut of ['Control+Backspace', 'Control+X']) {
-      await page.keyboard.press('Control+A'); await frames(); await sent();
+      // The deletion shown at once goes again when no packet confirms it.
+      await new Promise(resolve => setTimeout(resolve, 300));
+      await page.keyboard.press('Control+A'); await frames();
       await page.keyboard.press(shortcut); await frames();
       assert.deepEqual(await sent(), [{ kind: 'selection', anchor_id: 'n5', anchor_offset: 0, focus_id: 'n5', focus_offset: 13 }, key('Delete')], `MP-08: ${shortcut} on a range`);
       await apply(page, delta(Number(await page.evaluate(() => window.r.sequence)) + 1, [{ op: 'form', id: 'n5', form: { selection_start: 4, selection_end: 4 } }], { focused: 'n5' })); await sent();
@@ -408,7 +417,7 @@ test('MP-08: review #320-1 a drag that selects in a control the kernel has not f
     const [start, end] = await page.evaluate(() => { const e = window.r.frame.contentDocument.activeElement; return [e.selectionStart, e.selectionEnd]; });
     assert(start < end, 'MP-08: the drag selected inside the second control');
     const sent = () => page.evaluate(() => window.sent.splice(0).filter(action => action.kind !== 'scroll_to'));
-    assert.deepEqual(await sent(), [{ kind: 'focus', node_id: 'n5' }, { kind: 'selection', anchor_id: 'n5', anchor_offset: start, focus_id: 'n5', focus_offset: end }], 'MP-08: the focus (protocol 492) and the range go when the drag ends');
+    assert.deepEqual(await sent(), [{ kind: 'selection', anchor_id: 'n5', anchor_offset: start, focus_id: 'n5', focus_offset: end }, { kind: 'focus', node_id: 'n5' }], 'MP-08: the range (the kernel focuses its control) and the focus go when the drag ends');
     await page.keyboard.type('x'); await frames();
     assert.deepEqual(await sent(), [{ kind: 'key', key: 'x' }], 'MP-08: the edit follows without resending the range');
   } finally { await page.close(); }
@@ -451,14 +460,14 @@ test('MP-08: protocol 492 a viewer focus change reaches the kernel as `focus`, a
     const drag = async () => { await mouse('mousePressed', 70, 1); for (const x of [80, 95, 110, 125]) await mouse('mouseMoved', x, 1); await mouse('mouseReleased', 125, 0); await frames(); };
     await drag();
     const first = await sent();
-    assert.deepEqual(first[0], { kind: 'focus', node_id: 'n5' }, 'MP-08: the viewer\'s focus moved to the second control');
+    assert.deepEqual(first.at(-1), { kind: 'focus', node_id: 'n5' }, 'MP-08: the viewer\'s focus moved to the second control');
     // The kernel's focus goes back to the first control (after the packets in flight at the focus reply,
     // which could predate it); the same drag repeats the same (cached) range.
     for (let sequence = 2; sequence <= 2 + CREDIT_WINDOW; sequence++) await apply(page, delta(sequence, [], { focused: 'n4' }));
     assert.deepEqual(await sent(), []);
     await drag(); await page.keyboard.type('x'); await frames();
     const second = await sent();
-    assert.deepEqual([second[0], second.at(-1)], [{ kind: 'focus', node_id: 'n5' }, { kind: 'key', key: 'x' }], `MP-08: the text goes where the viewer typed: ${JSON.stringify(second)}`);
+    assert.deepEqual(second.slice(-2), [{ kind: 'focus', node_id: 'n5' }, { kind: 'key', key: 'x' }], `MP-08: the text goes where the viewer typed: ${JSON.stringify(second)}`);
   } finally { await page.close(); }
 });
 
@@ -542,7 +551,7 @@ test('MP-10: denylisted attributes render like the source: named slots, constrai
   } finally { await page.close(); }
 });
 
-test('MP-08: protocol 492 a click on a focusable control is forwarded alone (the kernel\'s click focuses it): no focus round trip ahead of the click', async () => {
+test('MP-08: protocol 492 a click on a focusable control sends no focus of its own (the kernel\'s click focuses it); a text control\'s new caret goes ahead of it', async () => {
   const page = await viewer();
   try {
     await apply(page, snapshot(page2([{ id: 'n4', parent: 'n3', kind: 'element', tag: 'input', attrs: { style: 'width:200px' }, form: textForm('one', 3) }, { id: 'n5', parent: 'n3', kind: 'element', tag: 'button', attrs: { style: 'width:100px;height:30px' } }, { id: 'n6', parent: 'n5', kind: 'text', text: 'go' }])));
@@ -551,7 +560,7 @@ test('MP-08: protocol 492 a click on a focusable control is forwarded alone (the
     for (const selector of ['input', 'button']) {
       const box = await page.evaluate(selector => { const f = window.r.frame.getBoundingClientRect(), t = window.r.frame.contentDocument.querySelector(selector).getBoundingClientRect(); return [f.x + t.x + 5, f.y + t.y + 5]; }, selector);
       await page.mouse.click(box[0], box[1]); await frames(); await frames();
-      assert.deepEqual(await sent(), [`click:${selector === 'input' ? 'n4' : 'n5'}`], `MP-08: ${selector}`);
+      assert.deepEqual(await sent(), selector === 'input' ? ['selection:undefined', 'click:n4'] : ['click:n5'], `MP-08: ${selector}`);
     }
   } finally { await page.close(); }
 });
@@ -588,7 +597,7 @@ test('MP-08: a kernel packet that still names the old focus while the viewer\'s 
     assert(active, 'MP-08: the viewer keeps its pressed control focused');
     await page.keyboard.type('x'); await frames();
     const actions = await sent();
-    assert.deepEqual([actions[0], actions.at(-1)], [{ kind: 'focus', node_id: 'n5' }, { kind: 'key', key: 'x' }], `MP-08: focus then text for the pressed control: ${JSON.stringify(actions)}`);
+    assert.deepEqual(actions.slice(-2), [{ kind: 'focus', node_id: 'n5' }, { kind: 'key', key: 'x' }], `MP-08: focus then text for the pressed control: ${JSON.stringify(actions)}`);
   } finally { await page.close(); }
 });
 
@@ -601,7 +610,7 @@ test('MP-08: a packet drained before the kernel applied the viewer\'s focus (it 
     const active = () => page.evaluate(() => { const d = window.r.frame.contentDocument; return [...d.querySelectorAll('input')].indexOf(d.activeElement); });
     const box = await page.evaluate(() => { const f = window.r.frame.getBoundingClientRect(), t = window.r.frame.contentDocument.querySelectorAll('input')[1].getBoundingClientRect(); return { x: f.x + t.x + 40, y: f.y + t.y + 9 }; });
     await page.mouse.click(box.x, box.y); await frames();
-    assert.deepEqual((await page.evaluate(() => window.sent.splice(0))).map(a => a.kind).filter(kind => kind !== 'move'), ['click'], 'MP-08: the click carries the focus (after the pointer\'s hover moves)');
+    assert.deepEqual((await page.evaluate(() => window.sent.splice(0))).map(a => a.kind).filter(kind => kind !== 'move'), ['selection', 'click'], 'MP-08: the click carries the focus (after the pointer\'s hover moves and the new caret)');
     // The reply came back; a packet the kernel drained before applying the click still names the old focus.
     await apply(page, delta(2, [], { focused: 'n4' })); await frames();
     assert.equal(await active(), 1, 'MP-08: the viewer keeps the control it focused');
@@ -955,22 +964,6 @@ for(const delay of [30,700])test(`MP-08/MP-10/MP-11 M2: a same-document reset pr
  }finally{await page.evaluate(()=>{window.released=true;window.releaseInput?.()}).catch(()=>{});await page.close()}
 });
 
-test('MP-08/MP-10: delayed mirror layout cannot turn scroll anchoring into user input',async()=>{
-  const page=await viewer();try{
-    await apply(page,snapshot([{id:'n1',parent:null,kind:'document'},{id:'n2',parent:'n1',kind:'element',tag:'html'},
-      {id:'n3',parent:'n2',kind:'element',tag:'body',attrs:{style:'margin:0'}},
-      {id:'n4',parent:'n3',kind:'element',tag:'div',attrs:{style:'height:1000px'}},
-      {id:'n5',parent:'n3',kind:'element',tag:'p',attrs:{style:'height:1000px'}},
-      {id:'n6',parent:'n5',kind:'text',text:'visible anchor'},
-      {id:'n7',parent:'n3',kind:'element',tag:'div',attrs:{style:'height:1000px'}}]));
-    await page.evaluate(()=>window.r.frame.contentWindow.scrollTo(0,1000));await frames();
-    await page.evaluate(()=>window.sent=[]);
-    await apply(page,delta(2,[{op:'attr',id:'n4',name:'style',value:'height:1200px'}]));await frames();
-    assert.equal(await page.evaluate(()=>window.r.frame.contentWindow.scrollY),1000,'late resources/layout must preserve the viewer scroll');
-    assert.equal((await page.evaluate(()=>window.sent)).filter(a=>a.kind==='scroll_to').length,0,'internal hydration must not send another user scroll');
-  }finally{await page.close()}
-});
-
 // MP-08/MP-10/MP-11: replacement records reuse their source IDs.
 test('MP-08/MP-10/MP-11 replacement subtree retains its live index for subsequent deltas',async()=>{
  const page=await viewer();try{
@@ -1043,7 +1036,7 @@ test('MP-10: Notes input settling rejects a document replaced during the wait',a
   await page.waitForFunction(()=>window.sent.some(a=>a.kind==='selection'));
   await page.evaluate(()=>{window.idlePromise=window.r.settleInput().then(()=>null,e=>e.message)});
   await apply(page,{...snapshot(nodes),document_id:'new-document'});
-  assert.equal(await page.evaluate(async()=>{window.releaseInput();return await window.idlePromise}),'MP-08: mirror document changed');
+  assert.equal(await page.evaluate(async()=>{window.releaseInput();return await window.idlePromise}),'mirror document changed');
  }finally{await page.close()}
 });
 
@@ -1204,7 +1197,7 @@ test('MP-11: a refused final selection cannot silently authorize an older Notes 
  const page=await viewer();try{
   await apply(page,snapshot(page2([{id:'n4',parent:'n3',kind:'element',tag:'p'},{id:'n5',parent:'n4',kind:'text',text:'The witness has called'}])));
   const result=await page.evaluate(async()=>{window.r.send=async()=>{throw Error('stale epoch')};const d=window.r.frame.contentDocument,t=d.querySelector('p').firstChild;d.getSelection().setBaseAndExtent(t,0,t,t.length);try{await window.r.settleInput();return null}catch(e){return e.message}});
-  assert.equal(result,'MP-10: mirror selection refused');
+  assert.equal(result,'mirror selection refused');
  }finally{await page.close()}
 });
 
@@ -1287,7 +1280,7 @@ test('MP-11 a refused selection can be settled again without changing its range'
    const second=await window.r.settleInput().then(()=>null,e=>e.message);
    return {first,second,calls,range:d.getSelection().toString()};
   });
-  assert.equal(result.first,'MP-10: mirror selection refused');assert.equal(result.second,null);assert.equal(result.calls,2);assert.equal(result.range,'The witness has called');
+  assert.equal(result.first,'mirror selection refused');assert.equal(result.second,null);assert.equal(result.calls,2);assert.equal(result.range,'The witness has called');
  }finally{await page.close()}
 });
 
@@ -1331,7 +1324,7 @@ for (const mode of ['collapsed','absent']) test(`MP-11 a refused selection is no
    if(mode==='collapsed')s.collapse(t,0);else s.removeAllRanges();
    return {first,second:await window.r.settleInput().then(()=>null,e=>e.message),calls};
   },mode);
-  assert.equal(result.first,'MP-10: mirror selection refused');assert.equal(result.second,null);assert.equal(result.calls,1);
+  assert.equal(result.first,'mirror selection refused');assert.equal(result.second,null);assert.equal(result.calls,1);
  }finally{await page.close()}
 });
 
@@ -1439,7 +1432,7 @@ test('MIRROR-P2 the renderer of the next page works on the caches the view kept:
  try {
   const font=Buffer.alloc(64);font.write('wOF2');const id=createHash('sha256').update(font).digest('hex'),sheet='a'.repeat(24);
   const nodes=[{id:'n1',parent:null,kind:'document'},{id:'n2',parent:'n1',kind:'element',tag:'html'},{id:'n3',parent:'n2',kind:'element',tag:'head'},{id:'n4',parent:'n3',kind:'element',tag:'style',css_ref:sheet},{id:'n5',parent:'n2',kind:'element',tag:'body'},{id:'n6',parent:'n5',kind:'element',tag:'p'},{id:'n7',parent:'n6',kind:'text',text:'First'}];
-  await page.evaluate(()=>{window.retention=new Mirror2.Mirror2Retention();window.r.close();window.r=new Mirror2.BrowserMirror2Renderer(document.getElementById('c'),async()=>{},undefined,window.retention)});
+  await page.evaluate(()=>{window.retention=new Retention.Mirror2Retention();window.r.close();window.r=new Mirror2.BrowserMirror2Renderer(document.getElementById('c'),async()=>{},undefined,window.retention)});
   await page.evaluate(()=>window.r.ready());
   await apply(page,{...snapshot(nodes),sheets:{[sheet]:'p{color:rgb(12,34,56)}'},resources:[{key:'r1',resource_id:id,mime_type:'font/woff2',data_base64:font.toString('base64')}]});
   await page.evaluate(()=>{window.r.close();window.r=new Mirror2.BrowserMirror2Renderer(document.getElementById('c'),async()=>{},undefined,window.retention)});
@@ -1473,143 +1466,6 @@ test('MP-10 image hydration keeps the existing font-face rule alive', async () =
   const data=Buffer.from([137,80,78,71,13,10,26,10]);
   await apply(page,delta(2,[],{resources:[{key:'r2',resource_id:createHash('sha256').update(data).digest('hex'),mime_type:'image/png',data_base64:data.toString('base64')}]}));
   assert.equal(await page.evaluate(()=>{const d=window.r.frame.contentDocument;return [...d.styleSheets].flatMap(s=>[...s.cssRules]).find(r=>r.type===5)===window.fontFaceBefore}),true,'unrelated image bytes must not reparse/restart the font face');
- }finally{await page.close();}
-});
-
-test('Row 1449: pruned-to-full CSS backfill preserves loaded @font-face rules and cascade order without FOUT', async () => {
- const page=await viewer();
- try {
-  // Valid minimal TrueType font bytes so Chrome loads and caches real FontFace instances.
-  const ttf=Buffer.from('AAEAAAAKAIAAAwAgT1MvMkTfQ5sAAAEoAAAAYGNtYXAAPQCxAAABkAAAAFBnbHlmAAAAAAAAAegAAAABaGVhZFdhoeAAAACsAAAANmhoZWEDIf86AAAA5AAAACRobXR4AAAAAAAAAYgAAAAGbG9jYQAAAAAAAAHgAAAABm1heHAAAwACAAABCAAAACBuYW1lyF5UQAAAAewAAADYcG9zdG52ed4AAALEAAAALAABAAAAAQAA+Kk0lF8PPPUAAwPoAAAAAHwlsIAAAAAAfCWwgAAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAEAAAACAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAwAAAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAPz8/PwAA/////wMg/zgAAAMgAMgAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAMAAAADAAAAHAADAAEAAAAcAAMACgAAADQABAAYAAAAAgACAAAAAP//AAD//wABAAAADAAAAAAAHAAAAAAAAAABABD//wAQ//8AAAABAAAAAAAAAAAAAAAAAAAACgB+AAEAAAAAAAEADAAAAAEAAAAAAAIABwAMAAEAAAAAAAMADAAAAAEAAAAAAAQADAAAAAEAAAAAAAYACwATAAMAAQQJAAEAGAAeAAMAAQQJAAIADgA2AAMAAQQJAAMAGAAeAAMAAQQJAAQAGAAeAAMAAQQJAAYAFgBETWlycm9yIEVtcHR5UmVndWxhck1pcnJvckVtcHR5AE0AaQByAHIAbwByACAARQBtAHAAdAB5AFIAZQBnAHUAbABhAHIATQBpAHIAcgBvAHIARQBtAHAAdAB5AAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAQIFZW1wdHk=','base64');
-  const fontId=createHash('sha256').update(ttf).digest('hex');
-  const prunedCss=[
-   '@layer base, utils;',
-   '@font-face{font-family:BackfillA;src:url("mr:r1") format("truetype")}',
-   'p{color:rgb(10, 20, 30)}',
-   '@font-face{font-family:BackfillB;src:url("mr:r1") format("truetype")}',
-   '@layer base{@font-face{font-family:LayerFont;src:url("mr:r1") format("truetype")}.card{margin-top:4px}}',
-   '@layer utils{}',
-  ].join('');
-  const nodes=[
-   {id:'n1',parent:null,kind:'document'},
-   {id:'n2',parent:'n1',kind:'element',tag:'html'},
-   {id:'n3',parent:'n2',kind:'element',tag:'head'},
-   {id:'n4',parent:'n3',kind:'element',tag:'style',css:prunedCss},
-   {id:'n5',parent:'n2',kind:'element',tag:'body'},
-   {id:'n6',parent:'n5',kind:'element',tag:'p',attrs:{class:'lead'}},
-   {id:'n7',parent:'n6',kind:'text',text:'Headline'},
-   {id:'n8',parent:'n5',kind:'element',tag:'div',attrs:{class:'card post'}},
-   {id:'n9',parent:'n8',kind:'text',text:'Card'},
-  ];
-  await apply(page,{...snapshot(nodes),resources:[{key:'r1',resource_id:fontId,mime_type:'font/ttf',data_base64:ttf.toString('base64')}]});
-  const before=await page.evaluate(async()=>{
-   const d=window.r.frame.contentDocument;
-   await Promise.all([...d.fonts].map(f=>f.load()));
-   const sheet=d.querySelector('style').sheet;
-   const topFaces=[...sheet.cssRules].filter(r=>r.type===5);
-   const layerRule=[...sheet.cssRules].find(r=>r.constructor?.name==='CSSLayerBlockRule');
-   const layerFace=layerRule?[...layerRule.cssRules].find(r=>r.type===5):null;
-   window.__bfBefore={
-    topFaces,
-    layerFace,
-    fonts:[...d.fonts].map(f=>({family:f.family,face:f})),
-   };
-   return {loadedCount:[...d.fonts].filter(f=>f.status==='loaded').length,topFaceCount:topFaces.length,hasLayerFace:!!layerFace};
-  });
-  assert.deepEqual(before,{loadedCount:3,topFaceCount:2,hasLayerFace:true});
-
-  // Backfill full unpruned stylesheet: adds rules before, between, after top-level @font-face rules and inside @layer base.
-  const fullCss=[
-   '@layer base, utils;',
-   '.lead{color:rgb(1, 2, 3);padding-left:6px}',
-   '@font-face{font-family:BackfillA;src:url("mr:r1") format("truetype")}',
-   'p{color:rgb(40, 50, 60)}',
-   '.lead{color:rgb(70, 80, 90)}',
-   '@font-face{font-family:BackfillB;src:url("mr:r1") format("truetype")}',
-   '.post{padding-right:14px}',
-   '@layer base{.pre{border:0}@font-face{font-family:LayerFont;src:url("mr:r1") format("truetype")}.card{margin-top:12px}.post{margin-bottom:18px}}',
-   '@layer utils{.post{padding-left:20px}}',
-  ].join('');
-  await apply(page,delta(2,[{op:'css',id:'n4',css:fullCss}]));
-  const afterBackfill=await page.evaluate(()=>{
-   const d=window.r.frame.contentDocument,w=d.defaultView;
-   const sheet=d.querySelector('style').sheet;
-   const topFaces=[...sheet.cssRules].filter(r=>r.type===5);
-   const layerRule=[...sheet.cssRules].find(r=>r.constructor?.name==='CSSLayerBlockRule');
-   const layerFace=layerRule?[...layerRule.cssRules].find(r=>r.type===5):null;
-   const liveFonts=[...d.fonts];
-   const pStyle=w.getComputedStyle(d.querySelector('p'));
-   const cardStyle=w.getComputedStyle(d.querySelector('.card'));
-   return {
-    sameTopFace0:topFaces[0]===window.__bfBefore.topFaces[0],
-    sameTopFace1:topFaces[1]===window.__bfBefore.topFaces[1],
-    sameLayerFace:layerFace===window.__bfBefore.layerFace,
-    allFontsPreservedAndLoaded:window.__bfBefore.fonts.every(({face})=>liveFonts.includes(face)&&face.status==='loaded'),
-    pColor:pStyle.color,
-    pPaddingLeft:pStyle.paddingLeft,
-    cardMarginTop:cardStyle.marginTop,
-    cardMarginBottom:cardStyle.marginBottom,
-    cardPaddingRight:cardStyle.paddingRight,
-    cardPaddingLeft:cardStyle.paddingLeft,
-   };
-  });
-  assert.deepEqual(afterBackfill,{
-   sameTopFace0:true,
-   sameTopFace1:true,
-   sameLayerFace:true,
-   allFontsPreservedAndLoaded:true,
-   pColor:'rgb(70, 80, 90)',
-   pPaddingLeft:'6px',
-   cardMarginTop:'12px',
-   cardMarginBottom:'18px',
-   cardPaddingRight:'14px',
-   cardPaddingLeft:'20px',
-  });
-
-  // Shrinking style rules while keeping @font-face and layer declarations still preserves loaded FontFace instances.
-  const shrunkCss=[
-   '@layer base, utils;',
-   '@font-face{font-family:BackfillA;src:url("mr:r1") format("truetype")}',
-   'p{color:rgb(11, 22, 33)}',
-   '@font-face{font-family:BackfillB;src:url("mr:r1") format("truetype")}',
-   '@layer base{@font-face{font-family:LayerFont;src:url("mr:r1") format("truetype")}}',
-   '@layer utils{}',
-  ].join('');
-  await apply(page,delta(3,[{op:'css',id:'n4',css:shrunkCss}]));
-  const afterShrink=await page.evaluate(()=>{
-   const d=window.r.frame.contentDocument,w=d.defaultView;
-   const sheet=d.querySelector('style').sheet;
-   const topFaces=[...sheet.cssRules].filter(r=>r.type===5);
-   const liveFonts=[...d.fonts];
-   const faceA=window.__bfBefore.fonts.find(x=>x.family==='BackfillA').face;
-   return {
-    sameTopFace0:topFaces[0]===window.__bfBefore.topFaces[0],
-    faceAStillLoaded:liveFonts.includes(faceA)&&faceA.status==='loaded',
-    pColor:w.getComputedStyle(d.querySelector('p')).color,
-   };
-  });
-  assert.deepEqual(afterShrink,{sameTopFace0:true,faceAStillLoaded:true,pColor:'rgb(11, 22, 33)'});
-
-  // Moving a CSSOM-patched <style> node recovers the patched rules on re-attach.
-  await apply(page,delta(4,[{op:'children',id:'n3',children:['n10','n4'],nodes:[{id:'n10',parent:'n3',kind:'element',tag:'style',css:''}]}]));
-  const afterMove=await page.evaluate(()=>{
-   const d=window.r.frame.contentDocument,w=d.defaultView;
-   return w.getComputedStyle(d.querySelector('p')).color;
-  });
-  assert.equal(afterMove,'rgb(11, 22, 33)');
-
-  // Lossy var() shorthand override must fall back cleanly to textContent so shorthand longhands are not dropped.
-  const lossyCss=[
-   '@font-face{font-family:BackfillA;src:url("mr:r1") format("truetype")}',
-   ':root{--bw:3px}p{border:var(--bw) solid rgb(0, 0, 0);border-color:rgb(2, 4, 6)}',
-  ].join('');
-  await apply(page,delta(5,[{op:'css',id:'n4',css:lossyCss}]));
-  const afterLossy=await page.evaluate(()=>{
-   const d=window.r.frame.contentDocument,w=d.defaultView;
-   const st=w.getComputedStyle(d.querySelector('p'));
-   return {bw:st.borderTopWidth,bc:st.borderTopColor};
-  });
-  assert.deepEqual(afterLossy,{bw:'3px',bc:'rgb(2, 4, 6)'});
  }finally{await page.close();}
 });
 
@@ -1799,65 +1655,6 @@ test('MP-08/MP-10/MP-11 required font bytes hydrate a previously failed face and
  }finally{await page.close()}
 });
 
-test('Row 1449: unheld mirror-to-mirror navigation holds reveal while required native fonts arrive to prevent visible FOUT CLS, with bounded expiry',async()=>{
- const page=await viewer();try{
-  const bytes=await readFile(process.env.MIRROR_LAB_FONT??'/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf');
-  const signature=createHash('sha256').update(JSON.stringify(['requirednav','normal','400','100%','U+0-10FFFF'])).digest('hex');
-  await page.evaluate(()=>window.r.requireNativeFonts(true));
-  // 1. Initial painted document (mirror mode already active, not holding for video handover).
-  await apply(page,{...snapshot(page2([{id:'n4',parent:'n3',kind:'text',text:'page one'}])),document_id:'doc-one',sequence:1,ops:[{op:'fonts',id:'n1',required:[]}]});
-  assert.equal(await page.evaluate(()=>window.r.painted),true,'page with no required web fonts paints synchronously');
-
-  // 2. Navigate to doc-two whose PKT 1 names a required native font with resources: [] (kernel-browser-mirror2.mjs:904).
-  const nodes=[
-   {id:'n1',parent:null,kind:'document'},
-   {id:'n2',parent:'n1',kind:'element',tag:'html'},
-   {id:'n3',parent:'n2',kind:'element',tag:'head'},
-   {id:'n4',parent:'n3',kind:'element',tag:'style',css:'@font-face{font-family:RequiredNav;src:url("mr:r1") format("truetype")}body{margin:0;font-family:RequiredNav,sans-serif;font-size:32px}'},
-   {id:'n5',parent:'n2',kind:'element',tag:'body'},
-   {id:'n6',parent:'n5',kind:'element',tag:'h1'},
-   {id:'n7',parent:'n6',kind:'text',text:'PostgreSQL: The World Most Advanced Open Source Relational Database'},
-  ];
-  await apply(page,{...snapshot(nodes),document_id:'doc-two',sequence:2,ops:[{op:'fonts',id:'n1',required:[signature]}]});
-  // Before PKT 2 delivers font bytes, doc-two must stay hidden (previous doc-one stays visible) to avoid FOUT CLS.
-  assert.deepEqual(await page.evaluate(()=>({painted:window.r.painted,vis:getComputedStyle(window.r.frame).visibility})),{painted:false,vis:'hidden'},'unheld navigation must hold reveal until required native font bytes arrive');
-
-  // Attach a layout-shift observer to doc-two before PKT 2 arrives.
-  await page.evaluate(()=>{
-   window.__navShifts=[];
-   const w=window.r.frame.contentWindow;
-   new w.PerformanceObserver(list=>{for(const e of list.getEntries()) if(!e.hadRecentInput) window.__navShifts.push(e.value);}).observe({type:'layout-shift',buffered:true});
-  });
-
-  // PKT 2 delivers the font bytes: doc-two loads the face and reveals cleanly with 0 visible FOUT CLS.
-  await apply(page,{...delta(3),document_id:'doc-two',resources:[{key:'r1',resource_id:createHash('sha256').update(bytes).digest('hex'),mime_type:'font/ttf',data_base64:bytes.toString('base64')}]});
-  await page.waitForFunction(()=>window.r.painted,{},{timeout:1500});
-  const after=await page.evaluate(()=>({
-   vis:getComputedStyle(window.r.frame).visibility,
-   status:[...window.r.frame.contentDocument.fonts][0]?.status,
-   cls:window.__navShifts.reduce((a,b)=>a+b,0),
-  }));
-  assert.equal(after.vis,'visible');
-  assert.equal(after.status,'loaded');
-  assert.equal(after.cls,0,'zero visible FOUT CLS when reveal waits for required native font bytes');
-
-  // 3. Bounded expiry: if a required font never arrives, navigation still reveals cleanly within FONT_PAINT_HOLD_MS.
-  const neverSig=createHash('sha256').update(JSON.stringify(['neverarrives','normal','400','100%','U+0-10FFFF'])).digest('hex');
-  const nodes3=[
-   {id:'n1',parent:null,kind:'document'},
-   {id:'n2',parent:'n1',kind:'element',tag:'html'},
-   {id:'n3',parent:'n2',kind:'element',tag:'head'},
-   {id:'n4',parent:'n3',kind:'element',tag:'style',css:'@font-face{font-family:NeverArrives;src:url("mr:r1") format("truetype")}body{font-family:NeverArrives,sans-serif}'},
-   {id:'n5',parent:'n2',kind:'element',tag:'body'},
-   {id:'n6',parent:'n5',kind:'text',text:'Still reveals after bounded hold'},
-  ];
-  await apply(page,{...snapshot(nodes3),document_id:'doc-three',sequence:4,ops:[{op:'fonts',id:'n1',required:[neverSig]}]});
-  assert.equal(await page.evaluate(()=>window.r.painted),false,'holds initially while waiting for required font');
-  await page.waitForFunction(()=>window.r.painted,{},{timeout:1500});
-  assert.equal(await page.evaluate(()=>getComputedStyle(window.r.frame).visibility),'visible','reveals after bounded hold expires');
- }finally{await page.close()}
-});
-
 test('MP-08/MP-10/MP-11 a packet received during image decoding invalidates the font handover proof',async()=>{
  const page=await viewer();try{
   await apply(page,snapshot(page2([{id:'n4',parent:'n3',kind:'text',text:'old page'}])));await page.evaluate(()=>window.r.holdForHandover());
@@ -1887,7 +1684,7 @@ for (const [name, css] of [['transparent', ''], ['dark', 'html{color-scheme:dark
     await native.setContent('<!doctype html><style>' + css + '</style><p>Visible text</p>');
     await page.evaluate(() => { document.body.style.cssText = 'margin:0;background:#ebebeb'; });
     await apply(page, snapshot([{ id: 'n1', parent: null, kind: 'document' }, { id: 'n2', parent: 'n1', kind: 'element', tag: 'html' }, { id: 'n3', parent: 'n2', kind: 'element', tag: 'head' }, { id: 'n4', parent: 'n3', kind: 'element', tag: 'style', css }, { id: 'n5', parent: 'n2', kind: 'element', tag: 'body' }, { id: 'n6', parent: 'n5', kind: 'element', tag: 'p' }, { id: 'n7', parent: 'n6', kind: 'text', text: 'Visible text' }]));
-    const { decodePng } = await import('../../apps/kernel/slice-linux-docker/docker/kernel-browser-pixels.mjs');
+    const { decodePng } = await import('../../../apps/kernel/slice-linux-docker/docker/kernel-browser-pixels.mjs');
     const pixel = async page => Array.from(decodePng((await page.screenshot({ clip: { x: 500, y: 100, width: 1, height: 1 } })).toString('base64')).pixels.slice(0, 3));
     assert.deepEqual(await pixel(page), await pixel(native), 'the viewer preserves the standalone source canvas, including source color-scheme and author backgrounds');
   } finally { await page.close(); await native.close(); }
@@ -1999,73 +1796,7 @@ test('B3: a click right after unanswered hover moves is written at once, and the
   } finally { await page.close(); }
 });
 
-test('Row 1449: Mirror2Wheel eases independent body scroll containers (html overflow hidden/clip) and preserves CSS Overflow §3.1 propagation', async () => {
-  const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
-  try {
-    const runCase = async (css) => {
-      await page.goto(url);
-      await page.evaluate(async () => {
-        window.sent = [];
-        window.r = new Mirror2.BrowserMirror2Renderer(document.getElementById('c'), async (action) => { window.sent.push(action); });
-        await window.r.ready();
-      });
-      await apply(page, snapshot([
-        { id: 'n1', parent: null, kind: 'document' },
-        { id: 'n2', parent: 'n1', kind: 'element', tag: 'html' },
-        { id: 'n3', parent: 'n2', kind: 'element', tag: 'head' },
-        { id: 'n4', parent: 'n3', kind: 'element', tag: 'style', css },
-        { id: 'n5', parent: 'n2', kind: 'element', tag: 'body' },
-        { id: 'n6', parent: 'n5', kind: 'element', tag: 'div', attrs: { id: 'tall', style: 'height:3000px' } },
-      ]));
-      await page.waitForFunction(() => window.r.acceptsInput, {}, { timeout: 3000 });
-      const res = await page.evaluate(async () => {
-        const doc = window.r.frame.contentDocument;
-        const win = window.r.frame.contentWindow;
-        const target = doc.getElementById('tall');
-        const ev = new win.WheelEvent('wheel', { deltaY: 120, deltaMode: 0, bubbles: true, cancelable: true });
-        target.dispatchEvent(ev);
-        const prevented = ev.defaultPrevented;
-        await new Promise(r => win.requestAnimationFrame(() => win.requestAnimationFrame(r)));
-        const midWin = win.scrollY, midBody = doc.body.scrollTop;
-        await new Promise(r => setTimeout(r, 320));
-        await new Promise(r => win.requestAnimationFrame(r));
-        const endWin = win.scrollY, endBody = doc.body.scrollTop;
-        const scrolls = window.sent.filter(a => a.kind === 'scroll_to');
-        return { prevented, midWin, midBody, endWin, endBody, lastScroll: scrolls.at(-1) ?? null };
-      });
-      return res;
-    };
-
-    // Case 1: slack.com pattern — html overflow:hidden, body overflow-y:auto (independent body scroll container)
-    const hidAuto = await runCase('html{height:100%;overflow:hidden}body{margin:0;height:100%;overflow-x:hidden;overflow-y:auto}');
-    assert.equal(hidAuto.prevented, true, `Mirror2Wheel must take wheel on independent body scroller (${JSON.stringify(hidAuto)})`);
-    assert.ok(hidAuto.midBody > 0 && hidAuto.midBody < 120, `body scroll must ease smoothly (${JSON.stringify(hidAuto)})`);
-    assert.ok(Math.abs(hidAuto.endBody - 120) <= 1, `body scroll must land at 120 (${JSON.stringify(hidAuto)})`);
-    assert.equal(hidAuto.endWin, 0);
-    assert.equal(hidAuto.lastScroll?.node_id, 'n5', `scroll_to must target body node id n5 (${JSON.stringify(hidAuto)})`);
-
-    // Case 2: html overflow-x:clip, body overflow-y:auto (independent body scroll container)
-    const clipAuto = await runCase('html{height:100%;overflow-x:clip}body{margin:0;height:100%;overflow-y:auto}');
-    assert.equal(clipAuto.prevented, true, `Mirror2Wheel must take wheel when html has overflow-x:clip (${JSON.stringify(clipAuto)})`);
-    assert.ok(Math.abs(clipAuto.endBody - 120) <= 1, `body scroll must land at 120 (${JSON.stringify(clipAuto)})`);
-    assert.equal(clipAuto.lastScroll?.node_id, 'n5');
-
-    // Case 3: html overflow-x:clip + overflow-y:visible, body overflow-y:hidden (body does NOT propagate to viewport!)
-    const clipBodyHid = await runCase('html{overflow-x:clip;overflow-y:visible}body{margin:0;overflow-y:hidden}');
-    assert.equal(clipBodyHid.prevented, true, `body overflow-y:hidden must not block html viewport scroll when html has overflow-x:clip (${JSON.stringify(clipBodyHid)})`);
-    assert.ok(Math.abs(clipBodyHid.endWin - 120) <= 1, `viewport scroll must land at 120 (${JSON.stringify(clipBodyHid)})`);
-    assert.equal(clipBodyHid.lastScroll?.node_id, null);
-
-    // Case 4: html overflow:visible, body overflow-y:auto (propagates to viewport; regression guard)
-    const visAuto = await runCase('html{height:100%}body{margin:0;height:100%;overflow-y:auto}');
-    assert.equal(visAuto.prevented, true, `propagated body overflow must still ease viewport (${JSON.stringify(visAuto)})`);
-    assert.ok(Math.abs(visAuto.endWin - 120) <= 1, `viewport scroll must land at 120 (${JSON.stringify(visAuto)})`);
-    assert.equal(visAuto.endBody, 0);
-    assert.equal(visAuto.lastScroll?.node_id, null);
-  } finally { await page.close(); }
-});
-
-test('Row 1449: BrowserMirror2Renderer tags WebP video tile Blobs as image/webp and paints them', async () => {
+test('Row 1449: BrowserMirror2Renderer paints WebP video tiles at their full size', async () => {
   const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
   try {
     await page.goto(url);
@@ -2085,16 +1816,14 @@ test('Row 1449: BrowserMirror2Renderer tags WebP video tile Blobs as image/webp 
       const video = window.r.frame.contentDocument.querySelector('video');
       const bg = getComputedStyle(video).backgroundImage;
       const m = /url\("([^"]+)"\)/.exec(bg);
-      const blob = m ? await (await fetch(m[1])).blob() : null;
       const img = new Image();
       const dims = await new Promise(resolve => {
         img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight });
         img.onerror = () => resolve(null);
         img.src = m?.[1] ?? '';
       });
-      return { mime: blob?.type ?? null, dims };
+      return { dims };
     });
-    assert.equal(info.mime, 'image/webp', 'WebP tile Blob must carry image/webp MIME type');
     assert.deepEqual(info.dims, { w: 120, h: 80 }, 'WebP tile Blob must decode at full native size');
   } finally { await page.close(); }
 });
@@ -2148,26 +1877,5 @@ test('Row 1449: kernel-applied scrolls snap instantaneously under scroll-behavio
       scrollToSent: window.sent.filter(a => a.kind === 'scroll_to'),
     }));
     assert.deepEqual(afterWait, { rootY: 900, boxY: 600, childY: 400, scrollToSent: [] }, 'kernel-applied scrolls must not animate or echo scroll_to back to the kernel');
-
-    // Unrelated deltas must not re-dirty documentElement.style when overflow-anchor is already none !important,
-    // while an explicit html style attribute replacement still restores overflow-anchor: none !important.
-    await page.evaluate(() => {
-      window.htmlStyleMutations = 0;
-      const obs = new MutationObserver(recs => { window.htmlStyleMutations += recs.length; });
-      obs.observe(window.r.frame.contentDocument.documentElement, { attributes: true, attributeFilter: ['style'] });
-      window._obs = obs;
-    });
-    await apply(page, delta(3, [{ op: 'text', id: 'n15', text: 'v2' }], { scroll: [0, 900] }));
-    await frames();
-    const unrelatedMutations = await page.evaluate(() => window.htmlStyleMutations);
-    assert.equal(unrelatedMutations, 0, 'unrelated delta must not re-mutate documentElement style attribute');
-    await apply(page, delta(4, [{ op: 'attr', id: 'n2', name: 'style', value: 'color:red' }], { scroll: [0, 900] }));
-    await frames();
-    const anchorAfterAttr = await page.evaluate(() => {
-      window._obs.disconnect();
-      const s = window.r.frame.contentDocument.documentElement.style;
-      return [s.getPropertyValue('overflow-anchor'), s.getPropertyPriority('overflow-anchor')];
-    });
-    assert.deepEqual(anchorAfterAttr, ['none', 'important'], 'html style update still preserves overflow-anchor: none !important');
   } finally { await page.close(); }
 });

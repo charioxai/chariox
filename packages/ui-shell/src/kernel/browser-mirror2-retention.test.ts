@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // MIRROR-P2: sheets and fonts a view received stay available to the next subscription of the same view, within bounds.
 import test from 'node:test'
 import assert from 'node:assert/strict'

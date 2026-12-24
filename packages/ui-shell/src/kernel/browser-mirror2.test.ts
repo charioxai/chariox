@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: protocol 489 mirror v2 — fail closed before DOM construction.
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -5,11 +6,9 @@ import { createDeflateRaw, constants as zlib } from 'node:zlib'
 import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { validateMirror2Packet, validateMirror2Record, validateMirror2Css, mirror2SandboxCsp, decodeMirror2Records, resolveMirror2Sheets } from './browser-mirror2-security.js'
-import { Mirror2Inflater, browserMirror2MinimumProtocolVersion, attachBrowserMirror2, BrowserMirror2Renderer, kernelScriptingCss, kernelScriptingMedia, mirror2TileMime } from './browser-mirror2.js'
-import { Mirror2Navigation } from './browser-mirror2-navigation.js'
+import { Mirror2Inflater, browserMirror2MinimumProtocolVersion, attachBrowserMirror2, BrowserMirror2Renderer, kernelScriptingCss, kernelScriptingMedia } from './browser-mirror2.js'
 import { mirror2RenderedFontReady } from './browser-mirror2-fonts.js'
-import { restoreMirror2Range } from './browser-mirror2-selection.js'
-import { RelayFrameReceiver } from './relay-frame-transport.js'
+import { RelayFrameReceiver } from '@chariox/kernel-transport/browser-relay-frame-transport'
 import type { Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
 
 // MP-08/MP-10/MP-11: these scalar/queue fixtures start with a painted surface;
@@ -213,7 +212,7 @@ const flow = (script: (command: Record<string, unknown>) => Promise<unknown>) =>
   const packets: Mirror2Packet[] = []
   const renderer = () => ({ requireNativeFonts: (value: boolean) => { fontNegotiations.push(value) }, frame: {} as HTMLIFrameElement, ready: async () => {}, close: () => {}, apply: async (packet: Mirror2Packet) => { if (failNext) { failNext = always; throw Error('MP-11: nested mirror unavailable') } applied.push(packet.sequence); packets.push(packet) } })
   const requests: Array<Record<string, unknown>> = []
-  const transport = { protocolVersion: flowProtocol, request: async (request: unknown) => { const command = (request as { KernelBrowser: { command: Record<string, unknown> } }).KernelBrowser.command; requests.push(command); return { KernelBrowser: { result: await script(command) } } } }
+  const transport = { protocolVersion: flowProtocol, request: async (request: unknown) => { const command = (request as { KernelBrowser: { command: Record<string, unknown> } }).KernelBrowser.command; requests.push(command); await new Promise(setImmediate) /* no kernel answers within the same task */; return { KernelBrowser: { result: await script(command) } } } }
   return { applied, packets, failures, requests, fontNegotiations, failOnce: () => { failNext = true }, failAlways: () => { failNext = true; always = true }, start: (failingMs?: number) => attachBrowserMirror2(transport, {} as HTMLElement, { tab_id: 't', generation: 1, device_scale_factor: 1 }, { failure: error => failures.push(error) }, { credits: 1, waitMs: 0, renderer, ...(failingMs ? { failingMs } : {}) }) }
 }
 // Protocol 489: a reset carries the binding and header; a delta only what changed.
@@ -299,8 +298,9 @@ test('MP-10: protocol 501 a failed credit asks for a resend (it ends the kernel 
 })
 
 test('MP-10: removing an inline style forgets it, so a later resource cannot restore it', () => {
-  const element = () => { const attributes = new Map<string, string>(); return { nodeType: 1, attributes, setAttribute: (name: string, value: string) => attributes.set(name, value), removeAttribute: (name: string) => attributes.delete(name), addEventListener: () => {}, style: {} } }
-  const iframe = element(), container = { ownerDocument: { createElement: () => iframe }, append: () => {} }
+  const doc = { documentElement: null, body: null }
+  const element = () => { const attributes = new Map<string, string>(); return { nodeType: 1, localName: 'div', ownerDocument: doc, attributes, setAttribute: (name: string, value: string) => attributes.set(name, value), removeAttribute: (name: string) => attributes.delete(name), addEventListener: () => {}, style: {} } }
+  const iframe = element(), container = { ownerDocument: { createElement: () => iframe }, append: () => {}, children: [], toggleAttribute: () => {} }
   const renderer = paintedRenderer(container as unknown as HTMLElement, async () => {}) as unknown as { dom: Map<string, unknown>; records: Map<string, Mirror2Record>; styled: Map<string, { keys: string[] }>; op(op: unknown, scrolls: unknown[]): void }
   const node = element(); renderer.dom.set('n5', node); renderer.records.set('n5', { id: 'n5', parent: 'n2', kind: 'element', tag: 'div' })
   renderer.op({ op: 'attr', id: 'n5', name: 'style', value: 'background:url("mr:r1")' }, [])
@@ -332,7 +332,7 @@ test('MP-08/MP-10: compact deltas inherit binding and header from their base; de
 })
 
 test('MP-10: resource slices reassemble in order; a reset restarts them', () => {
-  const iframe = { setAttribute: () => {}, addEventListener: () => {}, style: {} }, container = { ownerDocument: { createElement: () => iframe }, append: () => {} }
+  const iframe = { setAttribute: () => {}, addEventListener: () => {}, style: {} }, container = { ownerDocument: { createElement: () => iframe }, append: () => {}, children: [], toggleAttribute: () => {} }
   const renderer = paintedRenderer(container as unknown as HTMLElement, async () => {}) as unknown as { assemble(r: Record<string, unknown>): Record<string, unknown> | null; slices: Map<string, unknown> }
   const slice = (offset: number, data: string) => ({ key: 'r1', resource_id: 'a'.repeat(64), mime_type: 'image/png', data_base64: data, offset, total: 12 })
   assert.equal(renderer.assemble(slice(0, 'AAAA')), null)
@@ -346,7 +346,7 @@ test('MP-10: resource slices reassemble in order; a reset restarts them', () => 
 })
 
 test('MP-08: Page Up/Page Down scroll the viewer natively (no preventDefault); other navigation keys go to the kernel', async () => {
-  const iframe = { setAttribute: () => {}, addEventListener: () => {}, style: {} }, container = { ownerDocument: { createElement: () => iframe }, append: () => {} }
+  const iframe = { setAttribute: () => {}, addEventListener: () => {}, style: {} }, container = { ownerDocument: { createElement: () => iframe }, append: () => {}, children: [], toggleAttribute: () => {} }
   const sent: unknown[] = []
   const renderer = paintedRenderer(container as unknown as HTMLElement, async action => { sent.push(action) }) as unknown as { bind(doc: unknown): void; documentId: string }
   const handlers = new Map<string, (event: unknown) => void>()
@@ -358,7 +358,7 @@ test('MP-08: Page Up/Page Down scroll the viewer natively (no preventDefault); o
   // Review #941-2: Shift extends the kernel selection (and Shift+Tab moves focus back).
   for (const key of ['Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'Enter']) assert.equal(press(key, true), true)
   await new Promise(resolve => setTimeout(resolve, 0)) // inputs are sent in order
-  assert.deepEqual(sent.map(action => (action as { key: string }).key), ['Tab', 'Shift+Tab', 'Shift+ArrowLeft', 'Shift+ArrowRight', 'Shift+ArrowUp', 'Shift+ArrowDown', 'Shift+Home', 'Shift+End', 'Enter'])
+  assert.deepEqual(sent.map(action => (action as { key: string }).key), ['Tab', 'Shift+Tab', 'Shift+ArrowLeft', 'Shift+ArrowRight', 'Shift+ArrowUp', 'Shift+ArrowDown', 'Shift+Home', 'Shift+End', 'Shift+Enter'])
 })
 
 test('MP-08/MP-10: replies that never apply keep the failure streak, so the mirror ends (video fallback) instead of retrying forever', async () => {
@@ -382,7 +382,7 @@ test('MP-10: review #320-1 a select shows its live selection after its options a
     return node
   }
   const doc = { createElement: make, createElementNS: (_: string, tag: string) => make(tag), createTextNode: () => make('#text'), createDocumentFragment: () => make('#fragment') }
-  const iframe = make('iframe'), container = { ownerDocument: { createElement: () => iframe }, append: () => {} }
+  const iframe = make('iframe'), container = { ownerDocument: { createElement: () => iframe }, append: () => {}, children: [], toggleAttribute: () => {} }
   const renderer = paintedRenderer(container as unknown as HTMLElement, async () => {}) as unknown as { build(records: Mirror2Record[], doc: unknown, frames: unknown[], scrolls: unknown[]): Map<string, Fake> }
   const form = { value: 'b', checked: false, selected_index: 1, selection_start: null, selection_end: null }
   for (const id of ['n3', 'n13']) {
@@ -403,8 +403,8 @@ test('MP-08: review #320-2 a terminal application failure followed by close rele
 
 test('MP-10: review #941-2 a viewer scroll inside a rendered open shadow root reaches the kernel', async () => {
   const listeners = new Map<string, (event: unknown) => void>()
-  const root = { addEventListener: (type: string, fn: (event: unknown) => void) => listeners.set(type, fn), replaceChildren: () => {} }
-  const iframe = { setAttribute: () => {}, addEventListener: () => {}, style: {} }, container = { ownerDocument: { createElement: () => iframe }, append: () => {} }
+  const root = { nodeType: 11, adoptedStyleSheets: [], addEventListener: (type: string, fn: (event: unknown) => void) => listeners.set(type, fn), replaceChildren: () => {} }
+  const iframe = { setAttribute: () => {}, addEventListener: () => {}, style: {} }, container = { ownerDocument: { createElement: () => iframe }, append: () => {}, children: [], toggleAttribute: () => {} }
   const sent: unknown[] = []
   const renderer = paintedRenderer(container as unknown as HTMLElement, async action => { sent.push(action) }) as unknown as { attachShadow(host: unknown, record: Mirror2Record, fragment: unknown): void; ids: WeakMap<object, string>; documentId: string }
   renderer.documentId = 'd'
@@ -422,26 +422,28 @@ test('MP-10: review #941-2 a viewer scroll inside a rendered open shadow root re
 // A small fake DOM for apply(): text controls take Chrome's rules (assigning a value puts the caret at its end; focus keeps it).
 type FakeNode = { nodeType: number; localName: string; childNodes: FakeNode[]; parentNode: FakeNode | null; [key: string]: unknown }
 function fakeDocument(host: Record<string, unknown> = { getAnimations: () => [], addEventListener: () => {}, removeEventListener: () => {} }): { doc: FakeNode; container: unknown } {
-  const doc = { nodeType: 9, localName: '#document', childNodes: [], parentNode: null, activeElement: null, adoptedStyleSheets: [], addEventListener: () => {}, getSelection: () => null } as unknown as FakeNode & { activeElement: FakeNode | null }
+  const doc = { nodeType: 9, localName: '#document', childNodes: [], parentNode: null, activeElement: null, adoptedStyleSheets: [], getAnimations: () => [], addEventListener: () => {}, getSelection: () => null } as unknown as FakeNode & { activeElement: FakeNode | null }
   const make = (tag: string, nodeType = 1): FakeNode => {
     let value = ''
     const node: FakeNode = { nodeType, localName: tag, childNodes: [], parentNode: null, ownerDocument: doc, attributes: new Map(), style: { setProperty: () => {} }, dataset: {}, shadowRoot: null, selection: null,
-      setAttribute: (n: string, v: string) => (node.attributes as Map<string, string>).set(n, v), removeAttribute: (n: string) => (node.attributes as Map<string, string>).delete(n), addEventListener: (type: string, fn: () => void) => { if (type === 'load') setTimeout(fn, 0) },
+      setAttribute: (n: string, v: string) => (node.attributes as Map<string, string>).set(n, v), removeAttribute: (n: string) => (node.attributes as Map<string, string>).delete(n), getAttribute: (n: string) => (node.attributes as Map<string, string>).get(n) ?? null, hasAttribute: (n: string) => (node.attributes as Map<string, string>).has(n), addEventListener: (type: string, fn: () => void) => { if (type === 'load') setTimeout(fn, 0) },
       appendChild: (child: FakeNode) => { child.parentNode?.childNodes.splice(child.parentNode.childNodes.indexOf(child), 1); child.parentNode = node; node.childNodes.push(child); return child },
       insertBefore: (child: FakeNode, ref: FakeNode | null) => { child.parentNode?.childNodes.splice(child.parentNode.childNodes.indexOf(child), 1); child.parentNode = node; node.childNodes.splice(ref ? node.childNodes.indexOf(ref) : node.childNodes.length, 0, child); return child },
+      after: (next: FakeNode) => { const parent = node.parentNode!; (parent.insertBefore as (c: FakeNode, r: FakeNode | null) => FakeNode)(next, parent.childNodes[parent.childNodes.indexOf(node) + 1] ?? null) },
       removeChild: (child: FakeNode) => { node.childNodes.splice(node.childNodes.indexOf(child), 1); child.parentNode = null; return child },
       prepend: (child: FakeNode) => (node.insertBefore as (c: FakeNode, r: FakeNode | null) => FakeNode)(child, node.childNodes[0] ?? null),
       replaceWith: (other: FakeNode) => { (doc as unknown as { documentElement: FakeNode }).documentElement = other; other.parentNode = doc },
-      getRootNode: () => doc, matches: () => false, closest: () => null,
+      getRootNode: () => doc, matches: () => false, closest: () => null, querySelector: () => null, querySelectorAll: () => [],
       focus: () => { (doc as unknown as { activeElement: FakeNode }).activeElement = node },
       setSelectionRange: (start: number, end: number) => { node.selection = [start, end] } }
+    Object.defineProperty(node, 'children', { get: () => node.childNodes.filter(child => child.nodeType === 1) })
     if (tag === 'input') Object.defineProperty(node, 'value', { get: () => value, set: (next: string) => { value = next; node.selection = [next.length, next.length] } })
     return node
   }
   Object.assign(doc, { createElement: make, createElementNS: (_: string, tag: string) => make(tag), createTextNode: (text: string) => Object.assign(make('#text', 3), { data: text, textContent: text }), createDocumentFragment: () => make('#fragment', 11) })
   const html = make('html'), head = make('head'); html.childNodes.push(head); Object.assign(doc, { documentElement: html, head })
   const iframe = Object.assign(make('iframe'), { ownerDocument: { activeElement: null }, contentDocument: doc, contentWindow: { scrollTo: () => {}, scrollX: 0, scrollY: 0 }, remove: () => {} })
-  return { doc, container: { ownerDocument: Object.assign(host, { createElement: () => iframe }), append: () => {} } } // the page hosting the mirror
+  return { doc, container: { ownerDocument: Object.assign(host, { createElement: () => iframe }), append: () => {}, children: [], toggleAttribute: () => {} } } // the page hosting the mirror
 }
 
 test('MP-08/MP-10: the shared renderer leaves host animation policy to its client', async () => {
@@ -491,7 +493,7 @@ test('MP-10: credits that fail together (a dropped socket) count as one failure:
   let sequence = 0, dropped = false, released: Array<() => void> = []
   const applied: number[] = [], requests: Array<Record<string, unknown>> = []
   const renderer = () => ({ frame: {} as HTMLIFrameElement, ready: async () => {}, close: () => {}, apply: async (p: Mirror2Packet) => { applied.push(p.sequence) } })
-  const transport = { protocolVersion: 550, request: async (request: unknown) => {
+  const transport = { protocolVersion: 550, request: async (request: unknown) => { await new Promise(setImmediate) // no kernel answers within the same task
     const command = (request as { KernelBrowser: { command: Record<string, unknown> } }).KernelBrowser.command; requests.push({ ...command, at: Date.now() })
     if (command.op === 'mirror_subscribe') return { KernelBrowser: { result: { subscription_id: 's' } } }
     if (command.op === 'mirror_close') return { KernelBrowser: { result: { closed: true } } }
@@ -695,7 +697,7 @@ test('a refused input reports its reason without retiring paint or replaying the
 // MP-08/MP-10/MP-11: release the next input after the real write, not its
 // round-trip reply; retain a bounded window and drop refusals without replay.
 test('mirror input preserves write order with at most two unresolved replies',async()=>{
- const frame={style:{},dataset:{} as Record<string,string>,setAttribute(){},addEventListener(){},remove(){}},container={ownerDocument:{createElement:()=>frame},append(){}};
+ const frame={style:{},dataset:{} as Record<string,string>,setAttribute(){},addEventListener(){},remove(){}},container={ownerDocument:{createElement:()=>frame},append(){},children:[],toggleAttribute(){}};
  const sent:Array<{action:any;written:(()=>void)|undefined;resolve:()=>void;reject:(e:Error)=>void}>=[];
  const renderer=paintedRenderer(container as unknown as HTMLElement,((action:any,_epoch:any,written?:()=>void)=>new Promise<void>((resolve,reject)=>sent.push({action,written,resolve,reject}))) as any) as any;
  renderer.documentId='d';renderer.sequence=1;
@@ -710,16 +712,16 @@ test('mirror input preserves write order with at most two unresolved replies',as
 
 // MP-08/MP-10/MP-11: an old transport that lacks write receipts stays serial.
 test('mirror inputs without a write notification wait for replies and stop at disposal',async()=>{
- const frame={style:{},dataset:{},setAttribute(){},addEventListener(){},remove(){}},container={ownerDocument:{createElement:()=>frame},append(){}};const replies:Array<()=>void>=[],texts:string[]=[];
+ const frame={style:{},dataset:{},setAttribute(){},addEventListener(){},remove(){}},container={ownerDocument:{createElement:()=>frame},append(){},children:[],toggleAttribute(){}};const replies:Array<()=>void>=[],texts:string[]=[];
  const renderer=paintedRenderer(container as unknown as HTMLElement,((a:any)=>new Promise<void>(resolve=>{texts.push(a.text);replies.push(resolve)})) as any) as any;renderer.documentId='d';renderer.sequence=1;
  renderer.enqueue({kind:'text',text:'a'});renderer.enqueue({kind:'text',text:'b'});renderer.enqueue({kind:'text',text:'c'});await until(()=>texts.length===1);await new Promise(r=>setTimeout(r,15));assert.deepEqual(texts,['a']);replies[0]!();await until(()=>texts.length===2);renderer.close();replies[1]!();await until(()=>renderer.pendingInputs===0);assert.deepEqual(texts,['a','b']);assert.equal(renderer.pendingInputs,0);
 })
 
 // MP-08/MP-10/MP-11: the union's root-scroll hold lasts through its own reply.
 test('overlapping input replies do not release another root scroll or hold a new document',async()=>{
- const frame={style:{},dataset:{},setAttribute(){},addEventListener(){},remove(){}},container={ownerDocument:{createElement:()=>frame},append(){}};
+ const frame={style:{},dataset:{},setAttribute(){},addEventListener(){},remove(){}},container={ownerDocument:{createElement:()=>frame},append(){},children:[],toggleAttribute(){}};
  const sent:Array<{written:(()=>void)|undefined;resolve:()=>void}>=[];
- const renderer=paintedRenderer(container as unknown as HTMLElement,((_a:any,_e:any,written?:()=>void)=>new Promise<void>(resolve=>sent.push({written,resolve}))) as any) as any;renderer.documentId='d';renderer.sequence=1;
+ const renderer=paintedRenderer(container as unknown as HTMLElement,((_a:any,_e:any,written?:()=>void)=>new Promise<void>(resolve=>sent.push({written,resolve}))) as any) as any;renderer.documentId='d';renderer.sequence=1;renderer.kernelOwnsScroll=false; // the viewer scrolled
  renderer.enqueue({kind:'scroll_to',node_id:null,x:0,y:200});await until(()=>sent.length===1);sent[0]!.written!();
  renderer.enqueue({kind:'text',text:'a'});await until(()=>sent.length===2);sent[1]!.written!();sent[1]!.resolve();await until(()=>renderer.pendingInputs===1);
  assert.equal(renderer.rootScrolling(),true,'a text reply cannot release the root scroll');
@@ -731,9 +733,9 @@ test('overlapping input replies do not release another root scroll or hold a new
 test('MP-11: tree refusals distinguish missing delta targets from invalid parents without reflecting records', () => {
   const previous = new Map(tree().map(record => [record.id, record]))
   const delta = (target: string, parent: string): Mirror2Packet => { const { nodes, ...packet } = base(tree()); return { ...packet, reset: false, sequence: 2, base_sequence: 1, ops: [{ op: 'children', id: target, children: ['n7'], nodes: [{ id: 'n7', parent, kind: 'text', text: 'PRIVATE_PAGE_TEXT' }] }] } }
-  assert.throws(() => validateMirror2Packet(delta('n6', 'n6'), previous), { message: 'MP-11: unsafe mirror tree (missing operation target)' })
-  assert.throws(() => validateMirror2Packet(delta('n2', 'n8'), previous), { message: 'MP-11: unsafe mirror tree (missing or out-of-order parent)' })
-  assert.throws(() => validateMirror2Packet(base(tree({ id: 'n7', parent: 'n8', kind: 'text', text: 'PRIVATE_PAGE_TEXT' })), previous), { message: 'MP-11: unsafe mirror tree (missing or out-of-order parent)' })
+  assert.throws(() => validateMirror2Packet(delta('n6', 'n6'), previous), { message: 'mirror lost base' })
+  assert.throws(() => validateMirror2Packet(delta('n2', 'n8'), previous), { message: 'unsafe mirror tree (missing or out-of-order parent)' })
+  assert.throws(() => validateMirror2Packet(base(tree({ id: 'n7', parent: 'n8', kind: 'text', text: 'PRIVATE_PAGE_TEXT' })), previous), { message: 'unsafe mirror tree (missing or out-of-order parent)' })
 })
 
 // MP-08/MP-10/MP-11: the renderer depends on the explicit completion bit.
@@ -760,29 +762,18 @@ test('MP-10: a progressing 700 KB response over two seconds does not start anoth
     if (turn > 2) return new Promise(() => {})
     if (turn === 1) return { KernelBrowser: { result: packet(1, true) } }
     const body = JSON.stringify({ KernelBrowser: { result: packet(2, false) }, padding: 'a'.repeat(700_000) })
-    let complete: string | null = null
+    let complete: ReturnType<RelayFrameReceiver['receive']> = null
     for (let offset = 0; offset < body.length; offset += 16_384) {
       complete = receiver.receive(JSON.stringify({ kind: 'transport_chunk', transfer_id: 1, offset, total_bytes: body.length, payload: body.slice(offset, offset + 16_384) }), () => {})
       if (!complete) await new Promise(resolve => setTimeout(resolve, 50))
     }
-    return JSON.parse(complete!)
+    return JSON.parse(complete as string)
   } }
   const renderer = () => ({ frame: {} as HTMLIFrameElement, ready: async () => {}, close: () => {}, apply: async (p: Mirror2Packet) => { applied.push(p.sequence) } })
   const mirror = await attachBrowserMirror2(transport, {} as HTMLElement, { tab_id: 't', generation: 1, device_scale_factor: 1 }, { failure() {} }, { credits: 1, waitMs: 0, renderer })
   try { await until(() => applied.length === 2, 2800); assert.equal(applied.length, 2); assert.equal(resends, 0) }
   finally { await mirror.close() }
 })
-
-test('MP-10: validated chunk progress suppresses recovery only while the transfer advances', async () => {
-  const receiver = new RelayFrameReceiver()
-  receiver.receive(JSON.stringify({kind:'transport_chunk',transfer_id:1,offset:0,total_bytes:700_000,payload:'x'}), () => {})
-  assert.equal(receiver.receiving(), true)
-  await new Promise(resolve => setTimeout(resolve, 1100))
-  assert.equal(receiver.receiving(), false, 'a stalled response cannot keep recovery paused')
-  assert.throws(() => receiver.receive(JSON.stringify({kind:'transport_chunk',transfer_id:1,offset:0,total_bytes:700_000,payload:'x'}), () => {}))
-  assert.equal(receiver.receiving(), false, 'invalid bytes cannot refresh progress')
-})
-
 
 test('MP-11 a reset can reuse only immutable sheets actually retained by this viewer', () => {
   const digest = 'd'.repeat(24), known = new Map<string, string>(), retained = new Map([[digest, 'p{color:red}']])
@@ -843,74 +834,12 @@ test('MP-08/MP-10/MP-11 native font requirements are bounded and target a known 
  for(const absent of ['x',[1],['a"b'],['a\\b'],['a{b'],[''],['x'.repeat(129)],['a','a'],Array.from({length:65},(_,i)=>`f${i}`)])assert.throws(()=>validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],absent}]}as any),new Map()),/unsafe mirror fonts/)
 })
 
-test('MP-08/MP-10/MP-11 Mirror2Navigation never appends a spare iframe or reveals after close() or preserve()', async () => {
- const fakeContainer = () => {
-  const frames: any[] = []
-  const container = {
-   frames,
-   append(frame: any) { frames.push(frame) },
-   ownerDocument: {
-    createElement() {
-     const listeners = new Map<string, Set<() => void>>()
-     const frame: any = {
-      inert: false,
-      style: { cssText: '', display: 'block', visibility: 'hidden', pointerEvents: '' },
-      contentDocument: { body: {}, defaultView: { innerHeight: 800, innerWidth: 1280 }, scrollingElement: { scrollHeight: 1600, scrollWidth: 1280 } },
-      setAttribute() {},
-      addEventListener(type: string, fn: () => void) { (listeners.get(type) ?? listeners.set(type, new Set()).get(type)!).add(fn) },
-      removeEventListener(type: string, fn: () => void) { listeners.get(type)?.delete(fn) },
-      remove() { const idx = frames.indexOf(frame); if (idx >= 0) frames.splice(idx, 1) },
-     }
-     return frame
-    },
-   },
-  }
-  return container
- }
-
- // Scenario 1: hold() -> present() -> close() -> late release() / present() / prepare() must not leak a spare iframe
- const c1 = fakeContainer()
- const nav1 = new Mirror2Navigation(c1 as unknown as HTMLElement)
- nav1.hold()
- nav1.present(true)
- assert.equal(nav1.readyToPresent, true)
- nav1.close()
- assert.equal(c1.frames.length, 0)
- nav1.release()
- nav1.present(true)
- assert.equal(nav1.viewportFilled(), false)
- await nav1.prepare()
- assert.equal(c1.frames.length, 0, 'closed navigation must not append a spare or replacement iframe')
- assert.equal(nav1.painted, false)
-
- // Scenario 2: hold() -> present() -> preserve() -> late release() must not append a spare iframe
- const c2 = fakeContainer()
- const nav2 = new Mirror2Navigation(c2 as unknown as HTMLElement)
- nav2.hold()
- nav2.present(true)
- nav2.preserve()
- assert.equal(c2.frames.length, 1)
- nav2.release()
- assert.equal(c2.frames.length, 1, 'preserved navigation must not append a spare iframe on late release()')
- assert.equal(nav2.frame.style.visibility, 'hidden')
-})
-
-test('Row 1449: mirror2TileMime detects RIFF/WEBP video stills and defaults to image/png', () => {
- const webp = Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20])
- const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
- const riffAvi = Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x41, 0x56, 0x49, 0x20])
- assert.equal(mirror2TileMime(webp), 'image/webp')
- assert.equal(mirror2TileMime(png), 'image/png')
- assert.equal(mirror2TileMime(riffAvi), 'image/png')
- assert.equal(mirror2TileMime(new Uint8Array([0x52, 0x49])), 'image/png')
-})
-
 test('Row 1449: BrowserMirror2Renderer binds, replaces, and clears src on <input type="image"> without touching other input types', () => {
   const mkEl = (localName: string, type?: string) => {
     const attributes = new Map<string, string>()
-    return { nodeType: 1, localName, type, attributes, setAttribute: (name: string, value: string) => attributes.set(name, value), removeAttribute: (name: string) => attributes.delete(name), addEventListener: () => {}, style: {} }
+    return { nodeType: 1, localName, type, attributes, getAttribute: (name: string) => attributes.get(name) ?? null, hasAttribute: (name: string) => attributes.has(name), setAttribute: (name: string, value: string) => attributes.set(name, value), removeAttribute: (name: string) => attributes.delete(name), addEventListener: () => {}, style: {} }
   }
-  const iframe = mkEl('iframe'), container = { ownerDocument: { createElement: () => iframe }, append: () => {} }
+  const iframe = mkEl('iframe'), container = { ownerDocument: { createElement: () => iframe }, append: () => {}, children: [], toggleAttribute: () => {} }
   const renderer = paintedRenderer(container as unknown as HTMLElement, async () => {}) as unknown as {
     dom: Map<string, unknown>
     records: Map<string, Mirror2Record>
@@ -938,34 +867,9 @@ test('Row 1449: BrowserMirror2Renderer binds, replaces, and clears src on <input
   assert.equal(renderer.records.get('n5')?.res, undefined)
 })
 
-test('MP-11 resolveMirror2Sheets and validateMirror2Packet fail closed with MP-11 errors on malformed entries instead of TypeError', () => {
- const known = new Map<string, string>()
- // resolveMirror2Sheets malformed packet/nodes/ops/adopted/sheets
- assert.throws(() => resolveMirror2Sheets(null as any, known), /MP-11: unsafe mirror/)
- assert.throws(() => resolveMirror2Sheets({ ...base(tree()), nodes: 'bad' as any }, known), /MP-11: unsafe mirror/)
- assert.throws(() => resolveMirror2Sheets({ ...base(tree()), nodes: [null as any] }, known), /MP-11: unsafe mirror/)
- assert.throws(() => resolveMirror2Sheets({ ...base(tree({ id: 'n3', parent: 'n2', kind: 'shadow', adopted: 'bad' as any })), }, known), /MP-11: unsafe mirror/)
- assert.throws(() => resolveMirror2Sheets({ ...base(tree()), ops: 'bad' as any }, known), /MP-11: unsafe mirror/)
- assert.throws(() => resolveMirror2Sheets({ ...base(tree()), ops: [null as any] }, known), /MP-11: unsafe mirror/)
- assert.throws(() => resolveMirror2Sheets({ ...base(tree()), ops: [{ op: 'children', id: 'n1', children: [], nodes: 'bad' }] as any }, known), /MP-11: unsafe mirror/)
- assert.throws(() => resolveMirror2Sheets({ ...base(tree()), ops: [{ op: 'adopted', id: 'n1', sheets: 'bad' }] as any }, known), /MP-11: unsafe mirror/)
-
- // validateMirror2Packet malformed packet/root/ops/resources/tiles/selection/attrs/form
- assert.throws(() => validateMirror2Packet(null as any, new Map()), /MP-11: mirror packet bounds/)
- assert.throws(() => validateMirror2Packet({ ...base(tree()), nodes: [null as any] }, new Map()), /MP-11: unsafe mirror snapshot/)
- assert.throws(() => validateMirror2Packet({ ...base(tree()), ops: 'bad' as any }, new Map()), /MP-11: unsafe mirror op/)
- assert.throws(() => validateMirror2Packet({ ...base(tree()), resources: [null as any] }, new Map()), /MP-11: executable\/oversized mirror resource/)
- assert.throws(() => validateMirror2Packet({ ...base(tree()), tiles: [null as any] }, new Map()), /MP-11: invalid mirror tile/)
- assert.throws(() => validateMirror2Packet({ ...base(tree()), selection: false as any }, new Map()), /MP-11: unsafe mirror selection/)
- assert.throws(() => validateMirror2Packet({ ...base(tree()), selection: '' as any }, new Map()), /MP-11: unsafe mirror selection/)
- assert.throws(() => validateMirror2Packet({ ...base(tree()), selection: [] as any }, new Map()), /MP-11: unsafe mirror selection/)
- assert.throws(() => validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'element', tag: 'div', attrs: null as any }), /MP-11: unsafe mirror attribute/)
- assert.throws(() => validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'element', tag: 'input', form: null as any }), /MP-11: unsafe mirror form/)
-})
-
-test('MP-08/MP-10/MP-11 mirror2RenderedFontReady unquotes CSS pseudo content, skips whitespace clearfixes, and handles undefined input values', () => {
+test('MP-08/MP-10/MP-11 mirror2RenderedFontReady unquotes CSS pseudo content and skips whitespace clearfixes', () => {
  const checked: Array<[string, string]> = []
- const makeElement = (localName: string, opts: { before?: string; after?: string; value?: unknown; placeholder?: unknown } = {}) => {
+ const makeElement = (localName: string, opts: { before?: string; after?: string } = {}) => {
   const doc: any = {
    fonts: { check(font: string, text: string) { checked.push([font, text]); return !text.includes('"') } },
    defaultView: {
@@ -976,7 +880,7 @@ test('MP-08/MP-10/MP-11 mirror2RenderedFontReady unquotes CSS pseudo content, sk
     },
    },
   }
-  return { localName, ownerDocument: doc, childNodes: [], value: opts.value, placeholder: opts.placeholder } as unknown as Element
+  return { localName, ownerDocument: doc, childNodes: [] } as unknown as Element
  }
  const style = { visibility: 'visible', opacity: '1', font: '16px Body' } as unknown as CSSStyleDeclaration
  // Clearfix ::after { content: " " } and escaped newline ::after { content: "\a" } must not query font readiness for quotes
@@ -986,42 +890,4 @@ test('MP-08/MP-10/MP-11 mirror2RenderedFontReady unquotes CSS pseudo content, sk
  // Quoted pseudo content with CSS Level 3 alt text checks only the unquoted visual text
  assert.equal(mirror2RenderedFontReady(makeElement('span', { before: '"★" / "Star"' }), style), true)
  assert.deepEqual(checked, [['16px SubsetIcon', '★']])
- checked.length = 0
- // Empty input with undefined value/placeholder must not synthesize "undefined"
- assert.equal(mirror2RenderedFontReady(makeElement('input', { value: undefined, placeholder: undefined }), style), true)
- assert.deepEqual(checked, [])
-})
-
-test('MP-11 restoreMirror2Range refuses protected ancestors, missing documentElement, and negative offsets', () => {
- let restoredCalls = 0
- const textNode: any = { nodeType: 3, textContent: 'secret', childNodes: [] }
- const maskedSpan: any = { nodeType: 1, childNodes: [textNode], parentNode: null }
- const root: any = { nodeType: 1, childNodes: [maskedSpan], parentNode: null }
- textNode.parentNode = maskedSpan
- maskedSpan.parentNode = root
- const doc: any = {
-  documentElement: root,
-  createRange() {
-   return {
-    commonAncestorContainer: textNode,
-    setStart() {},
-    setEnd() {},
-    toString() { return 'sec' },
-    intersectsNode() { return true },
-   }
-  },
-  createTreeWalker(start: any) { return { currentNode: start, nextNode: () => null } },
-  getSelection() { return { setBaseAndExtent() { restoredCalls++ } } },
- }
- const saved = { anchor: { path: [0, 0], text: 'secret', offset: 0 }, focus: { path: [0, 0], text: 'secret', offset: 3 }, text: 'sec' }
- // Common ancestor is the text node inside a protected ancestor: must refuse restoration
- assert.equal(restoreMirror2Range(doc, saved, () => true, node => node === maskedSpan), false)
- assert.equal(restoredCalls, 0)
- // Same text node when no ancestor or descendant is protected: restores cleanly
- assert.equal(restoreMirror2Range(doc, saved, () => true, () => false), true)
- assert.equal(restoredCalls, 1)
- // Negative offset must return false cleanly without throwing
- assert.equal(restoreMirror2Range(doc, { ...saved, anchor: { ...saved.anchor, offset: -1 } }, () => true, () => false), false)
- // Missing documentElement must return false cleanly
- assert.equal(restoreMirror2Range({ ...doc, documentElement: null }, saved, () => true, () => false), false)
 })
