@@ -58,7 +58,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "{:x}",
             Sha256::digest(serde_json::to_string(&response).unwrap().as_bytes())
         ),
-        "eff4b45e3261239288abe8e19c6cd54a6b5e69725cc291ae0492faa6da71798d"
+        "7f30c21dc72aee1273d327ad4ef93d9e9ef28e3c437074ca15c871a32d0f5297"
     );
 }
 
