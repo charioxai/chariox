@@ -17,6 +17,7 @@ const PACTL_TIMEOUT: Duration = Duration::from_secs(5);
 const VERIFY_ATTEMPTS: usize = 20;
 const SOURCE_MUTE_RESTORE_ATTEMPTS: usize = 10;
 const VERIFY_STEP: Duration = Duration::from_millis(50);
+const SINK_ATTEMPTS: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioCard {
@@ -119,6 +120,80 @@ impl SpeakerProfileSwitcher {
                 "The phone could not confirm {} and its microphone. Try again.",
                 route_label(speaker)
             ),
+            true,
+        ))
+    }
+
+    /// The sound server's sink of the call on the earpiece or the loudspeaker. The phone's sound service may still be
+    /// making it when the call has just begun.
+    pub fn call_sink(&self, speaker: bool) -> Result<String, DaemonError> {
+        let ending = if speaker {
+            ".Voice_Call__Speaker__sink"
+        } else {
+            ".Voice_Call__Earpiece__sink"
+        };
+        for attempt in 0..SINK_ATTEMPTS {
+            let found = self
+                .endpoints("sinks")?
+                .into_iter()
+                .find(|name| name.starts_with("alsa_output.") && name.ends_with(ending));
+            if let Some(sink) = found {
+                return Ok(sink);
+            }
+            if attempt + 1 < SINK_ATTEMPTS {
+                std::thread::sleep(VERIFY_STEP);
+            }
+        }
+        Err(super::refuse(
+            "calls_audio_sink_missing",
+            format!("The phone has no call sound on {}.", route_label(speaker)),
+            true,
+        ))
+    }
+
+    /// Runs `change` while the sound server has let go of the card behind `sink`, and gives the card back to it. Never
+    /// runs it while the card is still in use.
+    pub fn with_sink_closed(
+        &self,
+        sink: &str,
+        change: impl FnOnce() -> Result<(), DaemonError>,
+    ) -> Result<(), DaemonError> {
+        let suspend = |on: &str| {
+            self.run_pactl(
+                &["suspend-sink", sink, on],
+                "pausing the call sound",
+                "calls_audio_sink_busy",
+            )
+            .map(drop)
+        };
+        let changed = suspend("1")
+            .and_then(|()| self.wait_until_closed(sink))
+            .and_then(|()| change());
+        let given_back = suspend("0");
+        changed.and(given_back)
+    }
+
+    fn wait_until_closed(&self, sink: &str) -> Result<(), DaemonError> {
+        for attempt in 0..VERIFY_ATTEMPTS {
+            let sinks = self.run_pactl(
+                &["list", "sinks", "short"],
+                "audio route inspection",
+                "calls_audio_sink_busy",
+            )?;
+            let closed = sinks.lines().any(|line| {
+                line.split_whitespace().nth(1) == Some(sink)
+                    && line.split_whitespace().last() == Some("SUSPENDED")
+            });
+            if closed {
+                return Ok(());
+            }
+            if attempt + 1 < VERIFY_ATTEMPTS {
+                std::thread::sleep(VERIFY_STEP);
+            }
+        }
+        Err(super::refuse(
+            "calls_audio_sink_busy",
+            "The phone's call sound did not let go of the sound card.",
             true,
         ))
     }
