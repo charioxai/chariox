@@ -66,6 +66,7 @@ struct RecordsFile {
 
 #[derive(Clone)]
 pub(super) struct MachineRecords {
+    /// The OS user's home, or a protected slice's private folder.
     home: PathBuf,
 }
 
@@ -73,6 +74,53 @@ impl MachineRecords {
     pub(super) fn new(home: &Path) -> Self {
         Self {
             home: home.to_path_buf(),
+        }
+    }
+
+    /// The records inside a protected slice. They stay out of the slice's home: saving and
+    /// backing up refuse a home that holds this folder.
+    pub(super) fn in_slice(private_root: &Path) -> Self {
+        Self::new(&private_root.join("kernel"))
+    }
+
+    pub(super) fn dir(&self) -> PathBuf {
+        self.home.join(RECORDS_DIR)
+    }
+
+    /// Moves the records an earlier kernel kept in `old` here, under both locks: a skipped
+    /// release stays skipped and a running update stays known. Takes away only the records and
+    /// their lock, and the folder once it is empty; whatever else is in it stays.
+    pub(super) fn take_over(&self, old: &Self) -> Result<(), DaemonError> {
+        let is_file = |file: &str| {
+            std::fs::symlink_metadata(old.home.join(file)).is_ok_and(|entry| entry.is_file())
+        };
+        if is_file(RECORDS_FILE) || is_file(LOCK_FILE) {
+            let _old_lock = old.lock()?;
+            if is_file(RECORDS_FILE) {
+                let left = old.read();
+                self.update(|records| {
+                    for (install_id, record) in left {
+                        records.entry(install_id).or_insert(record);
+                    }
+                })?;
+                remove_file(&old.home.join(RECORDS_FILE))?;
+            }
+            if is_file(LOCK_FILE) {
+                remove_file(&old.home.join(LOCK_FILE))?;
+            }
+        }
+        match std::fs::remove_dir(old.dir()) {
+            Err(error)
+                if !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::NotADirectory
+                        | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Err(records_error(error.to_string()))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -94,7 +142,7 @@ impl MachineRecords {
                 continue;
             }
             changed = true;
-            record.revision = previous.map_or(0, |previous| previous.revision) + 1;
+            record.revision = previous.map_or(record.revision, |previous| previous.revision) + 1;
         }
         if changed {
             let bytes = serde_json::to_vec_pretty(&RecordsFile {
@@ -157,6 +205,15 @@ impl MachineRecords {
             .map_err(|error| records_error(error.to_string()))?;
         fs2::FileExt::lock_exclusive(&file).map_err(|error| records_error(error.to_string()))?;
         Ok(file)
+    }
+}
+
+fn remove_file(path: &Path) -> Result<(), DaemonError> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(records_error(error.to_string()))
+        }
+        _ => Ok(()),
     }
 }
 

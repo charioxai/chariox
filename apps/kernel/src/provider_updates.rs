@@ -120,8 +120,23 @@ impl ServingKernel {
         }
     }
 
+    /// Inside a protected slice the records belong into its private folder.
+    pub(crate) fn in_slice(mut self, private_root: &Path) -> Self {
+        self.records = MachineRecords::in_slice(private_root);
+        self
+    }
+
+    /// Moves what a kernel before this one kept in the home of a protected slice.
+    pub(crate) fn move_records_out_of_slice_home(&self) -> Result<(), DaemonError> {
+        let in_home = MachineRecords::new(&self.home);
+        if self.records.dir() == in_home.dir() {
+            return Ok(());
+        }
+        self.records.take_over(&in_home)
+    }
+
     pub(crate) fn records_dir(&self) -> PathBuf {
-        self.home.join(machine_records::RECORDS_DIR)
+        self.records.dir()
     }
 
     pub(crate) fn records_file_name() -> &'static str {

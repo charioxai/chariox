@@ -525,3 +525,90 @@ fn sibling_kernel_changes_reach_owner_feed_without_a_new_list() {
     let _ = stop_watcher.send(true);
     let _ = harness.block_on_test_task(watcher_task);
 }
+
+/// Saving and backing up a protected slice are refused while its home holds `.config/chariox`
+/// (`protected-layout.mjs`), so the kernel inside it must keep nothing there.
+fn protected_slice() -> (PathBuf, PathBuf, PathBuf) {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    install_codex(&home);
+    let private_root = home.join("slice-private");
+    std::fs::create_dir_all(private_root.join("kernel")).unwrap();
+    std::env::set_var("CHARIOX_SLICE_PRIVATE_ROOT", &private_root);
+    let in_home = home.join(".config/chariox");
+    let records = private_root.join("kernel/.config/chariox/provider-updates.json");
+    (home, in_home, records)
+}
+
+/// Starts the kernel's part that follows the records and waits until `ready`, or five seconds.
+fn started_until(harness: &LocalRouterTestHarness, ready: impl Fn() -> bool) {
+    let (stop_watcher, watcher_task) = harness.start_provider_update_records_watcher();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while !ready() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = stop_watcher.send(true);
+    let _ = harness.block_on_test_task(watcher_task);
+}
+
+#[test]
+fn a_kernel_in_a_protected_slice_keeps_its_records_out_of_the_home() {
+    crate::test_support::isolated_env_test!();
+    let (_, in_home, records) = protected_slice();
+    let harness = LocalRouterTestHarness::new();
+    started_until(&harness, || records.parent().unwrap().exists());
+    assert_eq!(component(&list(&harness), "codex")["status"], "current");
+    assert!(!in_home.exists(), "the slice cannot be backed up");
+    assert!(records.exists());
+}
+
+#[test]
+fn records_an_older_kernel_left_in_a_protected_slices_home_move_with_their_skipped_release() {
+    crate::test_support::isolated_env_test!();
+    let (home, in_home, records) = protected_slice();
+    // The kernel before this one kept them in the home.
+    std::env::remove_var("CHARIOX_SLICE_PRIVATE_ROOT");
+    let older = LocalRouterTestHarness::new();
+    let rows = list(&older);
+    let codex = component(&rows, "codex");
+    let (codex_id, machine_id) = (&codex["install_id"], codex["machine_id"].as_str().unwrap());
+    another_kernel_checked(&home, codex_id.as_str().unwrap(), "0.177.1");
+    crate::provider_updates::ServingKernel::new(&home, machine_id, "kernel-older")
+        .skip(codex_id.as_str().unwrap(), "0.177.1")
+        .unwrap();
+    drop(older);
+    assert!(in_home.join("provider-updates.lock").exists());
+    let left: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(in_home.join("provider-updates.json")).unwrap())
+            .unwrap();
+
+    std::env::set_var("CHARIOX_SLICE_PRIVATE_ROOT", home.join("slice-private"));
+    let harness = LocalRouterTestHarness::new();
+    started_until(&harness, || !in_home.exists());
+    assert!(!in_home.exists(), "the slice cannot be backed up");
+    let moved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&records).unwrap()).unwrap();
+    let moved = &moved["installs"][codex_id.as_str().unwrap()];
+    assert_eq!(moved["skipped_version"], "0.177.1");
+    assert_eq!(moved["latest_version"], "0.177.1");
+    // Clients keep the row with the higher revision.
+    let revision = |records: &serde_json::Value| records["revision"].as_u64().unwrap();
+    assert!(revision(moved) > revision(&left["installs"][codex_id.as_str().unwrap()]));
+}
+
+#[test]
+fn whatever_else_is_in_that_folder_of_a_protected_slices_home_stays() {
+    crate::test_support::isolated_env_test!();
+    let (_, in_home, records) = protected_slice();
+    std::fs::create_dir_all(&in_home).unwrap();
+    for file in ["provider-updates.json", "provider-updates.lock", "token"] {
+        std::fs::write(in_home.join(file), "{}").unwrap();
+    }
+    let harness = LocalRouterTestHarness::new();
+    started_until(&harness, || !in_home.join("provider-updates.lock").exists());
+    let left: Vec<_> = std::fs::read_dir(&in_home)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["token"]);
+    assert!(records.parent().unwrap().exists());
+}
