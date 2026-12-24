@@ -907,6 +907,31 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
               </div>
             </div>
             <div className="incoming-call-screen-bottom">
+              {/* Above the buttons: whatever stands here, the buttons keep their place at the bottom edge. */}
+              {!locked && offersCallAgent(interaction) ? (
+                <CallGuidanceComposer
+                  variant="phone"
+                  targetKey={`incoming-phone:${activeFullIncoming.key}`}
+                  placeholder="Tell your agent…"
+                  disabled={pending}
+                  kernelId={activeFullIncoming.kernel.id}
+                  navigator={dictationNavigator}
+                  dictationRecorder={dictationRecorder}
+                  onOpenDictationSettings={onOpenDictationSettings}
+                  onSubmit={text =>
+                    onGuideIncoming
+                      ? onGuideIncoming(activeFullIncoming, text, true)
+                      : onAnswer(activeFullIncoming, "agent_answers", true)
+                  }
+                />
+              ) : why && revealedWhyKeys.has(activeFullIncoming.key) ? (
+                <CallAgentWhy
+                  unavailable={locked ? { reason: why.reason } : why}
+                  kind="ringing"
+                  kernelId={activeFullIncoming.kernel.id}
+                  onLeave={locked ? undefined : () => setMinimizedIncomingKey(activeFullIncoming.key)}
+                />
+              ) : null}
               <div className="incoming-call-screen-actions" data-incoming-call-actions>
                 {ordered.map(choice => {
                   const isDanger = choice.style === "danger" || choice.id === "decline"
@@ -933,32 +958,6 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                   )
                 })}
               </div>
-              {!locked && offersCallAgent(interaction) ? (
-                <CallGuidanceComposer
-                  variant="phone"
-                  targetKey={`incoming-phone:${activeFullIncoming.key}`}
-                  placeholder="Tell your agent…"
-                  disabled={pending}
-                  kernelId={activeFullIncoming.kernel.id}
-                  navigator={dictationNavigator}
-                  dictationRecorder={dictationRecorder}
-                  onOpenDictationSettings={onOpenDictationSettings}
-                  onSubmit={text =>
-                    onGuideIncoming
-                      ? onGuideIncoming(activeFullIncoming, text, true)
-                      : onAnswer(activeFullIncoming, "agent_answers", true)
-                  }
-                />
-              ) : why && revealedWhyKeys.has(activeFullIncoming.key) ? (
-                <CallAgentWhy
-                  unavailable={locked ? { reason: why.reason } : why}
-                  kind="ringing"
-                  kernelId={activeFullIncoming.kernel.id}
-                  onLeave={locked ? undefined : () => setMinimizedIncomingKey(activeFullIncoming.key)}
-                />
-              ) : why ? (
-                <div className="incoming-call-why-slot" aria-hidden="true" />
-              ) : null}
             </div>
           </CallScreen>
         )

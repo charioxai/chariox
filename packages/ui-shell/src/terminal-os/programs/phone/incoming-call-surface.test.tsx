@@ -268,6 +268,13 @@ test("row 1546 a page that only shows the banner of another machine's call tells
   assert.deepEqual(reports, [])
 })
 
+/** Row 2287: the buttons of a ringing call stand at the bottom edge; a reason or the line for the agent comes above them. */
+const buttonsAreLast = (screen: Element, when: string) => {
+  const bottom = screen.querySelector(".incoming-call-screen-bottom")!
+  assert.ok(bottom.lastElementChild === bottom.querySelector("[data-incoming-call-actions]"), `nothing stands under the buttons ${when}`)
+  assert.ok(!bottom.querySelector("[aria-hidden='true']:empty:not(svg, svg *)"), `no empty line ${when}`)
+}
+
 for (const [where, compact, surfaceName] of [["on the phone", true, "fullscreen"], ["on another device", false, "banner"]] as const) {
   test(`row 1801 & row 2241 a ringing call stays quiet ${where} until Let agent answer is pressed, sends nothing, and leads to Wi-Fi`, async t => {
     const reason = "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can."
@@ -289,6 +296,7 @@ for (const [where, compact, surfaceName] of [["on the phone", true, "fullscreen"
     assert.equal(surface()?.querySelector("[data-call-agent-why]"), null, "ringing screen stays quiet before press")
     assert.equal(surface()!.querySelector<HTMLButtonElement>("[data-choice-id='agent_answers']")?.disabled, false, "the button stays enabled in its place")
     assert.ok(!surface()!.querySelector("input"), "nothing to tell an agent that cannot answer")
+    if (compact) buttonsAreLast(surface()!, "while the agent cannot answer")
 
     // Pressing Let agent answer sends nothing to the call and reveals the one-line reason.
     await shell.click(`[data-incoming-call-${surfaceName}='call-ring-c1'] [data-choice-id='agent_answers']`)
@@ -297,6 +305,7 @@ for (const [where, compact, surfaceName] of [["on the phone", true, "fullscreen"
     const why = surface()?.querySelector<HTMLElement>("[data-call-agent-why]")
     assert.equal(why?.textContent, shortReason)
     assert.equal(why?.dataset.remedy, "wifi")
+    if (compact) buttonsAreLast(surface()!, "with the reason shown")
 
     // The row opens Settings, and the call rings on as a banner that still answers.
     await shell.click(`[data-incoming-call-${surfaceName}='call-ring-c1'] [data-call-agent-why]`)
@@ -354,6 +363,7 @@ test("row 2241: locked ringing screen stays quiet until pressed, shows short rea
   })
   const screen = () => host.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-lock1']")!
   assert.equal(screen().querySelector("[data-call-agent-why]"), null, "locked ringing screen starts quiet")
+  buttonsAreLast(screen(), "on a locked phone")
   const btn = () => screen().querySelector<HTMLButtonElement>("[data-choice-id='agent_answers']")!
   assert.equal(btn().disabled, false)
   await act(async () => { btn().click() })
@@ -361,14 +371,21 @@ test("row 2241: locked ringing screen stays quiet until pressed, shows short rea
   const why = screen().querySelector("[data-call-agent-why]")
   assert.equal(why?.textContent, "On Wi-Fi your agent can answer.")
   assert.equal(why?.tagName, "P", "locked phone opens no settings page")
+  buttonsAreLast(screen(), "on a locked phone with the reason shown")
 
   // Wi-Fi returns while ringing -> reason clears and pressing Let agent answer now answers.
   await act(async () => {
     root.render(<IncomingCallSurface entries={[makeEntry(false) as never]} device="phone" compact locked localKernelId={phoneId} pendingKeys={new Set()} onAnswer={(_e, choice: string) => { answered.push(choice) }} />)
   })
   assert.equal(screen().querySelector("[data-call-agent-why]"), null)
+  buttonsAreLast(screen(), "once the agent can answer")
   await act(async () => { btn().click() })
   assert.deepEqual(answered, ["agent_answers"])
+  await act(async () => {
+    root.render(<IncomingCallSurface entries={[makeEntry(false) as never]} device="phone" compact localKernelId={phoneId} pendingKeys={new Set()} onAnswer={() => {}} />)
+  })
+  assert.ok(screen().querySelector(".call-prompt-input"), "the open phone has the line for the agent")
+  buttonsAreLast(screen(), "on the open phone")
 })
 
 test("row 1038 on another device an incoming_call renders the Notification Centre banner with machine name (never model) and closes when declined", async t => {
