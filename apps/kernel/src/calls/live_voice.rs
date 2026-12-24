@@ -553,20 +553,13 @@ pub async fn run_live_voice(
                 let Some(frame) = frame else { break None };
                 let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
                 conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
-                // Not every service stops a finished reply when the caller speaks again, so it is over here: an unmute
-                // from now on must not play the answer to what they said before.
+                // Not every service says that the caller speaks again after a finished reply.
                 caller_voice.feed_pcm(&frame);
-                if reply.outdated_by_the_caller(
+                reply.caller_frame(
                     caller_voice.voiced_frame(),
                     response_active,
                     conversation.is_muted(),
-                ) {
-                    outbound.truncate(reply.earlier);
-                    if let Some(resampler) = downlink_resampler.as_mut() {
-                        resampler.reset();
-                    }
-                    outbound_hpf.reset();
-                }
+                );
                 if voiced {
                     caller_voiced_at = Some(Instant::now());
                     // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
@@ -643,6 +636,9 @@ pub async fn run_live_voice(
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
+                    if reply.replaced_by_the_new_one() {
+                        outbound.truncate(reply.earlier);
+                    }
                     conversation.time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, Instant::now()));
                     last_downlink_in_hz = sample_rate_hz;
                     let resampler = match downlink_resampler.as_mut() {
@@ -700,12 +696,24 @@ pub async fn run_live_voice(
                     // The service stops its reply whenever the caller starts; it is an interruption only when the
                     // caller talked over a reply that was still playing, not over one that waits for the unmute.
                     let muted = conversation.is_muted();
-                    let was_playing = response_active || !outbound.is_empty() || reply_playing;
+                    let waiting = reply.waits_finished(outbound.len(), response_active, muted);
+                    let was_playing = reply_playing
+                        || if waiting {
+                            reply.earlier > 0
+                        } else {
+                            response_active || !outbound.is_empty()
+                        };
                     if !reply.waits(muted) && (response_active || !outbound.is_empty()) {
                         conversation.barged_in();
                     }
-                    reply.interrupted(muted);
-                    outbound.clear();
+                    if waiting {
+                        // A noise can have made the service think so: the answer is in doubt, not gone.
+                        outbound.drain(..reply.earlier);
+                        reply.doubted();
+                    } else {
+                        reply.interrupted(muted);
+                        outbound.clear();
+                    }
                     pacer.reset_burst();
                     if let Some(resampler) = downlink_resampler.as_mut() {
                         resampler.reset();
@@ -723,6 +731,9 @@ pub async fn run_live_voice(
                 Ok(DuplexAction::Transcript { role, text }) => {
                     if role.eq_ignore_ascii_case("user") {
                         conversation.caller_said_live(text);
+                        if reply.outdated_by_words(response_active) {
+                            outbound.truncate(reply.earlier);
+                        }
                     } else {
                         reply.said(text, &conversation);
                     }
@@ -752,6 +763,7 @@ pub async fn run_live_voice(
                         }
                         DuplexMark::ResponseFinished => {
                             response_active = false;
+                            reply.finished();
                             if let Some(resampler) = downlink_resampler.as_mut() {
                                 let mut tail = resampler.flush();
                                 outbound_hpf.process_in_place(&mut tail);
@@ -852,6 +864,11 @@ struct ReplyProgress {
     waited: bool,
     /// The caller spoke before anybody heard it.
     dropped: bool,
+    /// When the caller's voice, or a noise like it, was last there while it waited finished.
+    doubt: Option<Instant>,
+    /// The service has started the next reply, and this many of `words` are of the one that waits. It goes with the
+    /// first sound of the next: a look at something brings none.
+    replacing: Option<usize>,
     /// The stretch of the caller's voice while it is finished and waits, in 20 ms frames.
     caller_voiced: usize,
     /// The pause since the last of them, in 20 ms frames.
@@ -864,42 +881,101 @@ struct ReplyProgress {
 /// apart never add up to words.
 const CALLER_PAUSE_FRAMES: usize = 5;
 
+/// How long after the caller's voice an answer in doubt stays back from an unmute, for the words or the new answer that
+/// tell whether it is outdated. After a noise neither comes, and it plays.
+pub(super) const DOUBT: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl ReplyProgress {
-    fn waits(&self, muted: bool) -> bool {
-        muted && !self.begun && self.earlier == 0
+    /// Not for anybody yet, though a reply before it may still play.
+    fn held(&self, muted: bool) -> bool {
+        !self.begun
+            && (muted
+                || self.replacing.is_some()
+                || self.doubt.is_some_and(|at| at.elapsed() < DOUBT))
     }
 
-    /// Another frame from the caller, with their voice or without. Whether it makes a finished reply that a mute holds the
-    /// answer to old words: then only what still plays of the reply before it stays, and its words are gone. Nothing
-    /// makes up for a reply dropped by mistake, so it takes one stretch of voice as long as the phone's own voice
-    /// needs for an utterance. A reply that is still coming is the service's to stop.
-    fn outdated_by_the_caller(&mut self, voiced: bool, still_coming: bool, muted: bool) -> bool {
-        if !muted || still_coming || self.begun || self.dropped {
-            return false;
+    fn waits(&self, muted: bool) -> bool {
+        self.held(muted) && self.earlier == 0
+    }
+
+    /// Whether the end of the `queued` bytes is a reply that is complete and waits.
+    fn waits_finished(&self, queued: usize, response_active: bool, muted: bool) -> bool {
+        self.held(muted) && queued > self.earlier && (!response_active || self.replacing.is_some())
+    }
+
+    /// Another frame from the caller, with their voice or without. Their voice puts a finished reply that a mute holds in
+    /// doubt: it may be the answer to old words. A level of sound alone never takes it away; nothing would make up for
+    /// a reply dropped by mistake. A reply that is still coming is the service's to stop.
+    fn caller_frame(&mut self, voiced: bool, response_active: bool, muted: bool) {
+        if response_active || self.begun || self.dropped || !(muted || self.doubt.is_some()) {
+            return;
         }
         if !voiced {
             self.caller_quiet += 1;
             if self.caller_quiet > CALLER_PAUSE_FRAMES {
                 self.caller_voiced = 0;
             }
-            return false;
+            return;
         }
         self.caller_quiet = 0;
         self.caller_voiced += 1;
-        self.dropped = self.caller_voiced >= CALL_MIN_UTTERANCE_SPEECH_FRAMES;
-        if self.dropped {
-            self.words.clear();
+        if self.caller_voiced >= CALL_MIN_UTTERANCE_SPEECH_FRAMES {
+            self.doubt = Some(Instant::now());
         }
-        self.dropped
     }
 
-    /// The service starts a reply while `queued` bytes still wait to be played: it joins a reply that nobody heard yet.
+    /// The service stopped it because it heard the caller, or something like them: what played before it is over.
+    fn doubted(&mut self) {
+        self.earlier = 0;
+        self.replacing = None;
+        self.doubt = Some(Instant::now());
+    }
+
+    /// The service recognised words of the caller. Whether that takes away a reply in doubt: then only what still plays
+    /// of the one before it stays.
+    fn outdated_by_words(&mut self, response_active: bool) -> bool {
+        if self.replaced_by_the_new_one() {
+            return true;
+        }
+        if response_active || self.begun || self.dropped || self.doubt.is_none() {
+            return false;
+        }
+        self.dropped = true;
+        self.words.clear();
+        true
+    }
+
+    /// The service starts a reply while `queued` bytes still wait to be played: it joins a reply that nobody heard yet,
+    /// or replaces it when the caller spoke since.
     fn started(&mut self, queued: usize) {
         if self.begun || self.dropped || queued == 0 {
             *self = Self {
                 earlier: queued,
                 ..Self::default()
             };
+        } else if self.doubt.is_some() {
+            self.replacing = Some(self.words.len());
+        }
+    }
+
+    /// The next reply is really there. Whether it takes the place of one in doubt.
+    fn replaced_by_the_new_one(&mut self) -> bool {
+        let Some(old_words) = self.replacing.take() else {
+            return false;
+        };
+        *self = Self {
+            earlier: self.earlier,
+            words: self.words.split_off(old_words.min(self.words.len())),
+            ..Self::default()
+        };
+        true
+    }
+
+    /// The service ended a reply. One without a sound leaves the waiting one as it was, still in doubt.
+    fn finished(&mut self) {
+        if let Some(old_words) = self.replacing.take() {
+            self.words.truncate(old_words);
+            self.doubt = Some(Instant::now());
         }
     }
 
@@ -973,7 +1049,7 @@ fn write_due_playback(
             break;
         }
         let mut len = VAD_FRAME_BYTES.min(outbound.len());
-        if muted && !reply.begun {
+        if reply.held(muted) {
             len = len.min(reply.earlier);
         }
         let frame: Vec<u8> = outbound.drain(..len).collect();
