@@ -143,6 +143,18 @@ impl Window {
             .count()
     }
 
+    /// What the Room was told, with the reason of a turn that failed.
+    fn told(&self) -> Vec<String> {
+        self.runtime
+            .owned
+            .operational_history_store
+            .load_session_history_entries(&self.room, None)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect()
+    }
+
     fn active(&self) -> Option<PromptQueueItem> {
         let session = self
             .runtime
@@ -205,10 +217,10 @@ impl Window {
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "{text} never became a turn: read {} times, active {:?}, agent {:?}",
+                "{text} never became a turn: read {} times, active {:?}, told {:?}",
                 self.times_read(text),
                 self.active(),
-                self.runtime.owned.agent_store.get_agent(&self.agent)
+                self.told()
             )
         });
         assert!(own.prompt().contains(text), "{}", own.prompt());
