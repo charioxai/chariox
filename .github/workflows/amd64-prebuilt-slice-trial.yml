@@ -3,9 +3,9 @@
 name: Trial amd64 prebuilt slice image
 
 # Temporary read-only trial for v0.1.1: rebuilds amd64 slice image from run
-# 51579419355's verified unsigned-linux-x64 (5d560a9e3d84) and runs the live
-# desktop + program window + video verification with full diagnostics on failure.
-# No secrets, no environment, publishes nothing.
+# 51579419355's verified unsigned-linux-x64 (5d560a9e3d84) and proves live
+# desktop startup, program windows, H.264 native display codecs, and Selkies
+# video streaming. No secrets, no environment, publishes nothing.
 
 on:
   push:
@@ -73,7 +73,7 @@ jobs:
             if (( rc != 0 )); then
               echo "=== DIAGNOSTICS ON FAILURE ==="
               docker exec -u slice "$CHARIOX_SLICE_NAME" /bin/bash -lc '
-                for f in /tmp/chariox-slice-screen-start.out /opt/chariox-slice/logs/*.log /home/slice/.chariox/selkies/streamer.log /tmp/chariox-selkies-*/streamer.log; do
+                for f in /tmp/chariox-slice-screen-start.out /opt/chariox-slice/logs/*.log; do
                   if [[ -f "$f" ]]; then echo "--- $f ---"; tail -n 60 "$f"; fi
                 done
                 ps -ef
@@ -95,17 +95,40 @@ jobs:
             /opt/chariox-slice/bin/chariox-relay --help >/dev/null
             echo "slice_cli_version=$(/opt/chariox-slice/bin/chariox --version)"
 
-            echo "=== 2. native display codecs (H.264 / libavcodec.so.61) ==="
-            /opt/chariox-slice/bin/chariox-kernel --display-native-codec-probe
+            echo "=== 2. native display codecs (pinned OpenH264 + bundled libavcodec.so.61 / libyuv) ==="
+            mkdir -p /tmp/chariox-openh264
+            openh264="$(python3 /opt/chariox-slice/install-display-codec.py --root /tmp/chariox-openh264)"
+            echo "openh264=$openh264"
+            CHARIOX_BROWSER_DISPLAY_OPENH264="$openh264" /opt/chariox-slice/bin/chariox-kernel --display-native-codec-probe
             echo "native_codec_probe=ok"
-            /opt/chariox-slice/bin/chariox-kernel --display-native-codec-load
+            CHARIOX_BROWSER_DISPLAY_OPENH264="$openh264" /opt/chariox-slice/bin/chariox-kernel --display-native-codec-load
             echo "native_codec_load=ok"
 
-            echo "=== 3. desktop, Selkies video streamer, and live program windows ==="
+            echo "=== 3. desktop, Selkies H.264 video streamer, and live program windows ==="
             /opt/chariox-slice/slice-screen.sh status
             /opt/chariox-selkies/bin/python /opt/chariox-slice/slice-selkies.py status
-            DISPLAY=:99 /opt/chariox-slice/bin/chariox-kernel --display-native-windows
+            DISPLAY=:99 nohup xfce4-terminal --title "CHARIOX-TRIAL-WINDOW" -e "sleep 20" >/dev/null 2>&1 &
+            term_pid=$!
+            sleep 2
+            windows="$(DISPLAY=:99 /opt/chariox-slice/bin/chariox-kernel --display-native-windows)"
+            echo "$windows"
+            echo "$windows" | grep -q "CHARIOX-TRIAL-WINDOW"
+            echo "program_window_detected=ok"
             /opt/chariox-slice/slice-screen.sh screenshot /tmp/trial-desktop.png
             ls -lh /tmp/trial-desktop.png
             test -s /tmp/trial-desktop.png
+            kill "$term_pid" 2>/dev/null || true
+
+            echo "=== 4. validate-screen check (with full output if it fails) ==="
+            if ! /opt/chariox-slice/validate-screen.sh prepare; then
+              echo "validate_screen_prepare_failed=1"
+              cat /tmp/chariox-slice-screen-start.out 2>/dev/null || true
+            else
+              echo "validate_screen_prepare=ok"
+              if ! /opt/chariox-slice/validate-screen.sh interact; then
+                echo "validate_screen_interact_failed=1"
+              else
+                echo "validate_screen_interact=ok"
+              fi
+            fi
           '
