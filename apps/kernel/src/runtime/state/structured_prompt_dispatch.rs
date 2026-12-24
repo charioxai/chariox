@@ -13,6 +13,24 @@ pub(super) enum SteerReceipt {
     /// the provider may have it is written where the message enters the provider, like the
     /// Dispatching mark of a normal turn. Until then a stop leaves the message queued.
     AwaitedFromQueue,
+    /// Awaited, for an agent's instruction whose giver was already told "steered": what was not
+    /// sent becomes the next turn. It has no place in the queue yet, so nothing is marked there.
+    AwaitedForInstruction,
+}
+
+impl SteerReceipt {
+    /// Every failure but `ProviderPromptSteerUnconfirmed` proves that nothing was sent.
+    pub(super) fn tells_unsent(self) -> bool {
+        matches!(self, Self::AwaitedFromQueue | Self::AwaitedForInstruction)
+    }
+}
+
+/// Whether the outcome of a `tells_unsent` steer proves that the provider never got it.
+pub(super) fn steer_was_not_sent(sent: &Result<bool, DaemonError>) -> bool {
+    !matches!(
+        sent,
+        Ok(true) | Err(DaemonError::ProviderPromptSteerUnconfirmed { .. })
+    )
 }
 
 impl KernelRuntimeState {
@@ -232,5 +250,36 @@ impl KernelRuntimeState {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Row 2157: only the provider's acceptance and a lost receipt keep an instruction in the turn
+    /// it was given to; everything else is sent again, as the next turn.
+    #[test]
+    fn row2157_only_an_accepted_or_unconfirmed_steer_counts_as_sent() {
+        let local = || DaemonError::LocalTransport {
+            operation: "steer prompt",
+            message: "a human-authorized sudo turn cannot receive steering input".into(),
+        };
+        for not_sent in [
+            Ok(false),
+            Err(DaemonError::OpenCodeSteerConflict),
+            Err(local()),
+            Err(local().steer_not_submitted(true)),
+        ] {
+            assert!(steer_was_not_sent(&not_sent), "{not_sent:?}");
+        }
+        for sent in [
+            Ok(true),
+            Err(DaemonError::ProviderPromptSteerUnconfirmed {
+                provider_run_id: "run".into(),
+            }),
+        ] {
+            assert!(!steer_was_not_sent(&sent), "{sent:?}");
+        }
     }
 }

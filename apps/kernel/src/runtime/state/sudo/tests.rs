@@ -2163,6 +2163,79 @@ async fn sudo_bound_turn_refuses_queued_steering_from_terminals_and_external_gra
     }
 }
 
+/// Row 2157: `prompt <agent>` answers "steered" at once. A sudo turn takes no instruction: it waits
+/// for the next turn, and the history does not show it in the turn that never got it.
+#[tokio::test]
+async fn row2157_an_agents_instruction_that_a_sudo_turn_refuses_is_the_next_turn() {
+    let f = fixture();
+    let turn = running(&f);
+    let owned = &f.state.owned;
+    let session = owned.session_store.get_session(&turn.session_id).unwrap();
+    let instruct = |state: &KernelRuntimeState, id: &str, text: &str| {
+        let prompt = PromptQueueItem::new(
+            id,
+            &f.request.attachment_id,
+            &turn.agent_id,
+            text,
+            PromptStatus::Queued,
+        );
+        let dispatches = owned
+            .steer_active_metaagent_prompt(&turn.session_id, &prompt)
+            .unwrap()
+            .expect("the turn runs");
+        state.spawn_workflow_prompt_dispatches(dispatches);
+    };
+    let queued = || {
+        let (active, queued) = owned
+            .prompt_state_owner
+            .state_parts(&session, &turn.agent_id);
+        assert_eq!(active.unwrap().id(), "sudo-exact-turn");
+        queued
+            .iter()
+            .map(|prompt| prompt.id().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let history = || {
+        owned
+            .operational_history_store
+            .load_session_history_entries(&turn.session_id, None)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect::<Vec<_>>()
+    };
+    // An outside program whose right is gone by now gives no instruction, and the Room hears it.
+    let request = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+    let outside = f
+        .state
+        .with_external_command_authority(Some(("withdrawn-access", &request)));
+    instruct(&outside, "withdrawn-instruction", "WITHDRAWN_INSTRUCTION");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !history()
+            .iter()
+            .any(|text| text.contains("was not delivered"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the Room hears that nothing was delivered");
+    assert!(queued().is_empty());
+
+    instruct(&f.state, "refused-instruction", "REFUSED_INSTRUCTION");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while queued() != ["refused-instruction"] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the refused instruction waits for the next turn");
+    let told = history();
+    for text in ["WITHDRAWN_INSTRUCTION", "REFUSED_INSTRUCTION"] {
+        assert!(!told.iter().any(|entry| entry.contains(text)), "{told:?}");
+    }
+}
+
 #[tokio::test]
 async fn sudo_bound_turn_refuses_messages_from_another_running_agent() {
     let f = fixture();
