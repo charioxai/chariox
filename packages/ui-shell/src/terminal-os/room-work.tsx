@@ -154,6 +154,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
           <span className="work-copy" title={banner.need} data-tooltip={banner.need ? undefined : (detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text)} data-tooltip-overflow={banner.need ? undefined : "span"}><span>{detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text}</span></span>
         )}
         {!phone ? workActions(banner) : banner.outcome === "Sending…" ? <span className="work-actions"><span className="work-countdown">{banner.outcome}</span></span> : null}
+        {phone && banner.launchWait ? <span className="work-wait">{banner.launchWait}</span> : null}
       </div>
     )
   }
