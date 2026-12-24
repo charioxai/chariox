@@ -1521,6 +1521,7 @@ mod device {
         properties_changed, UPowerWorld, DISCHARGING, DISPLAY_DEVICE, LEVEL_NONE, UPOWER_DEVICE,
     };
     use crate::device::{DeviceEnvironment, DeviceServices};
+    use crate::local::LocalDaemonResponse;
     use std::sync::atomic::Ordering;
 
     fn area(area: &str, known_revision: Option<&str>) -> KernelResourceWatch {
@@ -2445,6 +2446,212 @@ mod device {
         kernel.router.dispatch(command, read).await.unwrap();
         assert_eq!(next_change(&mut phone_events).await.1, body);
         assert_eq!(next_change(&mut resumed).await.1, body);
+    }
+
+    /// A locked phone with one unread text on it.
+    struct LockedPhoneWithText {
+        kernel: Kernel,
+        owner: String,
+        thread_id: String,
+        message_id: String,
+    }
+
+    impl LockedPhoneWithText {
+        const PHONE: &'static str = "phone-browser-thumbprint-count-and-card";
+
+        async fn start() -> Self {
+            let kernel = Kernel::new();
+            let state = kernel.router.runtime_state();
+            state
+                .device_services()
+                .record_device_screen_thumbprint(Self::PHONE);
+            let terminal = kernel
+                .router
+                .local_terminal_caller(KernelCommandSource::LocalCli, "phone-terminal")
+                .await;
+            for command in [
+                crate::local::LockCommand::SetPin {
+                    current_pin: None,
+                    new_pin: crate::local::DevicePin::new("2580"),
+                },
+                crate::local::LockCommand::Lock,
+            ] {
+                let request = LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(command),
+                });
+                let command = KernelCommand::from_local_request_with_caller(
+                    "lock-count-and-card",
+                    KernelCommandSource::LocalCli,
+                    terminal.clone(),
+                    None,
+                    None,
+                    &request,
+                );
+                kernel.router.dispatch(command, request).await.unwrap();
+            }
+            let backend = Arc::new(crate::messages::sms_backend::MockSmsBackend::capable(
+                "private-modem",
+            ));
+            state.set_messages_backend(backend.clone());
+            let owner = state.kernel_owner_user_id();
+            let item = backend.push_incoming("PrivateSender", "private text", 1_700_000_010_000);
+            let incoming = state
+                .messages_service()
+                .ingest_modem_sms(&owner, item)
+                .await
+                .unwrap()
+                .unwrap();
+            let thread_id = incoming.thread.thread_id.clone();
+            let message_id = incoming.message.message_id.clone();
+            state.handle_incoming_sms_event(incoming).await;
+            let phone = Self {
+                kernel,
+                owner,
+                thread_id,
+                message_id,
+            };
+            assert_eq!(phone.shown().await, (1, 1), "one text: one count, one card");
+            phone
+        }
+
+        /// Sends `request` as a client of the owner on another computer.
+        fn send(
+            &self,
+            thumbprint: &str,
+            request: LocalDaemonRequest,
+        ) -> tokio::task::JoinHandle<LocalDaemonResponse> {
+            let caller = KernelCaller::for_relay_request(Some(
+                chariox_relay::protocol::RelayCallerIdentity {
+                    realm_id: "test".into(),
+                    subject: "client".into(),
+                    subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                    expires_at_ms: u64::MAX,
+                    token_id: None,
+                    user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                    public_key_thumbprint: Some(thumbprint.into()),
+                },
+            ));
+            let mut command = KernelCommand::from_local_request_with_caller(
+                "count-and-card",
+                KernelCommandSource::RelayClient,
+                caller,
+                None,
+                None,
+                &request,
+            );
+            command.same_computer = false;
+            let router = self.kernel.router.clone();
+            tokio::spawn(async move { router.dispatch(command, request).await.unwrap() })
+        }
+
+        fn change(&self, command: MessagesCommand) -> tokio::task::JoinHandle<LocalDaemonResponse> {
+            self.send(
+                "laptop-browser-thumbprint",
+                LocalDaemonRequest::Messages(MessagesRequest { command }),
+            )
+        }
+
+        fn look(&self) -> tokio::task::JoinHandle<LocalDaemonResponse> {
+            self.send(
+                Self::PHONE,
+                LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Status),
+                }),
+            )
+        }
+
+        /// Unread texts and cards on the lock screen.
+        async fn shown(&self) -> (u32, usize) {
+            Self::read(self.look().await.unwrap())
+        }
+
+        fn read(response: LocalDaemonResponse) -> (u32, usize) {
+            let LocalDaemonResponse::Device {
+                result: crate::local::DeviceResult::Lock { lock },
+            } = response
+            else {
+                panic!("the lock screen's state");
+            };
+            assert!(lock.locked);
+            let texts = lock
+                .notifications
+                .iter()
+                .filter(|count| count.kind == crate::local::LockNotificationKind::Messages)
+                .map(|count| count.count)
+                .sum();
+            (texts, lock.cards.len())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reading_a_text_changes_the_lock_screens_count_and_card_together() {
+        let phone = LockedPhoneWithText::start().await;
+        let state = phone.kernel.router.runtime_state();
+        let service = state.messages_service();
+        let read = {
+            let _held = service.lock_notices();
+            let read = phone.change(MessagesCommand::MarkRead {
+                thread_id: phone.thread_id.clone(),
+                up_to_seq: None,
+            });
+            // The card cannot change while this test holds the lock, so the count must not either.
+            let until = std::time::Instant::now() + Duration::from_secs(1);
+            while std::time::Instant::now() < until {
+                assert_eq!(
+                    state
+                        .durable_state_store()
+                        .sms_unread_count(&phone.owner)
+                        .unwrap(),
+                    1,
+                    "the count went before its card"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            read
+        };
+        read.await.unwrap();
+        assert_eq!(phone.shown().await, (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_lock_screen_never_shows_a_card_whose_count_is_gone() {
+        let phone = LockedPhoneWithText::start().await;
+        let state = phone.kernel.router.runtime_state();
+        let service = state.messages_service();
+        let store = state.durable_state_store();
+        let now = crate::session::unix_epoch_ms();
+        let looking = {
+            let _held = service.lock_notices();
+            store
+                .mark_sms_thread_read(&phone.owner, &phone.thread_id, None, now)
+                .unwrap();
+            // Between the two steps a client looks at the lock screen.
+            let looking = phone.look();
+            std::thread::sleep(Duration::from_secs(1));
+            for notice in store.person_inbox_state(&phone.owner, now).unwrap().notices {
+                store
+                    .remove_person_notice(&phone.owner, &notice.card_id)
+                    .unwrap();
+            }
+            looking
+        };
+        assert_eq!(
+            LockedPhoneWithText::read(looking.await.unwrap()),
+            (0, 0),
+            "the lock screen showed a change half done"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deleting_the_only_unread_text_takes_its_card_off_the_lock_screen() {
+        let phone = LockedPhoneWithText::start().await;
+        phone
+            .change(MessagesCommand::DeleteMessage {
+                message_id: phone.message_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(phone.shown().await, (0, 0));
     }
 
     #[tokio::test]

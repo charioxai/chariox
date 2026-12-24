@@ -137,7 +137,8 @@ impl MessagesService {
             .map(|(_, window)| window.clone())
     }
 
-    /// Serialize the unread check and the inbox write, never modem or contact I/O.
+    /// A text's unread state and its Inbox card change, and are read for the lock screen, under this
+    /// lock; never modem or contact I/O.
     pub(crate) fn lock_notices(&self) -> MutexGuard<'_, ()> {
         self.notice_lock
             .lock()

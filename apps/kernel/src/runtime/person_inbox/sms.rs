@@ -84,14 +84,29 @@ impl KernelRuntimeState {
         Ok(())
     }
 
+    /// Runs a change that can take a thread's last unread text away, and takes the thread's card
+    /// away with it. The lock screen reads the count and the card under the same lock, so it never
+    /// shows one without the other.
+    pub(crate) fn change_texts_with_their_card<T>(
+        &self,
+        owner_user_id: &str,
+        thread_id: &str,
+        change: impl FnOnce() -> Result<T, DaemonError>,
+    ) -> Result<T, DaemonError> {
+        let service = self.messages_service();
+        let _guard = service.lock_notices();
+        let changed = change()?;
+        let _ = self.clear_thread_sms_notice(owner_user_id, thread_id);
+        Ok(changed)
+    }
+
+    /// The caller holds `lock_notices`.
     pub(crate) fn clear_thread_sms_notice(
         &self,
         owner_user_id: &str,
         thread_id: &str,
     ) -> Result<(), DaemonError> {
         let id = card_id(owner_user_id, thread_id);
-        let service = self.messages_service();
-        let _guard = service.lock_notices();
         let store = self.durable_state_store();
         if store
             .find_sms_thread(owner_user_id, thread_id)?
