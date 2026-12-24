@@ -97,7 +97,11 @@ test("row 2287: a call screen makes room for the keyboard, and a press on its bu
   const host = document.createElement("div")
   document.body.append(host)
   const root = createRoot(host)
-  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  // The test page has no modal dialogs.
+  const dialog = window.HTMLDialogElement.prototype, { showModal, close } = dialog
+  dialog.showModal = function () { this.setAttribute("open", "") }
+  dialog.close = function () { this.removeAttribute("open") }
+  t.after(async () => { await act(async () => root.unmount()); host.remove(); Object.assign(dialog, { showModal, close }) })
   await act(async () => root.render(<><CallScreen aria-modal="true"><input type="text" /><button type="button">Answer</button><p>Ada</p></CallScreen><PhoneKeyboardHost enabled initialLang="en" /></>))
   const call = document.querySelector<HTMLDialogElement>("dialog.call-layer")!
   const press = (target: Element) => {
