@@ -164,7 +164,11 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
     if (closed || attempting) return
     attempting = true
     connect(transport).then(
-      () => { attempting = false; failedReconnects = 0; setStatus({ state: "ready", protocol: transport.localDaemonProtocolVersion ?? null }) },
+      () => {
+        attempting = false; failedReconnects = 0
+        const protocol = transport.localDaemonProtocolVersion ?? null
+        if (current.state !== "ready" || current.protocol !== protocol) setStatus({ state: "ready", protocol })
+      },
       error => {
         attempting = false
         if (closed) return
@@ -189,6 +193,8 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
     transport.onKernelEvent((event, context) => {
       const source = context?.scope === "session" ? { attachmentId: context.attachmentId } : undefined
       for (const handler of eventHandlers) handler(event, source)
+      // The machine's own subscriptions start over when its kernel restarted behind a relay that stayed up: it may be another version now.
+      if (event.event === "transport_resumed" && !source && current.state === "ready") reconnect(transport)
     })
     transport.onControlTransportLost(() => {
       if (closed || reconnectTimer || attempting) return
