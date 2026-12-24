@@ -1414,18 +1414,6 @@ export class MailActions {
     return this.db.listAccounts().find(same);
   }
 
-  mailSignInPreview(input) {
-    const { address, name, imap, smtp } = this.#signInOf(input);
-    const again = this.#accountOf(address) ? ' Mail already has this address; this renews its sign-in.' : '';
-    return {
-      rows: [
-        { label: 'Address', value: address },
-        { label: 'Mail servers', value: `${imap.host} and ${smtp.host}` },
-        { label: 'Next', value: `${name}'s own page opens, and you sign in there.${again}` },
-      ],
-    };
-  }
-
   /** A short name for a new account that no saved account and no other sign-in under way has. */
   #freeAccountName(address) {
     const underWay = [...this.signInsUnderWay];
@@ -1442,7 +1430,7 @@ export class MailActions {
     return names.find(free);
   }
 
-  /** Runs only after the person confirmed the card. The sign-in itself is theirs, on the provider's page. */
+  /** Starts the provider's sign-in page directly; the sign-in itself is the person's, on that page. */
   async mailSignIn(input) {
     const { address, id, imap, smtp } = this.#signInOf(input);
     const kept = this.#accountOf(address);

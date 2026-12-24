@@ -307,20 +307,7 @@
     },
     {
       "name": "mail_sign_in",
-      "description": "Add a mail account by the provider's own sign-in: the person confirms one card and signs in on the provider's page. Name the provider only for an address at a company's own domain",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["email"],
-        "properties": {
-          "email": { "type": "string", "minLength": 3, "maxLength": 254 },
-          "provider": { "type": "string", "enum": ["google", "microsoft", "yahoo", "aol"] }
-        }
-      }
-    },
-    {
-      "name": "mail_sign_in_preview",
-      "description": "Show the address and mail servers of a sign-in",
+      "description": "Add a mail account by the provider's own sign-in: the person signs in on the provider's page. Name the provider only for an address at a company's own domain",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

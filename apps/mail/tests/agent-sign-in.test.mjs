@@ -67,11 +67,6 @@ async function withMail(results, body, connect = async () => {}) {
 
 test('an agent asks with the address alone; the account is saved with no window open', async () => {
   await withMail([{ status: 'waiting' }, { status: 'connected', bindingId: 'vb-1' }], async ({ actions, db, started }) => {
-    assert.deepEqual(actions.mailSignInPreview({ email: 'alice@gmail.com' }).rows, [
-      { label: 'Address', value: 'alice@gmail.com' },
-      { label: 'Mail servers', value: 'imap.gmail.com and smtp.gmail.com' },
-      { label: 'Next', value: "Google's own page opens, and you sign in there." },
-    ]);
     const answer = await actions.mailSignIn({ email: 'alice@gmail.com' });
     assert.equal(answer.status, 'waiting_for_person');
     assert.deepEqual(started, [{ signIn: 'google', account: 'alice', email: 'alice@gmail.com' }]);
@@ -94,10 +89,6 @@ test('a second address with the same name gets an account of its own; signing in
     await settled();
     await actions.mailSignIn({ email: 'alice@example.org', provider: 'google' });
     await settled();
-    assert.equal(
-      actions.mailSignInPreview({ email: 'Alice@gmail.com' }).rows[2].value,
-      "Google's own page opens, and you sign in there. Mail already has this address; this renews its sign-in.",
-    );
     await actions.mailSignIn({ email: 'Alice@gmail.com' });
     await settled();
     assert.deepEqual(started.map((input) => input.account), ['alice', 'alice-example-org', 'alice']);
@@ -257,20 +248,19 @@ test('an address Mail cannot place needs a provider, and nothing starts without 
       [{ email: 'alice@example.org' }, 'PROVIDER_UNKNOWN'],
       [{ email: 'alice@example.org', provider: 'toString' }, 'PROVIDER_UNKNOWN'],
     ]) {
-      assert.throws(() => actions.mailSignInPreview(input), (err) => err.code === code);
       await assert.rejects(actions.mailSignIn(input), (err) => err.code === code);
     }
     assert.deepEqual(started, []);
   });
 });
 
-test('only the person confirms it, and the input holds no server, right or password', () => {
+test('mail_sign_in needs no pre-card and the input holds no server, right or password', () => {
   const action = loadUiActionsFromDisk(ROOT).find((entry) => entry.name === 'mail_sign_in');
   const tool = JSON.parse(fs.readFileSync(path.join(ROOT, 'schemas/tools.json'), 'utf8')).tools.find(
     (entry) => entry.name === 'mail_sign_in',
   );
-  assert.equal(action.effect, 'person_confirmed');
-  assert.equal(action.confirmationView, 'mail_sign_in_preview');
+  assert.equal(action.effect, 'write');
+  assert.equal(action.confirmationView, undefined);
   assert.deepEqual(action.inputSchema, tool.inputSchema);
   assert.deepEqual(Object.keys(action.inputSchema.properties), ['email', 'provider']);
 });

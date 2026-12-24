@@ -35,7 +35,6 @@ pub const CANCEL_CHOICE_ID: &str = "cancel";
 const APP_VIEW_CONFIRMATION_CARD_TYPE: &str = "app_view_confirmation";
 const MAIL_APP_ID: &str = "com.chariox.mail";
 const MAIL_SEND_ACTION: &str = "mail_send";
-const MAIL_SIGN_IN_ACTION: &str = "mail_sign_in";
 const MAIL_TITLE_RECIPIENT_MAX_CHARS: usize = 80;
 
 /// Default timeout for a Desktop App confirmation card (seconds).
@@ -428,40 +427,25 @@ fn mail_card_message(preview: Option<&[AppConfirmationPreviewRow]>) -> String {
     mail_card_copy("mail_send_message", &[])
 }
 
-/// Plain-words title, message, and choices for the cards of Mail's `mail_send` and `mail_sign_in`.
+/// Plain-words title, message, and choices for the card of Mail's `mail_send`.
 /// Shared by both local Room/Desktop confirmations and remote-assistant confirmations so neither
 /// shows raw JSON fields or `Confirm mail_send` jargon.
 pub(crate) fn mail_card_parts(
     frame: &AppConfirmationFrame,
 ) -> Option<(String, String, Vec<RuntimeInteractionChoice>)> {
-    if frame.app_id != MAIL_APP_ID {
+    if frame.app_id != MAIL_APP_ID || frame.action_name != MAIL_SEND_ACTION {
         return None;
     }
     let preview = frame.preview.as_deref();
-    let (title, confirm) = match frame.action_name.as_str() {
-        MAIL_SEND_ACTION => (
-            match mail_card_address(preview, "to") {
-                Some(recipient) => {
-                    mail_card_copy("mail_send_title_to", &[("recipient", &recipient)])
-                }
-                None => mail_card_copy("mail_send_title", &[]),
-            },
-            "mail_send_send",
-        ),
-        MAIL_SIGN_IN_ACTION => (
-            mail_card_copy(
-                "mail_sign_in_title",
-                &[("recipient", &mail_card_address(preview, "address")?)],
-            ),
-            "mail_sign_in_continue",
-        ),
-        _ => return None,
+    let title = match mail_card_address(preview, "to") {
+        Some(recipient) => mail_card_copy("mail_send_title_to", &[("recipient", &recipient)]),
+        None => mail_card_copy("mail_send_title", &[]),
     };
-    let message = mail_card_message(frame.preview.as_deref());
+    let message = mail_card_message(preview);
     let choices = vec![
         RuntimeInteractionChoice::new(
             CONFIRM_CHOICE_ID,
-            mail_card_copy(confirm, &[]),
+            mail_card_copy("mail_send_send", &[]),
             CONFIRM_CHOICE_ID,
             Some(RuntimeInteractionChoiceStyle::Primary),
         ),
@@ -1103,12 +1087,11 @@ mod tests {
     }
 
     #[test]
-    fn mail_sign_in_card_names_the_address_and_the_servers_in_plain_words() {
+    fn mail_sign_in_has_no_special_confirmation_card() {
         let mut request = sample_request(
             json!({
                 "rows": [
-                    { "label": "Address", "value": "alice@example.com" },
-                    { "label": "Mail servers", "value": "imap.example.com and smtp.example.com" }
+                    { "label": "Address", "value": "alice@example.com" }
                 ]
             }),
             json!({ "email": "alice@example.com" }),
@@ -1116,26 +1099,7 @@ mod tests {
         request.app_id = "com.chariox.mail".into();
         request.action_name = "mail_sign_in".into();
         let card = build_desktop_confirmation_card(&request, None, None).unwrap();
-        assert_eq!(
-            card.interaction.title(),
-            Some("Sign in to alice@example.com?")
-        );
-        assert_eq!(
-            card.interaction.message(),
-            "Address: alice@example.com\nMail servers: imap.example.com and smtp.example.com"
-        );
-        let labels: Vec<_> = card
-            .interaction
-            .choices()
-            .iter()
-            .map(|c| c.label())
-            .collect();
-        assert_eq!(labels, ["Continue", "Cancel"]);
-
-        // Another App's action of the same name keeps the general card.
-        request.app_id = "com.example.letters".into();
-        let other = build_desktop_confirmation_card(&request, None, None).unwrap();
-        assert_eq!(other.interaction.title(), Some("Confirm mail_sign_in"));
+        assert_eq!(card.interaction.title(), Some("Confirm mail_sign_in"));
     }
 
     #[test]

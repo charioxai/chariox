@@ -487,9 +487,8 @@
     },
     {
       "name": "mail_sign_in",
-      "description": "Add a mail account by the provider's own sign-in: the person confirms one card and signs in on the provider's page. Name the provider only for an address at a company's own domain",
-      "effect": "person_confirmed",
-      "confirmationView": "mail_sign_in_preview",
+      "description": "Add a mail account by the provider's own sign-in: the person signs in on the provider's page. Name the provider only for an address at a company's own domain",
+      "effect": "write",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

@@ -205,19 +205,20 @@ impl Machine {
         .expect("the sign-in ends")
     }
 
-    /// The agent asks Mail for a sign-in and the person confirms: the page that opens.
-    async fn confirmed_sign_in(&self, mail: &str, asked: &Value) -> OAuthFlowSnapshot {
+    /// The agent asks Mail for a sign-in: the provider's page opens directly without a card.
+    async fn start_mail_sign_in(&self, mail: &str, asked: &Value) -> OAuthFlowSnapshot {
         let state = self.router.runtime_state();
         let known = state.app_control().oauth_flows().flows_of(OWNER).len();
-        let (started, ()) =
-            tokio::join!(self.in_mail(mail, "mail_sign_in", asked.clone()), async {
-                let card = self.card("app_view_confirmation").await;
-                state
-                    .resolve_runtime_interaction(&self.room, card.id(), "confirm", None)
-                    .await
-                    .unwrap();
-            });
+        let started = self.in_mail(mail, "mail_sign_in", asked.clone()).await;
         assert_eq!(started["status"], "waiting_for_person", "{started}");
+        let open = state.session_snapshot_projection(&self.room, 0).unwrap();
+        assert!(
+            open.session
+                .active_interactions()
+                .iter()
+                .all(|card| card.card_type() != "app_view_confirmation"),
+            "mail_sign_in must not raise an app_view_confirmation card"
+        );
         let flows = state.app_control().oauth_flows().flows_of(OWNER);
         assert_eq!(flows.len(), known + 1, "one page for one sign-in");
         flows
@@ -679,34 +680,16 @@ async fn an_agent_adds_an_account_to_the_real_mail_with_one_card() {
 
     let address = "alice@example.test";
     let asked = json!({"email": address, "provider": "google"});
-    let (started, ()) = tokio::join!(machine.in_mail(&mail, "mail_sign_in", asked), async {
-        let card = machine.card("app_view_confirmation").await;
-        let rows = card.app_confirmation().unwrap().preview.clone().unwrap();
-        let shown = rows
-            .iter()
-            .map(|row| row.value.as_str())
-            .collect::<Vec<_>>()
-            .join("; ");
-        for word in [address, "imap.gmail.test", "smtp.gmail.test"] {
-            assert!(shown.contains(word), "the card names {word}: {shown}");
-        }
-        assert!(control.oauth_flows().flows_of(OWNER).is_empty());
-        let _refused = machine
-            .as_agent(json!({"RespondToInteraction":{
-                "session_id":machine.room,"interaction_id":card.id(),"choice_id":"confirm"}}))
-            .await;
-        assert_eq!(
-            machine.card("app_view_confirmation").await.id(),
-            card.id(),
-            "an agent cannot answer it"
-        );
-        assert!(control.oauth_flows().flows_of(OWNER).is_empty());
-        state
-            .resolve_runtime_interaction(&machine.room, card.id(), "confirm", None)
-            .await
-            .unwrap();
-    });
+    let started = machine.in_mail(&mail, "mail_sign_in", asked.clone()).await;
     assert_eq!(started["status"], "waiting_for_person", "{started}");
+    let open = state.session_snapshot_projection(&machine.room, 0).unwrap();
+    assert!(
+        open.session
+            .active_interactions()
+            .iter()
+            .all(|card| card.card_type() != "app_view_confirmation"),
+        "mail_sign_in must open the provider page without a pre-sign-in confirmation card"
+    );
 
     let flows = control.oauth_flows().flows_of(OWNER);
     assert_eq!(flows.len(), 1, "one page for one sign-in");
@@ -739,38 +722,8 @@ async fn an_agent_adds_an_account_to_the_real_mail_with_one_card() {
         assert!(!text.to_string().contains("made-up"), "no token: {text}");
     }
 
-    // The person says no, or the card runs out: no page opens, and the agent hears which.
-    let asked = json!({"email": address, "provider": "google"});
-    for (cancel, code) in [
-        (true, "confirmation_declined"),
-        (false, "confirmation_expired"),
-    ] {
-        let (refused, ()) = tokio::join!(
-            machine.ask_mail(&mail, "mail_sign_in", asked.clone()),
-            async {
-                let card = machine.card("app_view_confirmation").await;
-                let text = serde_json::to_string(&card).unwrap();
-                assert!(text.contains("Mail already has this address"), "{text}");
-                if cancel {
-                    state
-                        .resolve_runtime_interaction(&machine.room, card.id(), "cancel", None)
-                        .await
-                        .unwrap();
-                } else {
-                    state
-                        .timeout_runtime_interaction(&machine.room, card.id())
-                        .await
-                        .unwrap();
-                }
-            }
-        );
-        assert!(!refused.ok);
-        assert_eq!(refused.payload["code"], code, "{}", refused.payload);
-        assert_eq!(control.oauth_flows().flows_of(OWNER).len(), 1);
-    }
-
     // The provider's page runs out: a clear end, and the account Mail has stays as it was.
-    let page = machine.confirmed_sign_in(&mail, &asked).await;
+    let page = machine.start_mail_sign_in(&mail, &asked).await;
     control.oauth_flows().fail_flow(
         OWNER,
         &page.flow_id,
@@ -791,7 +744,7 @@ async fn an_agent_adds_an_account_to_the_real_mail_with_one_card() {
     );
 
     // Mail restarts while the person signs in, for an address it has: still one account.
-    let page = machine.confirmed_sign_in(&mail, &asked).await;
+    let page = machine.start_mail_sign_in(&mail, &asked).await;
     let restarted = machine
         .as_agent(json!({"ControlAppWorker":{"installation_id":mail,"action":"restart"}}))
         .await
@@ -812,4 +765,158 @@ async fn an_agent_adds_an_account_to_the_real_mail_with_one_card() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn card_276_mail_sign_in_needs_no_pre_card_and_locked_vault_still_refuses() {
+    // 1. Mail's declared mail_sign_in action must NOT require a pre-sign-in confirmation card.
+    let ui_actions_bytes =
+        std::fs::read(std::path::Path::new(MAIL).join("schemas/ui-actions.json")).unwrap();
+    let ui_actions: Value = serde_json::from_slice(&ui_actions_bytes).unwrap();
+    let mail_sign_in = ui_actions["uiActions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "mail_sign_in")
+        .expect("mail_sign_in declared in Mail ui-actions.json");
+    assert_eq!(
+        mail_sign_in["effect"], "write",
+        "mail_sign_in must not raise a confirmation card before sign-in: {mail_sign_in}"
+    );
+    assert!(
+        mail_sign_in.get("confirmationView").is_none(),
+        "mail_sign_in must not attach a pre-sign-in confirmationView: {mail_sign_in}"
+    );
+
+    // 2. When the Vault is locked, the person must still unlock it: saving the OAuth token fails
+    // with `vault_locked` and leaves zero bound accounts in Mail.
+    let root = std::env::temp_dir().join(format!(
+        "chariox-app-sign-in-locked-{:016x}",
+        rand::random::<u64>()
+    ));
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let vault_dir = root.join("chariox-secret");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let vault_path = vault_dir.join("vault.enc");
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        "test-passkey-card276",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).unwrap();
+
+    let saved_env: Vec<(&'static str, Option<std::ffi::OsString>)> = [
+        ("HOME", root.join("home").into_os_string()),
+        ("CHARIOX_HOME", root.join("state").into_os_string()),
+        (ENV_OAUTH_GOOGLE_CLIENT_ID, "made-up-client".into()),
+    ]
+    .into_iter()
+    .map(|(name, value)| {
+        let prev = std::env::var_os(name);
+        std::env::set_var(name, value);
+        (name, prev)
+    })
+    .collect();
+    *TEST_TOKEN_ENDPOINT.lock().unwrap() = Some(Arc::new(StandInTokens));
+
+    let mut config = DaemonConfig::for_tests().with_session_history_root(root.join("history"));
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.service = "chariox-card276-locked-test".to_owned();
+    config.user_config.credential_vault.path = vault_path.to_string_lossy().into_owned();
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let store = app.durable_state_store();
+    crate::durable_state::app_state::fixture_mail_client_installation(
+        &store,
+        OWNER,
+        letters(),
+        true,
+    );
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            workspace.to_string_lossy(),
+            workspace.to_string_lossy(),
+        ))
+        .unwrap();
+    let _run = launch_test_provider(
+        &mut app,
+        session.id(),
+        agent.id(),
+        "dev-stub",
+        "default",
+        "model",
+    );
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+    let state = router.runtime_state();
+
+    let browser = root.join("browser");
+    std::fs::create_dir_all(&browser).unwrap();
+    let script = browser.join("controller.sh");
+    std::fs::write(&script, BROWSER).unwrap();
+    let host = state.kernel_browser_host_for_test();
+    host.install_fixture_backend(OWNER, &script, &browser);
+
+    let asked = json!({"signIn":"google","account":"alice","email":"alice@example.test"});
+    let started = state
+        .start_sign_in_for_app(
+            OWNER.into(),
+            "installed".into(),
+            Some(agent.id().to_owned()),
+            asked,
+        )
+        .await
+        .unwrap();
+    let id = started["flowId"].as_str().unwrap();
+    let flow = state
+        .app_control()
+        .oauth_flows()
+        .get_flow(OWNER, id)
+        .unwrap();
+    let query = |url: &str, name: &str| {
+        url::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    };
+    let back = url::Url::parse(&flow.redirect_uri).unwrap();
+    let oauth_state = query(&flow.authorization_url, "state").unwrap();
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", back.port().unwrap()))
+        .await
+        .unwrap();
+    socket
+        .write_all(
+            format!(
+                "GET {}?code=made-up-code&state={oauth_state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                back.path()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let _ = socket.read(&mut [0u8; 256]).await;
+
+    let ended = state
+        .sign_in_result_for_app(OWNER, "installed", started)
+        .await
+        .unwrap();
+    assert_eq!(ended["status"], "failed", "{ended}");
+    assert_eq!(ended["errorCode"], "vault_locked", "{ended}");
+    assert!(
+        store.app_accounts(OWNER, "installed").unwrap().is_empty(),
+        "locked Vault must not bind any account"
+    );
+
+    *TEST_TOKEN_ENDPOINT.lock().unwrap() = None;
+    for (name, prev) in saved_env {
+        match prev {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+    let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
+    let _ = std::fs::remove_dir_all(&root);
 }
