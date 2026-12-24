@@ -93,7 +93,7 @@ test('MP-08/MP-11 cancellation and retired target cannot move a replacement wind
 
 test('MP-08/MP-10 the ordinary host browser entry routes the resize mutation',async()=>{
  const {host:parts,tab}=fixture();
- const host=Object.assign(new KernelBrowserHost('/nonexistent',{chromium:{},browserFactory:()=>null}),parts,{start:async()=>{},nativeWindowInventoryAvailable:()=>true,displayTarget:async command=>{assert.equal(command.generation,1);return tab}});
+ const host=Object.assign(new KernelBrowserHost('/nonexistent',{chromium:{},browserFactory:()=>null}),parts,{start:async()=>{},write:async()=>{},nativeWindowInventoryAvailable:()=>true,displayTarget:async command=>{assert.equal(command.generation,1);return tab}});
  assert.deepEqual(await host.requestNow(command),{width:900,height:600});
 });
 test('MP-08/MP-10 failed layout application leaves the last committed size retryable',async()=>{
@@ -180,7 +180,7 @@ test('MP-08/MP-11 a native capture retired while waiting cannot fit a stale layo
 for(const resized of [false,true])test('MP-08/MP-10 headless resize measures the shared window rather than a Tab layout: '+(resized?'resized':'launch'),async()=>{
  const tab={tab_id:'new',target_id:'NEW'},bounds={width:resized?506:1280,height:resized?709:887,windowState:'normal'},layouts=[];
  const connection={send:async(method,params)=>{if(method==='Page.getLayoutMetrics')return{cssLayoutViewport:{clientWidth:resized?1280:506,clientHeight:resized?800:622}};if(method==='Browser.setWindowBounds')Object.assign(bounds,params.bounds);return{windowId:7,bounds:{...bounds}}}};
- const host=Object.assign(new KernelBrowserHost('/nonexistent',{chromium:{},browserFactory:()=>null}),{start:async()=>{},generation:1,displayTarget:async()=>tab,tabs:new Map([['new',tab]]),windowLayout:resized?{width:506,height:622}:null,pageSize:()=>({width:1280,height:800}),browser:{resolvePageTarget:async()=>({connection,sessionId:'s'})},chromium:{desktop:{binding:()=>null}},chromeWindows:{retire:()=>{}},closeCompositors:async()=>{},setLayout:async(t,owner,size)=>layouts.push(size),rebindWindows:async()=>{}});
+ const host=Object.assign(new KernelBrowserHost('/nonexistent',{chromium:{},browserFactory:()=>null}),{start:async()=>{},write:async()=>{},generation:1,displayTarget:async()=>tab,tabs:new Map([['new',tab]]),windowLayout:resized?{width:506,height:622}:null,pageSize:()=>({width:1280,height:800}),browser:{resolvePageTarget:async()=>({connection,sessionId:'s'})},chromium:{desktop:{binding:()=>null}},chromeWindows:{retire:()=>{}},closeCompositors:async()=>{},setLayout:async(t,owner,size)=>layouts.push(size),rebindWindows:async()=>{}});
  assert.deepEqual(await host.requestNow({op:'resize',tab_id:'new',generation:1,width:900,height:600}),{width:900,height:600});
  assert.equal(bounds.width,900);assert.equal(bounds.height,687);assert.deepEqual(layouts,[{width:900,height:600}]);
 });
