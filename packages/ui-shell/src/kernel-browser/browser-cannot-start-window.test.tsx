@@ -7,6 +7,7 @@ import { act } from "react"
 import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import { KernelBrowserController } from "./controller.js"
+import { KernelBrowserModal } from "./modal.js"
 
 // Row 2089: a Room's Browser window draws no failure notice, so the empty window itself must say why the browser cannot start.
 const refused = (message: string) => new BrowserKernelRequestError({ code: "local_transport_error", message: `local transport \`kernel_browser\` failed: browser controller \`host.browser\` failed with ${message}` })
@@ -20,7 +21,9 @@ test("row 2089: a Room's empty Browser window says why the browser cannot start,
   }
   const before = new Map(Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
   for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
-  t.after(() => {
+  let unmount = async () => {}
+  t.after(async () => {
+    await unmount()
     for (const [key, old] of before) if (old) Object.defineProperty(globalThis, key, old); else delete (globalThis as Record<string, unknown>)[key]
     dom.window.close()
   })
@@ -37,10 +40,9 @@ test("row 2089: a Room's empty Browser window says why the browser cannot start,
   await controller.openHome()
 
   const { createRoot } = await import("react-dom/client")
-  const { KernelBrowserModal } = await import("./modal.js")
   const root = createRoot(dom.window.document.body.appendChild(dom.window.document.createElement("div")))
   await act(async () => { root.render(<KernelBrowserModal controller={controller} open embedded />) })
-  t.after(() => act(async () => { root.unmount() }))
+  unmount = () => act(async () => { root.unmount() })
   const empty = () => dom.window.document.querySelector(".kernel-browser-empty")
   const reason = () => empty()?.querySelector("[role=alert]")
   assert.equal(reason()?.textContent, "The browser cannot start because the program pivot_root is missing on this machine. Install the package that has it: util-linux, on Ubuntu 26.04 util-linux-extra.")

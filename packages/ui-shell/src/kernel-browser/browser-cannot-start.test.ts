@@ -47,3 +47,22 @@ test("a first open that only lost its connection stays quiet and is tried again"
   assert.equal(controller.error, null)
   assert.equal(controller.homeOpened, false)
 })
+
+test("row 2089: a second screen, which only reads, says the same and its Try again starts the browser", async () => {
+  let broken = true, starts = 0
+  const client: UserAppKernelClient = { localDaemonProtocolVersion: 454, async send<T>(request: any) {
+    const op = request.KernelBrowser.command.op
+    if (op === "start") starts++
+    if (broken || !starts) throw failure(missing)
+    return { KernelBrowser: { result: { generation: 1, tab_id: "tab-1", ...(op === "mirror_subscribe" ? { subscription_id: "mirror-1" } : {}), tabs: [{ tab_id: "tab-1", document_id: "doc", url: "https://example.com/", title: "x", can_go_back: false, can_go_forward: false }] } } } as T
+  } }
+  const controller = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/kernel" })
+  await controller.refreshWindowAccess(true)
+  assert.match(controller.cannotStart ?? "", /pivot_root is missing on this machine/)
+  assert.equal(starts, 0, "a read starts nothing")
+  broken = false
+  await controller.retry()
+  for (let wait = 0; wait < 200 && !controller.tabs.length; wait++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(controller.tabs.length, 1)
+  assert.equal(controller.cannotStart, null)
+})

@@ -951,7 +951,10 @@ export class KernelBrowserController {
         }
         // A stopped browser is an answer; only reads that got none wait for the back-off.
         if (!refused) this.nextReadAt = (this.deps.now?.() ?? Date.now()) + this.pollDelayMs()
-        if (this.failed && !this.current) { this.error = this.failureMessage(error, "The browser didn't open. Try again."); this.publish() }
+        // Row 2089: another screen, or this one opened again, reads why the browser cannot start. It counts as stopped: Try again starts it.
+        const why = this.current || this.reconnectView ? null : browserCannotStart(reason)
+        if (why) { this.stateLoaded = this.browserStopped = true; this.cannotStart = this.error = why; this.publish() }
+        else if (this.failed && !this.current) { this.error = this.failureMessage(error, "The browser didn't open. Try again."); this.publish() }
         // A shown page whose state reads keep failing (a popup or a navigation left the browser unable to answer) is never a silent watch-only view.
         else if (this.current && !this.restarting && !this.reconnectView && this.readFailures >= readFailuresBeforeFailed && !this.error) { this.error = this.failureMessage(error, "The page view stopped. Choose Try again to reload it."); this.stoppedNotice = true; this.publish() }
       }
