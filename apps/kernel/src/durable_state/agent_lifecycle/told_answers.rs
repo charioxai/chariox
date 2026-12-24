@@ -35,18 +35,21 @@ impl DurableKernelStateStore {
     }
 }
 
-/// Outcomes of `task`'s sources that no turn has read reach the agent by themselves: `task` ends
-/// here, and a wake that only names an ended task is retired.
+/// Closes the outcomes that reached `task` before its last turn ended. Nobody has to decide them:
+/// a turn has read them, or they wake the agent by themselves, because a wake that only names an
+/// ended or blocked task is retired. A child's end is told by its own `child_finished`.
 pub(super) fn tell_after_turn(
     tx: &Transaction<'_>,
-    task: &AgentTaskExecution,
+    task: &mut AgentTaskExecution,
 ) -> Result<(), DaemonError> {
-    for source in task
-        .obligations
-        .iter()
-        .filter(|o| o.status == "settling")
-        .filter_map(AgentObligation::completion_source)
-    {
+    for o in &mut task.obligations {
+        if o.status != "settling" {
+            continue;
+        }
+        o.status = "satisfied".into();
+        let Some(source) = o.completion_source().filter(|_| o.kind != "delegate") else {
+            continue;
+        };
         tx.execute(
             "UPDATE agent_inbox SET payload=json_set(payload,'$.payload.after_turn',json('true'))
              WHERE room_id=?1 AND agent_id=?2 AND source_id=?3

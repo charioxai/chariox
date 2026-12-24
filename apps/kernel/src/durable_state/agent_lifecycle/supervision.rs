@@ -371,6 +371,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     && t.goal.is_none()
                     && t.wait.is_none();
                 let mut changed = false;
+                // No turn of this task reads it any more; a child's end has its own event.
+                let mut after_turn = false;
                 for o in &mut t.obligations {
                     if o.completion_source() == Some(&source)
                         && o.status == "open"
@@ -389,6 +391,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                             "failed"
                         }
                         .into();
+                        after_turn |= turn_end_block && o.kind != "delegate";
                         changed = true;
                     }
                 }
@@ -435,8 +438,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                             super::transitions::EndHeardBy::Follower
                         },
                     );
-                    // A wake that only names an ended task is retired; this one is still news.
-                    if turn_end_block && t.state == ExecutionState::Done {
+                    // A wake that only names an ended or blocked task is retired; this is still news.
+                    if after_turn {
                         e.payload["after_turn"] = true.into();
                     }
                     let told = event(tx, e)?;

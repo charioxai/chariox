@@ -913,23 +913,19 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         t.task_id
                     ));
                     t.reason="Turn ended without completing its obligations or a valid live wait; correct once".into();
-                } else if only_unacknowledged_outcomes(&t) {
-                    // Every source finished, and nothing is left that a person could decide: the
-                    // outcomes stay in the inbox. One that came too late for these turns to read
-                    // wakes the agent.
-                    super::told_answers::tell_after_turn(tx, &t)?;
-                    for o in &mut t.obligations {
-                        if o.status == "settling" {
-                            o.status = "satisfied".into();
-                        }
-                    }
-                    t.state = ExecutionState::Done;
-                    t.reason.clear();
                 } else {
-                    t.state = ExecutionState::Blocked;
-                    t.blocked_revision = t.revision + 1;
-                    t.wait = None;
-                    t.reason = INVALID_TURN_END_REASON.into();
+                    // When every source has finished, nothing is left that a person could decide.
+                    let all_finished = only_unacknowledged_outcomes(&t);
+                    super::told_answers::tell_after_turn(tx, &mut t)?;
+                    if all_finished {
+                        t.state = ExecutionState::Done;
+                        t.reason.clear();
+                    } else {
+                        t.state = ExecutionState::Blocked;
+                        t.blocked_revision = t.revision + 1;
+                        t.wait = None;
+                        t.reason = INVALID_TURN_END_REASON.into();
+                    }
                 }
             }
             t.provider_run_id = Some(run);

@@ -465,33 +465,46 @@ fn a_later_turn_lists_every_live_registration_of_its_agents_other_tasks() {
     );
 }
 
-/// The parent asks a peer and its turn ends with the question open: the correction turn runs.
-fn corrected_after_asking(f: &Fixture) -> (Operation, String) {
+/// The parent asks a peer for each of `questions` and its turn ends with them open: the
+/// correction turn runs. Returns what each answer does, and that turn.
+fn corrected_after_asking(f: &Fixture, questions: &[&str]) -> (Vec<Operation>, String) {
     f.begin("p");
-    let Outcome::Event(asked) = send_to_peer_room(f, "first", "room").unwrap() else {
-        panic!("event")
-    };
+    let answers = questions
+        .iter()
+        .map(|question| {
+            let Outcome::Event(asked) = send_to_peer_room(f, question, "room").unwrap() else {
+                panic!("event")
+            };
+            Operation::SourceOutcome {
+                room: "peer-room".into(),
+                source: format!("agent-event-peer-{}", asked.sequence),
+                occurrence: format!("done-{question}"),
+                success: true,
+                public_answer: Some(serde_json::json!({ "text": question })),
+                now: 2,
+            }
+        })
+        .collect();
     let Outcome::Settled { task, correction } = f.settle("p", true) else {
         panic!("settled")
     };
     assert!(correction, "the open question is corrected once");
     let corrects = task.pending_prompt_id.expect("the correction turn");
     f.begin(&corrects);
-    let answers = Operation::SourceOutcome {
-        room: "peer-room".into(),
-        source: format!("agent-event-peer-{}", asked.sequence),
-        occurrence: "done".into(),
-        success: true,
-        public_answer: Some(serde_json::json!({"text":"notes compared"})),
-        now: 2,
-    };
     (answers, corrects)
 }
 
-fn the_reply(f: &Fixture) -> InboxEvent {
-    let mut inbox = f.store.agent_inbox("room", "parent", 0).unwrap();
-    assert_eq!(inbox.len(), 1, "{inbox:?}");
-    inbox.remove(0)
+fn replies(f: &Fixture) -> Vec<InboxEvent> {
+    f.store.agent_inbox("room", "parent", 0).unwrap()
+}
+
+/// The answers that wake the parent although its task ended or is blocked.
+fn told_after_turn(f: &Fixture) -> Vec<String> {
+    replies(f)
+        .into_iter()
+        .filter(|e| e.state == "pending" && e.payload["after_turn"] == true)
+        .map(|e| e.payload["public_answer"]["text"].as_str().unwrap().into())
+        .collect()
 }
 
 /// Row 2054: the reply comes in while the turn that corrects the first one is running. That turn
@@ -500,37 +513,62 @@ fn the_reply(f: &Fixture) -> InboxEvent {
 fn row2054_a_reply_the_last_turn_did_not_read_is_still_told() {
     for read in [false, true] {
         let f = Fixture::new();
-        let (answers, corrects) = corrected_after_asking(&f);
-        f.apply(answers);
+        let (answers, corrects) = corrected_after_asking(&f, &["first"]);
+        for answer in answers {
+            f.apply(answer);
+        }
         if read {
             f.apply(Operation::MarkRead {
                 room: "room".into(),
                 agent: "parent".into(),
-                sequences: vec![the_reply(&f).sequence],
+                sequences: vec![replies(&f)[0].sequence],
                 reader: None,
             });
         }
         f.settle(&corrects, true);
         assert_eq!(f.task().state, ExecutionState::Done, "read: {read}");
-        let reply = the_reply(&f);
-        assert_eq!(reply.state, "pending");
-        assert_eq!(reply.payload["after_turn"] == true, !read, "{reply:?}");
+        assert_eq!(replies(&f).len(), 1);
+        assert_eq!(told_after_turn(&f).len(), usize::from(!read));
     }
 }
 
-/// Row 2054: the reply comes after both turns ended and the owner was asked. It closes the task
-/// and wakes the agent.
+/// Row 2054: two replies come after both turns ended and the owner was asked. Each wakes the
+/// agent, the first one too, while the second question is still open.
 #[test]
-fn row2054_a_reply_after_the_turn_end_block_is_still_told() {
+fn row2054_every_reply_after_the_turn_end_block_is_told() {
     let f = Fixture::new();
-    let (answers, corrects) = corrected_after_asking(&f);
+    let (answers, corrects) = corrected_after_asking(&f, &["first", "second"]);
     f.settle(&corrects, true);
     assert_eq!(f.task().state, ExecutionState::Blocked);
-    f.apply(answers);
-    assert_eq!(f.task().state, ExecutionState::Done);
-    let reply = the_reply(&f);
-    assert!(
-        reply.state == "pending" && reply.payload["after_turn"] == true,
-        "{reply:?}"
+    let mut states = Vec::new();
+    for answer in answers {
+        f.apply(answer);
+        states.push((f.task().state, told_after_turn(&f)));
+    }
+    assert_eq!(
+        states,
+        [
+            (ExecutionState::Blocked, vec!["first".to_owned()]),
+            (
+                ExecutionState::Done,
+                vec!["first".to_owned(), "second".to_owned()]
+            ),
+        ]
     );
+}
+
+/// Row 2054: one reply comes in during the correction turn, unread, the other one after it. Both
+/// wake the agent, and the second one ends the task.
+#[test]
+fn row2054_a_reply_during_and_one_after_the_last_turn_are_both_told() {
+    let f = Fixture::new();
+    let (answers, corrects) = corrected_after_asking(&f, &["first", "second"]);
+    let mut answers = answers.into_iter();
+    f.apply(answers.next().unwrap());
+    f.settle(&corrects, true);
+    assert_eq!(f.task().state, ExecutionState::Blocked);
+    assert_eq!(told_after_turn(&f), ["first"]);
+    f.apply(answers.next().unwrap());
+    assert_eq!(f.task().state, ExecutionState::Done);
+    assert_eq!(told_after_turn(&f), ["first", "second"]);
 }
