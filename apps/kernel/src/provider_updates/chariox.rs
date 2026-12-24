@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1042: Chariox's own signed latest-release feed and Setup-installed self-update.
 //!
 //! Setup-installed kernels (`~/.local/share/chariox/machines/<installId>/`) carry their pinned

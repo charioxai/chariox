@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1042: builder-side generator and verifier for Chariox's signed latest-release feed.
 // Never reads or touches private signing keys; produces `latest.json` plus a `request.json`
 // handoff for `scripts/sign-latest-release-feed.mjs` on the owner's Mac.
@@ -84,7 +86,8 @@ export async function buildFeed({ version, publishedAt, releaseBase = DEFAULT_RE
       }
     }
 
-    await assertRoomInKernelUpdate({ archiveBytes: archiveStat.size, manifestBytes: manifestBytes.length, files: manifest.files.length })
+    await assertRoomInKernelUpdate({ archiveBytes: archiveStat.size, manifestBytes: manifestBytes.length, files: manifest.files.length,
+      unpackedBytes: manifest.files.reduce((sum, file) => sum + file.size, manifestBytes.length) })
     const archiveBytes = await readFile(bundle.archivePath)
     const prefix = `v${version}/chariox-${version}-${bundle.platform}`
     platforms[bundle.platform] = {

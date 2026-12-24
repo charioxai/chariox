@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
@@ -17,7 +19,7 @@ function generateEd25519() {
   return { publicKey, privateKey, pubHex, privPem }
 }
 
-async function makeSignedBundleFixture(dir, { version, platform, privateKey }) {
+async function makeSignedBundleFixture(dir, { version, platform, privateKey, setupSize = 15 }) {
   const manifest = {
     schema: "chariox.release-bundle.v1",
     version,
@@ -26,7 +28,7 @@ async function makeSignedBundleFixture(dir, { version, platform, privateKey }) {
     files: [
       { path: "bin/chariox", size: 10, sha256: "1".repeat(64), mode: "0755" },
       { path: "bin/chariox-kernel", size: 20, sha256: "2".repeat(64), mode: "0755" },
-      { path: "bin/chariox-setup", size: 15, sha256: "3".repeat(64), mode: "0755" },
+      { path: "bin/chariox-setup", size: setupSize, sha256: "3".repeat(64), mode: "0755" },
     ],
   }
   const manifestPath = join(dir, `chariox-${version}-${platform}.manifest.json`)
@@ -125,5 +127,17 @@ test("Row 2306: a release whose archive passes half of what the Update button do
   await assert.rejects(
     buildFeed({ version: "0.19.0", publishedAt: "2026-12-11T15:00:00Z", publicKeyHex: key.pubHex, bundles: [bundle] }),
     /archiveBytes 1073741825, more than half .*Update button/,
+  )
+})
+
+test("Row 2306: a release that unpacks to more than half of what the Update button accepts gets no feed", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-release-feed-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const key = generateEd25519()
+  const { unpackedBytes } = await kernelUpdateLimits()
+  const bundle = await makeSignedBundleFixture(dir, { version: "0.19.0", platform: "linux-x64", privateKey: key.privateKey, setupSize: unpackedBytes / 2 })
+  await assert.rejects(
+    buildFeed({ version: "0.19.0", publishedAt: "2026-12-11T15:00:00Z", publicKeyHex: key.pubHex, bundles: [bundle] }),
+    /unpackedBytes \d+, more than half .*Update button/,
   )
 })
