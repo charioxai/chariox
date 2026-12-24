@@ -5,6 +5,7 @@
 //! a prepared hot reload and the next kernel starts from the handover it left.
 use super::support::*;
 use crate::execution_lease::{LeasedAgent, RemoteWorkflowTurnContext};
+use crate::provider::{TurnOutcome, TurnOutcomeKind};
 use crate::terminal::TerminalOutputKind;
 use crate::transport::relay_peer::{RelayPeerEvent, RemoteGitTurnContext};
 use std::time::Instant;
@@ -178,18 +179,21 @@ fn a_drain_reply_lost_before_the_hot_reload_is_answered_again_after_it() {
     });
 }
 
-/// The ends the home learns for one leased turn when the worker's program is replaced after the
-/// home fetched the answer and before it fetched the end. `recorded`: the previous program had
-/// also recorded how the turn ended. The second list is what the agent's pane is told.
 /// What the previous program had stored of a turn that ended when it was replaced.
-#[derive(Clone, Copy)]
 enum Stored {
-    End,
+    End(TurnOutcome),
     Answer,
     Nothing,
 }
 
-fn ends_after_the_hot_reload(stored: Stored) -> (Vec<Option<String>>, Vec<String>) {
+/// The ends the home learns for one leased turn, each with its failure, when the worker's program
+/// is replaced after the home fetched the answer and before it fetched the end. The second list
+/// is what the agent's pane is told.
+fn ends_after_the_hot_reload(
+    provider: &str,
+    answer: Option<&str>,
+    stored: Stored,
+) -> (Vec<(Option<String>, Option<TurnOutcome>)>, Vec<String>) {
     let config = worker_config(None);
     let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
     let leased = leased_agent(&mut app, "agent-home-1");
@@ -205,17 +209,21 @@ fn ends_after_the_hot_reload(stored: Stored) -> (Vec<Option<String>>, Vec<String
             Some(&run),
         )
         .expect("the turn is accepted");
-    app.terminal_mut().fan_out_output(
-        &leased.backing_session_id,
-        &run,
-        Some(&leased.backing_agent_id),
-        TerminalOutputKind::ProviderOutput,
-        Some("answer".into()),
-        vec![leased.backing_attachment_id.clone()],
-        b"THE_ANSWER",
-    );
-    let (answer, sequence) = drain(&mut app, &leased, &run, 0).expect("the answer is drained");
-    assert_eq!(answer, ["THE_ANSWER"]);
+    // The stub runs the turn; how its end reaches the home follows the agent's provider.
+    RemoteLeaseRuntime::new(&mut app).set_leased_agent_provider_for_test(&leased.id, provider);
+    if let Some(answer) = answer {
+        app.terminal_mut().fan_out_output(
+            &leased.backing_session_id,
+            &run,
+            Some(&leased.backing_agent_id),
+            TerminalOutputKind::ProviderOutput,
+            Some("answer".into()),
+            vec![leased.backing_attachment_id.clone()],
+            answer.as_bytes(),
+        );
+    }
+    let (fetched, sequence) = drain(&mut app, &leased, &run, 0).expect("the home's first drain");
+    assert_eq!(fetched, Vec::from_iter(answer));
     let prompt = app
         .prompt_owner_active_prompt_for_agent(&leased.backing_session_id, &leased.backing_agent_id)
         .unwrap()
@@ -227,15 +235,19 @@ fn ends_after_the_hot_reload(stored: Stored) -> (Vec<Option<String>>, Vec<String
     .unwrap();
     let history = app.operational_history_store();
     match stored {
-        Stored::End => history.record_prompt_settlement(
+        Stored::End(outcome) => history.record_prompt_settlement(
             app.history_archive_enabled(),
             &leased.backing_session_id,
             &leased.backing_agent_id,
             prompt.id(),
             Some(&run),
             crate::session::unix_epoch_ms(),
-            "completed",
-            None,
+            if outcome.is_error() {
+                "failed"
+            } else {
+                "completed"
+            },
+            Some(&outcome).filter(|outcome| outcome.is_error()),
         ),
         Stored::Answer => {
             history
@@ -278,7 +290,11 @@ fn ends_after_the_hot_reload(stored: Stored) -> (Vec<Option<String>>, Vec<String
             notices,
             ..
         } = drained.event;
-        ended.extend(completions.into_iter().map(|end| end.home_prompt_id));
+        ended.extend(
+            completions
+                .into_iter()
+                .map(|end| (end.home_prompt_id, end.failure)),
+        );
         told.extend(notices);
     }
     // As restart recovery does when it ends: the leased agent's reserved run is let go.
@@ -295,8 +311,12 @@ fn a_turn_that_ended_before_the_hot_reload_ends_at_the_home_after_it() {
     run_async_with_large_test_stack("lease-reload-ended-turn", || async {
         let _relay_guard = relay_client_test_guard().await;
         assert_eq!(
-            ends_after_the_hot_reload(Stored::End),
-            (vec![Some("home-prompt-1".to_string())], vec![])
+            ends_after_the_hot_reload(
+                "managed-dev-stub",
+                Some("THE_ANSWER"),
+                Stored::End(TurnOutcome::completed())
+            ),
+            (vec![(Some("home-prompt-1".to_string()), None)], vec![])
         );
     });
 }
@@ -308,9 +328,9 @@ fn a_turn_whose_end_was_not_stored_before_the_hot_reload_still_ends_at_the_home(
     run_async_with_large_test_stack("lease-reload-unstored-end", || async {
         let _relay_guard = relay_client_test_guard().await;
         assert_eq!(
-            ends_after_the_hot_reload(Stored::Nothing),
+            ends_after_the_hot_reload("managed-dev-stub", Some("THE_ANSWER"), Stored::Nothing),
             (
-                vec![Some("home-prompt-1".to_string())],
+                vec![(Some("home-prompt-1".to_string()), None)],
                 vec![crate::app::ANSWER_MAY_BE_MISSING.to_string()]
             )
         );
@@ -323,8 +343,40 @@ fn a_turn_whose_answer_is_stored_ends_after_the_hot_reload_without_a_notice() {
     run_async_with_large_test_stack("lease-reload-stored-answer", || async {
         let _relay_guard = relay_client_test_guard().await;
         assert_eq!(
-            ends_after_the_hot_reload(Stored::Answer),
-            (vec![Some("home-prompt-1".to_string())], vec![])
+            ends_after_the_hot_reload("managed-dev-stub", Some("THE_ANSWER"), Stored::Answer),
+            (vec![(Some("home-prompt-1".to_string()), None)], vec![])
+        );
+    });
+}
+
+/// Codex and OpenCode end a turn at the home only with a completion of their own or an answer.
+#[test]
+fn a_codex_turn_that_failed_without_an_answer_ends_at_the_home_after_the_hot_reload() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("lease-reload-codex-failed", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let failure = TurnOutcome::new(TurnOutcomeKind::Other, false, "the model refused");
+        assert_eq!(
+            ends_after_the_hot_reload("codex", None, Stored::End(failure.clone())),
+            (
+                vec![(Some("home-prompt-1".to_string()), Some(failure))],
+                vec![]
+            )
+        );
+    });
+}
+
+#[test]
+fn a_codex_turn_with_nothing_stored_ends_at_the_home_after_the_hot_reload() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("lease-reload-codex-unstored", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        assert_eq!(
+            ends_after_the_hot_reload("codex", None, Stored::Nothing),
+            (
+                vec![(Some("home-prompt-1".to_string()), None)],
+                vec![crate::app::ANSWER_MAY_BE_MISSING.to_string()]
+            )
         );
     });
 }

@@ -5,7 +5,9 @@
 use super::*;
 use crate::agent::AgentInstance;
 use crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase;
-use crate::execution_lease::{ExecutionLease, LeasedAgent, LeasedWorkflowTurnBinding};
+use crate::execution_lease::{
+    ExecutionLease, LeasedAgent, LeasedCompletionReplay, LeasedWorkflowTurnBinding,
+};
 use crate::git_observer::{CompletedGitTurnActionProjection, CompletedTurnSettlementStatus};
 use crate::history::PromptEnding;
 use crate::session::{DurablePromptPrivateState, RuntimeSession};
@@ -137,7 +139,7 @@ impl DaemonApp {
     ) -> Result<Vec<(usize, super::remote_lease::LeasedTurnWaitingForCapacity)>, DaemonError> {
         let LeaseHandover {
             lease,
-            leased_agent,
+            mut leased_agent,
             mut session,
             prompt_private_states,
             agent,
@@ -196,6 +198,22 @@ impl DaemonApp {
         if let Some(turn) =
             self.ended_turn_the_home_waits_for(&leased_agent, &session, run.as_ref(), &held_turns)
         {
+            // A Codex or OpenCode turn without answer text ends at the home only through this; an
+            // end the previous program held back under the provider's own id stays.
+            let held_back = leased_agent.replayable_completion.take().filter(|replay| {
+                replay.provider_run_id == turn.provider_run_id
+                    && replay.home_prompt_id == leased_agent.active_home_prompt_id
+            });
+            leased_agent.replayable_completion = held_back.or_else(|| {
+                Some(LeasedCompletionReplay {
+                    provider_run_id: turn.provider_run_id.clone(),
+                    message_id: format!("prompt-complete:{}", turn.prompt_id),
+                    completed_at_ms: turn.completed_at_ms,
+                    home_prompt_id: leased_agent.active_home_prompt_id.clone(),
+                    provider_termination: None,
+                    failure: turn.outcome.clone().filter(|outcome| outcome.is_error()),
+                })
+            });
             self.completed_git_turn_snapshot_store()
                 .restore_settled_turn(
                     &leased_agent.backing_session_id,
