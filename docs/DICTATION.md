@@ -18,7 +18,7 @@ four files under `dictation/parakeet-tdt-0.6b-v3-int8`. Allow at least 1.2 GB fr
 during installation. The same warm CPU worker handles dictation and phone conversations.
 It exchanges audio and text through private pipes and releases the model
 when it is idle ([how long models stay](VOICE.md#how-long-models-stay-loaded)). On a phone it works on the small
-cores, and for who talks to the locked phone it starts on the words at a breath, or between two words when 3.5 s pass
+cores, and for who talks to the locked phone it starts on the words at a breath, or between two words when 5 s pass
 without one. See [recognition quality](VOICE.md#recognition-quality-miguel-2026-12-16-row-1246) for languages and timing.
 
 On other machines the kernel contains the whisper.cpp engine and downloads:

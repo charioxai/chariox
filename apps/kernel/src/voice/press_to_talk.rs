@@ -41,14 +41,15 @@ const BREATH: usize = 12;
 /// After a breath, the words of a piece this long stay, and only what follows is worked out.
 const KEPT: usize = SECOND_OF_SOUND * 2;
 /// Without a breath, a piece this long is cut at its quietest place, and its words stay as well. On a phone that shows
-/// new words within 6 s.
-const NO_BREATH: usize = SECOND_OF_SOUND * 7 / 2;
+/// new words within 9 s. Each cut costs words: on 64 open recordings of about 10 s, 2.3 of 100 were wrong with 5 s and
+/// 4.6 with 3.5 s, whose words were there 1 s sooner. Neither 4, 4.5 nor 5.5 s had fewer wrong words there.
+const NO_BREATH: usize = SECOND_OF_SOUND * 5;
 /// The quietest place is looked for in this many frames at the end of the piece, and is itself this many long.
 const LOOK_BACK: usize = 60;
 const QUIET: usize = 5;
 /// Silence added where a piece was cut without a breath, on both sides of the cut. The recogniser loses words, or the
-/// whole piece, when speech begins or ends abruptly. On 48 open recordings of about 10 s, 16.4 of 100 words were wrong
-/// without it and 6.6 with it; 3.0 when a piece without words is also worked out again, and 1.6 in one go.
+/// whole piece, when speech begins or ends abruptly. On 48 open recordings of about 10 s, cut after 3.5 s, 16.4 of 100
+/// words were wrong without it and 6.6 with it; 3.0 when a piece without words is also worked out again.
 const AT_A_CUT: usize = VAD_FRAME_BYTES * 8;
 /// The most sound that is worked out again because it came back without words. In a loud place there may be none.
 const MOST_AGAIN: usize = NO_BREATH * 2;
