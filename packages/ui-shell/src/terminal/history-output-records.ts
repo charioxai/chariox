@@ -9,6 +9,7 @@ import {
   terminalRuntimeNoticeIsSteerDelivery,
   terminalRuntimeNoticeIsTaskStatus,
   terminalRuntimeNoticeShouldRenderInAgentPane,
+  terminalRuntimeNoticeText,
 } from "../terminal-runtime-notice.js"
 import type {
   TerminalOutputEntry,
@@ -194,12 +195,13 @@ export function projectTerminalHistoryEntry(
     append,
     replace,
   })
+  const shownText = outputKind === "notice" ? terminalRuntimeNoticeText(entryText) : entryText
   return {
     state: "projected",
     key,
     outputKind,
     role,
-    text: entryText,
+    text: shownText,
     agentId,
     providerRunId,
     mergeKey,
@@ -215,7 +217,7 @@ export function projectTerminalHistoryEntry(
       agentId,
       // The "history" fallback scopes cache keys, never a kernel run identity.
       ...(header.providerRunId ? { providerRunId: header.providerRunId } : {}),
-      text: entryText,
+      text: shownText,
       ...(promptAuthor ? { promptAuthor } : {}),
       ...(transcriptProjection?.steeringPrompt ? { promptRole: "steering" as const } : {}),
       sourceText: role === "tool" ? text : undefined,

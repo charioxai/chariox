@@ -127,3 +127,23 @@ test("a settled turn keeps the message nobody confirmed and says so in full righ
     if (answer) assert.match(html, /ap-final/, "the answer is still the answer")
   }
 })
+
+test("Row 1643: the conversation says a permission change in the words of the menu, above the turns and inside one", () => {
+  const change = (entry_index: number, value: string) => ({ entry_index, entry: { kind: "notice", text: `Permission changed to ${value} by you.` } })
+  const turn = {
+    turn_id: "turn-1", started_at_ms: Date.now() - 60_000, lifecycle: "completed",
+    user_prompt: { entry_index: 2, entry: { kind: "user_prompt", text: "Leave my word yolo alone" } },
+    entries: [change(3, "required")],
+  } as unknown as SessionHistoryOutlineTurn
+  const html = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      transcript={{ turns: [turn], notices: [change(1, "yolo")], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null } as never}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.match(html, /data-room-notices[^]*Permission changed to Full access by you\./, "older history, above the turns")
+  assert.match(html, /Permission changed to Ask first by you\./, "inside a turn")
+  assert.doesNotMatch(html, /changed to (yolo|required)/)
+  assert.match(html, /Leave my word yolo alone/, "what a person wrote stays as written")
+})
