@@ -3971,7 +3971,7 @@ fn saved(name: &str, number: &str) -> crate::local::ContactSummary {
 fn the_agent_calls_a_saved_person_by_name_with_the_contacts_of_that_moment() {
     crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-by-name");
-    let phone = rig.harness.runtime_state().device_services().clone();
+    let phone = rig.harness.runtime_state().device_services_arc();
     let place = |name: &str| {
         rig.finish(rig.tool(
             "chariox.call.place",
