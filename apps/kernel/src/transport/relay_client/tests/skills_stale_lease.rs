@@ -188,9 +188,9 @@ impl StaleLeaseFixture {
 
     /// Puts a message straight into the queue. SubmitPrompt would also start the check that ends
     /// the lost turn, and the two would race.
-    async fn queue_behind_lost_turn(&self, prompt_id: &str) {
+    async fn queue_behind_lost_turn(&self) {
         let prompt = crate::session::PromptQueueItem::new(
-            prompt_id,
+            "the queue gives it an id of its own",
             &self.attachment_id,
             &self.agent_id,
             "one more thing",
@@ -411,15 +411,16 @@ fn a_waiting_message_sent_now_keeps_its_place_and_the_lease_of_a_lost_turn() {
         let fixture = StaleLeaseFixture::new().await;
         fixture.bind_lost_turn().await;
         // "Send now" on a waiting message asks the worker, which does not know the lease any more.
-        fixture.queue_behind_lost_turn("waiting-message").await;
+        fixture.queue_behind_lost_turn().await;
         let queued = fixture.queued_prompt_ids().await;
+        assert_eq!(queued.len(), 1, "the message must wait: {queued:?}");
         let steered = fixture
             .request(LocalDaemonRequest::SteerQueuedPrompt(
                 crate::local::SteerQueuedPromptRequest {
                     session_id: fixture.session_id.clone(),
                     attachment_id: fixture.attachment_id.clone(),
                     target_agent_id: fixture.agent_id.clone(),
-                    prompt_id: "waiting-message".into(),
+                    prompt_id: queued[0].clone(),
                 },
             ))
             .await;
@@ -427,7 +428,6 @@ fn a_waiting_message_sent_now_keeps_its_place_and_the_lease_of_a_lost_turn() {
         let after_steer = fixture.leased_agent_id().await;
         let stale = fixture.stale_leased_agent_id.clone();
         fixture.finish().await;
-        assert_eq!(queued, ["waiting-message"], "the message must wait");
         assert!(
             matches!(steered, Err(DaemonError::LostTurnEnding)),
             "a waiting message must wait for the lost turn's ending: {steered:?}"
