@@ -452,7 +452,9 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
   onAgentCallAction,
   onGuideAgentCall,
   onMinimize,
+  locked,
 }: {
+  readonly locked: boolean
   readonly onMinimize: () => void
   readonly entry: ActiveAgentCallEntry
   readonly currentMs: number
@@ -470,7 +472,8 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
 }) {
   const copy = agentCallHeading(entry, currentMs)
   const client = useMachinePhoneClient(openViewLink, entry.kernel.id)
-  const lines = useCallTranscript(client, entry.call)
+  // The kernel gives a locked phone no words of a call; they are read once it is unlocked.
+  const lines = useCallTranscript(locked ? null : client, locked ? null : entry.call)
   return (
     <CallScreen
       className="incoming-call-screen"
@@ -478,6 +481,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
       aria-modal="true"
       aria-label={copy.primary}
       data-agent-call-fullscreen={entry.call.call_id}
+      data-over-lock={locked ? "true" : undefined}
       data-reconnecting={reconnecting ? "true" : undefined}
       data-has-transcript={lines.length > 0 ? "true" : undefined}
     >
@@ -490,7 +494,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
         </div>
         <CallVoiceFallbackBanner
           voiceFallback={entry.call.voice_fallback}
-          onOpenVoiceSettings={onOpenDictationSettings ? () => {
+          onOpenVoiceSettings={onOpenDictationSettings && !locked ? () => {
             onMinimize()
             onOpenDictationSettings(entry.kernel.id)
           } : undefined}
@@ -535,7 +539,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
         ) : null}
         <div className="incoming-call-screen-actions phone-conversation-actions" data-incoming-call-actions>
           <HangUpButton busy={pending} onHangup={() => onAgentCallAction?.(entry, "hangup", true)} />
-          {!entry.handover ? <button
+          {!handover ? <button
             type="button"
             className="button-inverted"
             data-choice-id="take_over"
@@ -545,7 +549,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
             Take over
           </button> : null}
         </div>
-        <CallGuidanceComposer
+        {locked ? null : <CallGuidanceComposer
           variant="phone"
           targetKey={`agent-phone:${entry.key}`}
           placeholder="Guide the call agent…"
@@ -555,7 +559,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
           dictationRecorder={dictationRecorder}
           onOpenDictationSettings={onOpenDictationSettings}
           onSubmit={text => onGuideAgentCall?.(entry, text)}
-        />
+        />}
       </div>
     </CallScreen>
   )
@@ -707,7 +711,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   const fullScreenAgentCalls: ActiveAgentCallEntry[] = []
   const bannerAgentCalls: ActiveAgentCallEntry[] = []
   for (const entry of agentCalls) {
-    if (onThisDevice(entry.kernel) && minimizedAgentCallId !== entry.call.call_id) {
+    if (onThisDevice(entry.kernel) && (locked || minimizedAgentCallId !== entry.call.call_id)) {
       fullScreenAgentCalls.push(entry)
     } else if (!seenBannerCallIds.has(entry.call.call_id)) {
       seenBannerCallIds.add(entry.call.call_id)
@@ -933,6 +937,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
         const audioDisabled = controlsDisabled || pendingAgentCallKeys.has(agentCallAudioPendingKey(activeFullAgent.key)) || !audioSupported
         return (
           <ActiveAgentCallScreen
+            locked={locked}
             key={activeFullAgent.key}
             entry={activeFullAgent}
             currentMs={currentMs}
@@ -940,7 +945,8 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             reconnecting={reconnecting}
             audioDisabled={audioDisabled}
             onMinimize={() => setMinimizedAgentCallId(activeFullAgent.call.call_id)}
-            handover={handoverCard(activeFullAgent, true)}
+            // A locked phone cannot answer the card; its own Take over button does the same.
+            handover={locked ? null : handoverCard(activeFullAgent, true)}
             openViewLink={navigator?.openViewLink}
             dictationNavigator={dictationNavigator}
             dictationRecorder={dictationRecorder}
