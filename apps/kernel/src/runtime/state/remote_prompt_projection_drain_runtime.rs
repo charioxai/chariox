@@ -15,7 +15,8 @@ pub(super) const REMOTE_PROMPT_PROJECTION_RESPONSE_TIMEOUT: std::time::Duration 
 /// How long a drain waits before it asks the worker for more of a running turn.
 const PROJECTION_DRAIN_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
 const STOPPED_PROJECTION_DRAIN_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
-/// How long a drain waits after a failure before it asks for the run a held task waits on again.
+/// How long a drain waits after a refusal before it asks again for a turn that is still open, or for
+/// the run a held task waits on.
 const HELD_RUN_DRAIN_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 /// Bounds how much retained output a completed receipt may put ahead of its completion.
 pub(super) const COMPLETED_RECEIPT_PROJECTION_DRAIN_LIMIT: usize = 64;
@@ -187,6 +188,7 @@ impl KernelRuntimeState {
         let state = self.clone();
         tokio::spawn(async move {
             let mut transport_retry_attempt = 0_u32;
+            let mut refusals = 0_u32;
             loop {
                 match state
                     .drain_remote_prompt_projection_once(&session_id, &agent_id)
@@ -194,6 +196,7 @@ impl KernelRuntimeState {
                 {
                     Ok(true) => {
                         transport_retry_attempt = 0;
+                        refusals = 0;
                     }
                     Ok(false) => {
                         if claim.release_or_restart() {
@@ -237,21 +240,27 @@ impl KernelRuntimeState {
                         continue;
                     }
                     Err(error) => {
-                        crate::logging::warn_with_fields(
-                            "daemon.remote_prompt_dispatch",
-                            "remote projection drain failed",
-                            serde_json::json!({
-                                "session_id": session_id,
-                                "agent_id": agent_id,
-                                "error": error.to_string(),
-                            }),
-                        );
+                        refusals = refusals.saturating_add(1);
+                        if refusals == 1 || refusals % 30 == 0 {
+                            crate::logging::warn_with_fields(
+                                "daemon.remote_prompt_dispatch",
+                                "remote projection drain failed",
+                                serde_json::json!({
+                                    "session_id": session_id,
+                                    "agent_id": agent_id,
+                                    "attempt": refusals,
+                                    "error": error.to_string(),
+                                }),
+                            );
+                        }
                         state
                             .end_held_tasks_after_drain_error(&session_id, &agent_id, &error)
                             .await;
+                        // Only this drain takes the turn's output and its end. A worker refuses it
+                        // for a moment while its program is replaced, so an open turn keeps it.
                         if state.awaits_held_run(&session_id, &agent_id)
                             || state
-                                .pending_remote_accounting_remains(&session_id, &agent_id)
+                                .remote_projection_work_remains(&session_id, &agent_id)
                                 .await
                         {
                             tokio::time::sleep(HELD_RUN_DRAIN_RETRY).await;
