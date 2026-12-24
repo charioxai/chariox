@@ -10,7 +10,10 @@ use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::config::UserCredentialVaultConfig;
-use crate::dictation::streaming::{pcm16_rms_dbfs, DEFAULT_SPEECH_THRESHOLD_DBFS, VAD_FRAME_BYTES};
+use crate::dictation::streaming::{
+    pcm16_rms_dbfs, BargeInDetector, CALL_MIN_UTTERANCE_SPEECH_FRAMES,
+    DEFAULT_SPEECH_THRESHOLD_DBFS, VAD_FRAME_BYTES,
+};
 use crate::error::DaemonError;
 use crate::local::CallVoiceStage;
 use crate::voice_capabilities::duplex::{AgentToolInvoker, BoxFuture, DuplexGuidance};
@@ -423,6 +426,10 @@ impl LiveCall {
     }
 }
 
+/// How long the caller may wait after the first words for a voice that still connects: the person's microphone is off by
+/// then, so nobody else answers them.
+const CONNECT_AFTER_OPENING: std::time::Duration = std::time::Duration::from_secs(3);
+const NOT_CONNECTED_IN_TIME: &str = "The live voice service did not answer in time.";
 const SESSION_CLOSED: &str = "The live voice service closed the call's session.";
 
 /// The voice's `ask_chariox_agent`: the question goes to the call agent's waiting `speak`, its next words answer.
@@ -510,6 +517,22 @@ async fn stop_reading(
         .await
         .ok()
         .flatten()
+}
+
+/// Waits until the connected voice is gone; the reason.
+async fn gone(connected: &mut Option<Result<LiveCall, String>>) -> String {
+    let Some(Ok(live)) = connected else {
+        return std::future::pending().await;
+    };
+    loop {
+        match live.actions.recv().await {
+            Ok(DuplexAction::Closed { reason }) => {
+                return reason.unwrap_or_else(|| SESSION_CLOSED.to_owned())
+            }
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return SESSION_CLOSED.to_owned(),
+        }
+    }
 }
 
 /// What the caller says while the live voice still connects: it gets that first, from just before the first word on.
@@ -605,14 +628,32 @@ pub async fn run_live_voice(
             outbound.extend(std::mem::take(&mut opening.pcm));
             conversation.voice_said(&opening.text);
             conversation.set_speaking(true, None);
-            let mut connected = None;
+            let mut connected: Option<Result<LiveCall, String>> = None;
             let mut call_over = false;
+            // Since when nobody talks to the caller while the voice still connects.
+            let mut quiet_since: Option<Instant> = None;
             loop {
+                let held_by_a_mute = reply.waits(conversation.is_muted());
                 match &connected {
-                    Some(Ok(_)) => break,
-                    // The phone's own voice goes on after these words.
-                    Some(Err(_)) if outbound.is_empty() => break,
+                    // A service refuses a call just after it let it in: these words are heard out first, so that this
+                    // costs the caller nothing of them. The phone's own voice goes on then.
+                    Some(_) if outbound.is_empty() => break,
+                    Some(Ok(_)) if held_by_a_mute => break,
                     _ => {}
+                }
+                if outbound.is_empty() || held_by_a_mute {
+                    let since = *quiet_since.get_or_insert_with(Instant::now);
+                    if connected.is_none() && since.elapsed() >= CONNECT_AFTER_OPENING {
+                        opening.connecting.abort();
+                        // It may have connected just before.
+                        if let Ok(Ok(live)) = (&mut opening.connecting).await {
+                            live.close().await;
+                        }
+                        connected = Some(Err(NOT_CONNECTED_IN_TIME.to_owned()));
+                        continue;
+                    }
+                } else {
+                    quiet_since = None;
                 }
                 if conversation.cancelled() || tokio::time::Instant::now() >= deadline {
                     call_over = true;
@@ -621,6 +662,12 @@ pub async fn run_live_voice(
                 tokio::select! {
                     done = &mut opening.connecting, if connected.is_none() => {
                         connected = Some(done.unwrap_or_else(|_| Err(SESSION_CLOSED.to_owned())));
+                    }
+                    // Nothing was asked of the voice yet: only that it is gone matters.
+                    reason = gone(&mut connected), if matches!(connected, Some(Ok(_))) => {
+                        if let Some(Ok(live)) = connected.replace(Err(reason)) {
+                            live.close().await;
+                        }
                     }
                     frame = frame_rx.recv() => {
                         let Some(frame) = frame else {
@@ -717,6 +764,8 @@ pub async fn run_live_voice(
     // The voice owns the turn: the agent's guidance never cuts off a reply or adds a second answer to one caller turn.
     let mut held: Option<String> = None;
     let mut caller_voiced_at: Option<Instant> = None;
+    // The phone's own ear for words: it follows the noise of the line.
+    let mut caller_voice = BargeInDetector::for_phone_call();
     // The service's own view: the caller's turn is open from its speech start until it ends the turn or answers.
     let mut caller_turn_open = false;
     let mut line_quiet_since = Instant::now();
@@ -739,17 +788,22 @@ pub async fn run_live_voice(
                 let Some(frame) = frame else { break None };
                 let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
                 conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
+                // Not every service stops a finished reply when the caller speaks again, so it is over here: an unmute
+                // from now on must not play the answer to what they said before.
+                caller_voice.feed_pcm(&frame);
+                if reply.outdated_by_the_caller(
+                    caller_voice.voiced_frame(),
+                    response_active,
+                    conversation.is_muted(),
+                ) {
+                    outbound.truncate(reply.earlier);
+                    if let Some(resampler) = downlink_resampler.as_mut() {
+                        resampler.reset();
+                    }
+                    outbound_hpf.reset();
+                }
                 if voiced {
                     caller_voiced_at = Some(Instant::now());
-                    // Not every service stops a finished reply when the caller speaks again, so it is over here: an
-                    // unmute from now on must not play the answer to what they said before.
-                    if reply.outdated_by_the_caller(response_active, conversation.is_muted()) {
-                        outbound.truncate(reply.earlier);
-                        if let Some(resampler) = downlink_resampler.as_mut() {
-                            resampler.reset();
-                        }
-                        outbound_hpf.reset();
-                    }
                     // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
                     // folded in: the voice says it on its own turn once the caller stops, before the call ends.
                     if let Some(text) = held.take_if(|_| !conversation.farewell_queued()) {
@@ -1032,29 +1086,41 @@ struct ReplyProgress {
     waited: bool,
     /// The caller spoke before anybody heard it.
     dropped: bool,
-    /// The caller's voice since it was finished and waits, in 20 ms frames.
+    /// The stretch of the caller's voice while it is finished and waits, in 20 ms frames.
     caller_voiced: usize,
+    /// The pause since the last of them, in 20 ms frames.
+    caller_quiet: usize,
     /// Its words, for the transcript once it begins.
     words: Vec<String>,
 }
 
-/// From here on the caller's voice is words and not a noise on the line (200 ms).
-const CALLER_SPOKE_FRAMES: usize = 10;
+/// A longer pause than between two syllables ends a stretch of the caller's voice (100 ms): coughs and street noise far
+/// apart never add up to words.
+const CALLER_PAUSE_FRAMES: usize = 5;
 
 impl ReplyProgress {
     fn waits(&self, muted: bool) -> bool {
         muted && !self.begun && self.earlier == 0
     }
 
-    /// Another frame of the caller's voice. Whether it makes a finished reply that a mute holds the answer to old words:
-    /// then only what still plays of the reply before it stays, and its words are gone. A reply that is still coming
-    /// is the service's to stop.
-    fn outdated_by_the_caller(&mut self, still_coming: bool, muted: bool) -> bool {
+    /// Another frame from the caller, with their voice or without. Whether it makes a finished reply that a mute holds the
+    /// answer to old words: then only what still plays of the reply before it stays, and its words are gone. Nothing
+    /// makes up for a reply dropped by mistake, so it takes one stretch of voice as long as the phone's own voice
+    /// needs for an utterance. A reply that is still coming is the service's to stop.
+    fn outdated_by_the_caller(&mut self, voiced: bool, still_coming: bool, muted: bool) -> bool {
         if !muted || still_coming || self.begun || self.dropped {
             return false;
         }
+        if !voiced {
+            self.caller_quiet += 1;
+            if self.caller_quiet > CALLER_PAUSE_FRAMES {
+                self.caller_voiced = 0;
+            }
+            return false;
+        }
+        self.caller_quiet = 0;
         self.caller_voiced += 1;
-        self.dropped = self.caller_voiced >= CALLER_SPOKE_FRAMES;
+        self.dropped = self.caller_voiced >= CALL_MIN_UTTERANCE_SPEECH_FRAMES;
         if self.dropped {
             self.words.clear();
         }
