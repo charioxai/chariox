@@ -133,7 +133,7 @@ for(const moment of ['subscribe','rebind'])test('MP-08/MP-10/MP-11 a Tab display
   // Admitted: the commit arrives while the display still checks its lease.
   async start(){if(commitDuring){commitDuring=false;queueMicrotask(()=>this.commit('doc2'));}return this;}
  }
- const requests=[];f.host.downloads={bind(){}};f.host.request=async command=>{requests.push(command);return{};};
+ const requests=[],marks=[];f.host.timing=name=>marks.push(name);f.host.downloads={bind(){}};f.host.request=async command=>{requests.push(command);return{};};
  const result=await subscribeVisiblePage(f.host,{...f.command,tab_display:true,...(moment==='rebind'?{resize_rebind:true}:{})},'terminal:a',undefined,{Capture});
  const stream=f.host.displays.get(result.subscription_id);
  if(moment==='rebind'){
@@ -147,6 +147,7 @@ for(const moment of ['subscribe','rebind'])test('MP-08/MP-10/MP-11 a Tab display
  const press=document_id=>regionInput(f.host,{op:'input',tab_id:'tab',generation:1,document_id,binding_id:stream.binding_id,sequence:stream.regionLease.sequence,input:{kind:'click',x:10,y:10}},'terminal:a');
  await press('doc2');assert.equal(requests.length,1,'the press reaches the page');assert.equal(requests[0].document_id,'doc2');
  await assert.rejects(press('doc'),error=>error.race==='region_retired','a press for the page before is still refused');
+ assert.equal(marks.filter(name=>name==='native_followed during_setup').length,1,'the mark names the moment for a trace');
  // Later commits are followed once each.
  source.commit('doc3');assert.equal(stream.regionLease.document_id,'doc3');await press('doc3');assert.equal(requests.length,2);
  await stream.close();

@@ -157,7 +157,7 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
    const follow=next=>{document=next;lease.document_id=next;installObserver();stream.park(false);};
    stream.regionSource.onDocument(follow);
    const shown=stream.regionSource.tab?.document_id;
-   if(typeof shown==='string'&&shown&&shown!==lease.document_id)follow(shown);
+   if(typeof shown==='string'&&shown&&shown!==lease.document_id){host.timing?.('native_followed during_setup',performance.timeOrigin+performance.now());follow(shown);}
   };
   const args={window,viewport,attestation,followsDocument:follows,validateCurrent:current,publishCurrent:publishable,cachedCurrent:typeof window.isPageCurrentCached==='function'?()=>alive()&&window.isPageCurrentCached(tab.target_id):undefined,occluded:async()=>{
     if(typeof host.chromeWindows.inWindowOverNow!=='function')throw Error('MP-11: visible page occlusion unavailable');
