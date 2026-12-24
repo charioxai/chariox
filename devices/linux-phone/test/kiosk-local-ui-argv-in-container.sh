@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # The kiosk signs in to the phone's local UI with no secret on any command line (/proc/<pid>/cmdline is world-readable).
 # Real chariox-kernel (mounted at /kernel/chariox-kernel), its local UI bundle (/web-ui), kiosk-session, kiosk-start,
 # headless phoc and Chromium. Then another OS user cannot claim a launch the kiosk's user armed. No network.

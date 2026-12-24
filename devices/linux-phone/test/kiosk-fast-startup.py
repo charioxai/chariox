@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Exercise default zero-AT-SPI kiosk startup and loopback-first bootstrap (Backlog §2)."""
 import base64
 import hashlib

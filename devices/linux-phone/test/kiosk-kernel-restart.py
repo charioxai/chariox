@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """The kiosk finds the phone's own kernel whenever it is up, with or without a network.
 Row 1128: while the kernel is still starting, the kiosk waits for it and never opens Cloud, even when Cloud answers.
 Row 1532: a kernel that comes up only after "No connection yet" is on screen still gets the kiosk, with no tap.
