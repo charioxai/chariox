@@ -29,6 +29,11 @@ dialog.ds-modal[data-phone-kbd-open="true"] > .ds-modal-inner[data-phone-sheet] 
   height: calc(100% - calc(var(--px) * 284 + env(safe-area-inset-bottom)));
   max-height: calc(100% - calc(var(--px) * 284 + env(safe-area-inset-bottom)));
 }
+/* A call screen fills the page in the top layer: its field and its buttons stand above the keyboard. */
+.terminal-os dialog.call-layer[data-phone-kbd-open="true"][open] {
+  box-sizing: border-box;
+  padding-bottom: calc(var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-gap) * 2) !important;
+}
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="terminal"] .phone-terminal-keys {
   bottom: calc(var(--px) * 284 + env(safe-area-inset-bottom));
 }
