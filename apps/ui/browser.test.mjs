@@ -109,6 +109,31 @@ test("a menu's second list is placed on the screen, not inside the menu", { time
   }
 })
 
+test("in the narrow Room bar nothing lies over an icon: a press on it opens its view, also the second time", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  for (const [narrow, width] of [[true, 390], [true, 1440], [false, 1440]]) {
+    const page = await browser.newPage({ viewport: { width, height: 844 } })
+    const row = (view, action, closable = "") => `<div class="nav-row-action ${closable}"><button type="button" class="nav-row nav-row-primary" data-view="${view}"><svg class="icon" viewBox="0 0 16 16"></svg><span>${view}</span></button><button type="button" class="nav-row-trailing-action" data-extra="${view}" aria-label="${action} ${view}"><svg class="icon" viewBox="0 0 16 16"></svg></button></div>`
+    await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}</style><div class="terminal-os" data-look="opal-light"><div class="shell variant-a" style="display:block">
+      <section class="room-shell${narrow ? " inner-panel-collapsed" : ""}" style="display:grid;height:600px;grid-template-columns:${narrow ? 42 : 200}px 1fr"><div class="inner-panel room-panel"><nav class="inner-panel-tabs">${row("agents", "Create")}${row("workflows", "Create")}${row("terminal", "Close", "room-view-closable")}</nav></div><div></div></section></div></div></html>`)
+    for (const view of ["agents", "workflows", "terminal"]) {
+      const icon = page.locator(`[data-view="${view}"] .icon`), extra = page.locator(`[data-extra="${view}"]`)
+      const box = await icon.boundingBox()
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+      await page.mouse.down()
+      await page.mouse.up()
+      await page.waitForTimeout(200)
+      const under = await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest("button")?.dataset.view ?? null, [box.x + box.width / 2, box.y + box.height / 2])
+      assert.equal(under, view, `${view} at ${width} px, ${narrow ? "narrow" : "wide"}`)
+      assert.equal(await extra.evaluate(node => getComputedStyle(node).visibility === "visible" && getComputedStyle(node).opacity === "1"), !narrow, `the button beside ${view}`)
+    }
+    await page.close()
+  }
+})
+
 // Row 1645: Terminal reads the really computed pixel font size at phone and desktop widths, with larger user text sizes, and when text size changes live.
 test("the terminal screen uses the really computed pixel text size without overlapping lines", { timeout: 60_000 }, async t => {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")

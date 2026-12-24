@@ -366,6 +366,7 @@ export const prototypeStyles = `
 .terminal-os .nav-row-trailing-action .icon { width: 13px; height: 13px; }
 .terminal-os .nav-row-action:hover .nav-row-count, .terminal-os .nav-row-action:focus-within .nav-row-count { opacity: 0; }
 .terminal-os .nav-row-action:hover .nav-row-trailing-action, .terminal-os .nav-row-action:focus-within .nav-row-trailing-action, .terminal-os .nav-row-trailing-action:focus-visible { opacity: 1; pointer-events: auto; }
+.terminal-os .inner-panel-collapsed .inner-panel-tabs .nav-row-action .nav-row-trailing-action { visibility: hidden; }
 .terminal-os .nav-row-trailing-action:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
 .terminal-os .inner-panel-tabs button { text-transform: capitalize; }
 .terminal-os .inner-panel-tabs .icon { width: var(--nav-icon-size); height: var(--nav-icon-size); }
