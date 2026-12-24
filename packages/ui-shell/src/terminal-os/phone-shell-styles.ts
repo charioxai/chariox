@@ -38,10 +38,11 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os > .phone-status-bar + .shell { contain: layout; flex: 1; min-height: 0; height: auto; }
   .terminal-os[data-phone-status-bar="true"] { display: flex; flex-direction: column; }
   /* Native dialogs and popovers escape the shell into the browser's top layer. Keep the visual viewport offset. */
-  .terminal-os[data-phone-status-bar="true"] :is(dialog[open]:modal, dialog.phone-quick[data-leaving]) {
+  .terminal-os[data-phone-status-bar="true"] :is(dialog[open]:is(:modal, :popover-open), dialog.phone-quick[data-leaving]) {
     margin-top: var(--phone-status-height); max-height: var(--phone-content-height, calc(100dvh - var(--phone-status-height)));
   }
   .terminal-os[data-phone-status-bar="true"] dialog:is(:modal, [data-leaving])::backdrop { top: var(--phone-status-height); }
+  .terminal-os[data-phone-status-bar="true"] dialog:popover-open::backdrop { top: var(--phone-status-height); }
   .terminal-os[data-phone-status-bar="true"] .center-view:popover-open { margin-top: var(--phone-status-height); }
   .terminal-os[data-phone-status-bar="true"] > :is(.phone-model-sheet-scrim, .device-lock-screen, .device-lock-wait) { top: var(--phone-status-height); }
   .terminal-os[data-phone-status-bar="true"] > .device-lock-screen::before { top: var(--phone-status-height); }
