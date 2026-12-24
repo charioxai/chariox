@@ -3192,6 +3192,11 @@ fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
 /// Every file of this kernel that has the word, by name: databases and their logs, histories, prompts. A test kernel
 /// keeps its Rooms and their history outside the test's home.
 fn files_with(rig: &Rig, word: &str) -> Vec<String> {
+    // What an agent puts out reaches the files a moment later: look once all of it is there.
+    let state = rig.harness.runtime_state();
+    rig.harness
+        .block_on_test_task(state.flush_session_provider_history(&rig.session_id))
+        .expect("the Room's history is written");
     let mut folders = vec![
         crate::credential::chariox_home().expect("the test's own home"),
         rig.harness

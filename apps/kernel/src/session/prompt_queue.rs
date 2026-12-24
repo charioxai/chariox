@@ -1453,11 +1453,7 @@ impl PromptQueueItem {
             && self.workflow_run_id.is_none()
             && !super::is_internal_prompt_echo_id(&self.id)
             && !private.is_some_and(|metadata| metadata.not_the_persons)
-            && !self.source_client_id().is_some_and(|client| {
-                client.starts_with("agent:")
-                    || client.starts_with("metaagent:")
-                    || client.starts_with(KERNEL_PROMPT_CLIENT_PREFIX)
-            })
+            && !self.source_client_id().is_some_and(is_not_a_persons_client)
     }
 
     /// When the person last spoke in the turn this prompt began: with the prompt itself, or into the running turn.
@@ -1590,6 +1586,13 @@ impl PromptQueueItem {
 
 /// The client a Room's kernel-made prompts come from: schedules, phone calls and Apps. No person's client has it.
 pub(crate) const KERNEL_PROMPT_CLIENT_PREFIX: &str = "agent-schedules:";
+
+/// The seats of agents and of the kernel itself: what comes through them is nobody's own word, whoever owns them.
+pub(crate) fn is_not_a_persons_client(client_id: &str) -> bool {
+    ["agent:", "metaagent:", KERNEL_PROMPT_CLIENT_PREFIX]
+        .iter()
+        .any(|seat| client_id.starts_with(seat))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptSubmissionOutcome<T = PromptQueueItem> {
