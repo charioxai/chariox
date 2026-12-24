@@ -1379,6 +1379,7 @@ fn row_2269_both_minds_answer_harmless_questions_before_they_ask_who_is_calling(
         incoming: true,
         instruction: "Screen the call.",
         context: &context,
+        greeting_said: false,
         system_prompt_additions: None,
     });
     let agent = super::compose_call_agent_system_prompt(None);
