@@ -115,8 +115,9 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
         } else {
           const next = await look()
           if (ended) return
-          const said = !expected ? null
-            : next && isIn(next, expected) ? `${expected.device} is signed in.`
+          // Only a list that was read can tell: without one, keep looking.
+          const said = !expected || !next ? null
+            : isIn(next, expected) ? `${expected.device} is signed in.`
               : Date.now() > Date.parse(expected.expires_at) ? `${expected.device} did not answer in time. It was not signed in. Get a new code there.` : null
           if (said) {
             setExpected(null)

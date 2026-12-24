@@ -227,6 +227,23 @@ test("a device that never fetches its sign-in is not called signed in, and one t
   assert.ok(page.button("Sign out Firefox on Windows"))
 })
 
+test("a phone that cannot read the list after the code has ended says nothing about the device until it can", async t => {
+  const page = await open(t)
+  await page.press("Sign in another device")
+  await page.type(code)
+  page.phone.codeEnds = 0
+  await page.press("Continue")
+  await page.press("Approve")
+  page.phone.unread = refused("sign_ins_not_reached", "No internet.")
+  await page.pin("2580")
+  await settle(2_200)
+  assert.doesNotMatch(page.text(), /It was not signed in/)
+  page.phone.unread = null
+  page.phone.devices = [firefox]
+  await settle(2_200)
+  assert.match(page.text(), /Firefox on Windows is signed in\./)
+})
+
 test("a phone that cannot read its state says why, and goes on when it can", async t => {
   const page = await open(t, { unread: refused("sign_ins_not_linked", "This phone is not linked to your account. Link it in Settings, Machines.") })
   await page.press("Sign in another device")
