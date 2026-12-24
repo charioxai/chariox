@@ -4,8 +4,9 @@ use super::CommandRouter;
 use crate::error::DaemonError;
 use crate::local::LocalDaemonRequest;
 use crate::local::{KernelConnectionClass, LocalDaemonResponse};
-use crate::runtime::command::{KernelCaller, KernelCommandSource};
-use crate::runtime::response_redaction::redact_response_for_caller;
+use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
+use crate::runtime::response_redaction::{redact_response_for_caller, AnswerReader};
+use crate::runtime::session_membership::may_be_the_enrolled_owner;
 
 impl CommandRouter {
     pub(crate) fn active_agent_cli_run(
@@ -49,19 +50,26 @@ impl CommandRouter {
         caller
     }
 
+    pub(super) fn answer_reader(&self, command: &KernelCommand) -> AnswerReader<'_> {
+        AnswerReader {
+            for_agent: command.is_from_an_agent(),
+            room_members: may_be_the_enrolled_owner(command).then_some(&self.config_projection),
+        }
+    }
+
     pub(super) fn redact_result_for_user(
         &self,
         result: Result<LocalDaemonResponse, DaemonError>,
         caller_user_id: &str,
         authenticated_user_id: &str,
-        for_agent: bool,
+        reader: AnswerReader<'_>,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         result.and_then(|response| {
             redact_response_for_caller(
                 response,
                 caller_user_id,
                 authenticated_user_id,
-                for_agent,
+                reader,
                 &self.provider_run_projection,
                 None,
                 Some(self.runtime_state.durable_state_store()),
@@ -74,7 +82,7 @@ impl CommandRouter {
         result: Result<LocalDaemonResponse, DaemonError>,
         caller_user_id: &str,
         authenticated_user_id: &str,
-        for_agent: bool,
+        reader: AnswerReader<'_>,
         request: &LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let session_id = match request {
@@ -89,7 +97,7 @@ impl CommandRouter {
                 response,
                 caller_user_id,
                 authenticated_user_id,
-                for_agent,
+                reader,
                 &self.provider_run_projection,
                 workflow_run_context.as_deref(),
                 Some(self.runtime_state.durable_state_store()),

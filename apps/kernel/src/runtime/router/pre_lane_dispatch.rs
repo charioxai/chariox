@@ -113,7 +113,7 @@ impl CommandRouter {
                     response,
                     view_user_id,
                     caller_user_id,
-                    command.is_from_an_agent(),
+                    self.answer_reader(command),
                 )
                 .map(Some);
         }
@@ -245,7 +245,7 @@ impl CommandRouter {
                     Ok(response),
                     view_user_id,
                     caller_user_id,
-                    command.is_from_an_agent(),
+                    self.answer_reader(command),
                 )
                 .map(Some);
         }
@@ -260,7 +260,7 @@ impl CommandRouter {
                     Ok(response),
                     view_user_id,
                     caller_user_id,
-                    command.is_from_an_agent(),
+                    self.answer_reader(command),
                     request,
                 )
                 .map(Some);

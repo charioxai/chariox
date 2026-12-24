@@ -2,30 +2,40 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::error::DaemonError;
 use crate::local::LocalDaemonResponse;
-use crate::runtime::projection::ProviderRunProjectionStore;
+use crate::runtime::projection::{DaemonConfigProjectionStore, ProviderRunProjectionStore};
 use crate::runtime::provider_process_control::provider_processes_visible_to_user_from_projection;
 use crate::runtime::session_projection_refresh::redact_agent_activity_for_session;
 use crate::session::RuntimeSession;
+
+/// Who reads an answer, beside the user it is for.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AnswerReader<'a> {
+    /// An agent asked. It has its owner's sight, but the key in the address of an HTTP trigger
+    /// does not go into a model's context (row 2000); `chariox.vault.generate` stores the address
+    /// for it instead.
+    pub(crate) for_agent: bool,
+    /// Set for a caller that is the `local` member of a room older than the machine's enrollment
+    /// when it is the enrolled owner. An answer to a request that names no single room, a fork or
+    /// an archived project, finds the caller's identity in each of its rooms with it.
+    pub(crate) room_members: Option<&'a DaemonConfigProjectionStore>,
+}
 
 /// `caller_user_id` is the identity the room stores for the caller (what the caller may see);
 /// `authenticated_user_id` is who the caller authenticated as. They differ only for the enrolled
 /// owner in a room that predates enrollment, and each owns the resources stored under it.
 ///
-/// `for_agent`: an agent asked. It has its owner's sight, but the key in the address of an HTTP
-/// trigger does not go into a model's context (row 2000); `chariox.vault.generate` stores the
-/// address for it instead.
 pub(crate) fn redact_response_for_caller(
     response: LocalDaemonResponse,
     caller_user_id: &str,
     authenticated_user_id: &str,
-    for_agent: bool,
+    reader: AnswerReader<'_>,
     provider_run_projection: &ProviderRunProjectionStore,
     workflow_run_context: Option<&RuntimeSession>,
     workflow_history: Option<&crate::durable_state::DurableKernelStateStore>,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     // The session tells whose agent the trigger prompts; an agent that is gone has no owner here.
     let redact_trigger = |mut trigger: crate::session::AgentTrigger, session: &RuntimeSession| {
-        if for_agent
+        if reader.for_agent
             || !session.agents().iter().any(|agent| {
                 agent.id() == trigger.agent_id() && agent.owner_user_id() == caller_user_id
             })
@@ -34,28 +44,29 @@ pub(crate) fn redact_response_for_caller(
         }
         trigger
     };
-    let redact_session = |session: RuntimeSession| -> Result<RuntimeSession, DaemonError> {
+    let redact_session_for = |session: RuntimeSession,
+                              user_id: &str|
+     -> Result<RuntimeSession, DaemonError> {
         let mut session = match workflow_history {
-            Some(history) => {
-                session.redacted_for_user_with_workflow_history(caller_user_id, history)?
-            }
-            None => session.redacted_for_user(caller_user_id),
+            Some(history) => session.redacted_for_user_with_workflow_history(user_id, history)?,
+            None => session.redacted_for_user(user_id),
         };
         // Full trace visibility does not authorize reading another user's provider run.
         // Attach must not direct the client to a run the provider API will refuse.
         if session.active_provider_run_id().is_some_and(|id| {
             provider_run_projection.get(id).map_or_else(
-                || session.owner_user_id() != caller_user_id,
-                |run| !run.owned_by(caller_user_id),
+                || session.owner_user_id() != user_id,
+                |run| !run.owned_by(user_id),
             )
         }) {
             session.set_active_provider_run(None);
         }
-        if for_agent {
+        if reader.for_agent {
             session.forget_address_keys();
         }
         Ok(session)
     };
+    let redact_session = |session: RuntimeSession| redact_session_for(session, caller_user_id);
     Ok(match response {
         LocalDaemonResponse::AgentTriggerCreated { trigger, session } => {
             LocalDaemonResponse::AgentTriggerCreated {
@@ -667,7 +678,14 @@ pub(crate) fn redact_response_for_caller(
         }
         mut other => {
             for session in sessions_without_an_arm(&mut other) {
-                *session = redact_session(session.clone())?;
+                let user_id = reader.room_members.map_or_else(
+                    || caller_user_id.to_owned(),
+                    |members| {
+                        members
+                            .room_member_user_id_in(session.owner_user_id(), authenticated_user_id)
+                    },
+                );
+                *session = redact_session_for(session.clone(), &user_id)?;
             }
             other
         }
@@ -720,7 +738,7 @@ fn redact_response_for_user(
         response,
         caller_user_id,
         authenticated_user_id,
-        false,
+        AnswerReader::default(),
         provider_run_projection,
         workflow_run_context,
         workflow_history,
@@ -1168,7 +1186,10 @@ mod tests {
                     answer,
                     user,
                     user,
-                    for_agent,
+                    AnswerReader {
+                        for_agent,
+                        room_members: None,
+                    },
                     &ProviderRunProjectionStore::default(),
                     None,
                     None,
@@ -1179,6 +1200,68 @@ mod tests {
                 assert_eq!(seen.contains(&key), gets_it, "{user}, agent {for_agent}");
             }
         }
+    }
+
+    /// An answer with several rooms, or to a request that names none, has no one room to take the
+    /// caller's identity from. The enrolled owner owns what is stored as `local` in an older room.
+    #[test]
+    fn the_enrolled_owner_sees_their_own_agents_in_an_answer_with_an_older_room() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            user_id: "kernel-owner".into(),
+            realm_id: "test-realm".into(),
+            ..Default::default()
+        });
+        let members = DaemonConfigProjectionStore::new(config);
+        let mut older = session_with_a_private_trigger_firing();
+        let trigger = http_trigger("hook");
+        let key = trigger.address_key().unwrap().to_owned();
+        older.add_agent_trigger(trigger);
+        let seen = |user: &str, reader: AnswerReader<'_>| {
+            let LocalDaemonResponse::KernelDeleted {
+                deleted_sessions, ..
+            } = redact_response_for_caller(
+                LocalDaemonResponse::KernelDeleted {
+                    kernel_id: "kernel".into(),
+                    deleted_sessions: vec![older.clone()],
+                },
+                user,
+                user,
+                reader,
+                &ProviderRunProjectionStore::default(),
+                None,
+                None,
+            )
+            .unwrap()
+            else {
+                panic!("the same answer")
+            };
+            let room = &deleted_sessions[0];
+            (
+                room.agents()
+                    .iter()
+                    .any(|agent| agent.visible_in_freeform()),
+                serde_json::to_string(room).unwrap().contains(&key),
+            )
+        };
+        let room_members = Some(&members);
+        let reader = |for_agent, room_members| AnswerReader {
+            for_agent,
+            room_members,
+        };
+        assert_eq!(
+            seen("kernel-owner", reader(false, room_members)),
+            (true, true)
+        );
+        assert_eq!(
+            seen("kernel-owner", reader(true, room_members)),
+            (true, false)
+        );
+        assert_eq!(
+            seen("someone-else", reader(false, room_members)),
+            (false, false)
+        );
+        assert_eq!(seen("kernel-owner", reader(false, None)), (false, false));
     }
 
     /// Row 2000 (found in review): an answer nobody listed went out with the whole Room in it.

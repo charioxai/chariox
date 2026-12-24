@@ -590,7 +590,7 @@ impl CommandRouter {
         }
 
         let session_refresh = session_projection_refresh(&request);
-        let for_agent = command.is_from_an_agent();
+        let reader = self.answer_reader(&command);
         let result = self.dispatch_refresh_tracked(command, request).await;
         refresh_command_response_state(
             CommandResponseRefreshContext {
@@ -609,7 +609,7 @@ impl CommandRouter {
             &result,
         )
         .await;
-        let result = self.redact_result_for_user(result, &view_user_id, &caller_user_id, for_agent);
+        let result = self.redact_result_for_user(result, &view_user_id, &caller_user_id, reader);
         log_command_completed(&command_trace, &result);
         result
     }

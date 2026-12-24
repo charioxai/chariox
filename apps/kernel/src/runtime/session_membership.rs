@@ -81,6 +81,12 @@ pub(crate) async fn authorize_session_membership(
     Ok(user_id)
 }
 
+/// Whether the enrolled owner may be behind this caller. Only such a caller is taken for the
+/// `local` member of a room that is older than the enrollment.
+pub(crate) fn may_be_the_enrolled_owner(command: &KernelCommand) -> bool {
+    command.is_terminal_caller() || command.is_sudo_command() || command.reach_caller_id().is_some()
+}
+
 /// The identity the addressed room stores for an admitted caller, for the projections that
 /// show the room to its member (what that member may see). Ownership checks never use it:
 /// they keep the authenticated identity and relate it to the owner with `acts_for_owner`.
@@ -90,10 +96,7 @@ pub(crate) fn request_room_member_user_id(
     request: &LocalDaemonRequest,
     user_id: &str,
 ) -> String {
-    if !command.is_terminal_caller()
-        && !command.is_sudo_command()
-        && command.reach_caller_id().is_none()
-    {
+    if !may_be_the_enrolled_owner(command) {
         return user_id.to_string();
     }
     // A provider run carries no session scope of its own; it belongs to the room it ran in.

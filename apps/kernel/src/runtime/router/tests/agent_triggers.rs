@@ -1296,7 +1296,7 @@ async fn address_keys_of_another_room() {
         "session_id": other.id(), "agent_id": works.id(), "hidden": true,
     } });
     let mut answers = Vec::new();
-    for request in [&renew, &state, &page, &hide] {
+    for request in [&renew, &state, &page] {
         let answer = router
             .dispatch_authenticated_runtime_tool_call(
                 &token,
@@ -1309,6 +1309,17 @@ async fn address_keys_of_another_room() {
         answers.push(answer.payload.to_string());
     }
     assert!(answers[0].contains(trigger.id()), "it may renew the key");
+    let refused = router
+        .dispatch_authenticated_runtime_tool_call(
+            &token,
+            "chariox_kernel_request",
+            serde_json::json!({ "request": hide }),
+        )
+        .await;
+    assert!(
+        !refused.is_ok_and(|answer| answer.ok),
+        "it may not hide an agent of another Room"
+    );
 
     let request: LocalDaemonRequest = serde_json::from_value(state).unwrap();
     let mut command = KernelCommand::from_local_request("owner-reads", None, None, &request);
