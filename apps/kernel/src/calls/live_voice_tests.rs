@@ -999,6 +999,7 @@ async fn row_2269_a_goodbye_of_the_voice_alone_ends_the_call_with_a_silent_calle
 async fn row_2269_words_during_a_hang_up_count_although_the_voice_answers_them() {
     let (voice, phone, call_id, conversation) = after_the_opening("row2269-during").await;
     caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let first = hang_up(&phone, &call_id, None);
     tokio::time::sleep(Duration::from_millis(300)).await;
     conversation.caller_said_live("What is your address?".into());
@@ -1359,7 +1360,7 @@ async fn row_2269_a_caller_whom_the_service_does_not_announce_calls_the_goodbye_
     until("the first answer is over", answered).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
     let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    until("the goodbye waits", || conversation.is_agent_speaking()).await;
     phone.voice.speech(20);
     phone.voice.silence(10);
     tokio::time::sleep(Duration::from_millis(800)).await;
