@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // The kernel runs Apps and its browser controller with Node.js 22 or newer. Linux distributions often ship an older
 // one or none, so Setup brings the official build, for the kernel's service only: in its own folder, never in the
 // person's PATH, shell files or ~/.local/bin. The service gets that folder as the LAST entry of its PATH, so a Node.js
@@ -64,9 +66,13 @@ async function findNode(env, systemBins) {
   }
 }
 
+const older = (version, than) => version.localeCompare(than, "en", { numeric: true }) < 0
+
 async function installNode({ home, artifact, env }) {
   const folder = await tree(home, FOLDER), bin = await tree(home, `${FOLDER}/bin`), target = join(bin, "node")
-  if (await nodeVersion(target, env) === artifact.version) return target
+  // Two installs share this file, so a Setup with an older pin leaves the newer one of the other in place.
+  const present = await nodeVersion(target, env)
+  if (present && !older(present, artifact.version)) return target
   const scratch = await mkdtemp(join(folder, ".download-"))
   try {
     const archive = join(scratch, "node.tar.gz")
@@ -101,8 +107,9 @@ export async function prepareNode({ home, artifact, env, notice, systemBins = SY
 /** An install whose service uses Chariox's own Node.js gets a missing or older file back; every other install is left alone. */
 export async function restoreNode({ home, root, artifact, env }) {
   const marker = await regular(join(root, "install.json")).then(JSON.parse, gone)
-  // The service file writes a % as %%.
-  if (marker?.unitContent?.replaceAll("%%", "%").includes(`:${nodeBin(home)}"`)) await installNode({ home, artifact, env })
+  // The service file writes a % as %%. Without a PATH of the person, ours is the only entry.
+  const unit = marker?.unitContent?.replaceAll("%%", "%") ?? ""
+  if ([":", "="].some(before => unit.includes(`${before}${nodeBin(home)}"`))) await installNode({ home, artifact, env })
 }
 
 /** After the last Chariox install of this user is removed, its Node.js goes too. Files Setup did not put there stay. */

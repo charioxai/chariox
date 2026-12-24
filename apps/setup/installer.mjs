@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-11: self-setup uses the machine installer's verified lifecycle.
 import { createHash, verify } from "node:crypto"
 import { spawn } from "node:child_process"

@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
 # Chariox Setup (MP-07 / MP-08 / MP-11)
 
 An owner's agent (or the owner, with `/machine add`) gets a one-line command from

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-11: mocked release server + actual shared target install filesystem.
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
@@ -549,6 +551,10 @@ test("Setup restores its own Node.js on repair, a second run and upgrade, and on
   await installLocal({ ...h.options, version: next.version, action: "upgrade", kernelCommand: async () => ({ connected: true }) })
   assert.equal(execFileSync(h.node, { encoding: "utf8" }), "v24.20.0\n"); assert.equal(h.downloads(), 4)
   await installLocal({ ...h.options, action: "repair" }); assert.equal(h.downloads(), 4, "a good file is not downloaded again")
+  await h.program(h.node, "24.24.0"); await installLocal({ ...h.options, action: "repair" })
+  assert.equal(execFileSync(h.node, { encoding: "utf8" }), "v24.24.0\n", "a newer file of another install stays")
+  const bare = await nodeHarness(t); delete bare.options.providerEnv.PATH; await installLocal(bare.options); await rm(bare.node)
+  await installLocal({ ...bare.options, action: "repair" }); await lstat(bare.node)
   const other = await nodeHarness(t); await other.program(join(other.bin, "node"), "22.1.0"); await installLocal(other.options)
   await rm(join(other.bin, "node")); await installLocal({ ...other.options, action: "repair" }); assert.equal(other.downloads(), 0)
 })
