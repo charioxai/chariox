@@ -130,6 +130,10 @@ pub trait CallAgentResponder: Send + Sync {
 pub trait CallAudioSink: Send + Sync {
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError>;
     fn stop_playback(&self) -> Result<(), DaemonError>;
+    /// Stops what the caller hears of the words being said. The person beside the caller may hear them out.
+    fn silence_line(&self) -> Result<(), DaemonError> {
+        self.stop_playback()
+    }
     /// Gracefully closes the current turn's playback stream after all reply frames have been
     /// enqueued so the underlying sink drains its buffered tail and exits cleanly instead of
     /// suffering idle ALSA DMA underruns between turns.
@@ -237,6 +241,11 @@ impl CallAudioSink for BufferCallAudioSink {
 /// anti-aliased windowed-sinc filter (row 1335). Odd trailing bytes are ignored safely.
 pub fn resample_pcm16_linear(pcm: &[u8], from_hz: u32, to_hz: u32) -> Vec<u8> {
     super::resampler::resample_pcm16(pcm, from_hz, to_hz)
+}
+
+/// The sentences a greeting is said in, as [`CallAgentSession`] asks its voice for them.
+pub(crate) fn greeting_sentences(greeting: &str) -> Vec<String> {
+    split_spoken_sentences(&prepare_spoken_text(greeting, DEFAULT_MAX_SPOKEN_CHARS).text)
 }
 
 /// Default spoken fallback when the agent's model cannot be reached (for example on a 2G call

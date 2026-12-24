@@ -926,4 +926,12 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;
+///
+/// Local 1066 (row 1801, relay peer unchanged): why the call agent cannot take a call and the settings page that
+/// helps: optional `CallCard.agent_unavailable` and `CallAgentState::Unavailable.remedy` (`CallAgentRemedy`).
+/// `HandToAgent` and an agent's `Answer` are refused while the call takes away the phone's internet.
+/// Local 1075 (row 1936, relay peer unchanged): an agent gets the words of a call only when the person asked for them,
+/// and none while the phone is locked. Optional `OnBehalfOf.person_asked`, sent only with a `Call` or Inbox request
+/// to a kernel that advertises `person_asked_v1`; refusals `call_text_locked`, `call_text_not_asked` and, for an agent
+/// outside Chariox, `call_text_only_in_chariox`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1075;

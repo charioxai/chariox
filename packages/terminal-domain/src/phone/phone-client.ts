@@ -25,7 +25,13 @@ export const remoteCallAudioMinimumProtocolVersion = 1040
 /** Minimum protocol version where mid-call `CallCommand::HandToAgent` (row 1425) is supported. */
 export const handToAgentMinimumProtocolVersion = 1042
 
-export const handToAgentUpdateNeededMessage = "Update this phone to hand a call to the assistant mid-call."
+/**
+ * The machine gives the agent's voice 5 seconds, and checks the internet and switches the sound around it; its answer is
+ * the true one. Only a machine that does not answer at all must not keep the person waiting.
+ */
+export const handToAgentLimitMs = 12_000
+export const handToAgentNotStartedMessage = "Your agent could not start. You are still on the call."
+export const handToAgentUpdateNeededMessage = "Update this phone to let your agent take over a call."
 
 export const remoteCallAudioFeedEventOf: Read<RemoteCallAudioFeedEvent> = value => {
   if (!isRecord(value) || !words(value.kind)) return undefined
@@ -495,7 +501,11 @@ export function createKernelPhoneClient(
       ) {
         throw new PhoneServiceError(handToAgentUpdateNeededMessage, "protocol_update_required")
       }
-      return run(
+      let limit: ReturnType<typeof setTimeout> | undefined
+      const late = new Promise<never>((_, reject) => {
+        limit = setTimeout(() => reject(new PhoneServiceError(handToAgentNotStartedMessage, "call_agent_not_started")), handToAgentLimitMs)
+      })
+      return Promise.race([late, run(
         callHandToAgentRequest(callId, instruction),
         readPhoneActionResponse,
         true,
@@ -507,7 +517,7 @@ export function createKernelPhoneClient(
           }
           return null
         },
-      )
+      )]).finally(() => clearTimeout(limit))
     },
     sendDtmf: (callId, tones) => run(callSendDtmfRequest(callId, tones), readPhoneActionResponse, true),
     setAudioRoute: (callId, muted, speaker) => run(callSetAudioRouteRequest(callId, muted, speaker), readPhoneActionResponse, true),

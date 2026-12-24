@@ -35,8 +35,8 @@ export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog
     }
     fit()
     dialog.showModal()
-    // Focus the conversation itself when the first action would end it.
-    if (dialog.hasAttribute("data-agent-call-fullscreen")) dialog.focus({ preventScroll: true })
+    // Focus the call itself: one Enter or Space on the first button would decline or end it.
+    if (dialog.matches("[data-incoming-call-fullscreen], [data-agent-call-fullscreen]")) dialog.focus({ preventScroll: true })
     viewport?.addEventListener("resize", fit)
     viewport?.addEventListener("scroll", fit, { passive: true })
     dialog.ownerDocument.addEventListener("visibilitychange", onVisibilityChange)
@@ -47,7 +47,7 @@ export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog
       dialog.close()
     }
   }, [])
-  return <dialog {...props} ref={ref} className={`call-layer ${props.className ?? ""}`} onCancel={event => event.preventDefault()} />
+  return <dialog tabIndex={-1} {...props} ref={ref} className={`call-layer ${props.className ?? ""}`} onCancel={event => event.preventDefault()} />
 })
 
 // A popover above a modal is still inert unless it belongs to that modal.

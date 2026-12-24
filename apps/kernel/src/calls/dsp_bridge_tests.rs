@@ -6,9 +6,12 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use super::dsp_bridge::{CALLER_CAPTURE_PCM, CALL_PLAYBACK_PCM, MIC_MUX, PLAYBACK_MIXER};
+use super::dsp_bridge::{
+    CALLER_CAPTURE_PCM, CALL_PLAYBACK_PCM, MIC_MUX, PERSON_EARPIECE, PERSON_SPEAKER, PLAYBACK_MIXER,
+};
 use super::mixer::{parse_amixer_contents, MixerValues};
 use super::*;
 use crate::error::DaemonError;
@@ -41,7 +44,8 @@ cset)
 	name=${2#name=}
 	want=$3
 	echo "$name=$want" >> "$dir/cset.log"
-    if [ "$want" = ZERO ] && [ -f "$dir/ignore-cut" ]; then exit 0; fi
+    if [ "$want" = ZERO ] && [ -f "$dir/ignore-cut" ]; then echo "$name=cut ignored" >> "$dir/cset.log"; exit 0; fi
+    if grep -qxF "$name=$want" "$dir/fail-cset" 2>/dev/null; then echo "amixer: Input/output error" >&2; exit 1; fi
 	found=0
 	: > "$dir/controls.new"
 	while IFS=$'\t' read -r cname type value items; do
@@ -89,6 +93,12 @@ if [ "$reply" = "b true" ]; then
 			exit 0
 		fi
 		echo 0 > "$dir/source.muted"
+		;;
+	*"SelectMode u 1"*)
+		# The "Voice Call" verb of the phone's sound profile puts the microphone on the line.
+		if [ -f "$dir/verb-opens-microphone" ]; then
+			"$dir/amixer" -c 0 -q cset "name=CDC_IF TX7 MUX" DEC7
+		fi
 		;;
 	*"SelectMode u 0"*)
 		echo "HiFi" > "$dir/card.profile"
@@ -394,8 +404,8 @@ async fn stock_sound_modules_refuse_the_call_audio_and_change_nothing() {
     assert!(phone.log("busctl.log").is_empty(), "callaudiod untouched");
     assert_eq!(
         backend.get_call("0", &call.id).unwrap().state,
-        ModemCallState::Terminated,
-        "a call without audio is not left answered"
+        ModemCallState::RingingIn,
+        "a call without audio is not answered; the person still can"
     );
 }
 
@@ -1281,4 +1291,780 @@ async fn agent_call_mute_silences_playback_mixer_and_pre_arms_handset_mute_for_t
     );
     bridge.stop_bridge("9").expect("stop bridge");
     assert_eq!(phone.mixer(), before);
+}
+
+/// `aplay` in place of the sound card: every device plays into its own file, and a start is one line of `aplay.log`.
+const APLAY: &str = r#"#!/bin/bash
+dir=$(dirname "$0")
+echo "$2" >> "$dir/aplay.log"
+[ -f "$dir/busy-$2" ] && { echo "aplay: audio open error: Device or resource busy" >&2; exit 1; }
+exec cat >> "$dir/heard-$2"
+"#;
+
+/// The card with the front end that plays the agent to the person; HiFi had it on the loudspeaker.
+fn card_with_person_output(hifi_speaker: &'static str) -> Vec<(&'static str, &'static str)> {
+    let mut controls = PATCHED_CARD.to_vec();
+    controls.push((PERSON_EARPIECE, "off"));
+    controls.push((PERSON_SPEAKER, hifi_speaker));
+    controls
+}
+
+fn agent_bridge(phone: &Phone) -> DspCallBridge {
+    let aplay = phone.dir.path().join("aplay");
+    std::fs::write(&aplay, APLAY).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut bridge =
+        DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
+    bridge.voice_socket = phone.socket.clone();
+    bridge.players = AlsaCallBridge::with_binaries("arecord", phone.bin("aplay"));
+    bridge
+}
+
+fn heard(phone: &Phone, device: &str) -> Vec<u8> {
+    std::fs::read(phone.dir.path().join(format!("heard-{device}"))).unwrap_or_default()
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn row_1845_the_person_hears_the_agent_at_the_ear_and_on_the_speaker_until_they_take_over() {
+    for hifi_speaker in ["off", "on"] {
+        let phone = Phone::new(
+            "q6-person-hears",
+            &card_with_person_output(hifi_speaker),
+            "b true\n",
+        );
+        std::fs::write(phone.dir.path().join("reset-mic"), "").unwrap();
+        let before = phone.mixer();
+        let bridge = agent_bridge(&phone);
+        let handle = bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+        assert_eq!(
+            phone.mixer()[PERSON_EARPIECE],
+            "off",
+            "a person's own call plays nothing beside the caller"
+        );
+
+        bridge
+            .hand_over("7", CallAudioUse::KernelVoice, false)
+            .unwrap();
+        let person = bridge.open_person_output(&handle).expect("the ear");
+        assert_eq!(phone.mixer()[PERSON_EARPIECE], "on");
+        assert_eq!(phone.mixer()[PERSON_SPEAKER], "off");
+        assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+        person.write_16khz_pcm(&[1; 640]).unwrap();
+        wait_until("the ear plays", || heard(&phone, "hw:0,2").len() == 640);
+
+        // The loudspeaker: the same sound moves over, the microphone stays cut.
+        bridge.set_audio_route("7", false, true).unwrap();
+        assert_eq!(phone.mixer()[PERSON_EARPIECE], "off");
+        assert_eq!(phone.mixer()[PERSON_SPEAKER], "on");
+        assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+        person.write_16khz_pcm(&[2; 640]).unwrap();
+        wait_until("the loudspeaker plays", || {
+            heard(&phone, "hw:0,2").len() == 1280
+        });
+        assert_eq!(
+            phone.log("aplay.log"),
+            ["hw:0,2", "hw:0,2"],
+            "the player starts again on the new output"
+        );
+
+        // A muted agent stays audible to the person.
+        bridge.set_audio_route("7", true, true).unwrap();
+        assert_eq!(phone.mixer()[PLAYBACK_MIXER], "off");
+        assert_eq!(phone.mixer()[PERSON_SPEAKER], "on");
+
+        // Take over: the agent is off the phone's output before the microphone opens, and stays off.
+        bridge.hand_over("7", CallAudioUse::Person, false).unwrap();
+        assert_eq!(
+            phone.mixer()[MIC_MUX],
+            before[MIC_MUX],
+            "a muted agent is not a muted microphone"
+        );
+        let writes = phone.log("cset.log");
+        let last = |entry: &str| writes.iter().rposition(|line| line == entry).unwrap();
+        assert!(last(&format!("{PERSON_SPEAKER}=off")) < last(&format!("{MIC_MUX}=DEC7")));
+        person.write_16khz_pcm(&[3; 640]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(heard(&phone, "hw:0,2").len(), 1280);
+
+        bridge.stop_bridge("7").unwrap();
+        assert_eq!(phone.mixer(), before, "the front end went back to HiFi");
+    }
+}
+
+#[test]
+fn row_1845_a_muted_microphone_is_no_muted_agent_and_is_muted_again_after_take_over() {
+    let phone = Phone::new("q6-own-mutes", &card_with_person_output("off"), "b true\n");
+    let before = phone.mixer();
+    let bridge = agent_bridge(&phone);
+    bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+    bridge.set_audio_route("7", true, false).unwrap();
+
+    bridge
+        .hand_over("7", CallAudioUse::KernelVoice, false)
+        .unwrap();
+    assert_eq!(
+        phone.mixer()[PLAYBACK_MIXER],
+        "on",
+        "the caller hears the agent"
+    );
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+
+    let writes = phone.log("cset.log").len();
+    bridge.hand_over("7", CallAudioUse::Person, true).unwrap();
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    assert!(
+        !phone.log("cset.log")[writes..].contains(&format!("{MIC_MUX}=DEC7")),
+        "a muted microphone never opens on the way back"
+    );
+    bridge.stop_bridge("7").unwrap();
+    assert_eq!(phone.mixer(), before);
+}
+
+#[test]
+fn row_1845_a_phone_output_that_fails_leaves_the_call_alone_and_is_not_started_in_a_loop() {
+    let phone = Phone::new(
+        "q6-person-busy",
+        &card_with_person_output("off"),
+        "b true\n",
+    );
+    std::fs::write(phone.dir.path().join("busy-hw:0,2"), "").unwrap();
+    let bridge = agent_bridge(&phone);
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    let person = bridge.open_person_output(&handle).unwrap();
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_millis(600) {
+        person.write_16khz_pcm(&[1; 640]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let starts = phone.log("aplay.log").len();
+    assert!((1..=3).contains(&starts), "{starts} starts in 600 ms");
+    bridge.stop_bridge("7").unwrap();
+
+    // A sound driver without the front end: no output, the call goes on.
+    let stock = Phone::new("q6-person-none", PATCHED_CARD, "b true\n");
+    let before = stock.mixer();
+    let bridge = agent_bridge(&stock);
+    let handle = bridge.start_bridge("8", CallAudioUse::KernelVoice).unwrap();
+    assert!(bridge.open_person_output(&handle).is_none());
+    bridge.set_audio_route("8", false, true).unwrap();
+    bridge.stop_bridge("8").unwrap();
+    assert_eq!(stock.mixer(), before);
+}
+
+/// The agent cannot have the call's sound: the person keeps the call with their microphone as it was, and muting and
+/// unmuting it goes on working (row 1845).
+#[test]
+fn row_1845_a_refused_hand_over_gives_the_person_their_microphone_back() {
+    for muted in [true, false] {
+        let phone = Phone::new(
+            "q6-hand-over-refused",
+            &card_with_person_output("off"),
+            "b true\n",
+        );
+        let before = phone.mixer();
+        let bridge = agent_bridge(&phone);
+        bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+        bridge.set_audio_route("7", muted, false).unwrap();
+        let fails = phone.dir.path().join("fail-cset");
+        std::fs::write(&fails, format!("{PLAYBACK_MIXER}=on\n")).unwrap();
+
+        assert!(bridge
+            .hand_over("7", CallAudioUse::KernelVoice, false)
+            .is_err());
+        let microphone = |muted: bool| {
+            if muted {
+                "ZERO"
+            } else {
+                before[MIC_MUX].as_str()
+            }
+        };
+        assert_eq!(phone.mixer()[MIC_MUX], microphone(muted), "muted {muted}");
+        assert_eq!(bridge.audio_route("7").unwrap().muted, muted);
+        for muted in [false, true, false] {
+            bridge.set_audio_route("7", muted, false).unwrap();
+            assert_eq!(phone.mixer()[MIC_MUX], microphone(muted));
+        }
+
+        std::fs::remove_file(fails).unwrap();
+        bridge
+            .hand_over("7", CallAudioUse::KernelVoice, false)
+            .expect("the next press works");
+        assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+        assert_eq!(phone.mixer()[PLAYBACK_MIXER], "on");
+        bridge.stop_bridge("7").unwrap();
+        assert_eq!(phone.mixer(), before);
+    }
+}
+
+/// The person takes the call over while the agent's voice still opens: nothing of the agent opens on the phone.
+#[test]
+fn row_1845_no_agent_sound_opens_on_a_call_the_person_has_taken_over() {
+    let phone = Phone::new(
+        "q6-person-took-over",
+        &card_with_person_output("off"),
+        "b true\n",
+    );
+    let before = phone.mixer();
+    let bridge = agent_bridge(&phone);
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    bridge.hand_over("7", CallAudioUse::Person, false).unwrap();
+    assert!(bridge.open_person_output(&handle).is_none());
+    assert_eq!(phone.mixer()[PERSON_EARPIECE], "off");
+    assert_eq!(phone.mixer()[PERSON_SPEAKER], "off");
+    bridge.stop_bridge("7").unwrap();
+    assert_eq!(phone.mixer(), before);
+}
+
+/// Between two replies the person's player closes; the next reply starts it again at once and loses nothing.
+#[test]
+fn row_1845_the_persons_player_closes_between_two_replies() {
+    let phone = Phone::new(
+        "q6-person-turns",
+        &card_with_person_output("off"),
+        "b true\n",
+    );
+    let bridge = agent_bridge(&phone);
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    let person = bridge.open_person_output(&handle).unwrap();
+    for reply in 1..=3 {
+        for _ in 0..2 {
+            person.write_16khz_pcm(&[1; 640]).unwrap();
+        }
+        person.finish_turn_playback().unwrap();
+        wait_until("the reply plays whole", || {
+            heard(&phone, "hw:0,2").len() == reply * 1280
+        });
+        assert_eq!(phone.log("aplay.log").len(), reply, "one player per reply");
+    }
+    bridge.stop_bridge("7").unwrap();
+}
+
+/// The modem of [`MockModemBackend`], writing what it does with a call into the log of the sound card's switches, so that
+/// both stand in one order.
+struct ModemOnTheCardsLog {
+    inner: Arc<MockModemBackend>,
+    log: std::path::PathBuf,
+    accept: Accept,
+    /// The phone service answers nothing, whatever it is asked.
+    silent: std::sync::atomic::AtomicBool,
+    /// The modem itself can be told to reject a call, past the phone service (a Qualcomm phone).
+    direct_reject: std::sync::atomic::AtomicBool,
+}
+
+/// What becomes of "accept".
+#[derive(Clone, Copy, PartialEq)]
+enum Accept {
+    Taken,
+    /// The modem refuses; the call rings on.
+    Refused,
+    /// The modem connects the call and the answer gets lost.
+    AnswerLost,
+    /// As before, and from then on the phone service is silent.
+    ThenSilent,
+    /// The wait for the answer ends first; the modem connects the call right after the next look at it.
+    ComesLate,
+}
+
+const ACCEPTED: &str = "modem: accepted";
+const ENDED: &str = "modem: ended";
+
+impl ModemOnTheCardsLog {
+    fn reachable(&self) -> Result<(), DaemonError> {
+        if self.silent.load(Ordering::SeqCst) {
+            return Err(super::refuse(
+                "calls_modem_unavailable",
+                "Phone service is unavailable.",
+                true,
+            ));
+        }
+        Ok(())
+    }
+
+    fn write(log: &Path, line: &str) {
+        use std::io::Write as _;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .unwrap(),
+            "{line}"
+        )
+        .unwrap();
+    }
+}
+
+impl ModemBackend for ModemOnTheCardsLog {
+    fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>> {
+        self.inner.list_modems()
+    }
+    fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
+        let modem_id = modem_id.to_string();
+        Box::pin(async move {
+            let mut seen = Vec::new();
+            for call_id in self.list_call_ids(&modem_id).await? {
+                seen.push(self.read_call(&modem_id, &call_id).await?);
+            }
+            Ok(seen)
+        })
+    }
+    fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+        let modem_id = modem_id.to_string();
+        Box::pin(async move {
+            self.reachable()?;
+            self.inner.list_call_ids(&modem_id).await
+        })
+    }
+    fn try_network_reject_incoming(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        _number: Option<&str>,
+        _deadline: std::time::Instant,
+        _retry_delays: &'static [std::time::Duration],
+    ) -> ModemFuture<'_, Option<Result<(), DaemonError>>> {
+        let (modem_id, call_id) = (modem_id.to_string(), call_id.to_string());
+        Box::pin(async move {
+            if !self.direct_reject.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            self.inner.hangup_call(&modem_id, &call_id).await?;
+            Self::write(&self.log, ENDED);
+            Ok(Some(Ok(())))
+        })
+    }
+    fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+        let (modem_id, call_id) = (modem_id.to_string(), call_id.to_string());
+        Box::pin(async move {
+            self.reachable()?;
+            let seen = self.inner.read_call(&modem_id, &call_id).await?;
+            if self.accept == Accept::ComesLate && seen.state == ModemCallState::RingingIn {
+                Self::write(&self.log, ACCEPTED);
+                self.inner.accept_call(&modem_id, &call_id).await?;
+            }
+            Ok(seen)
+        })
+    }
+    fn delete_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+        self.inner.delete_call(modem_id, call_id)
+    }
+    fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall> {
+        self.inner.create_and_start_call(modem_id, number)
+    }
+    fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+        let (modem_id, call_id) = (modem_id.to_string(), call_id.to_string());
+        Box::pin(async move {
+            let code = match self.accept {
+                Accept::Refused => "calls_modem_command_failed",
+                Accept::ComesLate => "calls_modem_unavailable",
+                Accept::Taken | Accept::AnswerLost | Accept::ThenSilent => {
+                    Self::write(&self.log, ACCEPTED);
+                    let call = self.inner.accept_call(&modem_id, &call_id).await?;
+                    if self.accept == Accept::Taken {
+                        return Ok(call);
+                    }
+                    self.silent
+                        .store(self.accept == Accept::ThenSilent, Ordering::SeqCst);
+                    "calls_modem_unavailable"
+                }
+            };
+            Err(super::refuse(code, "accept did not go through", true))
+        })
+    }
+    fn hangup_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+        let (modem_id, call_id) = (modem_id.to_string(), call_id.to_string());
+        Box::pin(async move {
+            self.reachable()?;
+            self.inner.hangup_call(&modem_id, &call_id).await?;
+            Self::write(&self.log, ENDED);
+            Ok(())
+        })
+    }
+    fn send_dtmf(&self, modem_id: &str, call_id: &str, tones: &str) -> ModemFuture<'_, ()> {
+        self.inner.send_dtmf(modem_id, call_id, tones)
+    }
+}
+
+impl Phone {
+    /// A phone whose "Voice Call" sound profile puts the microphone on the line, as the OnePlus 6's does.
+    fn with_live_profile(name: &str) -> Self {
+        let phone = Self::new(name, PATCHED_CARD, "b true\n");
+        std::fs::write(phone.dir.path().join("verb-opens-microphone"), "").unwrap();
+        phone
+    }
+
+    fn service_on_one_log(
+        &self,
+        accept: Accept,
+    ) -> (
+        Arc<CallService>,
+        Arc<MockModemBackend>,
+        Arc<ModemOnTheCardsLog>,
+    ) {
+        self.service_trying_again(accept, UNACCEPTED_RETRY_DELAYS)
+    }
+
+    fn service_trying_again(
+        &self,
+        accept: Accept,
+        retry_delays: &'static [std::time::Duration],
+    ) -> (
+        Arc<CallService>,
+        Arc<MockModemBackend>,
+        Arc<ModemOnTheCardsLog>,
+    ) {
+        let inner = Arc::new(MockModemBackend::new());
+        let backend = Arc::new(ModemOnTheCardsLog {
+            inner: Arc::clone(&inner),
+            log: self.dir.path().join("cset.log"),
+            accept,
+            silent: Default::default(),
+            direct_reject: Default::default(),
+        });
+        let mut bridge =
+            DspCallBridge::with_binaries(self.bin("amixer"), self.bin("busctl"), self.bin("pactl"));
+        bridge.voice_socket = None;
+        let state = self.dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let mut service = CallService::build(
+            state,
+            Arc::clone(&backend) as Arc<dyn ModemBackend>,
+            Arc::new(bridge),
+        );
+        service.unaccepted_retry_delays = retry_delays;
+        (service.into_arc(), inner, backend)
+    }
+
+    /// The moments from accepting to the end at which the microphone was on the line, each with what put it there.
+    fn microphone_on_the_line(&self) -> Vec<String> {
+        let switch = format!("{MIC_MUX}=");
+        let (mut on, mut connected, mut moments) = (true, false, Vec::new());
+        for line in self.log("cset.log") {
+            match line.as_str() {
+                ACCEPTED => connected = true,
+                ENDED => connected = false,
+                _ => match line.strip_prefix(&switch) {
+                    Some("ZERO") => on = false,
+                    Some("cut ignored") | None => {}
+                    Some(_) => on = true,
+                },
+            }
+            if on && connected {
+                moments.push(line);
+            }
+        }
+        moments
+    }
+}
+
+#[tokio::test]
+async fn row_1904_the_microphone_is_never_on_the_line_when_the_agent_answers() {
+    let phone = Phone::with_live_profile("calls-1904-answer");
+    let (service, modem, _) = phone.service_on_one_log(Accept::Taken);
+    let before = phone.mixer();
+    let call = modem.simulate_incoming_call("0", "+14155550101").unwrap();
+
+    service
+        .answer_call("0", &call.id, CallAudioUse::KernelVoice)
+        .await
+        .expect("answer");
+    // The person changes the agent's part on the way: Mute, Speaker, and back.
+    for (muted, speaker) in [(true, false), (true, true), (false, true), (false, false)] {
+        service
+            .bridge
+            .set_audio_route(&call.id, muted, speaker)
+            .expect("route");
+    }
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    service.hangup_call("0", &call.id).await.expect("hang up");
+
+    assert!(phone.log("cset.log").iter().any(|line| line == ACCEPTED));
+    assert_eq!(phone.microphone_on_the_line(), Vec::<String>::new());
+    assert_eq!(phone.mixer(), before, "given back after the end");
+}
+
+#[tokio::test]
+async fn row_1904_a_microphone_that_stays_on_leaves_the_call_ringing() {
+    let phone = Phone::with_live_profile("calls-1904-stays-on");
+    std::fs::write(phone.dir.path().join("ignore-cut"), "").unwrap();
+    let (service, modem, _) = phone.service_on_one_log(Accept::Taken);
+    let before = phone.mixer();
+    let call = modem.simulate_incoming_call("0", "+14155550101").unwrap();
+
+    let error = service
+        .answer_call("0", &call.id, CallAudioUse::KernelVoice)
+        .await
+        .expect_err("the caller would hear the room");
+
+    assert_eq!(error_code(&error), MICROPHONE_STAYED_ON);
+    assert!(!phone.log("cset.log").iter().any(|line| line == ACCEPTED));
+    assert_eq!(
+        modem.get_call("0", &call.id).unwrap().state,
+        ModemCallState::RingingIn
+    );
+    assert_eq!(phone.mixer(), before);
+    assert_eq!(
+        phone.log("busctl.log"),
+        vec![select_mode(1), select_mode(0)],
+        "the phone is out of call mode, so it rings on"
+    );
+    assert!(service.active_calls().is_empty());
+
+    // The person can still take it themselves.
+    service
+        .answer_call("0", &call.id, CallAudioUse::Person)
+        .await
+        .expect("the person answers");
+    service.audio_settled().await;
+    assert_eq!(phone.mixer()[MIC_MUX], "DEC7");
+}
+
+#[tokio::test]
+async fn row_1904_a_lost_accept_ends_the_call_before_the_microphone_comes_back() {
+    let phone = Phone::with_live_profile("calls-1904-lost-accept");
+    let (service, modem, _) = phone.service_on_one_log(Accept::AnswerLost);
+    let before = phone.mixer();
+    let call = modem.simulate_incoming_call("0", "+14155550101").unwrap();
+
+    service
+        .answer_call("0", &call.id, CallAudioUse::KernelVoice)
+        .await
+        .expect_err("no answer from the modem");
+
+    assert_eq!(
+        modem.get_call("0", &call.id).unwrap().state,
+        ModemCallState::Terminated
+    );
+    assert_eq!(phone.microphone_on_the_line(), Vec::<String>::new());
+    assert_eq!(phone.mixer(), before);
+}
+
+#[tokio::test]
+async fn row_1904_a_refused_accept_leaves_the_call_ringing_with_the_sound_given_back() {
+    let phone = Phone::with_live_profile("calls-1904-refused-accept");
+    let (service, modem, _) = phone.service_on_one_log(Accept::Refused);
+    let before = phone.mixer();
+    let call = modem.simulate_incoming_call("0", "+14155550101").unwrap();
+
+    service
+        .answer_call("0", &call.id, CallAudioUse::KernelVoice)
+        .await
+        .expect_err("refused");
+
+    assert_eq!(
+        modem.get_call("0", &call.id).unwrap().state,
+        ModemCallState::RingingIn
+    );
+    assert_eq!(phone.mixer(), before);
+    assert_eq!(
+        phone.log("busctl.log"),
+        vec![select_mode(1), select_mode(0)]
+    );
+}
+
+/// The wait for "accept" ends while the modem still works on it: a call that rings now may be connected in a moment.
+#[tokio::test]
+async fn row_1904_a_call_that_may_still_be_accepted_is_ended_first() {
+    let phone = Phone::with_live_profile("calls-1904-late-accept");
+    let (service, modem, _) = phone.service_on_one_log(Accept::ComesLate);
+    let before = phone.mixer();
+    let call = modem.simulate_incoming_call("0", "+14155550101").unwrap();
+
+    service
+        .answer_call("0", &call.id, CallAudioUse::KernelVoice)
+        .await
+        .expect_err("no answer in time");
+
+    assert_eq!(phone.microphone_on_the_line(), Vec::<String>::new());
+    assert_eq!(
+        modem.get_call("0", &call.id).unwrap().state,
+        ModemCallState::Terminated
+    );
+    assert_eq!(phone.mixer(), before);
+    assert!(service.active_calls().is_empty());
+}
+
+/// The phone service falls silent with the call connected: nothing says that it ended, so the microphone stays off.
+/// The phone tries again by itself, without a signal of the modem, and gives the microphone back after the end.
+#[tokio::test]
+async fn row_1904_the_microphone_stays_off_while_the_end_of_the_call_is_not_known() {
+    let phone = Phone::with_live_profile("calls-1904-silent-service");
+    let (service, modem, backend) = phone.service_on_one_log(Accept::ThenSilent);
+    let before = phone.mixer();
+    let call = answered_into_silence(&phone, &service, &modem).await;
+    assert!(service.active_calls()[0].unaccepted);
+    let error = service
+        .answer_call("0", &call.id, CallAudioUse::Person)
+        .await
+        .expect_err("the call is being ended");
+    assert_eq!(error_code(&error), "call_ending");
+
+    backend.silent.store(false, Ordering::SeqCst);
+    for _ in 0..300 {
+        if service.open_calls().is_empty() && service.active_calls().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(service.open_calls().is_empty(), "ended by the phone itself");
+    assert!(service.active_calls().is_empty());
+    service.audio_settled().await;
+
+    assert_eq!(
+        modem.get_call("0", &call.id).unwrap().state,
+        ModemCallState::Terminated
+    );
+    assert_eq!(phone.microphone_on_the_line(), Vec::<String>::new());
+    assert_eq!(phone.mixer(), before, "given back after the end");
+    assert_eq!(service.take_unpublished().len(), 1, "stored and shown");
+}
+
+/// Far longer than a test: here only the person ends the call.
+const NOT_BY_ITSELF: &[std::time::Duration] = &[std::time::Duration::from_secs(600)];
+
+/// A ringing call the agent took while the phone service fell silent.
+async fn answered_into_silence(
+    phone: &Phone,
+    service: &Arc<CallService>,
+    modem: &MockModemBackend,
+) -> ModemCall {
+    service.watch_modem().await;
+    let call = modem.simulate_incoming_call("0", "+14155550101").unwrap();
+    service.reconcile(0).await.expect("the call rings");
+    service
+        .answer_call("0", &call.id, CallAudioUse::KernelVoice)
+        .await
+        .expect_err("the phone service is silent");
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    call
+}
+
+/// Decline goes past the silent phone service to the modem: the call is over, so its audio is too.
+#[tokio::test]
+async fn row_1904_declining_a_call_that_is_being_ended_gives_the_microphone_back() {
+    let phone = Phone::with_live_profile("calls-1904-decline");
+    let (service, modem, backend) = phone.service_trying_again(Accept::ThenSilent, NOT_BY_ITSELF);
+    let before = phone.mixer();
+    answered_into_silence(&phone, &service, &modem).await;
+    let open = service.open_calls().remove(0);
+
+    backend.direct_reject.store(true, Ordering::SeqCst);
+    let declined = service
+        .decline(&open.call_id, person())
+        .await
+        .expect("the modem rejects the call itself");
+    assert_eq!(
+        declined.state,
+        crate::local::CallState::Ended {
+            reason: crate::local::CallEndReason::Declined
+        }
+    );
+    service.audio_settled().await;
+    assert!(service.active_calls().is_empty());
+    assert_eq!(phone.microphone_on_the_line(), Vec::<String>::new());
+    assert_eq!(phone.mixer(), before);
+
+    // The next call gets its audio.
+    let next = modem.simulate_incoming_call("0", "+14155550102").unwrap();
+    // The stand-in loses this answer too: the audio was set up before it, and is given back after the end.
+    let error = service
+        .answer_call("0", &next.id, CallAudioUse::KernelVoice)
+        .await
+        .expect_err("the answer is lost");
+    assert_eq!(error_code(&error), "calls_modem_unavailable");
+    assert_eq!(
+        phone.log("busctl.log"),
+        vec![
+            select_mode(1),
+            select_mode(0),
+            select_mode(1),
+            select_mode(0)
+        ]
+    );
+    assert_eq!(phone.mixer(), before);
+}
+
+/// The person can hang up a call that is being ended, although it still counts as ringing; while the phone service is
+/// silent they are told that it is not over.
+#[tokio::test]
+async fn row_1904_the_person_can_hang_up_a_call_that_is_being_ended() {
+    let phone = Phone::with_live_profile("calls-1904-hang-up");
+    let (service, modem, backend) = phone.service_trying_again(Accept::ThenSilent, NOT_BY_ITSELF);
+    let before = phone.mixer();
+    answered_into_silence(&phone, &service, &modem).await;
+    let open = service.open_calls().remove(0);
+
+    let error = service
+        .hangup(&open.call_id, person())
+        .await
+        .expect_err("nobody knows whether the call is over");
+    assert_eq!(error_code(&error), "call_ending");
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+
+    backend.silent.store(false, Ordering::SeqCst);
+    service
+        .hangup(&open.call_id, person())
+        .await
+        .expect("the call ends");
+    service.audio_settled().await;
+    assert!(service.open_calls().is_empty());
+    assert!(service.active_calls().is_empty());
+    assert_eq!(phone.microphone_on_the_line(), Vec::<String>::new());
+    assert_eq!(phone.mixer(), before);
+}
+
+/// The hand-over in the middle of a call: the microphone goes off once and stays off to the end; when it does not go
+/// off, the person keeps the call.
+#[test]
+fn row_1904_a_hand_over_never_leaves_the_microphone_on() {
+    let phone = Phone::with_live_profile("calls-1904-hand-over");
+    let mut bridge =
+        DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
+    bridge.voice_socket = None;
+    bridge
+        .start_bridge("7", CallAudioUse::Person)
+        .expect("the person's call");
+
+    std::fs::write(phone.dir.path().join("ignore-cut"), "").unwrap();
+    let error = bridge
+        .hand_over("7", CallAudioUse::KernelVoice, false)
+        .expect_err("the microphone stayed on");
+    assert_eq!(error_code(&error), MICROPHONE_STAYED_ON);
+    assert_eq!(phone.mixer()[MIC_MUX], "DEC7", "the person talks on");
+    std::fs::remove_file(phone.dir.path().join("ignore-cut")).unwrap();
+
+    for person_muted in [false, true] {
+        bridge
+            .set_audio_route("7", person_muted, false)
+            .expect("the person's own mute");
+        let from = phone.log("cset.log").len();
+        bridge
+            .hand_over("7", CallAudioUse::KernelVoice, false)
+            .expect("hand over");
+        for (muted, speaker) in [(false, true), (true, true), (true, false), (false, false)] {
+            bridge.set_audio_route("7", muted, speaker).expect("route");
+        }
+        let log = phone.log("cset.log");
+        let switched: Vec<&String> = log[from..]
+            .iter()
+            .filter(|line| line.starts_with(MIC_MUX))
+            .collect();
+        assert!(!switched.is_empty());
+        assert!(
+            switched.iter().all(|line| line.ends_with("=ZERO")),
+            "{switched:?}"
+        );
+        bridge
+            .hand_over("7", CallAudioUse::Person, person_muted)
+            .expect("take over");
+    }
+    bridge.stop_bridge("7").expect("stop");
 }

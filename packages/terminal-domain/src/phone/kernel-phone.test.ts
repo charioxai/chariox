@@ -7,6 +7,8 @@ import { phoneHistoryResource } from "../data/window-resources.js"
 import type { KernelEventRecord, KernelId, KernelLink, KernelLinkStatus, KernelRequest } from "../platform/kernel-link.js"
 import { shareKernelLinks } from "../platform/shared-kernel-links.js"
 import {
+  callAgentUnavailableOf,
+  callHandOverUnavailable,
   CALL_AGENT_PROMPT_ADDITIONS_MAX_CHARS,
   callAudioOwnerOf,
   callHandToAgentRequest,
@@ -559,6 +561,24 @@ test("designated call agent status, set_policy, and instruct requests match the 
   })
 })
 
+test("row 1801: the reason and the page that helps come from the machine; an unknown page leaves the reason", () => {
+  assert.deepEqual(callAgentUnavailableOf({ reason: "On Wi-Fi it can.", remedy: "wifi" }), { reason: "On Wi-Fi it can.", remedy: "wifi" })
+  assert.deepEqual(callAgentUnavailableOf({ reason: "Later.", remedy: "new_page" }), { reason: "Later." })
+  assert.equal(callAgentUnavailableOf({ reason: " " }), undefined)
+
+  const agent = { provider: "claude", model: "m", account_id: null }
+  const status = { voice_capable: true, open_calls: [], missed_count: 0 }
+  assert.equal(callHandOverUnavailable(null), undefined, "not known yet")
+  assert.equal(callHandOverUnavailable(status), undefined, "a machine that does not tell")
+  assert.equal(callHandOverUnavailable({ ...status, policy: { call_agent: null }, call_agent: null })?.remedy, "call_agent")
+  assert.equal(callHandOverUnavailable({ ...status, policy: { call_agent: agent }, call_agent: { ...agent, availability: { state: "ready" } } }), null)
+  assert.equal(callHandOverUnavailable({ ...status, policy: { call_agent: agent } }), null, "an older machine that names only the choice")
+  assert.deepEqual(
+    callHandOverUnavailable({ ...status, call_agent: { ...agent, availability: { state: "unavailable", reason: "On Wi-Fi it can.", remedy: "wifi" } } }),
+    { reason: "On Wi-Fi it can.", remedy: "wifi" },
+  )
+})
+
 // What the web receives for a call refusal (OSS kernel_protocol.rs maps the calls `RelayTransport` refusal to `local_transport_error`
 // and keeps its display text; browser-kernel-errors.ts appends the code suffix).
 const callRefusal = (code: string, message: string, retryable: boolean) =>
@@ -918,6 +938,19 @@ test("row 1425: callHandToAgentRequest and KernelPhoneClient.handToAgent encode 
       && error.code === "protocol_update_required"
       && error.message === handToAgentUpdateNeededMessage,
   )
+})
+
+test("row 1802: a machine that never answers a hand-over does not keep the person waiting", { timeout: 5_000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const client = createKernelPhoneClient("k-silent" as KernelId, { send: () => new Promise<never>(() => {}) })
+  const handing = client.handToAgent("call-42")
+  const refused = assert.rejects(handing, (error: unknown) =>
+    error instanceof PhoneServiceError && error.message === "Your agent could not start. You are still on the call.")
+  await Promise.resolve()
+  t.mock.timers.tick(11_000)
+  assert.equal(await Promise.race([handing.catch(() => "refused"), Promise.resolve("waits")]), "waits", "a slow machine still answers")
+  t.mock.timers.tick(1_000)
+  await refused
 })
 
 test("Row 1364: phoneStatusOf preserves CallAudit.voice_fallback from wire and memory-store re-sanitization", () => {

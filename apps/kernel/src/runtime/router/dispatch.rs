@@ -208,7 +208,12 @@ impl CommandRouter {
                 crate::local::CallCommand::Answer {
                     handler: crate::local::CallHandlerChoice::Agent { instruction },
                     ..
-                } => instruction.trim().is_empty(),
+                }
+                | crate::local::CallCommand::HandToAgent { instruction, .. } => {
+                    instruction.trim().is_empty()
+                }
+                // Whoever hands the call over on the locked phone can take it back there.
+                crate::local::CallCommand::TakeOver { .. } => true,
                 crate::local::CallCommand::Place {
                     number,
                     handler: crate::local::CallHandlerChoice::Person,

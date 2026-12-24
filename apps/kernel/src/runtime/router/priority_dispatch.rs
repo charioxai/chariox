@@ -103,6 +103,8 @@ impl CommandRouter {
             LocalDaemonRequest::Call(request) => boxed_handler(|| async move {
                 let locked_screen =
                     self.is_device_screen_locked(&command.caller, command.same_computer);
+                let texts = self.runtime_state.call_texts_for(&command);
+                texts.admit(&request.command)?;
                 let mut result = self
                     .runtime_state
                     .call_request(&command, &command_caller_user_id(&command), request.command)
@@ -110,6 +112,7 @@ impl CommandRouter {
                 if locked_screen {
                     redact_call_result_for_lock(&mut result);
                 }
+                texts.redact(&mut result);
                 Ok(LocalDaemonResponse::Call { result })
             }),
             LocalDaemonRequest::Dictation(request) => boxed_handler(|| async move {
@@ -642,19 +645,33 @@ impl CommandRouter {
                 )
             }
             LocalDaemonRequest::GetPersonInbox(_) => boxed_handler(|| async move {
-                crate::runtime::person_inbox::execute_person_inbox_request(
+                let mut response = crate::runtime::person_inbox::execute_person_inbox_request(
                     &self.runtime_state,
                     &command.caller,
-                )
+                )?;
+                if let LocalDaemonResponse::PersonInbox { cards, .. } = &mut response {
+                    self.runtime_state.redact_calls_in_inbox(
+                        self.runtime_state.call_texts_for(&command),
+                        cards.iter_mut(),
+                    );
+                }
+                Ok(response)
             }),
             LocalDaemonRequest::ListInboxCards(request) => boxed_handler(|| async move {
-                crate::runtime::person_inbox::listing::execute_list_inbox_cards(
+                let mut response = crate::runtime::person_inbox::listing::execute_list_inbox_cards(
                     &self.runtime_state,
                     request,
                     &command.caller,
                     self.local_daemon_id(),
                     self.kernel_gateway.own_name(),
-                )
+                )?;
+                if let LocalDaemonResponse::InboxCards { entries, .. } = &mut response {
+                    self.runtime_state.redact_calls_in_inbox(
+                        self.runtime_state.call_texts_for(&command),
+                        entries.iter_mut().map(|entry| &mut entry.card),
+                    );
+                }
+                Ok(response)
             }),
             LocalDaemonRequest::SyncPersonDoc(request) => {
                 boxed_handler(|| async move { self.sync_person_doc(&command, request) })
@@ -1200,24 +1217,70 @@ impl CommandRouter {
     }
 }
 
+fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
+    if let crate::local::CallHandler::Agent { instruction, .. } = &mut call.handler {
+        instruction.clear();
+    }
+    call.audit.instruction = None;
+    call.audit.summary = None;
+    call.audit.guidance.clear();
+    call.audit.tools_used.clear();
+}
+
+/// Row 1936: the calls without anything that was said or agreed on them, for an agent the person did not ask. The
+/// call list stays: who, when, how long.
+pub(crate) fn redact_call_words(result: &mut crate::local::CallResult) {
+    match result {
+        crate::local::CallResult::Status { status } => {
+            for open in &mut status.open_calls {
+                open.lines.clear();
+                scrub_snapshot(&mut open.call);
+            }
+        }
+        crate::local::CallResult::Call { call, lines, .. } => {
+            lines.clear();
+            scrub_snapshot(call);
+        }
+        crate::local::CallResult::History { calls } => calls.iter_mut().for_each(scrub_snapshot),
+        // The agent's own request comes back to it with its own words.
+        crate::local::CallResult::CallRequested { .. }
+        | crate::local::CallResult::EmergencyNumber { .. }
+        | crate::local::CallResult::AudioAttached { .. }
+        | crate::local::CallResult::AudioAccepted { .. } => {}
+    }
+}
+
+/// The same for a receipt on disk, which also keeps nothing of what the agent asked the call agent to say.
+pub(crate) fn redact_call_words_for_receipt(result: &mut crate::local::CallResult) {
+    redact_call_words(result);
+    if let crate::local::CallResult::CallRequested { call, .. } = result {
+        scrub_snapshot(call);
+    }
+}
+
 /// Scrubs private call policy, call-agent settings, agent guidance/instructions, and live
 /// transcript lines from any call response returned to a locked device screen while preserving
 /// active-call controls.
 pub(crate) fn redact_call_result_for_lock(result: &mut crate::local::CallResult) {
-    fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
-        if let crate::local::CallHandler::Agent { instruction, .. } = &mut call.handler {
-            instruction.clear();
-        }
-        call.audit.instruction = None;
-        call.audit.summary = None;
-        call.audit.guidance.clear();
-        call.audit.tools_used.clear();
-    }
     match result {
         crate::local::CallResult::Status { status } => {
             status.policy = crate::calls::CallPolicy::default();
             status.policy_warning = None;
-            status.call_agent = None;
+            if let Some(agent) = &mut status.call_agent {
+                // Only whether it can take the call: no account, model or name.
+                agent.provider = "hidden".into();
+                agent.model = "hidden".into();
+                agent.account_id = None;
+                agent.name.clear();
+                if let crate::local::CallAgentState::Unavailable { reason, remedy } =
+                    &mut agent.state
+                {
+                    if *remedy != Some(crate::local::CallAgentRemedy::Wifi) {
+                        *reason = "Unlock the phone to see why your agent can’t take over.".into();
+                    }
+                    *remedy = None;
+                }
+            }
             for open in &mut status.open_calls {
                 open.lines.clear();
                 scrub_snapshot(&mut open.call);

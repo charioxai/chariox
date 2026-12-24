@@ -286,6 +286,14 @@ impl<'a> KernelSessionService<'a> {
         authorize: &(dyn Fn() -> Result<(), DaemonError> + Send + Sync),
     ) -> Result<AgentInstance, DaemonError> {
         authorize()?;
+        request.works_for_a_guest |= crate::runtime::state::is_started_for_a_guest(
+            &request,
+            &self.app.agents,
+            &self.app.session_state_store(),
+            &self.app.prompt_state_owner(),
+            &self.app.attachments,
+            &self.app.config_projection_store(),
+        );
         if request
             .kernel_ref
             .as_deref()

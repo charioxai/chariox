@@ -18,10 +18,13 @@ use super::agent_call::{AgentConversation, Heard, DISCLOSURE_INCOMING, VOICE_RES
 use super::modem::{MockModemBackend, ModemCallState};
 use super::policy::{CallAgentChoice, CallPolicy};
 use super::voice_fixture::ScriptedVoiceKit;
-use super::CallService;
+use super::{BufferCallAudioSink, CallService};
 use crate::config::UserCredentialVaultConfig;
+use crate::dictation::streaming::VAD_FRAME_BYTES;
 use crate::error::DaemonError;
-use crate::local::{CallActor, CallState, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage};
+use crate::local::{
+    CallActor, CallHandler, CallState, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage,
+};
 use crate::test_temp_dir::TestTempDir;
 use crate::voice_capabilities::duplex::OPENAI_REALTIME_SAMPLE_RATE_HZ;
 use crate::voice_capabilities::{
@@ -82,8 +85,14 @@ enum Service {
     /// Answers the caller's first speech with one turn (as the service's own turn detection does: silence is not a
     /// turn), and every `response.create` with a short reply.
     Talks,
+    /// Says only what the test tells it and never marks the caller's speech, as Gemini Live once its turn is complete.
+    TalksWithoutMarks,
+    /// Speaks Gemini Live's own protocol: answers guidance with a short reply and says only what the test tells it.
+    Gemini,
     /// Talks like `Talks` until the caller's first speech, then closes the connection.
     DropsOnFirstSpeech,
+    /// Takes the connection and never says a word.
+    Silent,
     /// An OpenAI account without API credit: OpenAI's error on the first response, then the connection closes.
     NoCredit,
     /// The same error right after the session setup, before the call asks for anything (D4's second call).
@@ -96,6 +105,7 @@ fn no_credit() -> Value {
 }
 
 struct LoopbackVoice {
+    service: Service,
     url: String,
     frames: Arc<Mutex<Vec<Value>>>,
     send: mpsc::UnboundedSender<Value>,
@@ -103,6 +113,13 @@ struct LoopbackVoice {
 
 impl LoopbackVoice {
     async fn start(service: Service) -> Self {
+        Self::start_each(&[(service, Duration::ZERO)]).await
+    }
+
+    /// Serves one connection after the other, each after its own time to connect.
+    async fn start_each(connections: &[(Service, Duration)]) -> Self {
+        let service = connections[0].0;
+        let connections = connections.to_vec();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
             "ws://{}/v1/realtime?model=gpt-realtime-2.1",
@@ -112,63 +129,81 @@ impl LoopbackVoice {
         let (send, mut outgoing) = mpsc::unbounded_channel::<Value>();
         let recorded = Arc::clone(&frames);
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let (mut write, mut read) = ws.split();
-            let mut heard_audio = false;
-            loop {
-                tokio::select! {
-                    frame = outgoing.recv() => {
-                        let Some(frame) = frame else { break };
-                        if write.send(Message::Text(frame.to_string().into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    message = read.next() => {
-                        let Some(Ok(Message::Text(text))) = message else { break };
-                        let frame: Value = serde_json::from_str(&text).unwrap();
-                        let kind = frame["type"].as_str().unwrap_or_default().to_owned();
-                        let speech = is_speech(&frame);
-                        if kind != "input_audio_buffer.append" {
-                            recorded.lock().unwrap().push(frame);
-                        }
-                        let fails = matches!(
-                            (service, kind.as_str()),
-                            (Service::NoCredit, "response.create")
-                                | (Service::NoCreditAtSetup, "session.update")
-                        );
-                        if fails {
-                            let _ = write.send(Message::Text(no_credit().to_string().into())).await;
-                            break;
-                        }
-                        let replies = match kind.as_str() {
-                            "input_audio_buffer.append" if !heard_audio && speech => {
-                                heard_audio = true;
-                                if service == Service::DropsOnFirstSpeech {
-                                    break;
-                                }
-                                let mut turn = vec![
-                                    json!({"type": "input_audio_buffer.speech_started"}),
-                                    json!({"type": "input_audio_buffer.speech_stopped"}),
-                                    json!({"type": "conversation.item.input_audio_transcription.completed",
-                                           "transcript": "Actually, make it two."}),
-                                ];
-                                turn.extend(reply("Two it is."));
-                                turn
+            for (service, connects_in) in connections {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::time::sleep(connects_in).await;
+                let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let (mut write, mut read) = ws.split();
+                let mut heard_audio = false;
+                let mut opening = None;
+                loop {
+                    tokio::select! {
+                        frame = outgoing.recv() => {
+                            let Some(frame) = frame else { break };
+                            if write.send(Message::Text(frame.to_string().into())).await.is_err() {
+                                break;
                             }
-                            "response.create" => reply("Okay."),
-                            _ => Vec::new(),
-                        };
-                        for reply in replies {
-                            if write.send(Message::Text(reply.to_string().into())).await.is_err() {
-                                return;
+                        }
+                        message = read.next() => {
+                            let Some(Ok(Message::Text(text))) = message else { break };
+                            let frame: Value = serde_json::from_str(&text).unwrap();
+                            let kind = frame["type"].as_str().unwrap_or_default().to_owned();
+                            let speech = is_speech(&frame);
+                            let gemini_turn = frame["clientContent"]["turnComplete"] == true;
+                            if let Some(words) = opening_words(&frame) {
+                                opening = Some(words);
+                            }
+                            if kind != "input_audio_buffer.append" {
+                                recorded.lock().unwrap().push(frame);
+                            }
+                            let fails = matches!(
+                                (service, kind.as_str()),
+                                (Service::NoCredit, "response.create")
+                                    | (Service::NoCreditAtSetup, "session.update")
+                            );
+                            if fails {
+                                let _ = write.send(Message::Text(no_credit().to_string().into())).await;
+                                break;
+                            }
+                            let replies = match kind.as_str() {
+                                "input_audio_buffer.append"
+                                    if !heard_audio
+                                        && speech
+                                        && service != Service::TalksWithoutMarks =>
+                                {
+                                    heard_audio = true;
+                                    if service == Service::DropsOnFirstSpeech {
+                                        break;
+                                    }
+                                    let mut turn = vec![
+                                        json!({"type": "input_audio_buffer.speech_started"}),
+                                        json!({"type": "input_audio_buffer.speech_stopped"}),
+                                        json!({"type": "conversation.item.input_audio_transcription.completed",
+                                               "transcript": "Actually, make it two."}),
+                                    ];
+                                    turn.extend(reply("Two it is."));
+                                    turn
+                                }
+                                "response.create" if service != Service::Silent => reply(opening.as_deref().unwrap_or("Okay.")),
+                                _ if gemini_turn => gemini_reply_lasting("Okay.", 200),
+                                _ => Vec::new(),
+                            };
+                            for reply in replies {
+                                if write.send(Message::Text(reply.to_string().into())).await.is_err() {
+                                    return;
+                                }
                             }
                         }
                     }
                 }
             }
         });
-        Self { url, frames, send }
+        Self {
+            service,
+            url,
+            frames,
+            send,
+        }
     }
 
     fn received(&self, kind: &str) -> Vec<Value> {
@@ -200,6 +235,14 @@ impl LoopbackVoice {
     }
 }
 
+/// The words a session is to say when it only makes the opening of later calls.
+fn opening_words(frame: &Value) -> Option<String> {
+    let instructions = frame["session"]["instructions"].as_str()?;
+    let (_, words) = instructions.split_once("Say exactly these words")?;
+    let (_, words) = words.split_once('"')?;
+    Some(words.strip_suffix('"')?.to_owned())
+}
+
 /// Whether an appended audio frame carries sound (the line sends silence between the caller's words).
 fn is_speech(frame: &Value) -> bool {
     let audio = frame["audio"].as_str().unwrap_or_default();
@@ -214,13 +257,7 @@ fn reply(text: &str) -> Vec<Value> {
 }
 
 fn reply_lasting(text: &str, ms: usize) -> Vec<Value> {
-    let samples = OPENAI_REALTIME_SAMPLE_RATE_HZ as usize * ms / 1000;
-    let mut pcm = Vec::with_capacity(samples * 2);
-    for idx in 0..samples {
-        let sample: i16 = if idx % 2 == 0 { 3_000 } else { -3_000 };
-        pcm.extend_from_slice(&sample.to_le_bytes());
-    }
-    let audio = base64::engine::general_purpose::STANDARD.encode(pcm);
+    let audio = reply_audio(ms);
     vec![
         json!({"type": "response.created"}),
         json!({"type": "response.output_audio.delta", "delta": audio}),
@@ -228,6 +265,31 @@ fn reply_lasting(text: &str, ms: usize) -> Vec<Value> {
         json!({"type": "response.output_audio_transcript.done", "transcript": text}),
         json!({"type": "response.done"}),
     ]
+}
+
+/// The same reply as Gemini Live sends it.
+fn gemini_reply_lasting(text: &str, ms: usize) -> Vec<Value> {
+    let audio = json!({"mimeType": "audio/pcm;rate=24000", "data": reply_audio(ms)});
+    [
+        json!({"modelTurn": {"parts": [{"inlineData": audio}]}}),
+        json!({"outputTranscription": {"text": text}}),
+        json!({"generationComplete": true}),
+        json!({"turnComplete": true}),
+    ]
+    .into_iter()
+    .map(|content| json!({"serverContent": content}))
+    .collect()
+}
+
+fn reply_audio(ms: usize) -> String {
+    let samples = OPENAI_REALTIME_SAMPLE_RATE_HZ as usize * ms / 1000;
+    let mut pcm = Vec::with_capacity(samples * 2);
+    for idx in 0..samples {
+        // 1 kHz: the call's own format carries it.
+        let sample: i16 = if idx % 24 < 12 { 3_000 } else { -3_000 };
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(pcm)
 }
 
 struct Phone {
@@ -306,6 +368,18 @@ impl Phone {
         self.voice
             .caller_says("(heard by the live voice, not the phone)");
     }
+
+    /// Sound on the caller's side without a pause, until the task is aborted.
+    fn lasting_sound(&self) -> tokio::task::JoinHandle<()> {
+        let kit = Arc::clone(&self.voice);
+        tokio::spawn(async move {
+            loop {
+                // The phone's ear takes 80 ms on end for a voice, no less.
+                kit.speech(8);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    }
 }
 
 async fn heard(conversation: &AgentConversation) -> Heard {
@@ -313,6 +387,221 @@ async fn heard(conversation: &AgentConversation) -> Heard {
         .await
         .expect("the agent hears something")
         .0
+}
+
+fn talking_person() -> CallActor {
+    CallActor::Person {
+        client: "phone".into(),
+    }
+}
+
+fn hand_over_binding(phone: &Phone) -> AgentBinding {
+    AgentBinding {
+        owner_id: OWNER.into(),
+        live_voice: phone.live_voice.clone(),
+        session_id: "phone-room".into(),
+        agent_id: "call-agent".into(),
+        instruction: "Agree on a time.".into(),
+        opening: None,
+        context: super::context::CallContext::default(),
+        system_prompt_additions: None,
+    }
+}
+
+/// Row 1802: an agent whose voice never comes leaves the person on the call. Until then the person can mute and hang
+/// up, and afterwards the button works again at once.
+#[tokio::test]
+async fn row_1802_an_agent_that_cannot_start_leaves_the_person_on_the_call() {
+    let voice = LoopbackVoice::start(Service::Silent).await;
+    let keys = Keys {
+        saved: vec!["openai"],
+        locked: false,
+    };
+    let phone = Phone::new(
+        "row1802-silent-voice",
+        keys,
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let incoming = phone
+        .modem
+        .simulate_incoming_call("0", "+491701234567")
+        .unwrap();
+    let call_id = phone
+        .service
+        .reconcile(12 * 60)
+        .await
+        .unwrap()
+        .remove(0)
+        .call_id;
+    phone
+        .service
+        .answer(&call_id, talking_person())
+        .await
+        .unwrap();
+    phone.service.audio_settled().await;
+    let (_, bridge) = phone.service.test_parts();
+
+    let started = Instant::now();
+    let handing = tokio::spawn({
+        let (service, call_id, binding) = (
+            Arc::clone(&phone.service),
+            call_id.clone(),
+            hand_over_binding(&phone),
+        );
+        async move {
+            service
+                .hand_to_agent(&call_id, binding, talking_person())
+                .await
+                .map(|(call, _)| call)
+        }
+    });
+    voice.until_received("response.create", |_| true).await;
+
+    // Still connecting: the person talks, and the call's other buttons work.
+    assert_eq!(
+        bridge.audio_use(&incoming.id),
+        Some(super::CallAudioUse::Person)
+    );
+    let muted = phone
+        .service
+        .set_audio_route(&call_id, true, false)
+        .await
+        .expect("mute works while the agent connects");
+    assert!(muted.audio.muted);
+    phone
+        .service
+        .set_audio_route(&call_id, false, false)
+        .await
+        .unwrap();
+
+    let refused = handing.await.unwrap().expect_err("the agent never talked");
+    assert!(
+        matches!(&refused, DaemonError::RelayTransport { code, message, .. }
+            if code == "call_agent_not_started"
+                && message == "Your agent could not start. You are still on the call."),
+        "{refused:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "it ends in time"
+    );
+    let call = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(call.handler, CallHandler::Person);
+    assert!(!call.audit.disclosure_played);
+    assert_eq!(
+        bridge.audio_use(&incoming.id),
+        Some(super::CallAudioUse::Person),
+        "the microphone was never cut"
+    );
+
+    // The next press is a new try, and hanging up ends the call.
+    let again = phone
+        .service
+        .hand_to_agent(&call_id, hand_over_binding(&phone), talking_person())
+        .await
+        .map(|(call, _)| call);
+    assert!(
+        !matches!(&again, Err(DaemonError::RelayTransport { code, .. }) if code == "call_busy"),
+        "{again:?}"
+    );
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    no_voice_stays_open(&phone).await;
+}
+
+async fn no_voice_stays_open(phone: &Phone) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while phone.service.live_voice_sessions().active_session_count() > 0 {
+        assert!(Instant::now() < deadline, "the late voice is closed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Row 1802: hanging up while the agent connects ends the call, and the voice that comes later is closed.
+#[tokio::test]
+async fn row_1802_hanging_up_while_the_agent_connects_ends_the_call() {
+    for voice_comes_late in [true, false] {
+        hang_up_while_the_agent_connects(voice_comes_late).await;
+    }
+}
+
+async fn hang_up_while_the_agent_connects(voice_comes_late: bool) {
+    let voice = LoopbackVoice::start(Service::Silent).await;
+    let keys = Keys {
+        saved: vec!["openai"],
+        locked: false,
+    };
+    let phone = Phone::new(
+        if voice_comes_late {
+            "row1802-hang-up"
+        } else {
+            "row1802-hang-up-silent"
+        },
+        keys,
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    phone
+        .modem
+        .simulate_incoming_call("0", "+491701234567")
+        .unwrap();
+    let call_id = phone
+        .service
+        .reconcile(12 * 60)
+        .await
+        .unwrap()
+        .remove(0)
+        .call_id;
+    phone
+        .service
+        .answer(&call_id, talking_person())
+        .await
+        .unwrap();
+    let handing = tokio::spawn({
+        let (service, call_id, binding) = (
+            Arc::clone(&phone.service),
+            call_id.clone(),
+            hand_over_binding(&phone),
+        );
+        async move {
+            service
+                .hand_to_agent(&call_id, binding, talking_person())
+                .await
+                .map(|(call, _)| call)
+        }
+    });
+    voice.until_received("response.create", |_| true).await;
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .expect("hanging up works while the agent connects");
+    // The voice that comes just after finds no call; one that never comes keeps nobody waiting.
+    if voice_comes_late {
+        for frame in reply("Too late.") {
+            voice.send.send(frame).unwrap();
+        }
+    }
+    let ended = Instant::now();
+    let refused = handing.await.unwrap().expect_err("the call has ended");
+    assert!(
+        matches!(&refused, DaemonError::RelayTransport { code, .. } if code == "call_not_found"),
+        "{refused:?}"
+    );
+    assert!(
+        ended.elapsed() < Duration::from_secs(1),
+        "well before the limit: {:?}",
+        ended.elapsed()
+    );
+    assert!(phone.service.open_call(&call_id).is_none());
+    // The person has their answer; the voice that was on its way is closed behind it.
+    no_voice_stays_open(&phone).await;
 }
 
 #[tokio::test]
@@ -710,6 +999,9 @@ async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
         LiveVoiceSettings::default(),
     )
     .await;
+    // Row 1845: a live voice is heard on the person's phone as well.
+    let ear = Arc::new(BufferCallAudioSink::new());
+    *phone.voice.person.lock().unwrap() = Some(ear.clone());
     let (_call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
     voice
         .until_received("conversation.item.create", |frame| {
@@ -747,6 +1039,9 @@ async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
         played,
         "the rest of the reply never reaches the line"
     );
+    assert_eq!(ear.pcm_bytes(), phone.voice.sink.pcm_bytes());
+    assert_eq!(ear.stop_count(), phone.voice.sink.stop_count());
+    assert!(ear.stop_count() > 0, "the interruption stops both outputs");
 }
 
 #[tokio::test]
@@ -1039,6 +1334,7 @@ fn row_1371_live_voice_instructions_allow_taking_appointment_requests_without_ag
     let context = super::context::CallContext::default();
     let brief = super::live_voice::LiveVoiceBrief {
         greeting: DISCLOSURE_INCOMING,
+        greeting_said: false,
         incoming: true,
         instruction: "Screen the call.",
         context: &context,
@@ -1409,6 +1705,7 @@ fn live_voice_instructions_strips_agent_preamble_phone_numbers_and_forbids_spoke
          If agent-2 follows up, call +15550188. Then summarize the call.";
     let brief = super::live_voice::LiveVoiceBrief {
         greeting: super::agent_call::DISCLOSURE_OUTGOING,
+        greeting_said: false,
         incoming: false,
         instruction: raw_instruction,
         context: &context,
@@ -1568,6 +1865,7 @@ fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or
     };
     let named_brief = super::live_voice::LiveVoiceBrief {
         greeting: super::agent_call::DISCLOSURE_OUTGOING,
+        greeting_said: false,
         incoming: false,
         instruction: "Take Alex's message.",
         context: &named_context,
@@ -1598,6 +1896,7 @@ fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or
         };
         let brief = super::live_voice::LiveVoiceBrief {
             greeting: super::agent_call::DISCLOSURE_OUTGOING,
+            greeting_said: false,
             incoming: false,
             instruction: "Take a message.",
             context: &ctx,
@@ -1737,7 +2036,6 @@ async fn live_voice_does_not_retry_no_credit_account_refusal() {
 #[tokio::test]
 async fn take_over_during_live_voice_startup_closes_started_duplex_session() {
     use super::modem::ModemBackend as _;
-    use crate::local::CallHandler;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
@@ -2057,4 +2355,1000 @@ async fn row1245_live_voice_prewarms_slow_sink_across_turns_and_preserves_barge_
     );
 
     let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
+}
+
+const TAKES_OVER: &str = "I'm taking over the call from here.";
+
+impl Phone {
+    fn hand_over_binding(&self) -> AgentBinding {
+        AgentBinding {
+            owner_id: OWNER.into(),
+            live_voice: self.live_voice.clone(),
+            session_id: "phone-room".into(),
+            agent_id: "call-agent".into(),
+            instruction: "Take the order.".into(),
+            opening: Some(TAKES_OVER.into()),
+            context: super::context::CallContext::default(),
+            system_prompt_additions: None,
+        }
+    }
+
+    /// The person talks on a call while the agent's first words are made.
+    async fn person_talks_with_words_ready(&self) -> String {
+        self.modem
+            .simulate_incoming_call("0", "+491701234567")
+            .unwrap();
+        let ringing = self.service.reconcile(12 * 60).await.unwrap().remove(0);
+        self.service
+            .answer(
+                &ringing.call_id,
+                CallActor::Person {
+                    client: "phone".into(),
+                },
+            )
+            .await
+            .unwrap();
+        self.service.audio_settled().await;
+        self.service
+            .prepare_hand_over(vec![self.hand_over_binding()]);
+        let kept = self._dir.path().join("calls/openings");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_dir(&kept).is_ok_and(|files| {
+            files
+                .flatten()
+                .any(|file| file.path().extension().is_some_and(|ext| ext == "pcm"))
+        }) {
+            assert!(Instant::now() < deadline, "the first words were never made");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ringing.call_id
+    }
+
+    async fn hand_over(&self, call_id: &str) -> Arc<AgentConversation> {
+        self.service
+            .hand_to_agent(
+                call_id,
+                self.hand_over_binding(),
+                CallActor::Person {
+                    client: "phone".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .1
+    }
+}
+
+/// The caller hears the agent within a second of the press although the voice service takes longer to connect. What the
+/// caller says meanwhile is answered, the voice never repeats the first words, and the service that made them learned
+/// nothing about the call (row 1845).
+#[tokio::test]
+async fn row_1845_the_agents_first_words_do_not_wait_for_the_voice_service() {
+    let connects_in = Duration::from_millis(1_500);
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::Talks, connects_in),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row1845-first-words",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let call_id = phone.person_talks_with_words_ready().await;
+    let made_for = voice.received("session.update");
+    assert_eq!(made_for.len(), 1);
+    let made_for = made_for[0].to_string();
+    assert!(made_for.contains(TAKES_OVER));
+    for private in ["Take the order", "+49170", "1234567"] {
+        assert!(!made_for.contains(private), "{private}: {made_for}");
+    }
+
+    let pressed = Instant::now();
+    let conversation = phone.hand_over(&call_id).await;
+    while phone.voice.sink.total_bytes_written() == 0 {
+        assert!(pressed.elapsed() < Duration::from_secs(10), "no sound");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let first_sound = pressed.elapsed();
+    println!("press to the first sound: {first_sound:?}, the service connects in {connects_in:?}");
+    assert!(first_sound < Duration::from_secs(1), "{first_sound:?}");
+    assert_eq!(voice.received("session.update").len(), 1);
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.audit.voice_mode, CallVoiceMode::Duplex);
+
+    // The caller answers at once, before the voice is there.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    phone.caller_speaks();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut said = Vec::new();
+    while !said.iter().any(|line| line == "Two it is.") {
+        assert!(Instant::now() < deadline, "no answer: {said:?}");
+        said.extend(conversation.take_voice_lines());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        said.len(),
+        2,
+        "the first words once, then the answer: {said:?}"
+    );
+    assert!(said[0].contains(TAKES_OVER));
+    let sessions = voice.received("session.update");
+    assert_eq!(sessions.len(), 2);
+    let instructions = sessions[1]["session"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("You have just said to the caller"));
+    assert!(instructions.contains(TAKES_OVER) && instructions.contains("Take the order."));
+    assert_eq!(
+        voice.received("response.create").len(),
+        1,
+        "only the first words were asked for"
+    );
+}
+
+/// The voice service does not come: after the first words the phone's own voice goes on, without a second greeting and
+/// without an apology for a break nobody heard (row 1845).
+#[tokio::test]
+async fn row_1845_the_phones_voice_goes_on_when_the_service_does_not_come() {
+    let voice = LoopbackVoice::start_each(&[(Service::Talks, Duration::ZERO)]).await;
+    let phone = Phone::new(
+        "row1845-no-service",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let call_id = phone.person_talks_with_words_ready().await;
+    let conversation = phone.hand_over(&call_id).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone
+        .service
+        .open_call(&call_id)
+        .unwrap()
+        .audit
+        .voice_fallback
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "the call never went on");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        phone.voice.sink.total_bytes_written() >= 6_000,
+        "the first words"
+    );
+    // The agent hears of the change first, as in every fallback; its next words are spoken.
+    assert!(matches!(
+        conversation.speak("", true).await.0,
+        Heard::VoiceChanged(_)
+    ));
+    assert_eq!(
+        conversation.speak("What can I write down?", false).await.0,
+        Heard::Queued
+    );
+    while phone.voice.spoken().is_empty() {
+        assert!(Instant::now() < deadline, "the phone's voice never spoke");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(phone.voice.spoken(), ["What can I write down?"]);
+}
+
+impl Phone {
+    /// The first words of a hand-over were heard to their end once, the caller said nothing, and the phone's own voice
+    /// went on without a word of its own. `voice_is` is what the call says of the live voice.
+    async fn first_words_then_the_phones_voice(
+        &self,
+        call_id: &str,
+        conversation: &AgentConversation,
+        voice_is: &str,
+    ) {
+        let whole = std::fs::read_dir(self._dir.path().join("calls/openings"))
+            .unwrap()
+            .flatten()
+            .find(|file| file.path().extension().is_some_and(|ext| ext == "pcm"))
+            .expect("the kept words")
+            .metadata()
+            .unwrap()
+            .len() as usize;
+        let note = || {
+            let call = self.service.open_call(call_id).unwrap();
+            call.audit.voice_fallback
+        };
+        until("the phone's own voice goes on", || note().is_some()).await;
+        assert!(note().unwrap().contains(voice_is), "{:?}", note());
+        let heard = self.voice.sink.total_bytes_written();
+        assert!(
+            heard >= whole && heard < whole + VAD_FRAME_BYTES,
+            "the first words whole: {heard} of {whole}"
+        );
+        assert!(matches!(
+            conversation.speak("", true).await.0,
+            Heard::VoiceChanged(_)
+        ));
+        assert_eq!(
+            conversation.speak("What can I write down?", false).await.0,
+            Heard::Queued
+        );
+        until("the phone's own voice talks", || {
+            !self.voice.spoken().is_empty()
+        })
+        .await;
+        assert_eq!(
+            self.voice.spoken(),
+            ["What can I write down?"],
+            "no second greeting and no apology"
+        );
+    }
+}
+
+/// The service lets the call in and refuses it at once, as an account without credit does: the caller still hears the
+/// first words whole, and no apology (row 1845).
+#[tokio::test]
+async fn row_1845_a_service_that_refuses_after_it_connected_never_cuts_the_first_words() {
+    // It connects while the first words play, or only after them.
+    for (name, connects_in) in [
+        ("row1845-refused", Duration::ZERO),
+        ("row1845-refused-late", Duration::from_millis(1_500)),
+    ] {
+        let voice = LoopbackVoice::start_each(&[
+            (Service::Talks, Duration::ZERO),
+            (Service::NoCreditAtSetup, connects_in),
+        ])
+        .await;
+        let phone = Phone::new(
+            name,
+            Keys {
+                saved: vec!["openai"],
+                locked: false,
+            },
+            &voice.url,
+            LiveVoiceSettings::default(),
+        )
+        .await;
+        let call_id = phone.person_talks_with_words_ready().await;
+        let conversation = phone.hand_over(&call_id).await;
+        phone
+            .first_words_then_the_phones_voice(&call_id, &conversation, "credit")
+            .await;
+    }
+}
+
+/// A caller too quiet for the phone's own loudness check, whom the service understood: when the service then breaks, the
+/// caller hears that the line had a problem (row 1845).
+#[tokio::test]
+async fn row_1845_a_quiet_caller_the_service_understood_gets_the_apology_when_it_breaks() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::Talks, Duration::ZERO),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row1845-quiet-caller",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let call_id = phone.person_talks_with_words_ready().await;
+    let conversation = phone.hand_over(&call_id).await;
+    // The service gets nothing of the caller before the first words are over, so it understands nothing before.
+    until("the first words are over and the voice is there", || {
+        voice.received("session.update").len() == 2
+            && phone.voice.sink.total_bytes_written() > 0
+            && !conversation.is_agent_speaking()
+    })
+    .await;
+    voice
+        .send
+        .send(
+            json!({"type": "conversation.item.input_audio_transcription.completed",
+                     "transcript": "Two pizzas, please."}),
+        )
+        .unwrap();
+    until_line(&phone, &call_id, "Two pizzas, please.").await;
+    voice.send.send(no_credit()).unwrap();
+    // The phone's own voice says it sentence by sentence.
+    until("the phone's own voice says the apology", || {
+        phone.voice.spoken().join(" ").contains(VOICE_RESUMED)
+    })
+    .await;
+    assert!(
+        phone.voice.spoken().join(" ").starts_with(VOICE_RESUMED),
+        "the apology comes first: {:?}",
+        phone.voice.spoken()
+    );
+}
+
+/// The service takes the connection and never answers it: seconds after the first words the phone's own voice goes on,
+/// and the caller never waits for the connection's own limits (row 1845).
+#[tokio::test]
+async fn row_1845_a_service_that_never_answers_does_not_leave_the_caller_in_silence() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::Talks, Duration::from_secs(60)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row1845-never-answers",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let call_id = phone.person_talks_with_words_ready().await;
+    let pressed = Instant::now();
+    let conversation = phone.hand_over(&call_id).await;
+    phone
+        .first_words_then_the_phones_voice(&call_id, &conversation, "did not answer in time")
+        .await;
+    assert!(
+        pressed.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        pressed.elapsed()
+    );
+    until("the connection given up holds no place", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
+}
+
+/// A live call whose opening line is over, with the person's own output beside the line.
+async fn talking_with_an_ear(
+    name: &str,
+    voice: &LoopbackVoice,
+) -> (
+    Phone,
+    String,
+    Arc<AgentConversation>,
+    Arc<BufferCallAudioSink>,
+) {
+    let phone = Phone::new(
+        name,
+        Keys {
+            saved: vec![if voice.service == Service::Gemini {
+                "gemini"
+            } else {
+                "openai"
+            }],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let ear = Arc::new(BufferCallAudioSink::new());
+    *phone.voice.person.lock().unwrap() = Some(ear.clone());
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    until("the opening line is over", || {
+        phone.voice.sink.total_bytes_written() >= 6_000 && !conversation.is_agent_speaking()
+    })
+    .await;
+    (phone, call_id, conversation, ear)
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+impl LoopbackVoice {
+    fn says(&self, text: &str, ms: usize) {
+        let frames = if self.service == Service::Gemini {
+            gemini_reply_lasting(text, ms)
+        } else {
+            reply_lasting(text, ms)
+        };
+        for frame in frames {
+            self.send.send(frame).unwrap();
+        }
+    }
+
+    /// The service hears the caller and answers.
+    fn answers(&self, caller: &str, text: &str, ms: usize) {
+        for frame in [
+            json!({"type": "input_audio_buffer.speech_started"}),
+            json!({"type": "input_audio_buffer.speech_stopped"}),
+            json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": caller}),
+        ] {
+            self.send.send(frame).unwrap();
+        }
+        self.says(text, ms);
+    }
+}
+
+impl Phone {
+    async fn mute(&self, call_id: &str, muted: bool) {
+        self.service
+            .set_audio_route(call_id, muted, false)
+            .await
+            .unwrap();
+    }
+
+    fn agent_lines(&self, call_id: &str) -> Vec<String> {
+        self.service
+            .lines(call_id, 0)
+            .into_iter()
+            .filter(|line| line.speaker == CallTranscriptSpeaker::Agent)
+            .map(|line| line.text)
+            .collect()
+    }
+}
+
+/// 16 kHz mono, 16 bit.
+const BYTES_PER_MS: usize = 32;
+
+fn about(bytes: usize, ms: usize) -> bool {
+    bytes.abs_diff(ms * BYTES_PER_MS) <= 25 * BYTES_PER_MS
+}
+
+/// "Mute agent" on a live voice: the reply on the line goes on for the person alone. A reply that starts meanwhile
+/// waits whole; the caller's next words replace it; the unmute plays it to both (row 1845).
+#[tokio::test]
+async fn row_1845_a_live_reply_that_starts_while_muted_waits_for_the_unmute() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let (phone, call_id, conversation, ear) =
+        talking_with_an_ear("row1845-live-mute", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+
+    voice.answers("One pizza.", "One pizza, noted.", 600);
+    until("the reply is on the line", || {
+        line.total_bytes_written() >= sent + 100 * BYTES_PER_MS
+    })
+    .await;
+    phone.mute(&call_id, true).await;
+    let silent_at = line.total_bytes_written();
+    until("the person hears the reply out", || {
+        about(ear.total_bytes_written() - heard, 600) && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert_eq!(line.total_bytes_written(), silent_at);
+    let heard = ear.total_bytes_written();
+
+    for (caller, reply) in [
+        ("Is it hot?", "Yes, it is hot."),
+        ("With cheese?", "Yes, with cheese."),
+    ] {
+        voice.answers(caller, reply, 300);
+        until("the caller's words arrive", || {
+            phone
+                .service
+                .lines(&call_id, 0)
+                .iter()
+                .any(|line| line.text == caller)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            ear.total_bytes_written(),
+            heard,
+            "{reply}: not for the person"
+        );
+        assert_eq!(
+            line.total_bytes_written(),
+            silent_at,
+            "{reply}: not for the caller"
+        );
+        assert!(!conversation.is_agent_speaking(), "nobody hears the agent");
+        assert!(!phone.agent_lines(&call_id).contains(&reply.to_owned()));
+    }
+
+    phone.mute(&call_id, false).await;
+    until("the caller hears the last reply whole", || {
+        about(line.total_bytes_written() - silent_at, 300) && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert_eq!(
+        ear.total_bytes_written() - heard,
+        line.total_bytes_written() - silent_at,
+        "both hear it"
+    );
+    let lines = phone.agent_lines(&call_id);
+    assert!(lines.contains(&"One pizza, noted.".to_owned()), "{lines:?}");
+    assert_eq!(lines.last().unwrap(), "Yes, with cheese.");
+    assert!(
+        !lines.contains(&"Yes, it is hot.".to_owned()),
+        "nobody ever heard it: {lines:?}"
+    );
+    let timing = conversation.voice_timing().unwrap();
+    assert_eq!(timing.interrupted, 0, "a waiting reply is not interrupted");
+    let slowest = timing.stages.iter().filter_map(|stage| stage.p95_ms).max();
+    assert!(
+        slowest < Some(400),
+        "the wait is not the voice's: {timing:?}"
+    );
+}
+
+/// Gemini Live's order: it stops nothing when the caller speaks after a finished turn. The answer to what they say now
+/// replaces the one that waits for the unmute; a second part without the caller in between joins it (row 1845).
+#[tokio::test]
+async fn row_1845_the_answer_to_new_words_replaces_a_waiting_one_without_a_stop_from_the_service() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let (phone, call_id, conversation, ear) =
+        talking_with_an_ear("row1845-live-gemini", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+    let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+    phone.mute(&call_id, true).await;
+    phone.caller_speaks();
+    pause().await;
+    voice.says("Yes, it is hot.", 300);
+    pause().await;
+    phone.caller_speaks();
+    pause().await;
+    voice.says("Yes, with cheese.", 300);
+    pause().await;
+    voice.says("And a drink.", 200);
+    pause().await;
+    assert_eq!(line.total_bytes_written(), sent);
+    assert_eq!(ear.total_bytes_written(), heard);
+
+    phone.mute(&call_id, false).await;
+    until("the caller hears the last answer whole", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        about(line.total_bytes_written() - sent, 500),
+        "only the last answer and its second part: {}",
+        line.total_bytes_written() - sent
+    );
+    assert_eq!(
+        ear.total_bytes_written() - heard,
+        line.total_bytes_written() - sent,
+        "both hear it"
+    );
+    let lines = phone.agent_lines(&call_id);
+    assert!(
+        lines.ends_with(&["Yes, with cheese.".to_owned(), "And a drink.".to_owned()]),
+        "{lines:?}"
+    );
+    assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
+}
+
+/// The person unmutes after the caller spoke and before the new answer starts: the answer to the old words is not played,
+/// neither then nor before the new one (row 1845).
+#[tokio::test]
+async fn row_1845_an_unmute_before_the_new_answer_does_not_play_the_old_one() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let (phone, call_id, conversation, ear) =
+        talking_with_an_ear("row1845-live-gemini-early", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+    let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+    phone.mute(&call_id, true).await;
+    phone.caller_speaks();
+    pause().await;
+    voice.says("Yes, it is hot.", 300);
+    pause().await;
+    phone.caller_speaks();
+    pause().await;
+    phone.mute(&call_id, false).await;
+    pause().await;
+    assert_eq!(line.total_bytes_written(), sent, "nothing for the caller");
+    assert_eq!(ear.total_bytes_written(), heard, "nothing for the person");
+
+    voice.says("Yes, with cheese.", 300);
+    until("the caller hears the new answer", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        about(line.total_bytes_written() - sent, 300),
+        "only the new answer: {}",
+        line.total_bytes_written() - sent
+    );
+    let lines = phone.agent_lines(&call_id);
+    assert!(
+        lines.ends_with(&["Yes, with cheese.".to_owned()]),
+        "{lines:?}"
+    );
+    assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
+}
+
+/// Coughs and street noise far apart are no words, however many they are: the service answers none of them, so the answer
+/// that waits for the unmute stays, whole (row 1845).
+#[tokio::test]
+async fn row_1845_scattered_noise_of_the_caller_never_drops_a_waiting_answer() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let (phone, call_id, conversation, _ear) =
+        talking_with_an_ear("row1845-live-gemini-noise", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let sent = line.total_bytes_written();
+    let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+    phone.mute(&call_id, true).await;
+    phone.caller_speaks();
+    pause().await;
+    voice.says("Yes, it is hot.", 300);
+    pause().await;
+    // 100 ms each with a pause between them, 600 ms in all.
+    for _ in 0..6 {
+        phone.voice.speech(5);
+        phone.voice.silence(10);
+    }
+    pause().await;
+    assert_eq!(line.total_bytes_written(), sent, "it waits");
+
+    phone.mute(&call_id, false).await;
+    until("the caller hears the answer whole", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        about(line.total_bytes_written() - sent, 300),
+        "the whole answer: {}",
+        line.total_bytes_written() - sent
+    );
+    let lines = phone.agent_lines(&call_id);
+    assert!(
+        lines.ends_with(&["Yes, it is hot.".to_owned()]),
+        "{lines:?}"
+    );
+}
+
+/// What the service or the phone took for the caller's voice can have been a noise, and a reply without a sound is no
+/// answer: with neither words nor a new answer the waiting one is played, whole and a little later (row 1845).
+#[tokio::test]
+async fn row_1845_a_waiting_answer_outlives_a_long_noise_and_a_reply_without_a_sound() {
+    for (service, name) in [
+        (Service::TalksWithoutMarks, "row1845-live-long-noise"),
+        (Service::Talks, "row1845-live-false-start"),
+    ] {
+        let voice = LoopbackVoice::start(service).await;
+        let (phone, call_id, conversation, ear) = talking_with_an_ear(name, &voice).await;
+        let line = Arc::clone(&phone.voice.sink);
+        let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+        let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+        phone.mute(&call_id, true).await;
+        voice.says("Yes, it is hot.", 300);
+        pause().await;
+        if service == Service::Talks {
+            for kind in ["speech_started", "speech_stopped"] {
+                let frame = json!({"type": format!("input_audio_buffer.{kind}")});
+                voice.send.send(frame).unwrap();
+            }
+            for kind in ["created", "done"] {
+                let frame = json!({"type": format!("response.{kind}")});
+                voice.send.send(frame).unwrap();
+            }
+        } else {
+            phone.voice.speech(40);
+            phone.voice.silence(10);
+        }
+        pause().await;
+        phone.mute(&call_id, false).await;
+        pause().await;
+        assert_eq!(
+            line.total_bytes_written(),
+            sent,
+            "{name}: in doubt at first"
+        );
+
+        until("the caller hears the answer whole", || {
+            line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+        })
+        .await;
+        assert!(
+            about(line.total_bytes_written() - sent, 300),
+            "{name}: the whole answer: {}",
+            line.total_bytes_written() - sent
+        );
+        assert_eq!(
+            ear.total_bytes_written() - heard,
+            line.total_bytes_written() - sent,
+            "{name}: both hear it"
+        );
+        let lines = phone.agent_lines(&call_id);
+        assert!(
+            lines.ends_with(&["Yes, it is hot.".to_owned()]),
+            "{name}: {lines:?}"
+        );
+    }
+}
+
+/// Recognised words make the waiting answer outdated for good, also when the new one takes long (row 1845).
+#[tokio::test]
+async fn row_1845_recognised_words_take_the_waiting_answer_away() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let (phone, call_id, conversation, _ear) =
+        talking_with_an_ear("row1845-live-words", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let sent = line.total_bytes_written();
+
+    phone.mute(&call_id, true).await;
+    voice.says("Yes, it is hot.", 300);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for frame in [
+        json!({"type": "input_audio_buffer.speech_started"}),
+        json!({"type": "input_audio_buffer.speech_stopped"}),
+        json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": "With cheese?"}),
+    ] {
+        voice.send.send(frame).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    phone.mute(&call_id, false).await;
+    tokio::time::sleep(super::live_voice::DOUBT + Duration::from_millis(300)).await;
+    assert_eq!(line.total_bytes_written(), sent, "the old answer is gone");
+
+    voice.says("Yes, with cheese.", 300);
+    until("the caller hears the new answer", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(about(line.total_bytes_written() - sent, 300));
+    let lines = phone.agent_lines(&call_id);
+    assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
+    assert_eq!(lines.last().unwrap(), "Yes, with cheese.");
+}
+
+/// Gemini gives the caller's whole line only once it answers, but the recognised pieces before: the first of them takes
+/// the waiting answer away, after a short "No" too, and also when the new one takes longer than the time in doubt
+/// (row 1845).
+#[tokio::test]
+async fn row_1845_words_that_gemini_recognised_take_the_waiting_answer_away_before_the_new_one() {
+    // Frames of 20 ms, and the pieces of the words.
+    let cases = [(40, vec!["With ", "cheese?"]), (8, vec!["No."])];
+    for (idx, (frames, pieces)) in cases.into_iter().enumerate() {
+        let voice = LoopbackVoice::start(Service::Gemini).await;
+        let (phone, call_id, conversation, ear) =
+            talking_with_an_ear(&format!("row1845-live-gemini-words-{idx}"), &voice).await;
+        let line = Arc::clone(&phone.voice.sink);
+        let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+        let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+        phone.mute(&call_id, true).await;
+        voice.says("Yes, it is hot.", 300);
+        pause().await;
+        phone.voice.speech(frames);
+        phone.voice.silence(10);
+        pause().await;
+        for piece in &pieces {
+            let frame = json!({"serverContent": {"inputTranscription": {"text": piece}}});
+            voice.send.send(frame).unwrap();
+        }
+        pause().await;
+        phone.mute(&call_id, false).await;
+        tokio::time::sleep(super::live_voice::DOUBT + Duration::from_millis(300)).await;
+        assert_eq!(
+            line.total_bytes_written(),
+            sent,
+            "{pieces:?}: nothing for the caller"
+        );
+        assert_eq!(
+            ear.total_bytes_written(),
+            heard,
+            "{pieces:?}: nothing for the person"
+        );
+
+        voice.says("All right.", 300);
+        until("the caller hears the new answer", || {
+            line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+        })
+        .await;
+        assert!(
+            about(line.total_bytes_written() - sent, 300),
+            "{pieces:?}: only the new answer: {}",
+            line.total_bytes_written() - sent
+        );
+        let lines = phone.agent_lines(&call_id);
+        assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
+        assert_eq!(lines.last().unwrap(), "All right.");
+    }
+}
+
+/// Gemini writes `<noise>` for a sound that is no word. It takes nothing away: the answer plays whole after the unmute,
+/// and the marker is not in the transcript (row 1845).
+#[tokio::test]
+async fn row_1845_geminis_marker_for_a_noise_does_not_take_the_waiting_answer_away() {
+    let voice = LoopbackVoice::start(Service::Gemini).await;
+    let (phone, call_id, conversation, _ear) =
+        talking_with_an_ear("row1845-live-gemini-noise", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let sent = line.total_bytes_written();
+    let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+    phone.mute(&call_id, true).await;
+    voice.says("Yes, it is hot.", 300);
+    pause().await;
+    phone.voice.speech(8);
+    phone.voice.silence(10);
+    pause().await;
+    voice
+        .send
+        .send(json!({"serverContent": {"inputTranscription": {"text": "<noise>"}}}))
+        .unwrap();
+    pause().await;
+    phone.mute(&call_id, false).await;
+    until("the caller hears the answer whole", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        about(line.total_bytes_written() - sent, 300),
+        "the whole answer: {}",
+        line.total_bytes_written() - sent
+    );
+    assert_eq!(
+        phone.agent_lines(&call_id).last().unwrap(),
+        "Yes, it is hot."
+    );
+    let lines = phone.service.lines(&call_id, 0);
+    assert!(lines.iter().all(|line| !line.text.contains("noise")));
+}
+
+/// OpenAI recognises the caller's words only at the end of their turn. Until then the old answer does not talk over a
+/// caller who goes on after the unmute, and the words then take it away (row 1845).
+#[tokio::test]
+async fn row_1845_an_old_answer_does_not_play_over_a_caller_who_talks_on_after_the_unmute() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let (phone, call_id, conversation, ear) =
+        talking_with_an_ear("row1845-live-talks-on", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+
+    phone.mute(&call_id, true).await;
+    voice.says("Yes, it is hot.", 300);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let words = phone.lasting_sound();
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_started"}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    phone.mute(&call_id, false).await;
+    tokio::time::sleep(super::live_voice::DOUBT + Duration::from_secs(1)).await;
+    words.abort();
+    for frame in [
+        json!({"type": "input_audio_buffer.speech_stopped"}),
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+               "transcript": "No, I meant the other one, the one with cheese."}),
+    ] {
+        voice.send.send(frame).unwrap();
+    }
+    tokio::time::sleep(super::live_voice::DOUBT + Duration::from_millis(300)).await;
+    assert_eq!(line.total_bytes_written(), sent, "nothing for the caller");
+    assert_eq!(ear.total_bytes_written(), heard, "nothing for the person");
+
+    voice.says("All right.", 300);
+    until("the caller hears the new answer", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        about(line.total_bytes_written() - sent, 300),
+        "only the new answer: {}",
+        line.total_bytes_written() - sent
+    );
+    let lines = phone.agent_lines(&call_id);
+    assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
+}
+
+/// A noise that never ends, as in a car, is no reason to keep the answer back for ever: it plays a little after the
+/// unmute, whole, while the noise goes on, also when the service takes the noise for the caller's turn (row 1845).
+#[tokio::test]
+async fn row_1845_a_noise_that_goes_on_after_the_unmute_does_not_hold_the_answer() {
+    use super::live_voice::{DOUBT, OPEN_TURN};
+    for (name, turn, at_most) in [
+        ("row1845-live-lasting-noise", false, DOUBT),
+        ("row1845-live-lasting-turn", true, OPEN_TURN + DOUBT),
+    ] {
+        let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+        let (phone, call_id, conversation, _ear) = talking_with_an_ear(name, &voice).await;
+        let line = Arc::clone(&phone.voice.sink);
+        let sent = line.total_bytes_written();
+
+        phone.mute(&call_id, true).await;
+        voice.says("Yes, it is hot.", 300);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let noise = phone.lasting_sound();
+        if turn {
+            voice
+                .send
+                .send(json!({"type": "input_audio_buffer.speech_started"}))
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        phone.mute(&call_id, false).await;
+        let unmuted = Instant::now();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            line.total_bytes_written(),
+            sent,
+            "{name}: in doubt at first"
+        );
+
+        until("the caller hears the answer", || {
+            line.total_bytes_written() > sent
+        })
+        .await;
+        assert!(
+            unmuted.elapsed() < at_most + Duration::from_secs(1),
+            "{name}: {:?}",
+            unmuted.elapsed()
+        );
+        until("the answer is over", || !conversation.is_agent_speaking()).await;
+        assert!(!noise.is_finished(), "the noise went on all the time");
+        noise.abort();
+        assert!(
+            about(line.total_bytes_written() - sent, 300),
+            "{name}: the whole answer: {}",
+            line.total_bytes_written() - sent
+        );
+        assert_eq!(
+            phone.agent_lines(&call_id).last().unwrap(),
+            "Yes, it is hot."
+        );
+    }
+}
+
+/// The service starts its next reply while the one before still plays, as after a look at something: the mute lets the
+/// first go on for the person and holds the second for both (row 1845).
+#[tokio::test]
+async fn row_1845_a_mute_between_two_live_replies_holds_only_the_second() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let (phone, call_id, conversation, ear) = talking_with_an_ear("row1845-live-two", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+
+    voice.says("Let me look.", 600);
+    voice.says("They open at nine.", 300);
+    until("the first reply is on the line", || {
+        line.total_bytes_written() >= sent + 100 * BYTES_PER_MS
+    })
+    .await;
+    // The second reply is there, words and sound, before the mute: it waits behind the first.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!phone
+        .agent_lines(&call_id)
+        .contains(&"They open at nine.".to_owned()));
+    phone.mute(&call_id, true).await;
+    let silent_at = line.total_bytes_written();
+    until("the person hears the first reply out", || {
+        about(ear.total_bytes_written() - heard, 600)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let first = ear.total_bytes_written();
+    assert!(
+        about(first - heard, 600),
+        "only the first: {}",
+        first - heard
+    );
+    assert_eq!(line.total_bytes_written(), silent_at);
+    assert!(!phone
+        .agent_lines(&call_id)
+        .contains(&"They open at nine.".to_owned()));
+
+    phone.mute(&call_id, false).await;
+    until("both hear the second reply", || {
+        about(line.total_bytes_written() - silent_at, 300) && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert_eq!(
+        ear.total_bytes_written() - first,
+        line.total_bytes_written() - silent_at
+    );
+    assert_eq!(
+        phone.agent_lines(&call_id).last().unwrap(),
+        "They open at nine."
+    );
 }

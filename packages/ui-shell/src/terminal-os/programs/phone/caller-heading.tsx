@@ -5,10 +5,17 @@ import { contactAvatarStyles } from "../contacts/contacts-styles.js"
 import { Icon } from "../../icon.js"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { memo, useEffect, useLayoutEffect, useRef } from "react"
+import type { CallSnapshot } from "@chariox/terminal-domain"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 
 export const displayParty = (contactName: string | null | undefined, number: string | null | undefined) =>
   contactName?.trim() || (number && formatDialNumber(number)) || "Unknown caller"
+
+/** The mute button says whom it silences: the agent while it talks for the person, else the person's own microphone. */
+export const muteLabel = ({ handler, muted }: Pick<CallSnapshot, "handler" | "muted">) =>
+  handler.kind === "agent" || handler.kind === "message_taker"
+    ? muted ? "Agent muted" : "Mute agent"
+    : muted ? "Muted" : "Mute"
 
 /** Fit the name to the visible screen after zoom, resizing or a change of caller. */
 export const CallerHeading = memo(function CallerHeading({ name, number }: { readonly name: string; readonly number?: string | null | undefined }) {
@@ -66,21 +73,46 @@ ${shell} dialog.call-layer[open] {
 ${shell} .call-layer { --muted: var(--glass-secondary); }
 `
 
+/* Both pages of a call, the person's part and the agent's, have the same buttons in the same places: a finger never
+   lands on Hang up by habit. */
 const conversationStyles = `
 ${contactAvatarStyles}
+.terminal-os .phone-incall-controls { width: 100%; max-width: calc(var(--px) * 360); margin-inline: auto; display: grid; justify-items: center; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: calc(var(--px) * 10); }
+.terminal-os .phone-control-btn {
+  position: relative; display: grid; place-items: center;
+  width: min(100%, calc(var(--px) * 76)); aspect-ratio: 1; padding: 0; margin-bottom: calc(1.5em + var(--density-gap));
+  border: var(--rule); background: var(--panel); color: var(--ink); font: inherit; cursor: var(--cursor-pointer);
+}
+.terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-incall-controls .phone-control-btn { border-radius: 50%; corner-shape: round; }
+.terminal-os .phone-control-btn > span {
+  position: absolute; top: calc(100% + var(--density-gap)); left: 50%; transform: translateX(-50%);
+  color: var(--ink); line-height: 1.5; white-space: nowrap;
+}
+.terminal-os .phone-control-btn:hover:not(:disabled, [aria-pressed="true"]) { background: var(--surface-hover); }
+.terminal-os .phone-control-btn[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: var(--action-label); }
+.terminal-os .phone-control-btn:focus-visible { outline: calc(var(--px) * 2) solid var(--pane-focus-border); outline-offset: var(--px); }
+@media (max-width: 700px) { .terminal-os .phone-control-btn .icon { width: calc(28 * var(--px)); height: calc(28 * var(--px)); } }
+.terminal-os .shell dialog[data-agent-call-fullscreen] { container: conversation / size; }
+@container conversation (max-height: 700px) { .terminal-os .phone-control-btn { width: calc(56 * var(--px)); } .terminal-os [data-agent-call-fullscreen] .incoming-call-screen-top { gap: var(--density-gap); } .terminal-os [data-agent-call-fullscreen] .incoming-call-screen-head { gap: calc(4 * var(--px)); } }
+.terminal-os .phone-incall > :is(.phone-hand-over, .call-agent-why) { width: 100%; max-width: calc(var(--px) * 360); margin-inline: auto; }
+.terminal-os [data-agent-call-fullscreen] .phone-incall-controls > [data-action="phone-speaker"] { grid-column: 3; }
+.terminal-os [data-agent-call-fullscreen] .phone-control-btn:disabled { opacity: 0.5; cursor: var(--cursor-default); }
+${shell} :is(.phone-incall, [data-agent-call-fullscreen]) .phone-control-btn:not(:hover:enabled, :active, [aria-pressed=true]) { background: var(--card-glass); border-color: var(--edge); box-shadow: var(--glass-shine-top) !important; }
 .terminal-os .phone-incall > .contacts-avatar { justify-self: center; }
 .terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions {
-  display: flex; align-items: center; justify-content: center; gap: calc(var(--px) * 24);
+  width: 100%; max-width: calc(var(--px) * 360); margin-inline: auto;
+  display: grid; grid-template-columns: minmax(0, 1fr) calc(68 * var(--px)); align-items: center; gap: calc(var(--px) * 24);
 }
 .terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-danger[data-solid=true] {
-  flex: none; width: calc(68 * var(--px)); height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding: 0;
+  grid-column: 2; width: calc(68 * var(--px)); height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding: 0;
   display: grid; place-items: center; border-radius: 50%; corner-shape: round;
 }
 .terminal-os .phone-conversation-actions .icon-phone {
   transform: rotate(135deg); width: calc(30 * var(--px)); height: calc(30 * var(--px));
 }
+.terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-secondary,
 .terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-inverted {
-  flex: none; width: auto; height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding-inline: calc(24 * var(--px)); border-radius: calc(999 * var(--px)); corner-shape: round;
+  width: 100%; height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding-inline: calc(12 * var(--px)); justify-content: center; border-radius: calc(999 * var(--px)); corner-shape: round;
 }
 `
 warmHeadStyle("phone-conversation", conversationStyles)

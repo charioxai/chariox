@@ -376,6 +376,13 @@ impl KernelGateway {
                 grant_id: origin.grant_id.clone(),
                 harness: origin.harness.clone(),
                 assistant: self.runtime_state.reach_is_assistant(&origin.grant_id),
+                person_asked: matches!(
+                    request,
+                    LocalDaemonRequest::Call(_)
+                        | LocalDaemonRequest::GetPersonInbox(_)
+                        | LocalDaemonRequest::ListInboxCards(_)
+                ) && directory::reads_person_asked(&kernel)
+                    && self.runtime_state.reach_person_asked(&origin.grant_id),
             })
             .expect("on_behalf_of serializes");
         }

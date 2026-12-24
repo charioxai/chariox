@@ -6,6 +6,7 @@
 import { memo, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
+  callHandOverUnavailable,
   type CallSnapshot,
   type ContactSummary,
   type KernelContactsClient,
@@ -14,6 +15,7 @@ import {
   type Navigator,
   type OutlineKernel,
   type PhoneActionOutcome,
+  type CallAgentUnavailable,
 } from "@chariox/terminal-domain"
 import {
   isCallMovedOn,
@@ -36,6 +38,7 @@ import { PlaceholderView } from "../program-window.js"
 import { PhoneDialpad } from "./phone-dialpad.js"
 import { PhoneInCall } from "./phone-in-call.js"
 import { PhoneRecents, RecentNumberInfo, type RecentsFilter } from "./phone-recents.js"
+import { useHandOver } from "./use-hand-over.js"
 import { phoneProgramStyles } from "./phone-styles.js"
 
 warmHeadStyle("phone-program", phoneProgramStyles)
@@ -66,7 +69,16 @@ export interface PhoneWindowProps {
   readonly onClaimRemoteCall?: (claim: RemoteCallClaim) => void
   readonly onReleaseRemoteCall?: (kernelId: KernelId, callId: string) => void
   readonly onOpenVoiceSettings?: ((kernelId: KernelId) => void) | undefined
+  /** Makes a full-screen or expanded call small, so the settings page behind it can be used. */
+  readonly onLeaveCall?: (() => void) | undefined
+  /** The phone's screen is locked: a call shows its buttons, nothing that was said or typed. */
+  readonly locked?: boolean | undefined
   readonly now?: () => number
+}
+
+/** No settings page opens over the lock screen, so only the sentence stays. */
+function withoutPage(unavailable: CallAgentUnavailable | null | undefined): CallAgentUnavailable | null | undefined {
+  return unavailable ? { reason: unavailable.reason } : unavailable
 }
 
 function errorMessage(error: unknown): string {
@@ -95,6 +107,8 @@ export const PhoneWindow = memo(function PhoneWindow({
   onClaimRemoteCall,
   onReleaseRemoteCall,
   onOpenVoiceSettings,
+  onLeaveCall,
+  locked = false,
   now = Date.now,
 }: PhoneWindowProps) {
   useHeadStyle("phone-program", phoneProgramStyles)
@@ -248,15 +262,16 @@ export const PhoneWindow = memo(function PhoneWindow({
     }
   }
 
-  const callAction = useAction("phone.action", async (action: () => Promise<PhoneActionOutcome>) => {
+  const perform = async (action: () => Promise<PhoneActionOutcome>, stillShown = () => true) => {
     setActionError(null)
     try {
       const outcome = await action()
+      if (!stillShown()) return await resync()
       const notice = applyOutcome(outcome)
       if (notice) setActionError(notice)
     } catch (err) {
       // The call was answered elsewhere, ended, or is no longer active: the window was behind, so it reads the call again.
-      if (isCallMovedOn(err)) {
+      if (isCallMovedOn(err) || !stillShown()) {
         await resync()
         return
       }
@@ -267,7 +282,9 @@ export const PhoneWindow = memo(function PhoneWindow({
       setActionError(errorMessage(err))
       throw err
     }
-  })
+  }
+  const callAction = useAction("phone.action", (action: () => Promise<PhoneActionOutcome>) => perform(action))
+  const handOverAction = useHandOver(activeCall?.call_id ?? null, perform)
   const busy = callAction.busy
   const runAction = (action: () => Promise<PhoneActionOutcome>) => callAction.run(action)
   // A modem can accept the request and fail later. Only explain the attempt made from this window.
@@ -442,6 +459,7 @@ export const PhoneWindow = memo(function PhoneWindow({
       >
         {activeCall ? (
           <PhoneInCall
+            key={activeCall.call_id}
             call={activeCall}
             contactName={activeContact?.name ?? null}
             photo={activeContact && effectiveContactsData.contacts.find(c => c.id === activeContact.id)?.photo_data_url}
@@ -481,12 +499,16 @@ export const PhoneWindow = memo(function PhoneWindow({
               })
             }}
             onTakeOver={() => runClaimedAction(activeCall.call_id, () => client.takeOver(activeCall.call_id))}
-            canHandToAgent={Boolean(status?.policy?.call_agent || status?.call_agent)}
-            onHandToAgent={() => {
+            kernelId={client.kernelId}
+            handOverUnavailable={locked ? withoutPage(callHandOverUnavailable(status)) : callHandOverUnavailable(status)}
+            handingOver={handOverAction.busy}
+            locked={locked}
+            onLeaveCall={onLeaveCall}
+            onHandToAgent={instruction => {
               const callId = activeCall.call_id
               const kernelId = client.kernelId
-              void runAction(async () => {
-                const outcome = await client.handToAgent(callId)
+              return handOverAction.run(async () => {
+                const outcome = await client.handToAgent(callId, instruction || undefined)
                 if (outcome.detail.call.handler.kind === "agent") onReleaseRemoteCall?.(kernelId, callId)
                 return outcome
               })

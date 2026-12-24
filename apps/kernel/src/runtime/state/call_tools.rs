@@ -2,6 +2,7 @@
 //! with a watched voice modem; the call agent lists its in-call tools even while idle. `place` dials when the person or
 //! the agent's instructions ask (no confirmation: the call shows on every client with Hang up and Take over);
 //! `answer` needs a prompt the person sent while that call rang. Emergency numbers are never an agent's to call.
+//! `let_agent_take_over` (row 1802) is open to every agent of the owner, but only on the person's word of this call.
 use super::*;
 use crate::calls::agent_call::{AgentConversation, Heard};
 use crate::calls::{AgentBinding, AgentHangUp, PlaceOutcome};
@@ -19,6 +20,7 @@ pub(crate) const CALL_SEND_DTMF: &str = "chariox.call.send_dtmf";
 pub(crate) const CALL_HAND_OVER: &str = "chariox.call.hand_over";
 pub(crate) const CALL_NOTE: &str = "chariox.call.note";
 pub(crate) const CALL_REQUEST: &str = "chariox.call.request";
+pub(crate) const CALL_LET_AGENT_TAKE_OVER: &str = "chariox.call.let_agent_take_over";
 const IN_CALL: [&str; 5] = [
     CALL_SPEAK,
     CALL_HANG_UP,
@@ -26,9 +28,10 @@ const IN_CALL: [&str; 5] = [
     CALL_HAND_OVER,
     CALL_NOTE,
 ];
-const ALL: [&str; 9] = [
+const ALL: [&str; 10] = [
     CALL_STATUS,
     CALL_REQUEST,
+    CALL_LET_AGENT_TAKE_OVER,
     CALL_PLACE,
     CALL_ANSWER,
     CALL_SPEAK,
@@ -74,6 +77,7 @@ fn phone_specs() -> Vec<RuntimeToolSpec> {
     vec![
         spec(CALL_STATUS, "This kernel's phone: its modem, its call agent, its open calls, and the call you are on with what was said.", serde_json::json!({"type":"object","properties":{},"additionalProperties":false})),
         spec(CALL_REQUEST, "Ask this phone's call agent to call a number with a goal. It places the call (never an emergency number) and you get one message with the outcome and the summary when the call ends. Agents on another kernel of the owner send the same as the Call request `request_call` to this kernel, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string"},"goal":{"type":"string","description":"What the call is for"}},"additionalProperties":false})),
+        spec(CALL_LET_AGENT_TAKE_OVER, "Let this phone's call agent take over the call the person is talking on, only when the person asked you to during that call. It is always the call agent chosen in Phone settings, never another one, and never an emergency call. The caller hears that they now talk with an automated assistant; the person sees it on every client and can take the call back. Get call_id from chariox.call.status (open_calls). When the agent cannot start within a few seconds the person stays on the call and you get the reason. If you are the call agent yourself, you talk from then on with chariox.call.speak; briefing says how.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person wants done on the call, as they said it"}},"additionalProperties":false})),
     ]
 }
 
@@ -361,6 +365,7 @@ impl KernelRuntimeState {
             }
             CALL_PLACE => self.agent_place(&agent, args(arguments)?).await?,
             CALL_ANSWER => self.agent_answer(&agent, args(arguments)?).await?,
+            CALL_LET_AGENT_TAKE_OVER => self.let_agent_take_over(&agent, args(arguments)?).await?,
             CALL_REQUEST => {
                 let PlaceArgs { number, goal } = args(arguments)?;
                 let requester = crate::local::CallRequester {
@@ -491,16 +496,7 @@ impl KernelRuntimeState {
             .open_call(&call_id)
             .filter(|call| call.state == CallState::RingingIn)
             .ok_or_else(|| refusal("call_not_ringing", "That call is not ringing."))?;
-        // The person's instruction: the prompt this agent works on was the person's, sent while the call rang.
-        let asked_while_ringing = self
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&agent.session, &agent.agent_id)
-            .is_some_and(|prompt| {
-                prompt.prompt_origin() == crate::session::PromptOrigin::Chariox
-                    && prompt.created_at_ms() >= call.started_at_ms
-            });
-        if !asked_while_ringing {
+        if !self.asked_by_the_person_since(agent, call.started_at_ms) {
             return Err(refusal(
                 "call_answer_not_asked",
                 "Answer a call only when the person asked you to while it rang.",
@@ -533,6 +529,50 @@ impl KernelRuntimeState {
             .await?;
         self.publish_calls(vec![call.clone()]).await;
         Ok(serde_json::json!({ "event": "answered", "call": call }))
+    }
+
+    /// Whether the phone's owner themselves wrote to this agent in the turn it works on, at or after `since_ms`: with
+    /// the message that began the turn, or with one sent into it.
+    fn asked_by_the_person_since(&self, agent: &CallAgent, since_ms: u64) -> bool {
+        self.person_asked_at(&agent.session, &agent.agent_id)
+            .is_some_and(|at_ms| at_ms >= since_ms)
+    }
+
+    /// Row 1802: the person asked their agent to let the call agent take the call over. The same path as the button.
+    async fn let_agent_take_over(
+        &self,
+        agent: &CallAgent,
+        AnswerArgs {
+            call_id,
+            instruction,
+        }: AnswerArgs,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let call = self
+            .owned
+            .calls
+            .open_call(&call_id)
+            .ok_or_else(|| refusal("call_not_found", "The call ended."))?;
+        let since = call.answered_at_ms.unwrap_or(call.started_at_ms);
+        if !self.asked_by_the_person_since(agent, since) {
+            return Err(refusal(
+                "call_take_over_not_asked",
+                "Let the call agent take over only when the person asked you to during this call.",
+            ));
+        }
+        let actor = CallActor::Agent {
+            agent_id: agent.agent_id.clone(),
+        };
+        // The call agent goes on in the turn it has; any other agent's request starts the call agent's own turn.
+        let asks_itself = self.is_call_agent(agent.session.id(), &agent.agent_id);
+        let (call, briefing) = self
+            .hand_call_to_agent(&call_id, &instruction, actor, !asks_itself)
+            .await?;
+        self.publish_calls(vec![call.clone()]).await;
+        let mut answer = serde_json::json!({ "event": "agent_took_over", "call": call });
+        if let Some(briefing) = briefing {
+            answer["briefing"] = briefing.into();
+        }
+        Ok(answer)
     }
 
     fn is_call_agent(&self, session_id: &str, agent_id: &str) -> bool {
@@ -804,9 +844,9 @@ impl KernelRuntimeState {
             link: None,
             priority: Default::default(),
         };
-        if let Err(error) =
-            crate::runtime::person_inbox::notify_person(self, session, agent_id, &owner, notice)
-        {
+        if let Err(error) = crate::runtime::person_inbox::notify_person_of_call(
+            self, session, agent_id, &owner, notice,
+        ) {
             crate::logging::warn_with_fields(
                 "calls.notice",
                 "the call's summary notice was not stored",

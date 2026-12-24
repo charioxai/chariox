@@ -51,7 +51,13 @@ installSettingsWindowStyles(settingsWindowStyles)
 export type { SettingsSection } from "@chariox/terminal-os-model"
 
 export type QuickSettingsSection = "wifi" | "bluetooth" | "mobile" | "location" | PhoneMode
-export type SettingsRequest = { readonly section: SettingsPage | QuickSettingsSection; readonly kernelId: KernelId | null; readonly sequence: number }
+export type SettingsRequest = {
+  readonly section: SettingsPage | QuickSettingsSection
+  readonly kernelId: KernelId | null
+  readonly sequence: number
+  /** Voice settings open at the machine's call agent instead of at dictation. */
+  readonly callAgent?: boolean
+}
 
 type SettingsPage = SettingsSection | PhoneMode | string
 export type SettingsServices = {

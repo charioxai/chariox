@@ -787,6 +787,7 @@ mod user_domain_admission_tests {
             grant_id: "access-1".into(),
             harness: "codex".into(),
             assistant: false,
+            person_asked: false,
         };
         let answer = router
             .dispatch_remote_sudo(&command, &origin, &request)

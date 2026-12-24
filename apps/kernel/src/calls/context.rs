@@ -331,6 +331,19 @@ impl CallContext {
         }
     }
 
+    /// What the other side hears when the agent takes over in the middle of the person's call (row 1802).
+    pub fn hand_over_disclosure(&self) -> String {
+        match (&self.owner_name, &self.party) {
+            (_, CallParty::Owner) => {
+                "You are now talking with your automated assistant.".to_owned()
+            }
+            (Some(owner), _) => {
+                format!("You are now talking with {owner}'s automated assistant.")
+            }
+            (None, _) => "You are now talking with an automated assistant.".to_owned(),
+        }
+    }
+
     /// Context injected into the live voice service's instructions. Never includes raw phone
     /// numbers.
     pub fn live_voice_party_note(&self) -> String {
