@@ -82,6 +82,7 @@ impl KernelRuntimeState {
         crate::runtime::process_resources::nudge_pending_ends();
         progress.stage("schedule runtime services", MAINTENANCE_STALL_THRESHOLD);
         self.owned.announce_durable_writer_condition();
+        self.observe_saving_stopped();
         self.refresh_user_domain_grants();
         self.schedule_room_browser_health();
         self.app_control().schedule_maintenance();
@@ -370,6 +371,12 @@ impl KernelRuntimeState {
             .person_inbox_changes
             .wait_for_change_after(sequence)
             .await;
+    }
+
+    pub(crate) fn saving_stopped_card(
+        &self,
+    ) -> &crate::runtime::person_inbox::saving_stopped::SavingStoppedCard {
+        &self.owned.saving_stopped_card
     }
 
     /// A notice arrived, a read, snooze or mute changed what an Inbox shows, or a subscription

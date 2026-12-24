@@ -397,7 +397,10 @@
       "kernel_relay_link_lost_title": "This machine lost its connection",
       "kernel_relay_link_lost_body": "Your other machines and devices cannot reach this machine. This notice goes when the connection is back.",
       "kernel_degraded_title": "This machine is degraded",
-      "kernel_degraded_body": "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover."
+      "kernel_degraded_body": "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover.",
+      "kernel_saving_stopped_title": "This machine can no longer save",
+      "kernel_saving_stopped_body": "Nothing saved before is lost, and your files and terminals still work. Rooms cannot be opened, started or ended, and agents take no new work. Restart Chariox on this machine. If this notice comes back, a restart does not help: update Chariox on this machine.",
+      "kernel_saving_stopped_refusal": "This machine can no longer save. Its notice in the Notification center says what to do now."
     }
   },
   {

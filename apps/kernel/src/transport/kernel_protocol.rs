@@ -1495,6 +1495,20 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
             )
         }
         DaemonError::StorageFull { .. } => kernel_error("storage_full", error, false),
+        // Row 2135: the durable writer stopped, so nothing more is saved until a restart. Clients
+        // know the state by this code; what to do now stands once in the Inbox notice.
+        DaemonError::LocalTransport {
+            operation: "durable_state.fenced",
+            ..
+        } => KernelTransportError {
+            code: "saving_stopped".into(),
+            message: crate::session::runtime_card_copy(
+                crate::runtime::person_inbox::cloud_machine::CARD_TYPE,
+                "kernel_saving_stopped_refusal",
+            )
+            .map_or_else(|| error.to_string(), str::to_owned),
+            retryable: false,
+        },
         DaemonError::LocalTransport { .. } => kernel_error("local_transport_error", error, true),
         DaemonError::PtySpawn { .. } => kernel_error("pty_spawn_failed", error, true),
         DaemonError::TooManyOpenFiles => kernel_error("too_many_open_files", error, true),

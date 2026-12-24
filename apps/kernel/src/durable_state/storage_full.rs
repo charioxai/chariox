@@ -154,7 +154,7 @@ pub(crate) enum DurableWriterCondition {
     Writable,
     /// The disk is full; writes fail until space is freed, then resume.
     StorageFull,
-    /// A commit's outcome is unknown; only a restart recovers.
+    /// A commit's outcome is unknown; nothing more is saved until a restart.
     Stopped,
 }
 
@@ -176,8 +176,8 @@ impl DurableWriterCondition {
                  its own."
             }
             Self::Stopped => {
-                "The kernel stopped saving changes after a save whose outcome it could not \
-                 confirm. Restart the kernel to recover."
+                "This machine can no longer save. Its notice in the Notification center says what \
+                 to do now."
             }
         }
     }
@@ -203,7 +203,6 @@ impl DurableWriterHealth {
 }
 
 impl DurableKernelStateStore {
-    #[cfg(test)]
     pub(crate) fn writer_condition(&self) -> DurableWriterCondition {
         self.writer.health.condition()
     }

@@ -1,0 +1,95 @@
+//! Row 2135: a kernel whose durable writer stopped says so once for the machine, in the Inbox,
+//! although it can store nothing any more.
+use super::local_prompt_dispatch_runtime::tests::runtime_with_active_prompt_and_config;
+use super::*;
+use crate::config::DaemonConfig;
+use crate::local::{
+    InboxCardChange, LocalDaemonResponse, PersonInboxCard, PersonInboxCardBody,
+    PersonInboxDelivery, PersonInboxNotice, PersonInboxNoticeOrigin, PersonInboxPriority,
+    SetInboxCardStateRequest,
+};
+use crate::runtime::command::KernelCaller;
+use crate::runtime::person_inbox::{execute_person_inbox_request, execute_set_inbox_card_state};
+
+fn machine_cards(response: LocalDaemonResponse) -> Vec<PersonInboxCard> {
+    let LocalDaemonResponse::PersonInbox { cards, .. } = response else {
+        panic!("expected the Inbox, got {response:?}");
+    };
+    cards
+        .into_iter()
+        .filter(|card| card.card_id.starts_with("kernel-presence:"))
+        .collect()
+}
+
+fn notice(card: &PersonInboxCard) -> &PersonInboxNotice {
+    match &card.body {
+        PersonInboxCardBody::Notice(notice) => notice,
+        other => panic!("expected a notice, got {other:?}"),
+    }
+}
+
+fn copy(key: &str) -> &'static str {
+    crate::session::runtime_card_copy("notify_person_notice_origin_agent", key)
+        .expect("the wording is registered")
+}
+
+#[tokio::test]
+async fn a_kernel_that_stopped_saving_says_so_once_for_the_machine() {
+    let (_root, runtime, ..) =
+        runtime_with_active_prompt_and_config(DaemonConfig::for_tests(), &[]).await;
+    let me = KernelCaller::default();
+    let read = || machine_cards(execute_person_inbox_request(&runtime, &me).unwrap());
+    let change = |card_id: &str, change: InboxCardChange| {
+        execute_set_inbox_card_state(
+            &runtime,
+            SetInboxCardStateRequest {
+                card_ids: vec![card_id.to_owned()],
+                change,
+            },
+            &me,
+        )
+        .map(machine_cards)
+        .expect("a kernel that cannot save still takes what the person does with its card")
+    };
+    runtime.observe_saving_stopped();
+    assert!(read().is_empty(), "a kernel that saves says nothing");
+
+    runtime.owned.durable_state_store.fence_writer().unwrap();
+    let seen = runtime.person_inbox_change_sequence();
+    runtime.observe_saving_stopped();
+    runtime.observe_saving_stopped();
+    assert_eq!(
+        runtime.person_inbox_change_sequence(),
+        seen + 1,
+        "every open Inbox is told once, without a press"
+    );
+
+    let cards = read();
+    assert_eq!(cards.len(), 1, "one card for the machine: {cards:?}");
+    let card = &cards[0];
+    assert_eq!(card.session_id, "");
+    assert_eq!(card.delivery, PersonInboxDelivery::BannerAndSound);
+    let shown = notice(card);
+    assert_eq!(shown.title, copy("kernel_saving_stopped_title"));
+    assert_eq!(
+        shown.body.as_deref(),
+        Some(copy("kernel_saving_stopped_body"))
+    );
+    assert_eq!(shown.priority, PersonInboxPriority::High);
+    assert_eq!(shown.origin, PersonInboxNoticeOrigin::Kernel);
+    assert!(!shown.read);
+
+    let after = change(&card.card_id, InboxCardChange::Read { read: true });
+    assert!(notice(&after[0]).read);
+    assert_eq!(after[0].delivery, PersonInboxDelivery::CenterOnly);
+    let until = crate::session::unix_epoch_ms() + 60_000;
+    let after = change(
+        &card.card_id,
+        InboxCardChange::Snooze {
+            until_ms: Some(until),
+        },
+    );
+    assert_eq!(after[0].snoozed_until_ms, Some(until));
+    assert!(change(&card.card_id, InboxCardChange::Dismiss {}).is_empty());
+    assert!(read().is_empty(), "a dismissed card stays away");
+}

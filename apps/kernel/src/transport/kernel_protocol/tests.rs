@@ -1629,3 +1629,23 @@ fn managed_context_errors_preserve_their_failure_code_and_retryability() {
     assert_eq!(mapped.code, "credential_free_refused");
     assert!(!mapped.retryable);
 }
+
+#[test]
+fn a_stopped_writer_is_refused_by_its_own_code_in_the_registered_words() {
+    let mapped = map_kernel_error(&DaemonError::LocalTransport {
+        operation: "durable_state.fenced",
+        message: "durable writer requires recovery before runtime admission".into(),
+    });
+    assert_eq!(mapped.code, "saving_stopped");
+    assert_eq!(
+        Some(mapped.message.as_str()),
+        crate::session::runtime_card_copy(
+            "notify_person_notice_origin_agent",
+            "kernel_saving_stopped_refusal"
+        )
+    );
+    assert!(!mapped.retryable, "asking again cannot help");
+
+    let full = map_kernel_error(&DaemonError::StorageFull { volume: None });
+    assert_eq!(full.code, "storage_full", "a full disk is another state");
+}

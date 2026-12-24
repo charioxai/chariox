@@ -28,6 +28,7 @@ pub(crate) mod kernel_presence;
 pub(crate) mod listing;
 pub(crate) mod phone;
 mod provider_account;
+pub(crate) mod saving_stopped;
 mod sms;
 
 /// What an agent sends with `chariox.notify_person`.
@@ -289,6 +290,9 @@ pub(crate) fn execute_set_inbox_card_state(
                 )))
             }
         };
+        if runtime_state.change_saving_stopped_card(&card_id, &request.change, now) {
+            continue;
+        }
         by_owner.entry(owner).or_default().push(card_id);
     }
     for (session_id, interaction_id) in dismiss_interactions {
@@ -531,6 +535,13 @@ impl OwnedInbox {
             }
         }
         state.app_rules.extend(authority_app_rules);
+        if let Some((notice, snoozed)) = runtime_state.saving_stopped_notice(&account_owner, now_ms)
+        {
+            if let Some(until) = snoozed {
+                state.snoozes.insert(notice.card_id.clone(), until);
+            }
+            state.notices.push(notice);
+        }
         if cleared_stale {
             runtime_state.record_person_inbox_change();
         }

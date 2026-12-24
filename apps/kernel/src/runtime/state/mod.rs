@@ -553,6 +553,7 @@ struct KernelRuntimeOwnedState {
     skill_receipts: Arc<skills_receipt_outbox::SkillReceiptOutbox>,
     owner_view: Arc<owner_view::OwnerView>,
     person_inbox_changes: Arc<RuntimeChangeSignal>,
+    saving_stopped_card: Arc<crate::runtime::person_inbox::saving_stopped::SavingStoppedCard>,
     person_doc: Arc<person_doc::PersonDocLive>,
     workflow_design_events: WorkflowDesignEventStore,
     workspace_coordinator: crate::runtime::workspace_coordinator::WorkspaceCoordinator,
@@ -951,6 +952,8 @@ mod declined_workspace_trust_runtime;
 mod device_events;
 #[cfg(test)]
 mod device_events_tests;
+#[cfg(test)]
+mod saving_stopped_tests;
 pub(crate) mod device_runtime;
 mod dictation_runtime;
 #[cfg(test)]
@@ -1666,6 +1669,7 @@ impl KernelRuntimeState {
                 skill_receipts: Arc::default(),
                 owner_view: Arc::new(owner_view::OwnerView::default()),
                 person_inbox_changes,
+                saving_stopped_card: Arc::default(),
                 person_doc: Arc::new(person_doc::PersonDocLive::new(
                     crate::person_assets::PersonAssetStore::new(config.person_asset_root()),
                 )),

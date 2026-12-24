@@ -49,7 +49,7 @@ pub(super) fn one_line(name: &str) -> String {
 }
 
 /// The Inbox card type of these notices; their wording is that type's registered copy.
-pub(super) const CARD_TYPE: &str = "notify_person_notice_origin_agent";
+pub(crate) const CARD_TYPE: &str = "notify_person_notice_origin_agent";
 
 /// The registered title and body for `reason`, the machine's name in place of `{name}`.
 fn sentence(reason: MachineEventReason, name: &str) -> Option<(String, String)> {
