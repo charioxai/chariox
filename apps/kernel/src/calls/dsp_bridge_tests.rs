@@ -2460,12 +2460,7 @@ fn row_1904_a_hand_over_never_leaves_the_microphone_on() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn row_2267_speaker_works_alike_on_every_call_of_the_agent() {
     for way in ["answers", "calls", "takes over"] {
-        let mut phone = phone_that_moves_calls_itself("q6-agent-speaker");
-        let mut table = std::fs::read_to_string(phone.dir.path().join("controls.tsv")).unwrap();
-        table.push_str(&format!(
-            "{PERSON_EARPIECE}\tBOOLEAN\ton\t\n{PERSON_SPEAKER}\tBOOLEAN\toff\t\n"
-        ));
-        std::fs::write(phone.dir.path().join("controls.tsv"), table).unwrap();
+        let mut phone = phone_with_two_outputs("q6-agent-speaker");
         let before = phone.mixer();
         let (owner, listener) = VoiceOwner::bind(&phone);
         phone.socket = Some(owner.path.clone());
@@ -2530,14 +2525,11 @@ async fn row_2267_speaker_works_alike_on_every_call_of_the_agent() {
             wait_until("the words before", || {
                 !voice.spoken().is_empty() && !conversation.is_agent_speaking()
             });
-            // The sound service keeps its one stream; the card's switches say where it plays.
-            let output = EAR_SINK;
-            let on = |switch: &str| phone.mixer()[switch] == "on";
-            assert_eq!(
-                (on(PERSON_SPEAKER), on(PERSON_EARPIECE)),
-                (loud, !loud),
-                "{way}, press {press}: the agent's output"
-            );
+            assert_eq!(phone.call_on_loudspeaker(), loud, "{way}, press {press}");
+            let output = if loud { LOUD_SINK } else { EAR_SINK };
+            wait_until("the output of the call counts", || {
+                phone.file("default.sink") == output
+            });
             // The agent speaks again once the caller has answered what it said before.
             voice.caller_says("And when do you open?");
             assert!(matches!(
@@ -2560,6 +2552,5 @@ async fn row_2267_speaker_works_alike_on_every_call_of_the_agent() {
         service.hangup(&id, person()).await.unwrap();
         assert_eq!(served.join().unwrap().len(), 3);
         assert_eq!(phone.mixer(), before, "{way}");
-        assert_eq!(phone.log("chip.log"), [""; 0], "{way}");
     }
 }

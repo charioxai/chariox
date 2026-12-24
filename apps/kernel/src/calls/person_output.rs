@@ -74,6 +74,18 @@ impl PersonCallOutput {
         }
     }
 
+    /// The player, made at its first use. None once the output has ended, and while it rests after a failure.
+    fn player(&self, state: &mut State) -> Option<Arc<AlsaCallAudioSink>> {
+        let rests = state.rest_until.is_some_and(|until| Instant::now() < until);
+        (!state.ended && !rests).then(|| {
+            Arc::clone(
+                state
+                    .sink
+                    .get_or_insert_with(|| Arc::new(AlsaCallAudioSink::new(self.config.clone()))),
+            )
+        })
+    }
+
     /// The player ends here on purpose: the next words start a new one at once, that is no failure.
     fn between_words(&self) -> Option<Arc<AlsaCallAudioSink>> {
         let mut state = self.lock();
@@ -103,14 +115,9 @@ impl CallAudioSink for PersonCallOutput {
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
         let mut state = self.lock();
         let now = Instant::now();
-        if state.ended || state.rest_until.is_some_and(|until| now < until) {
+        let Some(sink) = self.player(&mut state) else {
             return Ok(());
-        }
-        let sink = Arc::clone(
-            state
-                .sink
-                .get_or_insert_with(|| Arc::new(AlsaCallAudioSink::new(self.config.clone()))),
-        );
+        };
         let spawns = sink.spawn_count();
         if spawns > state.spawns {
             let restarted = state
@@ -127,6 +134,16 @@ impl CallAudioSink for PersonCallOutput {
             self.rest(&mut state, Some(&error));
         }
         Ok(())
+    }
+
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        let sink = self.player(&mut self.lock());
+        sink.map_or(Ok(()), |sink| sink.warm_playback())
+    }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        self.between_words()
+            .map_or(Ok(()), |sink| sink.reset_finished_playback())
     }
 
     fn stop_playback(&self) -> Result<(), DaemonError> {
