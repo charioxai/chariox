@@ -50,6 +50,8 @@ const QUIET: usize = 5;
 /// whole piece, when speech begins or ends abruptly. On 48 open recordings of about 10 s, 16.4 of 100 words were wrong
 /// without it and 6.6 with it; 3.0 when a piece without words is also worked out again, and 1.6 in one go.
 const AT_A_CUT: usize = VAD_FRAME_BYTES * 8;
+/// The most sound that is worked out again because it came back without words. In a loud place there may be none.
+const MOST_AGAIN: usize = NO_BREATH * 2;
 /// Silence that belongs to the piece after the breath as well, for a soft first sound.
 const SOFT_START: usize = VAD_FRAME_BYTES * 6;
 /// The first speech that says whose voice it is; what is said later is not compared. On 800 questions of 10 s by 40 people
@@ -322,11 +324,14 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     let (mut kept, mut piece, mut keep) = (String::new(), 0, None);
     // The places that were cut without a breath.
     let mut cuts = Vec::new();
-    // `kept` and `piece` before the last piece that was kept, for when what follows a cut comes back without words.
-    let mut before = None;
-    // Somebody spoke in every piece, so one without words is worked out once more with more sound. Not for ever: a loud
-    // place may have no words at all.
-    let nothing_in = |words: &str, sound: usize| words.is_empty() && sound < 2 * NO_BREATH;
+    // `kept` and `piece` before the last piece that was kept, if that had words: for when what follows a cut has none.
+    let mut before: Option<(String, usize)> = None;
+    // Up to here the sound after a cut came back without words. `tried`: the last
+    // piece had none, and the next one, with more sound, is the only other try. A loud place may have no words at all.
+    let (mut without_words, mut tried) = (0, false);
+    // Somebody spoke in every piece, so one without words is worked out once more, with more sound.
+    let nothing_in =
+        |words: &str, sound: usize, tried: bool| words.is_empty() && !tried && sound < MOST_AGAIN;
     let after_the_breath = |decoded: usize| (decoded - SOFT_START) & !1;
     let mut silence = 0;
     // Started with each pause, like the words, so that the answer does not wait for it.
@@ -354,18 +359,18 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
                 decode = None;
                 let after_a_cut = cuts.contains(&piece) && before.is_some();
                 let again = slow && (keep.is_some() || after_a_cut);
-                let result = result.ok().filter(|words| !again || !nothing_in(words, decoded - piece));
+                let result = result.ok();
+                let empty = result.as_ref().is_some_and(String::is_empty);
+                let result = result.filter(|words| !again || !nothing_in(words, decoded - piece, tried));
+                tried = empty;
                 if result.is_none() && keep.is_none() && after_a_cut {
-                    if let Some(earlier) = before.take() {
-                        (kept, piece) = earlier;
-                        decoded = piece;
-                    }
+                    without_words = decoded;
                 }
                 if let Some(so_far) = result {
                     understood = decoded;
                     let so_far = joined(&kept, &so_far);
                     if let Some(next) = keep {
-                        before = Some((kept, piece));
+                        before = (!empty).then_some((kept, piece));
                         (kept, piece) = (so_far.clone(), next);
                     }
                     if so_far != words {
@@ -406,7 +411,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
                 (decode, recognise) = (None, None);
                 (spoken, whose) = (0, None);
                 cuts.clear();
-                before = None;
+                (before, without_words, tried) = (None, 0, false);
                 (kept, piece, keep, silence) = (String::new(), 0, None, 0);
                 if !words.is_empty() {
                     words.clear();
@@ -499,30 +504,42 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     }
     show(talk(Understanding, &words));
     let understand = async {
-        if decoded < voiced_until || (decode.is_none() && understood < voiced_until) {
+        let nothing_followed = decode.is_none() && without_words >= voiced_until;
+        if !nothing_followed
+            && (decoded < voiced_until || (decode.is_none() && understood < voiced_until))
+        {
             if let (Some(last), Some(next)) = (decode.as_mut(), keep) {
                 // Failed or without words: everything after the last kept words is worked out again.
                 let last = last.result().await.ok();
-                if let Some(last) = last.filter(|words| !nothing_in(words, decoded - piece)) {
+                let empty = last.as_ref().is_some_and(String::is_empty);
+                if let Some(last) = last.filter(|words| !nothing_in(words, decoded - piece, tried))
+                {
                     let words = joined(&kept, &last);
-                    before = Some((kept, piece));
+                    before = (!empty).then_some((kept, piece));
                     (kept, piece) = (words, next);
                 }
+                tried = empty;
             }
             decode = Some(decode_words(
                 &transcriber,
                 piece_of(&heard, piece, heard.len(), &cuts),
             ));
         }
-        let mut said = match decode {
+        let said = match decode {
             Some(mut last) => last.result().await,
+            None if nothing_followed => Ok(String::new()),
             None => return (Ok(words), voiced_at.elapsed()),
         };
-        if slow && cuts.contains(&piece) && said.as_ref().is_ok_and(String::is_empty) {
-            if let Some(earlier) = before {
-                (kept, piece) = earlier;
-                let sound = piece_of(&heard, piece, heard.len(), &cuts);
-                said = decode_words(&transcriber, sound).result().await;
+        let first_try = nothing_followed || !tried;
+        if slow && first_try && cuts.contains(&piece) && said.as_ref().is_ok_and(String::is_empty) {
+            let short = |(_, from): &(String, usize)| voiced_until - from <= MOST_AGAIN;
+            if let Some((earlier, from)) = before.filter(short) {
+                let sound = piece_of(&heard, from, heard.len(), &cuts);
+                let again = decode_words(&transcriber, sound).result().await;
+                // Without an answer, the words that were understood before stay.
+                if let Some(again) = again.ok().filter(|words| !words.is_empty()) {
+                    return (Ok(joined(&earlier, &again)), voiced_at.elapsed());
+                }
             }
         }
         let said = said.map(|last| joined(&kept, &last));

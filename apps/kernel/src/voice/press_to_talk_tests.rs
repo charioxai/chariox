@@ -497,6 +497,9 @@ async fn a_recorder_that_ends_and_words_that_fail_are_said_plainly() {
     assert_eq!(last, talk(LockTalkState::Failed, ""));
 }
 
+/// The detector takes it for a voice; it has no words.
+const MUSIC: i16 = 3000;
+
 /// Works like a phone: on one piece of sound after the other, for as long as measured there, and also when nobody waits
 /// for it any more. Hears the loudness of each part, and like the real recogniser nothing in a piece that begins or ends
 /// in the middle of speech.
@@ -506,8 +509,8 @@ struct Phone {
     /// How much sound each piece had, in milliseconds.
     pieces: Mutex<Vec<usize>>,
     fails: Option<usize>,
-    /// This piece comes back without words, though somebody spoke in it.
-    deaf: Option<usize>,
+    /// These pieces come back without words, though somebody spoke in them.
+    deaf: Vec<usize>,
     /// Without the speech library: the small recogniser works once, at the end.
     small: bool,
 }
@@ -529,7 +532,7 @@ impl CallTranscriber for Phone {
         let mut said: Vec<i16> = Vec::new();
         for frame in sound.as_chunks::<VAD_FRAME_BYTES>().0 {
             let level = i16::from_le_bytes([frame[0], frame[1]]).abs();
-            if level > 1000 && said.last() != Some(&level) {
+            if level > 1000 && level != MUSIC && said.last() != Some(&level) {
                 said.push(level);
             }
         }
@@ -545,7 +548,7 @@ impl CallTranscriber for Phone {
         if abrupt {
             said.clear();
         }
-        if self.deaf == Some(pieces.len() - 1) {
+        if self.deaf.contains(&(pieces.len() - 1)) {
             said.clear();
         }
         let words = said.iter().map(i16::to_string).collect::<Vec<_>>();
@@ -709,7 +712,7 @@ async fn row_1409_a_piece_without_words_is_worked_out_again_with_more_sound() {
     for words in [8, 9, 10, 12, 20] {
         for deaf in 0..4 {
             let phone = Arc::new(Phone {
-                deaf: Some(deaf),
+                deaf: vec![deaf],
                 ..Phone::default()
             });
             let mut parts = after_a_moment(&[spoken(4000, words)]);
@@ -724,15 +727,62 @@ async fn row_1409_a_piece_without_words_is_worked_out_again_with_more_sound() {
             assert!(pieces.iter().all(|ms| *ms < 11_000), "{pieces:?}");
         }
     }
+    // What was worked out again once is long; it is not taken again for an end without words.
+    for words in 13..20 {
+        let phone = Arc::new(Phone {
+            deaf: vec![0, 2],
+            ..Phone::default()
+        });
+        let mut parts = after_a_moment(&[spoken(4000, words)]);
+        parts.push((ROOM, 5000));
+        hear(&parts, phone.clone()).await;
+        let pieces = phone.pieces.lock().unwrap().clone();
+        assert!(pieces.iter().all(|ms| *ms < 8600), "{pieces:?}");
+    }
     // A word that is not understood is not worked on twice; the phone is done with it before the pause ends.
     let phone = Arc::new(Phone {
-        deaf: Some(0),
+        deaf: vec![0],
         ..Phone::default()
     });
     let short = [(ROOM, 500), (4000, 340), (ROOM, 5000)];
     let (last, _, _) = hear(&short, phone.clone()).await;
     assert_eq!(last.state, LockTalkState::NothingHeard);
     assert_eq!(phone.pieces.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_1409_music_after_a_question_does_not_delay_its_words() {
+    // Up to the longest recording.
+    for seconds in 2..=26 {
+        let mut parts = after_a_moment(&[spoken(4000, 6)]);
+        parts.extend((0..seconds * 10 / 3).flat_map(|_| [(MUSIC, 200), (900, 100)]));
+        let (last, _, pieces, wait) = on_a_phone(&parts, None).await;
+        assert_eq!(last.words, heard(4000..4006), "{seconds} s: {pieces:?}");
+        // Once more with the piece before it, in case somebody spoke; after longer music not even that.
+        let limit = if seconds < 10 { 7400 } else { 3900 };
+        assert!(
+            wait < Duration::from_millis(limit),
+            "{seconds} s: {wait:?} {pieces:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_1409_words_that_were_understood_stay_when_the_end_has_none() {
+    // The last piece, and the same once more with the one before it.
+    for (deaf, fails) in [(vec![1, 2], None), (vec![1], Some(2))] {
+        let phone = Arc::new(Phone {
+            deaf,
+            fails,
+            ..Phone::default()
+        });
+        let mut parts = after_a_moment(&[spoken(4000, 10)]);
+        parts.push((ROOM, 5000));
+        let (last, _, _) = hear(&parts, phone.clone()).await;
+        let pieces = phone.pieces.lock().unwrap().clone();
+        assert_eq!((last.state, pieces.len()), (LockTalkState::Heard, 3));
+        assert!(last.words.starts_with(&heard(4000..4005)), "{}", last.words);
+    }
 }
 
 #[tokio::test(start_paused = true)]
