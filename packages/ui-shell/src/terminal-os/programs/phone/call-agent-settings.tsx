@@ -239,11 +239,11 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
         change={value => selection && value !== currentAccount && edit({ ...selection, account_id: value || null })}
       />
 
-      {voiceRow}
-
       {missingModels.length > 0 ? (
         <p className="call-agent-settings-note">No models available for {missingModels.map(option => option.label).join(", ")}.</p>
       ) : null}
+
+      {voiceRow}
 
       {showPromptSection ? (
         <div className="call-agent-prompt-section" data-call-agent-prompt-section>

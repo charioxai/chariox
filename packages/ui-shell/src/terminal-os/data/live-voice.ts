@@ -53,9 +53,9 @@ export async function readLiveVoice(navigator: Asks, kernelId: KernelId): Promis
   const service = choice?.provider ? services.find(entry => entry.id === choice.provider) : services.find(entry => entry.keyed) ?? services[0]
   const name = service?.name ?? "live voice"
   if (service?.keyed) return { choice, key: "saved", service: name }
-  // A key in a locked Vault cannot be told from none.
-  const vault = (await navigator.requestKernel(kernelId, { GetCredentialVaultStatus: null }) as { CredentialVaultStatus?: { status?: { unlocked?: boolean; path?: string } } }).CredentialVaultStatus?.status
-  return { choice, key: vault?.unlocked === false && vault.path !== "" ? "locked" : "missing", service: name }
+  // A key in a locked Vault cannot be told from none; a Vault that nobody has set up yet holds none.
+  const vault = (await navigator.requestKernel(kernelId, { GetCredentialVaultStatus: null }) as { CredentialVaultStatus?: { status?: { unlocked?: boolean; path?: string; awaiting_passphrase?: boolean } } }).CredentialVaultStatus?.status
+  return { choice, key: vault?.unlocked === false && vault.path !== "" && vault.awaiting_passphrase !== true ? "locked" : "missing", service: name }
 }
 
 /** Sends the choice; answers what the machine keeps now. */

@@ -20,7 +20,7 @@ const agentCall = (started_at_ms: number, voice_fallback?: string) => ({
 
 /** A machine that keeps the choice, and the row on it; `show` mounts the row anew, as a reload does. */
 function machine(t: TestContext) {
-  const state = { live: { mode: "auto", provider: "openai", voice: "marin" } as LiveVoiceChoice | null, keyed: ["openai"], unlocked: true, path: "/vault", old: false, refuses: false, calls: [] as unknown[], sent: [] as LiveVoiceChoice[], said: [] as string[], vaultOpened: 0 }
+  const state = { live: { mode: "auto", provider: "openai", voice: "marin" } as LiveVoiceChoice | null, keyed: ["openai"], unlocked: true, path: "/vault", awaiting_passphrase: false, old: false, refuses: false, calls: [] as unknown[], sent: [] as LiveVoiceChoice[], said: [] as string[], vaultOpened: 0 }
   const status = () => ({ Voice: { result: { event: "status", status: { configured: true, ...(state.live ? { live_voice: state.live } : {}) } } } })
   const answer = (command: { readonly op: string; readonly live_voice?: LiveVoiceChoice }) => {
     if (state.old) throw new Error("unknown variant `Voice`")
@@ -38,7 +38,7 @@ function machine(t: TestContext) {
   }
   const navigator = { requestKernel: async (_: unknown, request: KernelRequest) => {
     if ("Voice" in request) return answer((request.Voice as { command: { op: string } }).command)
-    if ("GetCredentialVaultStatus" in request) return { CredentialVaultStatus: { status: { unlocked: state.unlocked, path: state.path } } }
+    if ("GetCredentialVaultStatus" in request) return { CredentialVaultStatus: { status: { unlocked: state.unlocked, path: state.path, awaiting_passphrase: state.awaiting_passphrase } } }
     assert.equal((request.Call as { command: { op: string } }).command.op, "history")
     return { Call: { result: { event: "history", calls: state.calls } } }
   } } as unknown as Parameters<typeof readLiveVoice>[0]
@@ -146,7 +146,7 @@ test("a machine that does not report the choice has no row", async t => {
 
 test("the row looks for the key that the machine would use", async t => {
   const { state, navigator } = machine(t)
-  const found = async (provider: string | null, keyed: readonly string[], vault: { readonly unlocked: boolean; readonly path: string }) => {
+  const found = async (provider: string | null, keyed: readonly string[], vault: { readonly unlocked: boolean; readonly path: string; readonly awaiting_passphrase?: boolean }) => {
     Object.assign(state, { live: { mode: "auto", provider, voice: null }, keyed, ...vault })
     const { key, service } = await readLiveVoice(navigator, id("phone-k1"))
     return [key, service]
@@ -157,5 +157,7 @@ test("the row looks for the key that the machine would use", async t => {
   assert.deepEqual(await found("openai", ["gemini"], open), ["missing", "OpenAI"], "another service's key does not help the chosen one")
   assert.deepEqual(await found(null, [], open), ["missing", "OpenAI"], "a key that only speaks is none")
   assert.deepEqual(await found(null, [], locked), ["locked", "OpenAI"])
+  assert.deepEqual(await found(null, [], { ...locked, awaiting_passphrase: true }), ["missing", "OpenAI"], "a Vault that is not set up yet holds no key")
+  state.awaiting_passphrase = false
   assert.deepEqual(await found(null, [], { unlocked: false, path: "" }), ["missing", "OpenAI"], "a Vault without a file has no lock")
 })
