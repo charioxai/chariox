@@ -5377,14 +5377,18 @@ pub(in crate::runtime::state) mod tests {
                 &agent_id
             )
             .is_none());
-        assert!(
-            runtime
-                .owned
-                .terminal_stream
-                .drain_output_records(&session_id, &observer_id)
-                .into_iter()
-                .all(|record| record.kind != crate::terminal::TerminalOutputKind::ProviderError),
-            "kernel dispatch diagnostics must not become agent output"
+        let told: Vec<_> = runtime
+            .owned
+            .terminal_stream
+            .drain_output_records(&session_id, &observer_id)
+            .into_iter()
+            .filter(|record| record.kind == crate::terminal::TerminalOutputKind::ProviderError)
+            .map(|record| String::from_utf8(record.bytes).unwrap())
+            .collect();
+        assert_eq!(
+            told,
+            ["The provider stopped responding, so Chariox stopped this reply. Send the request again."],
+            "the person reads one sentence and no kernel dispatch diagnostics"
         );
         let revision = task.revision;
         runtime
