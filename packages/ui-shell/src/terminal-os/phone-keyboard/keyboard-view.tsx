@@ -596,6 +596,13 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
       })
     }
 
+    const onWindowBlur = (event: FocusEvent) => {
+      if (event.target !== view) return
+      activeTargetRef.current = null
+      setActiveTarget(null)
+      closeKeyboard(false)
+    }
+
     const handleHardwareKey = (key: string) => {
       if (key === "Escape" && visibleRef.current) {
         closeKeyboard(false)
@@ -652,6 +659,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     doc.addEventListener("focusin", onFocusIn, true)
     doc.addEventListener("focusout", onFocusOut, true)
     doc.addEventListener("keydown", onKeyDown, true)
+    view.addEventListener("blur", onWindowBlur)
     return () => {
       titleObserver?.disconnect()
       if (doc.title.includes(INAPP_KEYBOARD_TITLE_SENTINEL)) {
@@ -665,6 +673,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
       doc.removeEventListener("focusin", onFocusIn, true)
       doc.removeEventListener("focusout", onFocusOut, true)
       doc.removeEventListener("keydown", onKeyDown, true)
+      view.removeEventListener("blur", onWindowBlur)
       for (const field of suppressedFieldsRef.current) restoreSystemKeyboard(field)
       suppressedFieldsRef.current.clear()
     }

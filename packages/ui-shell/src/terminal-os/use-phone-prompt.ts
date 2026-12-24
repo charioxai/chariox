@@ -40,6 +40,44 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     return () => view.removeEventListener("resize", onResize)
   }, [phone])
 
+  // Row 2275: losing window focus on a phone closes the prompt bar while Chromium leaves
+  // document.activeElement on the field inside it. When a later tap on Send, Stop, Hang up, or +
+  // returns focus to the window, Chromium re-fires focus/focusin on that stale field and moves the
+  // bar out from under the finger before click. Clear prompt-bar focus on phone window blur so DOM
+  // focus matches the closed bar; desktop (!phone) keeps activeElement across window switches.
+  useLayoutEffect(() => {
+    const element = bar.current
+    const doc = element?.ownerDocument
+    const view = doc?.defaultView
+    if (!phone || !doc || !view) return
+    let windowBlurred = false
+    const clearStaleFocus = (target?: EventTarget | null) => {
+      const active = doc.activeElement
+      if (!(active instanceof view.HTMLElement) || !element.contains(active)) return
+      if (target instanceof view.Node && active.contains(target)) return
+      active.blur()
+    }
+    const onWindowBlur = (event: FocusEvent) => {
+      if (event.target !== view) return
+      windowBlurred = true
+      clearStaleFocus()
+    }
+    const onWindowFocus = (event: FocusEvent) => {
+      if (event.target === view) windowBlurred = false
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      if (windowBlurred) clearStaleFocus(event.target)
+    }
+    view.addEventListener("blur", onWindowBlur)
+    view.addEventListener("focus", onWindowFocus)
+    doc.addEventListener("pointerdown", onPointerDown, { capture: true, passive: true })
+    return () => {
+      view.removeEventListener("blur", onWindowBlur)
+      view.removeEventListener("focus", onWindowFocus)
+      doc.removeEventListener("pointerdown", onPointerDown, { capture: true })
+    }
+  }, [phone])
+
   useLayoutEffect(() => {
     const element = bar.current
     const view = element?.ownerDocument.defaultView
