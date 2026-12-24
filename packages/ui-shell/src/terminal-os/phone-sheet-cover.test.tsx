@@ -9,6 +9,7 @@ import { focusBeyond } from "../kernel-browser/page-key-exit.js"
 import { outOfReach } from "./out-of-reach.js"
 import { findInTranscript } from "./pane-find.js"
 import PhoneSheetControls from "./phone-sheet-controls.js"
+import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -73,4 +74,21 @@ test("the keyboard does not leave an embedded page for a control under a sheet",
   part(".shell").append(frame)
   focusBeyond(frame, true)
   assert.equal(document.activeElement?.closest(outOfReach) ?? null, null)
+})
+
+test("an approval loses its place above everything while another sheet lies over it", async t => {
+  const rule = phoneWorkSheetStyles.match(/([^{}]*passkey-popup-layer[^{}]*)\{\s*z-index: calc\(var\(--z-toast\) \* 8/)?.[1]
+  assert.ok(rule, "the rule that puts an approval on top")
+  const onTop = rule.replace(/\/\*[\s\S]*?\*\//g, "").trim()
+  const layer = (name: string) => `<div class="shell-overlay ${name}"><div class="sheet" aria-modal="true"></div></div>`
+  document.body.innerHTML = `<div class="terminal-os"><div class="shell"><main class="desktop"></main>${layer("passkey-popup-layer")}${layer("later")}</div></div>`
+  const [approval, later] = [".passkey-popup-layer", ".later"].map(name => createRoot(document.querySelector(`${name} > .sheet`)!))
+  const parts = () => [".passkey-popup-layer", ".passkey-popup-layer > .sheet"].map(name => document.querySelector(name)!.matches(onTop))
+  t.after(async () => { await act(async () => { later!.unmount(); approval!.unmount() }); document.body.innerHTML = "" })
+  await act(async () => approval!.render(<PhoneSheetControls back={() => {}} />))
+  assert.deepEqual(parts(), [true, true], "alone it stands above the notices")
+  await act(async () => later!.render(<PhoneSheetControls back={() => {}} />))
+  assert.deepEqual(parts(), [false, false], "the sheet that opened over it is on top")
+  await act(async () => later!.render(null))
+  assert.deepEqual(parts(), [true, true], "and it comes back")
 })
