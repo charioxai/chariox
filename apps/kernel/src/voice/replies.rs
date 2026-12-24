@@ -6,6 +6,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use tokio::sync::broadcast;
 
+use super::spoken;
+
 const LISTENER_BUFFER: usize = 1024;
 
 /// One piece of an agent's reply. `replaces` carries the whole text of its `merge_key` so far instead of an addition.
@@ -85,9 +87,21 @@ pub struct Piece {
     pub text: String,
     /// The rest of the same sentence follows.
     pub goes_on: bool,
+    /// Words of the same line came before it.
+    pub mid_line: bool,
 }
 
 impl Piece {
+    /// Its words without Markdown and code, at most `max_chars`. Empty when it has none to say.
+    pub fn words(&self, max_chars: usize) -> String {
+        let prepare = if self.mid_line {
+            spoken::prepare_spoken_rest
+        } else {
+            spoken::prepare_spoken_text
+        };
+        prepare(&self.text, max_chars).text
+    }
+
     /// What a voice is given for `text`, the prepared words of this piece. A comma tells it that the sentence goes on.
     pub fn for_a_voice(&self, text: String) -> String {
         if self.goes_on && text.ends_with(char::is_alphanumeric) {
@@ -180,6 +194,7 @@ impl SentenceSplitter {
                 sentences.push(Piece {
                     text: sentence.to_owned(),
                     goes_on,
+                    mid_line: mid_line(text, *handed),
                 });
             }
             *handed += end;
@@ -201,6 +216,7 @@ impl SentenceSplitter {
                     rest.push(Piece {
                         text: tail.to_owned(),
                         goes_on: false,
+                        mid_line: mid_line(text, *handed),
                     });
                 }
                 *handed = text.len();
@@ -208,6 +224,13 @@ impl SentenceSplitter {
         }
         rest
     }
+}
+
+/// Whether words of the same line come before the first word after `handed`.
+fn mid_line(text: &str, handed: usize) -> bool {
+    let start = text.len() - text[handed..].trim_start().len();
+    let line = text[..start].rsplit('\n').next().unwrap_or_default();
+    !line.trim().is_empty()
 }
 
 fn texts(pieces: Vec<Piece>) -> Vec<String> {
@@ -264,7 +287,7 @@ impl Start {
 }
 
 /// Where a piece of this sentence may end: after a comma, semicolon or dash, and before a word that begins a new
-/// group of words. Never so that only a word or two are left on one side.
+/// group of words. Never so that only a word or two are left on one side, and never inside a link, code or emphasis.
 fn group_ends(sentence: &str) -> impl Iterator<Item = usize> + '_ {
     let spaces = sentence
         .char_indices()
@@ -272,6 +295,9 @@ fn group_ends(sentence: &str) -> impl Iterator<Item = usize> + '_ {
         .map(|(at, _)| at);
     spaces.filter(move |at| {
         let (before, after) = sentence.split_at(*at);
+        if !may_cut(before, after) {
+            return false;
+        }
         let after = after.trim_start();
         let word = after.split_whitespace().next();
         let comma = before.ends_with([',', ';', '–', '—']);
@@ -280,6 +306,20 @@ fn group_ends(sentence: &str) -> impl Iterator<Item = usize> + '_ {
         after.len() >= LAST_PART
             && (comma && before.len() >= FIRST_PART || before.len() >= FIRST_PIECE && group())
     })
+}
+
+/// Whether a line may be cut between these two: only where every Markdown mark that began has ended, because a link or
+/// code in two halves is no longer known as one, and not at the end of the line.
+fn may_cut(before: &str, after: &str) -> bool {
+    let ended = |mark: &str| before.matches(mark).count() % 2 == 0;
+    let closed =
+        |open: char, close: char| before.matches(open).count() == before.matches(close).count();
+    let gap = &after[..after.len() - after.trim_start().len()];
+    !gap.contains('\n')
+        && !before.ends_with(char::is_whitespace)
+        && closed('[', ']')
+        && closed('(', ')')
+        && ["`", "**", "*", "__", "_", "~~"].into_iter().all(ended)
 }
 
 /// Where the last sentence that ends at or before `limit` ends; 0 when none does.
@@ -319,7 +359,10 @@ fn first_part_end(text: &str) -> Option<usize> {
             && matches!(ch, ',' | ';' | '–' | '—')
             && next.is_some_and(char::is_whitespace)
         {
-            return Some(index + ch.len_utf8());
+            let end = index + ch.len_utf8();
+            if may_cut(&text[..end], &text[end..]) {
+                return Some(end);
+            }
         }
     }
     None

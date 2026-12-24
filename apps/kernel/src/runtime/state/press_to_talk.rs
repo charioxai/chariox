@@ -408,8 +408,7 @@ impl KernelRuntimeState {
         let write = async {
             let mut answer = String::new();
             while let Some(piece) = reply.next_piece(self).await {
-                let spoken =
-                    crate::voice::spoken::prepare_spoken_text(&piece.text, SHOWN_CHARS).text;
+                let spoken = piece.words(SHOWN_CHARS);
                 if spoken.is_empty() {
                     continue;
                 }

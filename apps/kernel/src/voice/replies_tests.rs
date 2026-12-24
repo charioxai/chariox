@@ -249,6 +249,7 @@ fn row_1409_only_a_piece_whose_sentence_goes_on_gets_a_comma_for_the_voice() {
     let piece = |text: &str, goes_on| Piece {
         text: text.to_owned(),
         goes_on,
+        mid_line: false,
     };
     for (piece, voice) in [
         (piece("I sent the draft", true), "I sent the draft,"),
@@ -261,4 +262,84 @@ fn row_1409_only_a_piece_whose_sentence_goes_on_gets_a_comma_for_the_voice() {
     ] {
         assert_eq!(piece.for_a_voice(piece.text.clone()), voice);
     }
+}
+
+/// What the person hears and reads of `answer`: cut into pieces, and each piece prepared.
+fn heard(mut splitter: SentenceSplitter, answer: &str, letter_by_letter: bool) -> String {
+    let mut pieces = Vec::new();
+    if letter_by_letter {
+        for letter in answer.chars() {
+            pieces.extend(splitter.pieces(&added("a", &letter.to_string())));
+        }
+    } else {
+        pieces.extend(splitter.pieces(&added("a", answer)));
+    }
+    pieces.extend(splitter.last_pieces());
+    let words: Vec<_> = pieces.iter().map(|piece| piece.words(600)).collect();
+    words.join(" ").trim().to_owned()
+}
+
+#[test]
+fn row_1409_an_answer_in_pieces_keeps_every_word_of_it() {
+    for (answer, words) in [
+        ("The train to Berlin leaves at 7:45 from platform 4.", None),
+        ("The meeting with Anna is at 3:30 in the small room.", None),
+        ("Your alarm is set for tomorrow at 6:30 in the morning.", None),
+        ("Dinner with Peter and Maria is at the Lindenhof (Main Street 5).", None),
+        ("The doctor can see you tomorrow morning, at 9:30 or at 11:15, whatever suits you.", None),
+        ("Two trains go there today: at 7:45 and at 8:15.", None),
+        (
+            "You can find the plan in [the list of things for the trip](https://example.org/a) on your desk.",
+            Some("You can find the plan in the list of things for the trip on your desk."),
+        ),
+        (
+            "The big program on your desk stopped `because of a wrong number in the line` at noon today.",
+            Some("The big program on your desk stopped at noon today."),
+        ),
+        (
+            "You can find it in [the plan](https://example.org/a \"the plan for the trip\") on your desk.",
+            Some("You can find it in the plan on your desk."),
+        ),
+        (
+            "This is still open for today.\n- milk and bread from the shop",
+            Some("This is still open for today. milk and bread from the shop"),
+        ),
+        (
+            "**The meeting with *Anna* is, as always, at three in the small room.** Bring the letters.",
+            Some("The meeting with Anna is, as always, at three in the small room. Bring the letters."),
+        ),
+        (
+            "There are three things on your list today\n- milk and bread from the shop\n- a call with the bank",
+            Some("There are three things on your list today. milk and bread from the shop. a call with the bank"),
+        ),
+        (
+            "The program on your desk stopped here\nat Object.run (main.js:12)",
+            Some("The program on your desk stopped here"),
+        ),
+    ] {
+        for letter_by_letter in [false, true] {
+            for splitter in [
+                SentenceSplitter::default(),
+                SentenceSplitter::starting_early(),
+                SentenceSplitter::growing(),
+            ] {
+                assert_eq!(
+                    heard(splitter, answer, letter_by_letter),
+                    words.unwrap_or(answer),
+                    "letter by letter: {letter_by_letter}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn row_1409_code_in_the_rest_of_a_line_is_not_announced() {
+    let piece = |mid_line| Piece {
+        text: "`cargo test --workspace --all-features --locked`".to_owned(),
+        goes_on: false,
+        mid_line,
+    };
+    assert_eq!(piece(true).words(600), "", "words came before it");
+    assert_eq!(piece(false).words(600), "Done. I updated the code.");
 }

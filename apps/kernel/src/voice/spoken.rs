@@ -15,6 +15,17 @@ pub struct SpokenSummary {
 
 /// Extracts concise spoken prose from a raw Markdown reply.
 pub fn prepare_spoken_text(raw: &str, max_chars: usize) -> SpokenSummary {
+    prepare(raw, max_chars, false)
+}
+
+/// The same for text that begins in the middle of a line: "at 7:45 from platform 4." is the rest of a sentence there,
+/// not a line of a stack trace. Empty when nothing of it can be said, because something was said before it.
+pub fn prepare_spoken_rest(raw: &str, max_chars: usize) -> SpokenSummary {
+    prepare(raw, max_chars, true)
+}
+
+fn prepare(raw: &str, max_chars: usize, mut mid_line: bool) -> SpokenSummary {
+    let is_rest = mid_line;
     if raw.trim().is_empty() {
         return SpokenSummary {
             text: String::new(),
@@ -36,6 +47,12 @@ pub fn prepare_spoken_text(raw: &str, max_chars: usize) -> SpokenSummary {
 
     for raw_line in cleaned_input.lines() {
         let trimmed = raw_line.trim();
+        if std::mem::take(&mut mid_line) {
+            if !is_markdown_table_line(trimmed) && !is_raw_log_line(trimmed) {
+                segments.push((clean_inline_markdown(trimmed), false));
+            }
+            continue;
+        }
 
         if let Some((fence_char, fence_len)) = fence {
             if is_closing_fence(trimmed, fence_char, fence_len) {
@@ -85,7 +102,14 @@ pub fn prepare_spoken_text(raw: &str, max_chars: usize) -> SpokenSummary {
         saw_blank = false;
     }
 
+    segments.retain(|(text, _)| !text.is_empty());
     let joined = join_segments(&segments);
+    if joined.is_empty() && is_rest {
+        return SpokenSummary {
+            text: joined,
+            truncated: false,
+        };
+    }
     if joined.is_empty() {
         return truncate_to_budget(CODE_ONLY_FALLBACK, max_chars, true);
     }
