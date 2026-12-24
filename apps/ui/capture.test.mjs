@@ -106,11 +106,15 @@ for (const { id } of themes) test(`a region over the desktop saves the picture o
     await loadModules(page, 'export * from "@chariox/ui-shell/terminal-os/theme-paint"')
     await page.evaluate(id => shell.paintTheme(document.querySelector("[data-look]"), id), id)
     const { length } = await (await wallpaper).body()
-    // The preview stays on screen, at rest, until the full file is decoded.
-    await page.waitForFunction(async length => {
+    // The preview stays on screen, at rest, until the full file is decoded. (waitForFunction would take an async check's promise for a yes.)
+    const shownSize = () => page.evaluate(async () => {
       const url = document.querySelector("[data-look]").style.getPropertyValue("--landscape").slice(5, -2)
-      return url.startsWith("blob:") && (await fetch(url).then(answer => answer.blob(), () => null))?.size === length
-    }, length)
+      return url.startsWith("blob:") ? (await fetch(url).then(answer => answer.blob(), () => null))?.size : 0
+    })
+    for (let wait = 0; await shownSize() !== length; wait++) {
+      assert.ok(wait < 200, "the full wallpaper is not on screen after 10 s")
+      await page.waitForTimeout(50)
+    }
   }
   const area = { x: 4, y: 4, width: 1270, height: 600 }
   const screen = await stillScreen(page)
