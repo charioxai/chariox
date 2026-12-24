@@ -31,8 +31,10 @@ impl FilesAfter {
                     binary: file.binary,
                 });
         }
-        // Not changed since the last commit: git writes it as it does on checkout.
+        // Not changed since the last commit: git writes it as it does on checkout. For a folder it
+        // would write the folder's entries, so the path must name a file there.
         let revision = after.head_sha.as_deref()?;
+        git_blob_snapshot(Path::new(&after.repo_root), revision, path)?;
         let output = crate::process_spawn::command("git")
             .arg("-C")
             .arg(&after.repo_root)
@@ -51,14 +53,13 @@ impl FilesAfter {
     fn is_gone(self, after: &GitTurnSnapshot, path: &str) -> bool {
         self == Self::InWorktree
             || after.workspace_live_sync_file_snapshots.contains_key(path)
-            || std::fs::symlink_metadata(Path::new(&after.worktree_path).join(path)).is_err_and(
-                |error| {
-                    matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    )
-                },
-            )
+            || match std::fs::symlink_metadata(Path::new(&after.worktree_path).join(path)) {
+                Ok(found) => found.is_dir(),
+                Err(error) => matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ),
+            }
     }
 }
 
@@ -440,6 +441,7 @@ impl WorkspaceLiveSyncTrackedFileSnapshot {
     }
 }
 
+/// The file as it is in `revision`; nothing for a folder, which `git show` would list.
 fn git_blob_snapshot(
     repo_root: &Path,
     revision: &str,
@@ -448,7 +450,7 @@ fn git_blob_snapshot(
     let output = crate::process_spawn::command("git")
         .arg("-C")
         .arg(repo_root)
-        .arg("show")
+        .args(["cat-file", "blob"])
         .arg(format!("{revision}:{path}"))
         .bounded_output()
         .ok()?;
