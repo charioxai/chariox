@@ -122,7 +122,7 @@ process.stdout.write('isolated');
         // Node may settle an unresolved top-level await itself or the parent
         // timeout may reap it; neither can hold the kernel indefinitely.
         assert!(
-            error.to_string().contains("compiler failed") || error.to_string().contains("timeout"),
+            error.to_string().contains("never finishes") || error.to_string().contains("timeout"),
             "{error}"
         );
     }

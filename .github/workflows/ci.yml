@@ -340,7 +340,7 @@ jobs:
           export NODE="$(command -v node)"
           "$NODE" --version
           cd apps/kernel
-          ../../scripts/ci/delegated.sh "$test_bin" workflow_code
+          ../../scripts/ci/delegated.sh env NODE="$NODE" "$test_bin" workflow_code
         env:
           RUST_MIN_STACK: 16777216
           RUST_TEST_THREADS: 1

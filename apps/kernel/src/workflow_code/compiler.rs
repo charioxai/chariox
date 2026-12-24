@@ -285,14 +285,14 @@ const BUFFER_REFUSED: &str = "Array buffer allocation failed";
 
 pub(super) fn timeout_error() -> crate::DaemonError {
     crate::DaemonError::WorkflowCodeCompilerStopped {
-        message: "the workflow script did not finish before its timeout; remove the wait or loop that does not end, or raise workflow.code.script_timeout_ms in the settings".into(),
+        message: "the workflow script did not finish before its timeout; remove the wait or loop that does not end, or raise workflow.code.script_timeout_ms in the settings and restart the kernel".into(),
     }
 }
 
 pub(super) fn memory_limit_error(limits: &WorkflowCodeLimitsConfig) -> crate::DaemonError {
     crate::DaemonError::WorkflowCodeCompilerStopped {
         message: format!(
-            "the workflow script went over its memory limit of {} MB; make it smaller, or raise workflow.code.script_memory_bytes in the settings",
+            "the workflow script went over its memory limit of {} MB; make it smaller, or raise workflow.code.script_memory_bytes in the settings and restart the kernel",
             (limits.script_memory_bytes / (1024 * 1024)).max(1)
         ),
     }
