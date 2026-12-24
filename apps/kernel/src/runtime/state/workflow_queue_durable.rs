@@ -170,18 +170,25 @@ impl KernelRuntimeOwnedState {
         let Some(intent) = self.workflow_pending_entry(session)? else {
             return Ok(None);
         };
+        // Asked before the deadline: an entry that ended here and expired since
+        // still has its end to save.
+        let ended = self
+            .session_store
+            .read()
+            .resolve_workflow_run_ref(session, &intent.run_id)?
+            .status()
+            .is_terminal();
+        if ended {
+            // The run ended here, but the store refused that save. Save it now.
+            self.persist_workflow_runtime_session(session, "workflow_entry_ended")?;
+            return Ok(None);
+        }
         if self.workflow_expire_pending_entry(session, &intent.run_id)? {
             return Ok(None);
         }
         let sessions = self.session_store.read();
         let run = sessions.resolve_workflow_run_ref(session, &intent.run_id)?;
-        if run.status() == WorkflowRunStatus::Paused {
-            return Ok(None);
-        }
-        if run.status().is_terminal() {
-            // The run ended here, but the store refused that save. Save it now.
-            drop(sessions);
-            self.persist_workflow_runtime_session(session, "workflow_entry_ended")?;
+        if run.status() == WorkflowRunStatus::Paused || run.status().is_terminal() {
             return Ok(None);
         }
         let node = run
@@ -279,11 +286,13 @@ impl KernelRuntimeOwnedState {
 
     /// Before admission the exact Ready intent remains retryable. Once the
     /// prompt-state event commits, existing prompt recovery owns it; a later
-    /// scheduling failure requires a fenced restart, never a second entry.
+    /// scheduling failure requires a fenced restart, never a second entry. Not so
+    /// when the Room ended meanwhile: the store settled the run with the Room, so
+    /// the outcome is known and nothing is left to recover.
     pub(super) fn workflow_preserve_entry_after_failure(&self, session: &str, run: &str) -> bool {
         match self.workflow_entry_intent(session, run) {
             Ok(Some(intent)) => {
-                if intent.submitted {
+                if intent.submitted && !self.workflow_run_ended_with_its_room(session, run) {
                     let _ = self.durable_state_store.fence_writer();
                 } else {
                     self.release_workflow_node_workspace_claim(session, run, &intent.node_id);
@@ -292,10 +301,20 @@ impl KernelRuntimeOwnedState {
             }
             Ok(None) => false,
             Err(_) => {
-                let _ = self.durable_state_store.fence_writer();
+                if !self.workflow_run_ended_with_its_room(session, run) {
+                    let _ = self.durable_state_store.fence_writer();
+                }
                 true
             }
         }
+    }
+
+    /// The store decides, not memory: the end is stored before the Room leaves
+    /// memory. A store that cannot answer leaves the outcome unknown.
+    fn workflow_run_ended_with_its_room(&self, session: &str, run: &str) -> bool {
+        self.durable_state_store
+            .run_ended_with_its_room(&self.config_projection.snapshot().daemon_id, session, run)
+            .unwrap_or(false)
     }
 }
 fn entry_conflict() -> DaemonError {

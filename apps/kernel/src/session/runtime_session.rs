@@ -1760,13 +1760,17 @@ impl RuntimeSession {
             return false;
         }
 
+        // Settled on both sides of the end: a record an older kernel stored may
+        // still hold what the end left open.
+        if next == SessionStatus::Ended || self.status == SessionStatus::Ended {
+            self.settle_workflow_work_of_ended_room();
+        }
         self.status = next;
 
         if next == SessionStatus::Ended {
             self.active_provider_run_id = None;
             self.focused_agent_id = None;
             self.clear_attachments();
-            self.stop_workflow_runs_with_ended_room();
             self.prompt_runtime.clear();
         }
 

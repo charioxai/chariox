@@ -395,6 +395,12 @@ impl WorkflowQueuedPrompt {
     pub fn prompt(&self) -> Option<&str> {
         self.prompt.as_deref()
     }
+    /// Queued by an App event or a notification, not by a person or a schedule.
+    pub(crate) fn is_notification(&self) -> bool {
+        self.publication_invocation
+            .as_ref()
+            .is_some_and(|i| matches!(i.transport.as_str(), "app_event" | "workflow_notification"))
+    }
     pub(crate) fn notification_expired_at(&self, now: u64) -> bool {
         self.publication_invocation.as_ref().is_some_and(|i| {
             matches!(i.transport.as_str(), "app_event" | "workflow_notification")

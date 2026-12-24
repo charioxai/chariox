@@ -235,3 +235,109 @@ async fn a_late_save_of_an_ended_room_does_not_open_its_run_again() {
     assert_other_rooms_work(&runtime, &root).await;
     drop(blocker);
 }
+
+/// The Room ends right after the first prompt of its run was admitted: the entry
+/// can no longer be scheduled, but its outcome is stored with the Room's end.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_end_right_after_the_first_prompt_was_admitted_does_not_stop_the_kernels_saving() {
+    for (after, reported) in [("ended", true), ("reopened", true), ("deleted", false)] {
+        let (runtime, session, run, blocker, root) = tokio::task::block_in_place(blocked_entry);
+        drop(blocker);
+        let submitted = |runtime: &KernelRuntimeState| {
+            let intent = runtime.owned.workflow_entry_intent(&session, &run).unwrap();
+            intent.unwrap().submitted
+        };
+        let _ = tokio::task::block_in_place(|| runtime.owned.workflow_retry_blocked_claims());
+        assert!(submitted(&runtime), "the first prompt was admitted");
+        if after == "deleted" {
+            runtime.delete_session_id(&session).await.unwrap();
+        } else {
+            runtime.end_session(&session).await.unwrap();
+            assert!(submitted(&runtime));
+        }
+        if after == "reopened" {
+            runtime
+                .restore_ended_room(&session, "test_reopen")
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            runtime
+                .owned
+                .workflow_preserve_entry_after_failure(&session, &run),
+            reported,
+            "{after}"
+        );
+        assert_other_rooms_work(&runtime, &root).await;
+        if after == "deleted" {
+            continue;
+        }
+        assert_settled(&runtime, &run);
+        database(&runtime)
+            .execute(
+                "UPDATE durable_workflow_dispatch_intents SET queued_json='{' WHERE run_id=?1",
+                [&run],
+            )
+            .unwrap();
+        assert!(runtime
+            .owned
+            .workflow_preserve_entry_after_failure(&session, &run));
+        assert_other_rooms_work(&runtime, &root).await;
+    }
+}
+
+/// The other side: in a Room that goes on, nobody knows what became of an admitted
+/// prompt whose schedule was not saved, and the kernel must still stop saving.
+#[test]
+fn an_admitted_entry_of_a_room_that_goes_on_still_stops_the_kernels_saving() {
+    let (runtime, session, run, blocker, _root) = blocked_entry();
+    drop(blocker);
+    let _ = runtime.owned.workflow_retry_blocked_claims();
+    assert!(runtime
+        .owned
+        .workflow_preserve_entry_after_failure(&session, &run));
+    assert!(runtime
+        .owned
+        .durable_state_store
+        .require_writer_healthy()
+        .is_err());
+}
+
+/// A notice's entry failed, the store refused that save, and the notice's deadline
+/// passed before the next pass: the end is saved all the same.
+#[test]
+fn a_refused_save_of_a_failed_entry_is_saved_after_the_notices_deadline_too() {
+    let (runtime, session, run, blocker, _root) = blocked_entry();
+    let db = database(&runtime);
+    db.execute(
+        "UPDATE durable_workflow_dispatch_intents SET queued_json=json_set(queued_json,'$.publication_invocation',json(?1)) WHERE run_id=?2",
+        rusqlite::params![
+            serde_json::json!({
+                "publication_id": "fixture",
+                "invocation_id": "fixture-notice",
+                "transport": "workflow_notification",
+                "endpoint_id": "fixture",
+                "input": {"deadline_ms": crate::session::unix_epoch_ms() + 3_600_000},
+                "artifacts": [],
+                "caller": {},
+            })
+            .to_string(),
+            run
+        ],
+    )
+    .unwrap();
+    db.execute_batch("CREATE TRIGGER refuse_failed_entry BEFORE INSERT ON durable_state_events WHEN NEW.kind='workflow.runtime.updated' BEGIN SELECT RAISE(ABORT,'refused save'); END;").unwrap();
+    runtime.owned.agent_store.remove_session_agents(&session);
+    let _ = runtime.fixture_app_event_pass();
+    let in_memory = runtime.owned.session_store.get_session(&session).unwrap();
+    assert_eq!(
+        in_memory.workflow_runs()[0].status(),
+        crate::session::WorkflowRunStatus::Failed
+    );
+    assert_eq!(stored_run(&db, &run).0, "Waiting");
+    db.execute_batch("DROP TRIGGER refuse_failed_entry; UPDATE durable_workflow_dispatch_intents SET queued_json=json_set(queued_json,'$.publication_invocation.input.deadline_ms',1);")
+        .unwrap();
+    let _ = runtime.fixture_app_event_pass();
+    assert_eq!(stored_run(&db, &run).0, "Failed");
+    drop(blocker);
+}

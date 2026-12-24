@@ -19,6 +19,32 @@ impl DurableKernelStateStore {
                 owner_id: owner.to_string(),
             })
     }
+
+    /// Whether the store already holds this run's end because its Room ended:
+    /// the Room is still ended, or it was reopened and the run says so.
+    pub(crate) fn run_ended_with_its_room(
+        &self,
+        owner: &str,
+        room: &str,
+        run: &str,
+    ) -> Result<bool, DaemonError> {
+        let (ended, payload) = self
+            .lock_connection("durable_state.run_ended_with_its_room")?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM retired_sessions WHERE owner_id=?1 AND session_id=?2),
+                 (SELECT payload_json FROM durable_workflow_runs WHERE owner_id=?1 AND session_id=?2 AND run_id=?3)",
+                params![owner, room, run],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.run_ended_with_its_room",
+                message: error.to_string(),
+            })?;
+        Ok(ended
+            || payload
+                .and_then(|payload| serde_json::from_str::<WorkflowRun>(&payload).ok())
+                .is_some_and(|run| run.was_stopped_with_ended_room()))
+    }
 }
 
 pub(super) fn settle_all_in(transaction: &Transaction<'_>, owner: &str) -> rusqlite::Result<u64> {
@@ -89,7 +115,7 @@ pub(super) fn settle_in(
     )?;
     // The Room's own record is what a reopened Room starts from.
     if let Ok(mut session) = serde_json::from_str::<RuntimeSession>(&ended) {
-        if session.stop_workflow_runs_with_ended_room() {
+        if session.settle_workflow_work_of_ended_room() {
             transaction.execute(
                 "UPDATE retired_sessions SET payload=?3 WHERE owner_id=?1 AND session_id=?2",
                 params![

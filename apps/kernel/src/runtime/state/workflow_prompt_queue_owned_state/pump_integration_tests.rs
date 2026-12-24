@@ -475,3 +475,104 @@ fn completed_workflow_does_not_strand_the_next_app_event_on_hot_state_conflict()
     assert!(queued.is_ok(),
         "WFDELAY-01: a completed run's instance release must persist before the next event: {queued:?}");
 }
+
+/// Two events wait in the queue when their Room ends. Their senders are told they
+/// failed, so they must not run once somebody works in the reopened Room.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_queued_when_their_room_ended_do_not_run_after_it_is_reopened() {
+    for restart in [false, true] {
+        let (runtime, session, workflow, endpoint, root) =
+            tokio::task::block_in_place(runtime_with_idle_workflow);
+        let store = runtime.owned.durable_state_store.clone();
+        let (catalog, receipts) = tokio::task::block_in_place(|| {
+            let catalog = fixture_event_catalog(&store);
+            configure_automation(&runtime, &session, &workflow, &endpoint, &catalog);
+            let receipts = ["first-event", "second-event"].map(|name| {
+                let now = crate::session::unix_epoch_ms();
+                let AppStateOutcome::Receipt(accepted) = store
+                    .execute_app_state(
+                        "alice",
+                        catalog.clone(),
+                        AppStateOperation::Emit(Occurrence {
+                            automation_id: "automation".into(),
+                            occurrence_id: occurrence_id(name, now).unwrap(),
+                            event_version: 1,
+                            occurred_at_ms: now,
+                            schedule_revision: None,
+                            payload: serde_json::json!({"text": name}),
+                            invocation: Invocation {
+                                prompt: name.into(),
+                                artifacts: vec![],
+                            },
+                        }),
+                        budget(),
+                    )
+                    .unwrap()
+                else {
+                    panic!("accepted receipt")
+                };
+                let queued = runtime
+                    .owned
+                    .queue_app_event("alice", catalog.clone(), &accepted.receipt_id, budget())
+                    .unwrap();
+                assert_eq!(queued.state, ReceiptState::Queued);
+                accepted.receipt_id
+            });
+            (catalog, receipts)
+        });
+        let waiting = |runtime: &KernelRuntimeState| {
+            let room = runtime.owned.session_store.get_session(&session).unwrap();
+            room.workflow_queued_prompts().len()
+        };
+        assert_eq!(waiting(&runtime), 2);
+        runtime.end_session(&session).await.unwrap();
+        for id in &receipts {
+            assert_eq!(receipt(&store, &catalog, id).state, ReceiptState::Failed);
+        }
+        let runtime = if restart {
+            let config = runtime.owned.config_projection.snapshot();
+            drop((runtime, store));
+            tokio::task::block_in_place(|| {
+                runtime_state_from_app(DaemonApp::bootstrap(config).unwrap())
+            })
+        } else {
+            drop(store);
+            runtime
+        };
+        runtime
+            .restore_ended_room(&session, "test_reopen")
+            .await
+            .unwrap();
+        assert_eq!(waiting(&runtime), 0, "after a restart: {restart}");
+        let outcome = tokio::task::block_in_place(|| {
+            let _ = runtime.fixture_app_event_pass();
+            runtime.owned.workflow_enqueue_prompt_and_maybe_start(
+                &session,
+                &workflow,
+                &endpoint,
+                Some("started by somebody".into()),
+                None,
+                None,
+            )
+        });
+        let (crate::app::workflow_runtime::WorkflowLaunchOutcome::Started { workflow_run, .. }, _) =
+            outcome.unwrap()
+        else {
+            panic!("the run somebody started")
+        };
+        assert_eq!(
+            workflow_run.invocation_prompt(),
+            Some("started by somebody")
+        );
+        let stored = rusqlite::Connection::open(runtime.owned.durable_state_store.path())
+            .unwrap()
+            .prepare("SELECT run_id FROM durable_workflow_runs")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(stored, [workflow_run.id()], "after a restart: {restart}");
+        drop(root);
+    }
+}
