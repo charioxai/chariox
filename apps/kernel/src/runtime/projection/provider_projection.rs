@@ -764,6 +764,30 @@ impl ProviderCatalogProjectionStore {
             .map(|cached| cached.catalog.clone())
     }
 
+    /// Returns any held catalog for `cache_key` whose generation and
+    /// executable/account revision still match, regardless of age or warmup
+    /// provisional status. Passive snapshot reads (unlock / returning page)
+    /// use this so unlocking never starts a provider server; opening the model
+    /// choice (`GetProviderCatalog`) still revalidates provisional copies.
+    pub(crate) fn cached_valid_for_revision(
+        &self,
+        cache_key: &str,
+        executable_revision: &str,
+    ) -> Option<OpenCodeProviderCatalog> {
+        self.catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cache_key)
+            .filter(|cached| {
+                cached.generation == self.invalidation_generation()
+                    && cached
+                        .executable_revision
+                        .as_deref()
+                        .is_none_or(|stored| stored == executable_revision)
+            })
+            .map(|cached| cached.catalog.clone())
+    }
+
     /// Records that a background discovery of `cache_key`, started under `generation`, failed.
     /// A discovery against settings an account change has since replaced says nothing about
     /// the new ones, so its failure is dropped. Checked under the failures lock, which

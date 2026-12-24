@@ -1,5 +1,5 @@
 //! MP-08 / MP-10 / MP-11: conditional public catalogs; ordinary kernel authority.
-use super::provider_catalog_control::CatalogRead;
+use super::provider_catalog_control::{CatalogRead, CatalogReadMode};
 use crate::error::DaemonError;
 use crate::local::{
     ClientCatalogRevisions, ClientCatalogSnapshot, GetClientCatalogSnapshotRequest,
@@ -17,7 +17,17 @@ pub(super) async fn catalog_revisions(
     owner: &str,
     request: GetProviderCatalogRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let snapshot = load(providers, config, accounts, owner, request, false, None).await?;
+    let snapshot = load(
+        providers,
+        config,
+        accounts,
+        owner,
+        request,
+        CatalogReadMode::Silent,
+        false,
+        None,
+    )
+    .await?;
     Ok(LocalDaemonResponse::ClientCatalogRevisions {
         revisions: snapshot.revisions,
     })
@@ -31,19 +41,19 @@ pub(super) async fn catalog_snapshot(
     request: GetClientCatalogSnapshotRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let known = request.known;
-    let is_cold_open = known.is_none();
     let mut snapshot = load(
         providers,
         config,
         accounts,
         owner,
         request.scope,
+        CatalogReadMode::Passive,
         true,
         known.as_ref(),
     )
     .await?;
-    // A failed scoped lookup must not trigger machine discovery.
-    accounts.request_discovery(is_cold_open);
+    // Unlocking, reconnecting, or reloading a page must never wake machine
+    // provider discovery (boot discovery and explicit auth changes handle it).
     if let Some(known) = known {
         if known.provider_accounts == snapshot.revisions.provider_accounts {
             snapshot.provider_accounts = None;
@@ -67,18 +77,20 @@ async fn load(
     accounts: &crate::account_profile::ProviderAccountProfileRegistry,
     owner: &str,
     request: GetProviderCatalogRequest,
+    mode: CatalogReadMode,
     allow_stale: bool,
     known: Option<&ClientCatalogRevisions>,
 ) -> Result<ClientCatalogSnapshot, DaemonError> {
     let owner =
         crate::account_profile::provider_account_authority_owner_user_id(&config.snapshot(), owner);
     let provider = request.provider.clone();
-    let catalog = super::provider_catalog_control::read_catalog(
+    let catalog = super::provider_catalog_control::read_catalog_with_mode(
         providers,
         config,
         accounts,
         &owner,
         request,
+        mode,
         allow_stale,
         known.is_some(),
     )

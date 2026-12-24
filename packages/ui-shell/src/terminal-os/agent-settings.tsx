@@ -198,7 +198,16 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
     const profile = profiles.find(profile => profile.profile_id === config.accountProfile) ?? (config.accountProfile === "default" ? profiles.find(profile => profile.is_default) : undefined)
     return (profile ? providerAccountOptionLabel(profile, Date.now(), config.model) : "") || (config.accountProfile === "default" ? "Default" : config.accountProfile)
   }
-  const warm = (field: AgentMenuField) => { if (field === "worktree" && config?.workspaceId) navigator.warmLaunch(agent.kernelId, undefined, config.workspaceId) }
+  const warm = (field: AgentMenuField) => {
+    if (field === "worktree" && config?.workspaceId) {
+      navigator.warmLaunch(agent.kernelId, undefined, config.workspaceId)
+    } else if (field === "model" || field === "account" || field === "effort") {
+      const scope = config && (hasNamedProvider(config.provider) || config.workerKernelId)
+        ? { provider: hasNamedProvider(config.provider) ? config.provider : "", account: config.accountProfile, ...(config.workerKernelId ? { workerKernelId: config.workerKernelId } : {}) }
+        : undefined
+      navigator.warmLaunch(agent.kernelId, scope, undefined, { refresh: true })
+    }
+  }
   // A setting taken while the agent's turn runs shows its new value and says it applies after this turn.
   const afterTurn = (field: AgentMenuField) => {
     if (given || field === "worktree") return false

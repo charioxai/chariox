@@ -109,7 +109,7 @@ const memoryStorage = (): ClientStorage & { values: Map<string, string> } => {
 }
 const agentsOf = (status: "working" | "idle"): AgentsState => ({ k: { r: [{ kernelId: kernelId("k"), roomId: "r", id: "a", agentRef: "a", name: "A", provider: "codex", model: null, role: "regular", status, working: status === "working", unread: false, hidden: false, location: null, slice: null, runsOnKernelId: null, createdAtMs: null, lastPromptAtMs: null }] } })
 const kernelsOf = (...items: ReturnType<typeof readyKernel>[]) => createStore<KernelsState>({ order: items.map(i => i.id), byId: Object.fromEntries(items.map(i => [i.id, i])) as KernelsState["byId"] })
-const linkFactory = (answer: () => unknown, status: KernelLinkStatus = { state: "ready", protocol: 770 }) => {
+const linkFactory = (answer: (request: Record<string, unknown>) => unknown, status: KernelLinkStatus = { state: "ready", protocol: 770 }) => {
   const links: FakeLink[] = []
   return { links, openViewLink: (id: ReturnType<typeof kernelId>) => { const link = new FakeLink(id); link.setStatus(status); link.answer = answer; links.push(link); return link } }
 }
@@ -261,17 +261,23 @@ test("MP-08 provider usage is read at open, then only while its menu is open: wh
   const { links, openViewLink } = linkFactory(accountsReply)
   const usage = providerUsageForNavigator({ kernels: kernelsOf(readyKernel("k", "Home")), agents, directoryPhase, accountIdentities, openViewLink }, { storage: memoryStorage(), principal: "p" })
   usage.start(); await settle()
-  assert.equal(links[0]!.requests.length, 1)
+  const snapshotRequests = () => links[0]!.requests.filter(request => "GetProviderUsageSnapshot" in request).length
+  const profileRequests = () => links[0]!.requests.filter(request => "ListProviderAccountProfiles" in request).length
+  assert.equal(snapshotRequests(), 1)
+  assert.equal(profileRequests(), 0, "passive connect/unlock must not trigger active account/usage renewal")
   agents.update(() => agentsOf("working")); links[0]!.emit({ event: "provider_catalog_changed" }); await settle()
   agents.update(() => agentsOf("idle")); await settle()
-  assert.equal(links[0]!.requests.length, 1, "a turn that ends under closed buttons shows nothing new")
+  assert.equal(snapshotRequests(), 1, "a turn that ends under closed buttons shows nothing new")
+  assert.equal(profileRequests(), 0)
   usage.setMenuOpen(true); usage.setMenuOpen(true); await settle()
-  assert.equal(links[0]!.requests.length, 2)
+  assert.equal(snapshotRequests(), 2)
+  assert.equal(profileRequests(), 1, "opening the usage menu triggers one active renewal before reading the snapshot")
   agents.update(() => agentsOf("working")); agents.update(() => agentsOf("idle")); await settle()
-  assert.equal(links[0]!.requests.length, 3)
+  assert.equal(snapshotRequests(), 3)
+  assert.equal(profileRequests(), 1, "turn-end refresh under open menu reads snapshot without extra active probe")
   usage.setMenuOpen(false)
   agents.update(() => agentsOf("working")); agents.update(() => agentsOf("idle")); await settle()
-  assert.equal(links[0]!.requests.length, 3)
+  assert.equal(snapshotRequests(), 3)
   usage.close()
 })
 
@@ -533,7 +539,11 @@ test("row 1095: provider usage tracks per-account observedAtMs, monotonic revisi
     [makeAccount(8, sixHoursAgo)],
     [makeAccount(42, now - 10_000)],
   ]
-  const { links, openViewLink } = linkFactory(() => ({ ProviderUsageSnapshot: { accounts: replies[Math.min(replyIndex++, replies.length - 1)] } }))
+  const { links, openViewLink } = linkFactory(request => "ListProviderAccountProfiles" in request
+    ? { ProviderAccountProfilesListed: { profiles: [] } }
+    : { ProviderUsageSnapshot: { accounts: replies[Math.min(replyIndex++, replies.length - 1)] } })
+  const snapshotCount = () => links[0]!.requests.filter(request => "GetProviderUsageSnapshot" in request).length
+  const activeCount = () => links[0]!.requests.filter(request => "ListProviderAccountProfiles" in request).length
   const usage = providerUsageForNavigator(
     { kernels: kernelsOf(readyKernel("k", "Mac", { link: { state: "ready", protocol: 770 } })), agents: createStore<AgentsState>(agentsOf("idle")), directoryPhase, accountIdentities, openViewLink },
     { storage, principal: "person" },
@@ -543,7 +553,8 @@ test("row 1095: provider usage tracks per-account observedAtMs, monotonic revisi
     assert.deepEqual(usage.state.get().accountUsageFreshness["k:claude:mac"], { observedAtMs: sixHoursAgo, windowMs: fiveHoursMs, resetsAtMs: null, availabilityStale: true })
     usage.start()
     await settle()
-    assert.equal(links[0]!.requests.length, 1)
+    assert.equal(snapshotCount(), 1)
+    assert.equal(activeCount(), 0, "initial passive usage read must not send ListProviderAccountProfiles")
     assert.deepEqual(usage.state.get().accountUsageFreshness["k:claude:mac"], { observedAtMs: sixHoursAgo, windowMs: fiveHoursMs, resetsAtMs: null, availabilityStale: false })
 
     // The answered reading is older than its 5-hour window, so refreshIfStale reads it again once.
@@ -551,29 +562,31 @@ test("row 1095: provider usage tracks per-account observedAtMs, monotonic revisi
     // Cooldown prevents spamming while revision hasn't moved yet.
     assert.equal(usage.refreshIfStale(kernelId("k"), now + 1_000), false)
     await settle()
-    assert.equal(links[0]!.requests.length, 2)
+    assert.equal(snapshotCount(), 2)
+    assert.equal(activeCount(), 1, "refreshIfStale sends active renewal before reading the snapshot")
     assert.equal(usage.state.get().accountSummaries["k:claude:mac"]?.used_percent, 42)
     assert.deepEqual(usage.state.get().accountUsageFreshness["k:claude:mac"], { observedAtMs: now - 10_000, windowMs: fiveHoursMs, resetsAtMs: null, availabilityStale: false })
 
     // Inside its window the confirmed reading is fresh, even 2 h later: no redundant read.
     assert.equal(usage.refreshIfStale(kernelId("k"), now), false)
     assert.equal(usage.refreshIfStale(kernelId("k"), now + 2 * 60 * 60_000), false)
-    assert.equal(links[0]!.requests.length, 2)
+    assert.equal(snapshotCount(), 2)
 
     // Once its window has passed it is read again; each answer advances the revision, so the cooldown does not hold back the next stale read.
     const windowPassed = now - 10_000 + fiveHoursMs + 1
     assert.equal(usage.refreshIfStale(kernelId("k"), windowPassed), true)
     assert.equal(usage.refreshIfStale(kernelId("k"), windowPassed), false, "same revision stays in cooldown")
     await settle()
-    assert.equal(links[0]!.requests.length, 3)
+    assert.equal(snapshotCount(), 3)
     assert.equal(usage.refreshIfStale(kernelId("k"), windowPassed), true, "a new revision ends the cooldown")
     await settle()
-    assert.equal(links[0]!.requests.length, 4)
+    assert.equal(snapshotCount(), 4)
   } finally { usage.close() }
 
   // Unknown observed_at_ms (missing) is NEVER treated as fresh and triggers refreshIfStale.
   let unknownCalls = 0
-  const unknownFactory = linkFactory(() => {
+  const unknownFactory = linkFactory(request => {
+    if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfilesListed: { profiles: [] } }
     unknownCalls += 1
     return { ProviderUsageSnapshot: { accounts: [unknownCalls === 1 ? makeAccount(8, undefined) : makeAccount(35, now)] } }
   })

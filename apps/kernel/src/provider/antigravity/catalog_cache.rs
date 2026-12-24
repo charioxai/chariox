@@ -9,7 +9,7 @@
 //! fresh probe.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ use crate::provider::OpenCodeProviderCatalog;
 
 use super::{ANTIGRAVITY_APP_DATA_DIR_NAME, ANTIGRAVITY_GEMINI_DIR_ENV};
 
-const ANTIGRAVITY_CATALOG_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const ANTIGRAVITY_CATALOG_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 const CACHE_SCHEMA_VERSION: u32 = 1;
 const CATALOG_CACHE_DIR: &str = "cache/antigravity-catalog";
 
@@ -58,6 +58,7 @@ struct DiskCatalogEntry {
 
 #[derive(Clone)]
 struct MemoryCatalogEntry {
+    fetched_at: Instant,
     expires_at: Instant,
     fingerprint: AntigravityCatalogFingerprint,
     catalog: OpenCodeProviderCatalog,
@@ -70,6 +71,7 @@ struct AntigravityCatalogCacheState {
     profile_generation: BTreeMap<(String, String), u64>,
     invalidated_at_unix_ms: BTreeMap<(String, String), u64>,
     known_disk_paths: BTreeMap<(String, String), BTreeSet<PathBuf>>,
+    in_flight: BTreeMap<(PathBuf, String, String), Weak<Mutex<()>>>,
 }
 
 static ANTIGRAVITY_CATALOG_CACHE: OnceLock<Mutex<AntigravityCatalogCacheState>> = OnceLock::new();
@@ -79,6 +81,43 @@ fn lock_cache() -> std::sync::MutexGuard<'static, AntigravityCatalogCacheState> 
         .get_or_init(|| Mutex::new(AntigravityCatalogCacheState::default()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn catalog_flight_lock(mem_key: &(PathBuf, String, String)) -> Arc<Mutex<()>> {
+    let mut state = lock_cache();
+    state.in_flight.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = state.in_flight.get(mem_key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    state
+        .in_flight
+        .insert(mem_key.clone(), Arc::downgrade(&lock));
+    lock
+}
+
+fn memory_entry_fresh(
+    entry: &MemoryCatalogEntry,
+    fingerprint: &AntigravityCatalogFingerprint,
+    max_age: Option<Duration>,
+) -> bool {
+    entry.fingerprint == *fingerprint
+        && Instant::now() < entry.expires_at
+        && max_age.is_none_or(|limit| entry.fetched_at.elapsed() < limit)
+}
+
+fn disk_entry_within_max_age(
+    cached_at_unix_ms: u64,
+    now_unix_ms: u64,
+    max_age: Option<Duration>,
+) -> bool {
+    let Some(limit) = max_age else {
+        return true;
+    };
+    if cached_at_unix_ms > now_unix_ms {
+        return false;
+    }
+    u128::from(now_unix_ms - cached_at_unix_ms) < limit.as_millis()
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -226,13 +265,37 @@ fn is_cacheable_catalog(catalog: &OpenCodeProviderCatalog) -> bool {
 /// Returns a cached live Antigravity model catalog when the executable
 /// revision, account config/token stamps, and TTL match; otherwise runs
 /// `probe` and caches any authenticated `Some(catalog)` result in memory and
-/// on disk.
+/// on disk. Concurrent misses for the same account share one in-flight probe.
+#[cfg(test)]
 pub(super) fn load_or_probe_antigravity_catalog<F>(
     state_root: &Path,
     executable: &Path,
     owner_user_id: &str,
     account_profile: &str,
     environment: &BTreeMap<String, String>,
+    probe: F,
+) -> Option<OpenCodeProviderCatalog>
+where
+    F: FnOnce() -> Option<OpenCodeProviderCatalog>,
+{
+    load_or_probe_antigravity_catalog_with_max_age(
+        state_root,
+        executable,
+        owner_user_id,
+        account_profile,
+        environment,
+        None,
+        probe,
+    )
+}
+
+pub(super) fn load_or_probe_antigravity_catalog_with_max_age<F>(
+    state_root: &Path,
+    executable: &Path,
+    owner_user_id: &str,
+    account_profile: &str,
+    environment: &BTreeMap<String, String>,
+    max_age: Option<Duration>,
     probe: F,
 ) -> Option<OpenCodeProviderCatalog>
 where
@@ -251,10 +314,24 @@ where
     let profile_key = (owner_user_id.to_string(), account_profile.to_string());
     let path = disk_path(state_root, owner_user_id, account_profile);
 
+    {
+        let state = lock_cache();
+        if let Some(entry) = state.catalog.get(&mem_key) {
+            if memory_entry_fresh(entry, &fingerprint, max_age) {
+                return Some(entry.catalog.clone());
+            }
+        }
+    }
+
+    let flight_lock = catalog_flight_lock(&mem_key);
+    let _flight = flight_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     let start_generation = {
         let state = lock_cache();
         if let Some(entry) = state.catalog.get(&mem_key) {
-            if entry.fingerprint == fingerprint && Instant::now() < entry.expires_at {
+            if memory_entry_fresh(entry, &fingerprint, max_age) {
                 return Some(entry.catalog.clone());
             }
         }
@@ -273,10 +350,14 @@ where
             if disk_entry.schema_version == CACHE_SCHEMA_VERSION
                 && disk_entry.fingerprint == fingerprint
                 && is_cacheable_catalog(&disk_entry.catalog)
+                && disk_entry_within_max_age(disk_entry.cached_at_unix_ms, now_ms, max_age)
             {
                 if let Some(remaining) =
                     remaining_disk_ttl(disk_entry.cached_at_unix_ms, now_ms, floor)
                 {
+                    let elapsed =
+                        Duration::from_millis(now_ms.saturating_sub(disk_entry.cached_at_unix_ms));
+                    let now = Instant::now();
                     state
                         .known_disk_paths
                         .entry(profile_key)
@@ -285,7 +366,8 @@ where
                     state.catalog.insert(
                         mem_key,
                         MemoryCatalogEntry {
-                            expires_at: Instant::now() + remaining,
+                            fetched_at: now.checked_sub(elapsed).unwrap_or(now),
+                            expires_at: now + remaining,
                             fingerprint,
                             catalog: disk_entry.catalog.clone(),
                             disk_path: path,
@@ -316,6 +398,7 @@ where
             if let Ok(payload) = serde_json::to_vec(&disk_entry) {
                 persist_json(&path, &payload);
             }
+            let now = Instant::now();
             state
                 .known_disk_paths
                 .entry(profile_key)
@@ -324,7 +407,8 @@ where
             state.catalog.insert(
                 mem_key,
                 MemoryCatalogEntry {
-                    expires_at: Instant::now() + ANTIGRAVITY_CATALOG_CACHE_TTL,
+                    fetched_at: now,
+                    expires_at: now + ANTIGRAVITY_CATALOG_CACHE_TTL,
                     fingerprint,
                     catalog: catalog.clone(),
                     disk_path: path,
@@ -633,5 +717,69 @@ mod tests {
             remaining_disk_ttl(1001, 1500, Some(1000)),
             Some(Duration::from_millis(ttl_ms - 499))
         );
+    }
+
+    #[test]
+    fn concurrent_antigravity_catalog_misses_share_one_probe() {
+        use std::sync::Barrier;
+
+        let temp = TestTempDir::new("antigravity-catalog-single-flight");
+        let state_root = temp.path().join("state");
+        let gemini_dir = temp.path().join("gemini");
+        std::fs::create_dir_all(gemini_dir.join(ANTIGRAVITY_APP_DATA_DIR_NAME)).unwrap();
+        let fake_bin = temp.path().join("agy");
+        std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+        let env = BTreeMap::from([
+            (
+                ANTIGRAVITY_GEMINI_DIR_ENV.to_string(),
+                gemini_dir.display().to_string(),
+            ),
+            ("HOME".to_string(), temp.path().display().to_string()),
+        ]);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let state_root = state_root.clone();
+                let fake_bin = fake_bin.clone();
+                let env = env.clone();
+                let calls = Arc::clone(&calls);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_probe_antigravity_catalog(
+                        &state_root,
+                        &fake_bin,
+                        "owner-agsf",
+                        "default",
+                        &env,
+                        || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(80));
+                            Some(sample_catalog("gemini-4-carbon", true))
+                        },
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(
+                handle
+                    .join()
+                    .unwrap()
+                    .default
+                    .get("antigravity")
+                    .map(String::as_str),
+                Some("gemini-4-carbon")
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent Antigravity catalog misses for one account must share one probe"
+        );
+        invalidate_profile_disk_and_memory("owner-agsf", "default");
     }
 }

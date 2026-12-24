@@ -9,7 +9,7 @@
 //! fresh query.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ use crate::error::DaemonError;
 use crate::provider::skill_inventory::NativeSkillCandidate;
 use crate::provider::OpenCodeProviderCatalog;
 
-const OPENCODE_CATALOG_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const OPENCODE_CATALOG_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 const CACHE_SCHEMA_VERSION: u32 = 1;
 const CATALOG_CACHE_DIR: &str = "cache/opencode-catalog";
 const SKILLS_CACHE_DIR: &str = "cache/opencode-skills";
@@ -65,6 +65,9 @@ struct DiskCatalogEntry {
 
 #[derive(Clone)]
 struct MemoryCatalogEntry {
+    fetched_at: Instant,
+    #[cfg(test)]
+    aged_by: Duration,
     expires_at: Instant,
     fingerprint: OpenCodeAccountFingerprint,
     catalog: OpenCodeProviderCatalog,
@@ -108,6 +111,7 @@ struct OpenCodeCacheState {
     /// served even if another cache root was not yet loaded into memory.
     invalidated_at_unix_ms: BTreeMap<(String, String), u64>,
     known_disk_paths: BTreeMap<(String, String), BTreeSet<PathBuf>>,
+    in_flight: BTreeMap<(PathBuf, String, String), Weak<Mutex<()>>>,
 }
 
 static OPENCODE_CACHE: OnceLock<Mutex<OpenCodeCacheState>> = OnceLock::new();
@@ -120,6 +124,55 @@ fn lock_cache() -> std::sync::MutexGuard<'static, OpenCodeCacheState> {
     cache_state()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn catalog_flight_lock(mem_key: &(PathBuf, String, String)) -> Arc<Mutex<()>> {
+    let mut state = lock_cache();
+    state.in_flight.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = state.in_flight.get(mem_key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    state
+        .in_flight
+        .insert(mem_key.clone(), Arc::downgrade(&lock));
+    lock
+}
+
+fn memory_entry_fresh(
+    entry: &MemoryCatalogEntry,
+    fingerprint: &OpenCodeAccountFingerprint,
+    max_age: Option<Duration>,
+) -> bool {
+    #[cfg(test)]
+    let age = entry.fetched_at.elapsed().saturating_add(entry.aged_by);
+    #[cfg(not(test))]
+    let age = entry.fetched_at.elapsed();
+    let unexpired = {
+        #[cfg(test)]
+        {
+            Instant::now() < entry.expires_at && age < OPENCODE_CATALOG_CACHE_TTL
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now() < entry.expires_at
+        }
+    };
+    entry.fingerprint == *fingerprint && unexpired && max_age.is_none_or(|limit| age < limit)
+}
+
+fn disk_entry_within_max_age(
+    cached_at_unix_ms: u64,
+    now_unix_ms: u64,
+    max_age: Option<Duration>,
+) -> bool {
+    let Some(limit) = max_age else {
+        return true;
+    };
+    if cached_at_unix_ms > now_unix_ms {
+        return false;
+    }
+    u128::from(now_unix_ms - cached_at_unix_ms) < limit.as_millis()
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -324,24 +377,38 @@ pub(crate) fn expire_opencode_catalog_cache_for_test(
     owner_user_id: &str,
     account_profile: &str,
 ) {
+    age_opencode_catalog_cache_for_test(
+        state_root,
+        owner_user_id,
+        account_profile,
+        OPENCODE_CATALOG_CACHE_TTL + Duration::from_secs(60),
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn age_opencode_catalog_cache_for_test(
+    state_root: &Path,
+    owner_user_id: &str,
+    account_profile: &str,
+    age: Duration,
+) {
     let mem_key = (
         state_root.to_path_buf(),
         owner_user_id.to_string(),
         account_profile.to_string(),
     );
-    let past = Instant::now()
-        .checked_sub(Duration::from_secs(1))
-        .unwrap_or_else(Instant::now);
     {
         let mut state = lock_cache();
         if let Some(entry) = state.catalog.get_mut(&mem_key) {
-            entry.expires_at = past;
+            entry.aged_by = entry.aged_by.saturating_add(age);
         }
     }
     let disk_path = catalog_disk_path(state_root, owner_user_id, account_profile);
     if let Ok(bytes) = std::fs::read(&disk_path) {
         if let Ok(mut entry) = serde_json::from_slice::<DiskCatalogEntry>(&bytes) {
-            entry.cached_at_unix_ms = 1;
+            let now_ms = crate::session::unix_epoch_ms();
+            let age_ms = age.as_millis().min(u128::from(u64::MAX)) as u64;
+            entry.cached_at_unix_ms = now_ms.saturating_sub(age_ms).max(1);
             if let Ok(payload) = serde_json::to_vec(&entry) {
                 let _ = crate::config::write_private_file(&disk_path, &payload);
             }
@@ -352,11 +419,36 @@ pub(crate) fn expire_opencode_catalog_cache_for_test(
 /// Returns the cached OpenCode model catalog when the executable revision,
 /// account environment, auth/config file stamps, and TTL all match; otherwise
 /// runs `fetch` and caches any non-empty successful catalog in memory and on disk.
+/// Concurrent misses for the same account share one in-flight fetch.
 pub(crate) fn load_or_fetch_opencode_catalog<F>(
     state_root: &Path,
     owner_user_id: &str,
     account_profile: &str,
     environment: &BTreeMap<String, String>,
+    fetch: F,
+) -> Result<OpenCodeProviderCatalog, DaemonError>
+where
+    F: FnOnce() -> Result<OpenCodeProviderCatalog, DaemonError>,
+{
+    load_or_fetch_opencode_catalog_with_max_age(
+        state_root,
+        owner_user_id,
+        account_profile,
+        environment,
+        None,
+        fetch,
+    )
+}
+
+/// Like `load_or_fetch_opencode_catalog`, but treats cached entries older than
+/// `max_age` as stale so an explicit model-picker open can renew the list once
+/// while keeping the 24-hour TTL for silent reads.
+pub(crate) fn load_or_fetch_opencode_catalog_with_max_age<F>(
+    state_root: &Path,
+    owner_user_id: &str,
+    account_profile: &str,
+    environment: &BTreeMap<String, String>,
+    max_age: Option<Duration>,
     fetch: F,
 ) -> Result<OpenCodeProviderCatalog, DaemonError>
 where
@@ -374,10 +466,24 @@ where
     let profile_key = (owner_user_id.to_string(), account_profile.to_string());
     let disk_path = catalog_disk_path(state_root, owner_user_id, account_profile);
 
+    {
+        let state = lock_cache();
+        if let Some(entry) = state.catalog.get(&mem_key) {
+            if memory_entry_fresh(entry, &fingerprint, max_age) {
+                return Ok(entry.catalog.clone());
+            }
+        }
+    }
+
+    let flight_lock = catalog_flight_lock(&mem_key);
+    let _flight = flight_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     let start_generation = {
         let state = lock_cache();
         if let Some(entry) = state.catalog.get(&mem_key) {
-            if entry.fingerprint == fingerprint && Instant::now() < entry.expires_at {
+            if memory_entry_fresh(entry, &fingerprint, max_age) {
                 return Ok(entry.catalog.clone());
             }
         }
@@ -396,10 +502,14 @@ where
             if disk_entry.schema_version == CACHE_SCHEMA_VERSION
                 && disk_entry.fingerprint == fingerprint
                 && !disk_entry.catalog.all.is_empty()
+                && disk_entry_within_max_age(disk_entry.cached_at_unix_ms, now_ms, max_age)
             {
                 if let Some(remaining) =
                     remaining_disk_ttl(disk_entry.cached_at_unix_ms, now_ms, floor)
                 {
+                    let elapsed =
+                        Duration::from_millis(now_ms.saturating_sub(disk_entry.cached_at_unix_ms));
+                    let now = Instant::now();
                     state
                         .known_disk_paths
                         .entry(profile_key)
@@ -408,7 +518,10 @@ where
                     state.catalog.insert(
                         mem_key,
                         MemoryCatalogEntry {
-                            expires_at: Instant::now() + remaining,
+                            fetched_at: now.checked_sub(elapsed).unwrap_or(now),
+                            #[cfg(test)]
+                            aged_by: Duration::ZERO,
+                            expires_at: now + remaining,
                             fingerprint,
                             catalog: disk_entry.catalog.clone(),
                             disk_path,
@@ -439,6 +552,7 @@ where
             if let Ok(payload) = serde_json::to_vec(&disk_entry) {
                 persist_json(&disk_path, &payload);
             }
+            let now = Instant::now();
             state
                 .known_disk_paths
                 .entry(profile_key)
@@ -447,7 +561,10 @@ where
             state.catalog.insert(
                 mem_key,
                 MemoryCatalogEntry {
-                    expires_at: Instant::now() + OPENCODE_CATALOG_CACHE_TTL,
+                    fetched_at: now,
+                    #[cfg(test)]
+                    aged_by: Duration::ZERO,
+                    expires_at: now + OPENCODE_CATALOG_CACHE_TTL,
                     fingerprint,
                     catalog: catalog.clone(),
                     disk_path,
@@ -917,5 +1034,103 @@ mod tests {
             Some(v) => std::env::set_var("CHARIOX_OPENCODE_BIN", v),
             None => std::env::remove_var("CHARIOX_OPENCODE_BIN"),
         }
+    }
+
+    #[test]
+    fn concurrent_catalog_misses_share_one_fetch_and_max_age_renews_once() {
+        use std::sync::Barrier;
+
+        crate::test_support::isolated_env_test!();
+        let temp = crate::test_support::TestTempDir::new("opencode-catalog-single-flight");
+        let state_root = temp.path().join("state");
+        let bin = fake_bin(temp.path(), "opencode", "#!/bin/sh\necho opencode v2.6.7\n");
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &bin);
+
+        let config_home = temp.path().join("xdg-config");
+        std::fs::create_dir_all(config_home.join("opencode")).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("XDG_CONFIG_HOME".into(), config_home.display().to_string());
+
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let state_root = state_root.clone();
+                let env = env.clone();
+                let fetches = Arc::clone(&fetches);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_fetch_opencode_catalog(&state_root, "owner-sf", "default", &env, || {
+                        fetches.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(80));
+                        Ok(sample_catalog("model-v1"))
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().unwrap().all[0]
+                .models
+                .contains_key("model-v1"));
+        }
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "concurrent OpenCode catalog misses for one account must share one fetch"
+        );
+
+        // Age 10 minutes: silent read (24h) still hits cache; picker max_age (5m) renews once.
+        age_opencode_catalog_cache_for_test(
+            &state_root,
+            "owner-sf",
+            "default",
+            Duration::from_secs(600),
+        );
+        let silent =
+            load_or_fetch_opencode_catalog(&state_root, "owner-sf", "default", &env, || {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(sample_catalog("unexpected"))
+            })
+            .unwrap();
+        assert!(silent.all[0].models.contains_key("model-v1"));
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        let picker_barrier = Arc::new(Barrier::new(3));
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let state_root = state_root.clone();
+                let env = env.clone();
+                let fetches = Arc::clone(&fetches);
+                let barrier = Arc::clone(&picker_barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_fetch_opencode_catalog_with_max_age(
+                        &state_root,
+                        "owner-sf",
+                        "default",
+                        &env,
+                        Some(Duration::from_secs(300)),
+                        || {
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(80));
+                            Ok(sample_catalog("model-v2"))
+                        },
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().unwrap().all[0]
+                .models
+                .contains_key("model-v2"));
+        }
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            2,
+            "concurrent picker refreshes past 5m must share exactly one renewal"
+        );
     }
 }

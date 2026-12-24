@@ -1,13 +1,14 @@
 use crate::error::DaemonError;
 use crate::local::provider_requests::{
-    load_provider_catalog, load_provider_catalog_for, provider_command_catalogs_response,
-    CatalogLoad, PROVIDER_CATALOG_CACHE_TTL,
+    load_provider_catalog_for, provider_command_catalogs_response, CatalogLoad,
+    PROVIDER_CATALOG_CACHE_TTL, PROVIDER_CATALOG_PICKER_FRESH_TTL,
 };
 use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
 use crate::runtime::projection::{
     DaemonConfigProjectionStore, FailureKept, ProviderCatalogProjectionStore,
 };
-use std::time::Instant;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 pub(crate) async fn execute_provider_catalog_request(
     provider_catalog_projection: &ProviderCatalogProjectionStore,
@@ -64,16 +65,55 @@ pub(crate) async fn execute_get_provider_catalog_request(
     owner_user_id: &str,
     request: crate::local::GetProviderCatalogRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let catalog = load_catalog(
+    let catalog = match read_catalog_with_mode(
         provider_catalog_projection,
         config_projection,
         account_profiles,
         owner_user_id,
         request,
+        CatalogReadMode::PickerRefresh(PROVIDER_CATALOG_PICKER_FRESH_TTL),
         true,
+        false,
     )
-    .await?;
+    .await?
+    {
+        CatalogRead::Loaded(catalog) | CatalogRead::LoadedStale(catalog) => catalog,
+        CatalogRead::Revalidating => {
+            unreachable!("only a caller holding a catalog may be answered while revalidating")
+        }
+    };
+    // Opening the model choice lets machine login discovery run if due.
+    account_profiles.request_discovery(false);
     Ok(LocalDaemonResponse::ProviderCatalog { catalog })
+}
+
+/// Freshness policy for a catalog read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatalogReadMode {
+    /// Passive snapshot (unlock / returning page): serve any non-provisional held
+    /// catalog whose revision still matches, regardless of age, with zero provider starts.
+    Passive,
+    /// Model picker open: if the held list is older than `fresh_ttl` (5 minutes),
+    /// return the old list at once and run one coalesced refresh per account.
+    PickerRefresh(Duration),
+    /// Silent/internal read using the 24-hour TTL.
+    Silent,
+}
+
+impl CatalogReadMode {
+    fn fresh_ttl(self) -> Duration {
+        match self {
+            Self::PickerRefresh(ttl) => ttl,
+            Self::Passive | Self::Silent => PROVIDER_CATALOG_CACHE_TTL,
+        }
+    }
+
+    fn background_load(self) -> CatalogLoad {
+        match self {
+            Self::PickerRefresh(ttl) => CatalogLoad::RefreshIfOlderThan(ttl),
+            Self::Passive | Self::Silent => CatalogLoad::Requested,
+        }
+    }
 }
 
 /// What a catalog read can honestly answer. `Revalidating` means the scope has no
@@ -214,6 +254,8 @@ pub(super) fn held_catalog(
         owner_user_id.to_string(),
         request,
         cache_key,
+        PROVIDER_CATALOG_CACHE_TTL,
+        CatalogLoad::Requested,
         FailureKept::ForAgentDiscovery,
     );
     match (stale, failure) {
@@ -234,16 +276,44 @@ pub(super) async fn read_catalog(
     allow_stale: bool,
     caller_holds_catalog: bool,
 ) -> Result<CatalogRead, DaemonError> {
+    read_catalog_with_mode(
+        provider_catalog_projection,
+        config_projection,
+        account_profiles,
+        owner_user_id,
+        request,
+        CatalogReadMode::Silent,
+        allow_stale,
+        caller_holds_catalog,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn read_catalog_with_mode(
+    provider_catalog_projection: &ProviderCatalogProjectionStore,
+    config_projection: &DaemonConfigProjectionStore,
+    account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    request: crate::local::GetProviderCatalogRequest,
+    mode: CatalogReadMode,
+    allow_stale: bool,
+    caller_holds_catalog: bool,
+) -> Result<CatalogRead, DaemonError> {
     // Preserve the admitted caller for explicit replica references. Defaults
     // and home aliases are resolved per provider below the catalog loader.
     let owner_user_id = owner_user_id.to_string();
     let cache_key = provider_catalog_cache_key(&owner_user_id, &request);
     let catalog_revision = provider_catalog_revision(account_profiles, &request);
-    if let Some(catalog) = provider_catalog_projection.get_scoped_for_revision(
-        &cache_key,
-        PROVIDER_CATALOG_CACHE_TTL,
-        &catalog_revision,
-    ) {
+    let fresh_ttl = mode.fresh_ttl();
+    let hit = match mode {
+        CatalogReadMode::Passive => {
+            provider_catalog_projection.cached_valid_for_revision(&cache_key, &catalog_revision)
+        }
+        CatalogReadMode::PickerRefresh(_) | CatalogReadMode::Silent => provider_catalog_projection
+            .get_scoped_for_revision(&cache_key, fresh_ttl, &catalog_revision),
+    };
+    if let Some(catalog) = hit {
         crate::logging::info_with_fields(
             "daemon.startup",
             "provider catalog cache hit",
@@ -265,6 +335,8 @@ pub(super) async fn read_catalog(
             owner_user_id.clone(),
             request,
             cache_key,
+            fresh_ttl,
+            mode.background_load(),
             FailureKept::No,
         );
         return Ok(match stale {
@@ -286,11 +358,14 @@ pub(super) async fn read_catalog(
     let _load_guard = provider_catalog_projection.lock_load(&cache_key).await;
     let catalog_revision = provider_catalog_revision(account_profiles, &request);
     // Another caller may have filled this scope while we waited.
-    if let Some(catalog) = provider_catalog_projection.get_scoped_for_revision(
-        &cache_key,
-        PROVIDER_CATALOG_CACHE_TTL,
-        &catalog_revision,
-    ) {
+    let after_wait_hit = match mode {
+        CatalogReadMode::Passive => {
+            provider_catalog_projection.cached_valid_for_revision(&cache_key, &catalog_revision)
+        }
+        CatalogReadMode::PickerRefresh(_) | CatalogReadMode::Silent => provider_catalog_projection
+            .get_scoped_for_revision(&cache_key, fresh_ttl, &catalog_revision),
+    };
+    if let Some(catalog) = after_wait_hit {
         return Ok(CatalogRead::Loaded(catalog));
     }
     let generation = provider_catalog_projection.invalidation_generation();
@@ -298,8 +373,9 @@ pub(super) async fn read_catalog(
     let registry = account_profiles.clone();
     let load_started = Instant::now();
     let load_owner = owner_user_id.clone();
+    let load_mode = mode.background_load();
     let catalog = crate::shutdown::spawn_blocking("provider catalog load", move || {
-        load_provider_catalog(config, registry, load_owner, request)
+        load_provider_catalog_for(config, registry, load_owner, request, load_mode)
     })
     .await
     .map_err(|error| DaemonError::LocalTransport {
@@ -379,6 +455,7 @@ pub(super) async fn warm_catalog(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refresh_provider_catalog_in_background(
     provider_catalog_projection: ProviderCatalogProjectionStore,
     config: crate::config::DaemonConfig,
@@ -386,6 +463,8 @@ fn refresh_provider_catalog_in_background(
     owner_user_id: String,
     request: crate::local::GetProviderCatalogRequest,
     cache_key: String,
+    fresh_ttl: Duration,
+    load: CatalogLoad,
     failure_kept: FailureKept,
 ) {
     let Some(generation) = provider_catalog_projection.begin_refresh(&cache_key, failure_kept)
@@ -401,7 +480,7 @@ fn refresh_provider_catalog_in_background(
         let catalog_revision = provider_catalog_revision(&registry, &request);
         if crate::shutdown::in_progress()
             || provider_catalog_projection
-                .get_scoped_for_revision(&cache_key, PROVIDER_CATALOG_CACHE_TTL, &catalog_revision)
+                .get_scoped_for_revision(&cache_key, fresh_ttl, &catalog_revision)
                 .is_some()
         {
             provider_catalog_projection.finish_refresh(&cache_key, generation, None);
@@ -418,7 +497,7 @@ fn refresh_provider_catalog_in_background(
                         message: "cancelled because kernel shutdown started".to_string(),
                     });
                 }
-                load_provider_catalog(config, registry, owner_user_id, request)
+                load_provider_catalog_for(config, registry, owner_user_id, request, load)
             })
             .await;
         let failure = match &result {
@@ -498,14 +577,50 @@ pub(crate) fn provider_catalog_revision(
     )
 }
 
+fn canonical_catalog_cache_request(
+    request: &crate::local::GetProviderCatalogRequest,
+) -> crate::local::GetProviderCatalogRequest {
+    let provider = request
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            crate::provider::canonical_provider_family(value)
+                .unwrap_or(value)
+                .to_string()
+        });
+    let mut account_profiles = BTreeMap::new();
+    for (family, profile_id) in &request.account_profiles {
+        let canonical = crate::provider::canonical_provider_family(family)
+            .unwrap_or(family.as_str())
+            .to_string();
+        if account_profiles
+            .insert(canonical, profile_id.clone())
+            .is_some()
+        {
+            return request.clone();
+        }
+    }
+    if let Some(focus) = provider.as_deref() {
+        account_profiles.retain(|family, _| family == focus);
+    }
+    crate::local::GetProviderCatalogRequest {
+        provider,
+        account_profiles,
+        execution_location: request.execution_location.clone(),
+    }
+}
+
 pub(crate) fn provider_catalog_cache_key(
     owner_user_id: &str,
     request: &crate::local::GetProviderCatalogRequest,
 ) -> String {
+    let normalized = canonical_catalog_cache_request(request);
     format!(
         "{}:{}",
         owner_user_id,
-        serde_json::to_string(request).expect("provider catalog request serializes")
+        serde_json::to_string(&normalized).expect("provider catalog request serializes")
     )
 }
 
@@ -1095,6 +1210,98 @@ sys.exit(0)
                 models_in(&catalog)
             );
         }
+        // Reopening the model picker within 5 minutes starts 0 provider servers.
+        let (serves_after_fresh_reopen, _) = read_starts();
+        assert_eq!(
+            serves_after_fresh_reopen, 1,
+            "case (b): reopening picker within 5 minutes must start 0 extra servers"
+        );
+
+        // Case (b2): at 10 minutes old (within 24h silent TTL, past 5m picker TTL),
+        // unlock still starts 0 servers, while opening the model picker really renews once.
+        crate::provider::invalidate_opencode_account_endpoint(&owner, &profile_id);
+        projection.age_all_for_test(std::time::Duration::from_secs(600));
+        crate::provider::age_opencode_catalog_cache_for_test(
+            &cache_root,
+            &owner,
+            &profile_id,
+            std::time::Duration::from_secs(600),
+        );
+        std::fs::write(&model_file, "model-v2b").unwrap();
+        reset_log();
+        let seq_10m_unlock = projection.change_sequence();
+        let _ = execute_provider_catalog_request(
+            &projection,
+            &config,
+            &registry,
+            &owner,
+            LocalDaemonRequest::GetClientCatalogSnapshot(
+                crate::local::GetClientCatalogSnapshotRequest {
+                    scope: opencode_only.clone(),
+                    known: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let unlock_10m_refresh = projection.any_refresh_in_flight();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            projection.wait_for_refreshes_to_finish(),
+        )
+        .await
+        .expect("case (b2): any background refresh started by 10m unlock must finish");
+        assert!(
+            !unlock_10m_refresh
+                && read_starts().0 == 0
+                && projection.change_sequence() == seq_10m_unlock,
+            "case (b2): unlock at 10 minutes old must still start 0 servers and 0 refreshes"
+        );
+
+        let seq_10m = projection.change_sequence();
+        let resp_10m = execute_get_provider_catalog_request(
+            &projection,
+            &config,
+            &registry,
+            &owner,
+            opencode_only.clone(),
+        )
+        .await
+        .unwrap();
+        let LocalDaemonResponse::ProviderCatalog { catalog: immediate } = resp_10m else {
+            panic!("catalog expected");
+        };
+        assert!(
+            models_in(&immediate).iter().any(|m| m == "model-v2"),
+            "case (b2): 10m picker open must show old model-v2 at once"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            projection.wait_for_change_after(seq_10m),
+        )
+        .await
+        .expect("case (b2): 10m picker open must renew and notify");
+        let (serves_10m, _) = read_starts();
+        assert_eq!(
+            serves_10m, 1,
+            "case (b2): 10m picker open must start exactly 1 server"
+        );
+        let resp_10m_after = execute_get_provider_catalog_request(
+            &projection,
+            &config,
+            &registry,
+            &owner,
+            opencode_only.clone(),
+        )
+        .await
+        .unwrap();
+        let LocalDaemonResponse::ProviderCatalog { catalog: renewed } = resp_10m_after else {
+            panic!("catalog expected");
+        };
+        assert!(
+            models_in(&renewed).iter().any(|m| m == "model-v2b"),
+            "case (b2): renewed list must replace old list with model-v2b"
+        );
 
         // Case (c): after sign-in/sign-out and after a new provider binary version,
         // the next look at the list is right.

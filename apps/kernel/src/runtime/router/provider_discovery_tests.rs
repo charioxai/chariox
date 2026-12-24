@@ -419,8 +419,8 @@ fn row1435_failed_and_known_catalog_snapshots_do_not_request_discovery_or_redund
         "failed catalog snapshot must not request provider discovery"
     );
 
-    // A valid cold open (known: None) requests discovery once; a subsequent incremental
-    // snapshot with known revisions must not request discovery again.
+    // Neither a fresh/reloaded snapshot (known: None) nor an incremental snapshot
+    // (known: Some) may trigger machine provider discovery on unlock or page load.
     let cold = match harness
         .dispatch(LocalDaemonRequest::GetClientCatalogSnapshot(
             crate::local::GetClientCatalogSnapshotRequest {
@@ -433,15 +433,17 @@ fn row1435_failed_and_known_catalog_snapshots_do_not_request_discovery_or_redund
         LocalDaemonResponse::ClientCatalogSnapshot { snapshot } => snapshot,
         other => panic!("unexpected {other:?}"),
     };
-    let drained = harness.block_on_test_task(async {
-        tokio::time::timeout(
-            Duration::from_millis(50),
-            registry.wait_for_discovery_request(),
-        )
-        .await
-        .is_ok()
+    let cold_triggered = harness.block_on_test_task(async {
+        tokio::select! {
+            biased;
+            () = registry.wait_for_discovery_request() => true,
+            () = std::future::ready(()) => false,
+        }
     });
-    assert!(drained, "cold open must request discovery once");
+    assert!(
+        !cold_triggered,
+        "catalog snapshot with known: None must not trigger provider discovery"
+    );
 
     let _ = harness
         .dispatch(LocalDaemonRequest::GetClientCatalogSnapshot(
@@ -452,12 +454,11 @@ fn row1435_failed_and_known_catalog_snapshots_do_not_request_discovery_or_redund
         ))
         .unwrap();
     let incremental_triggered = harness.block_on_test_task(async {
-        tokio::time::timeout(
-            Duration::from_millis(50),
-            registry.wait_for_discovery_request(),
-        )
-        .await
-        .is_ok()
+        tokio::select! {
+            biased;
+            () = registry.wait_for_discovery_request() => true,
+            () = std::future::ready(()) => false,
+        }
     });
     assert!(
         !incremental_triggered,
