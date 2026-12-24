@@ -77,6 +77,10 @@ ${shell} :is(.phone-incall-primary,.incoming-call-screen-actions):not(.phone-con
   backdrop-filter: none;
 }
 .terminal-os[data-look] :is(.shell .call-layer, .call-layer) { --muted: var(--glass-secondary); }
+.terminal-os[data-look] :is(.shell .call-layer, .call-layer) :is(.incoming-call-screen-badge, .incoming-call-screen-actions > button.button-secondary:not(:hover, :focus, [aria-pressed=true])) {
+  background: var(--card-glass);
+  border-color: var(--edge);
+}
 `
 
 /* Both pages of a call, the person's part and the agent's, have the same buttons in the same places: a finger never

@@ -2790,6 +2790,16 @@ test("active Agent Call row-2 Take over and Hang up buttons lock to identical 68
     /:is\(\.phone-incall-primary,\s*\.incoming-call-screen-actions\):not\(\.phone-conversation-actions\)\s*>\s*button\s*\{[^}]*border-radius:\s*calc\(var\(--density-radius\) \* 1\.5\);[^}]*corner-shape:\s*round;/,
     "ringing action buttons stay evenly round on both open (.shell) and locked (.call-layer) phones across looks",
   )
+  assert.doesNotMatch(
+    materialSurfaces,
+    /\.incoming-call-screen-badge/,
+    "materialSurfaces does not tint the ringing phone badge with var(--mist)",
+  )
+  assert.match(
+    css,
+    /\.terminal-os\[data-look\] :is\(\.shell \.call-layer, \.call-layer\) :is\(\.incoming-call-screen-badge, \.incoming-call-screen-actions > button\.button-secondary:not\(:hover, :focus, \[aria-pressed=true\]\)\)\s*\{[^}]*background:\s*var\(--card-glass\);/,
+    "ringing phone badge and secondary action button share the call screen's var(--card-glass) fill on both open and locked phones",
+  )
 })
 
 test("reconnecting call banners render a quiet Reconnecting badge and disable call actions across full-screen, desktop agent, remote audio, and person call banners", async t => {
