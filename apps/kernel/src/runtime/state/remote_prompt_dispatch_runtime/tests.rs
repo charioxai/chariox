@@ -23,8 +23,8 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
 
 mod harvest_route;
-mod inline_acknowledgement;
 mod rejection_settlement_tests;
+mod successor_acknowledgement;
 
 #[derive(Clone)]
 struct ClaimTestRelayLifecycleProbe {
@@ -7981,6 +7981,19 @@ mod lost_worker_run {
         ))
     }
 
+    /// The test takes home's place in following the turn: a home still asking its worker keeps
+    /// running, and a test that restarts it must let it stop.
+    pub(super) fn follow_in_place_of_home(
+        fixture: &ReceiptReconciliationFixture,
+    ) -> RemotePromptProjectionDrainClaim {
+        RemotePromptProjectionDrainClaim::try_acquire(
+            Arc::clone(&fixture.runtime.owned.remote_prompt_projection_drains),
+            &fixture.session_id,
+            &fixture.agent_id,
+        )
+        .expect("nobody follows the turn yet")
+    }
+
     /// The fake worker answers home's drain with the lease gone, then accepts
     /// home's queued successor.
     pub(super) async fn lose_the_accepted_turn(
@@ -8337,6 +8350,7 @@ mod lost_worker_run {
         let lost_run = "worker-run-lost";
         let fixture = delivered_fixture(&relay_url, "lost-run", lost_run).await;
         let config = fixture.app.lock().await.config().clone();
+        let _following = follow_in_place_of_home(&fixture);
         lose_the_accepted_turn(listener, &fixture, lost_run).await;
         let successor_prompt_id = fixture.successor_prompt_id.clone();
 
