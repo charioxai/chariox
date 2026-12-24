@@ -1573,6 +1573,7 @@ enum Accept {
     ComesLate,
 }
 
+const ASKED: &str = "modem: asked to accept";
 const ACCEPTED: &str = "modem: accepted";
 const ENDED: &str = "modem: ended";
 
@@ -1662,12 +1663,13 @@ impl ModemBackend for ModemOnTheCardsLog {
     fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
         let (modem_id, call_id) = (modem_id.to_string(), call_id.to_string());
         Box::pin(async move {
+            Self::write(&self.log, ASKED);
             let code = match self.accept {
                 Accept::Refused => "calls_modem_command_failed",
                 Accept::ComesLate => "calls_modem_unavailable",
                 Accept::Taken | Accept::AnswerLost | Accept::ThenSilent => {
-                    Self::write(&self.log, ACCEPTED);
                     let call = self.inner.accept_call(&modem_id, &call_id).await?;
+                    Self::write(&self.log, ACCEPTED);
                     if self.accept == Accept::Taken {
                         return Ok(call);
                     }
@@ -1741,6 +1743,22 @@ impl Phone {
         );
         service.unaccepted_retry_delays = retry_delays;
         (service.into_arc(), inner, backend)
+    }
+
+    /// For each time the modem was asked to accept a call: whether the microphone was on.
+    fn microphone_when_asked(&self) -> Vec<bool> {
+        let switch = format!("{MIC_MUX}=");
+        let (mut on, mut asked) = (true, Vec::new());
+        for line in self.log("cset.log") {
+            match line.strip_prefix(&switch) {
+                Some("ZERO") => on = false,
+                Some("cut ignored") => {}
+                Some(_) => on = true,
+                None if line == ASKED => asked.push(on),
+                None => {}
+            }
+        }
+        asked
     }
 
     /// The moments from accepting to the end at which the microphone was on the line, each with what put it there.
@@ -1868,6 +1886,77 @@ async fn row_1904_a_refused_accept_leaves_the_call_ringing_with_the_sound_given_
         phone.log("busctl.log"),
         vec![select_mode(1), select_mode(0)]
     );
+}
+
+/// The modem refuses a tap that came too early and lists the call again (row 1794): the microphone is off at both tries,
+/// and Mute and Hang up reach the audio of the call that was accepted.
+#[tokio::test]
+async fn row_1904_the_microphone_is_off_at_the_second_try_too() {
+    let phone = Phone::with_live_profile("calls-1904-second-try");
+    let (service, modem, _) = phone.service_on_one_log(Accept::Taken);
+    let before = phone.mixer();
+    let (call_id, first) = ring_known(&service, &modem).await;
+    modem.refuse_accepts([listed_again()]);
+
+    let mut tracked = service.begin_answer(&call_id).unwrap();
+    let (accepted, bridge) = service
+        .answer_ringing(&call_id, &mut tracked, CallAudioUse::KernelVoice)
+        .await
+        .expect("the second try");
+
+    assert_ne!(accepted.id, first);
+    assert_eq!(modem.accept_history(), [first, accepted.id.clone()]);
+    assert_eq!(bridge.unwrap().call_id, accepted.id);
+    assert_eq!(phone.microphone_when_asked(), [false, false]);
+    service
+        .bridge
+        .set_audio_route(&accepted.id, true, false)
+        .expect("Mute reaches the call");
+    service
+        .hangup_call("0", &accepted.id)
+        .await
+        .expect("hang up");
+    assert_eq!(phone.microphone_on_the_line(), Vec::<String>::new());
+    assert_eq!(phone.mixer(), before, "given back after the end");
+}
+
+/// Refused twice and listed once more: the call rings on, and its sound is given back.
+#[tokio::test]
+async fn row_1904_a_call_refused_twice_rings_on_with_the_sound_given_back() {
+    let phone = Phone::with_live_profile("calls-1904-refused-twice");
+    let (service, modem, _) = phone.service_on_one_log(Accept::Taken);
+    let before = phone.mixer();
+    let (call_id, _) = ring_known(&service, &modem).await;
+    modem.refuse_accepts([listed_again(), listed_again()]);
+
+    let mut tracked = service.begin_answer(&call_id).unwrap();
+    service
+        .answer_ringing(&call_id, &mut tracked, CallAudioUse::KernelVoice)
+        .await
+        .expect_err("no third try");
+
+    assert_eq!(phone.microphone_when_asked(), [false, false]);
+    assert_eq!(phone.mixer(), before);
+    assert_eq!(
+        modem.get_call("0", &tracked.modem_call_id).unwrap().state,
+        ModemCallState::RingingIn
+    );
+    assert!(service.active_calls().is_empty());
+}
+
+async fn ring_known(service: &CallService, modem: &MockModemBackend) -> (String, String) {
+    service.watch_modem().await;
+    let call = modem.simulate_incoming_call("0", "+14155550101").unwrap();
+    let changed = service.reconcile(12 * 60).await.unwrap();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    (changed[0].call_id.clone(), call.id)
+}
+
+fn listed_again() -> super::modem::AcceptRefusal {
+    super::modem::AcceptRefusal {
+        ends_entry: true,
+        lists: vec!["+14155550101".to_string()],
+    }
 }
 
 /// The wait for "accept" ends while the modem still works on it: a call that rings now may be connected in a moment.
