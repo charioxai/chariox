@@ -2363,26 +2363,32 @@ impl Phone {
 /// first words whole, and no apology (row 1845).
 #[tokio::test]
 async fn row_1845_a_service_that_refuses_after_it_connected_never_cuts_the_first_words() {
-    let voice = LoopbackVoice::start_each(&[
-        (Service::Talks, Duration::ZERO),
-        (Service::NoCreditAtSetup, Duration::ZERO),
-    ])
-    .await;
-    let phone = Phone::new(
-        "row1845-refused",
-        Keys {
-            saved: vec!["openai"],
-            locked: false,
-        },
-        &voice.url,
-        LiveVoiceSettings::default(),
-    )
-    .await;
-    let call_id = phone.person_talks_with_words_ready().await;
-    let conversation = phone.hand_over(&call_id).await;
-    phone
-        .first_words_then_the_phones_voice(&call_id, &conversation, "credit")
+    // It connects while the first words play, or only after them.
+    for (name, connects_in) in [
+        ("row1845-refused", Duration::ZERO),
+        ("row1845-refused-late", Duration::from_millis(1_500)),
+    ] {
+        let voice = LoopbackVoice::start_each(&[
+            (Service::Talks, Duration::ZERO),
+            (Service::NoCreditAtSetup, connects_in),
+        ])
         .await;
+        let phone = Phone::new(
+            name,
+            Keys {
+                saved: vec!["openai"],
+                locked: false,
+            },
+            &voice.url,
+            LiveVoiceSettings::default(),
+        )
+        .await;
+        let call_id = phone.person_talks_with_words_ready().await;
+        let conversation = phone.hand_over(&call_id).await;
+        phone
+            .first_words_then_the_phones_voice(&call_id, &conversation, "credit")
+            .await;
+    }
 }
 
 /// The service takes the connection and never answers it: seconds after the first words the phone's own voice goes on,

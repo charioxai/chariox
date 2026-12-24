@@ -618,6 +618,9 @@ pub async fn run_live_voice(
     let mut tick = tokio::time::interval(FRAME_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut early = EarlyWords::default();
+    // The caller heard the first words and said nothing yet, nor did the voice after them: an apology would answer
+    // nobody.
+    let mut only_first_words = false;
     let mut live = match start {
         LiveStart::Talking(live) => {
             schedule_warm_sink(&mut warm_task, &sink);
@@ -699,6 +702,7 @@ pub async fn run_live_voice(
             match connected {
                 Some(Ok(live)) if !call_over => {
                     super::log_step(&conversation.call_id, "voice_connected");
+                    only_first_words = !early.voiced;
                     live
                 }
                 Some(Err(reason)) if !call_over => {
@@ -789,6 +793,7 @@ pub async fn run_live_voice(
                 conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
                 // Not every service says that the caller speaks again after a finished reply.
                 caller_voice.feed_pcm(&frame);
+                only_first_words &= !voiced;
                 reply.caller_frame(
                     caller_voice.voiced_frame(),
                     response_active,
@@ -870,6 +875,7 @@ pub async fn run_live_voice(
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
+                    only_first_words = false;
                     if reply.replaced_by_the_new_one() {
                         outbound.truncate(reply.earlier);
                     }
@@ -1059,10 +1065,12 @@ pub async fn run_live_voice(
             LiveEnd::Failed {
                 reason,
                 capture,
-                say: if spoke {
-                    FallbackLine::Apology
-                } else {
+                say: if !spoke {
                     FallbackLine::Greeting
+                } else if only_first_words {
+                    FallbackLine::Nothing
+                } else {
+                    FallbackLine::Apology
                 },
             }
         }
