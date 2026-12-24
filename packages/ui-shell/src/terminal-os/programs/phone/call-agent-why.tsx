@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1801 & row 2241: quiet one-line reason revealed ONLY when the person presses "Let agent take over"
 // or "Let agent answer" while the call agent cannot take the call; when unlocked and a settings page
-// helps, the line opens it. Reserved slots keep the call buttons from shifting.
+// helps, the line opens it. It stands above the call buttons, so they never shift.
 import { memo, useContext } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import type { CallAgentUnavailable, KernelId } from "@chariox/terminal-domain"
@@ -32,9 +32,8 @@ export const callAgentWhyStyles = `
 .terminal-os [data-hand-over-instruction] { box-sizing: border-box; display: block; width: 100%; height: var(--density-row-compact); padding: 0 var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); font: inherit; }
 .terminal-os [data-hand-over-instruction]::placeholder { color: var(--muted); opacity: 1; }
 .terminal-os [data-hand-over-instruction]:focus-visible { outline: calc(var(--px) * 2) solid var(--pane-focus-border); outline-offset: var(--px); }
-/* As high as the line for the agent: the buttons stay where they are when the quiet slot shows a reason or clears. */
+/* As high as the line for the agent. */
 .terminal-os :is(.incoming-call-screen, .phone-incall) .call-agent-why,
-.terminal-os .incoming-call-screen .incoming-call-why-slot,
 .terminal-os .phone-incall > div.phone-hand-over,
 .terminal-os .phone-incall .phone-hand-over > input[data-hand-over-instruction][data-hand-over-instruction] { height: auto; min-height: calc(var(--px) * 58); }
 .terminal-os .phone-call-notice-slot { width: 100%; max-width: calc(var(--px) * 360); min-height: calc(var(--px) * 24); margin-inline: auto; display: flex; align-items: center; justify-content: center; }
