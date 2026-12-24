@@ -21,7 +21,7 @@ export function openRingingScreen(dialog: HTMLDialogElement): () => void {
   // Behind another modal, such as the quick settings, all but that one is inert already, and this screen would be too.
   if (!dialog.showPopover || doc.querySelector("dialog:modal")) return openCallScreen(dialog)
   const before = doc.activeElement as HTMLElement | null
-  // Gives the focus to the same control as a modal does, before the page draws again.
+  // Gives the focus to the same control as a modal does, or to the call itself when no button can take it, before the page draws again.
   dialog.show()
   dialog.popover = "manual"
   dialog.showPopover()
@@ -36,7 +36,9 @@ export function openRingingScreen(dialog: HTMLDialogElement): () => void {
   const keepFocus = (event: Event) => {
     if (!outside(event)) { focused = event.target as HTMLElement; return }
     event.stopImmediatePropagation()
-    ;(focused.isConnected ? focused : dialog).focus({ preventScroll: true })
+    focused.focus({ preventScroll: true })
+    // A button that is gone or switched off by now takes no focus: then the call itself does.
+    if (!dialog.contains(doc.activeElement)) dialog.focus({ preventScroll: true })
   }
   for (const type of starts) view.addEventListener(type, refuse, { capture: true, passive: false })
   view.addEventListener("focusin", keepFocus, true)

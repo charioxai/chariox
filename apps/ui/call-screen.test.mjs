@@ -24,24 +24,25 @@ import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 import { usePhoneScreenBack } from "@chariox/ui-shell/terminal-os/use-phone-screen-back"
 const store = { view: () => ({ state: "missing" }), holders: () => [], subscribe: () => () => {} }
 const kernel = { id: "phone-1", name: "Phone", shared: false, connectivity: { state: "connected" }, availability: { listed: true } }
-const entry = n => ({ key: "phone-1/call-ring-c" + n, kernel, answerable: true, card: { kind: "needs_you", origin: { kind: "chariox" }, interaction: {
+const entry = (n, answerable) => ({ key: "phone-1/call-ring-c" + n, kernel, answerable, card: { kind: "needs_you", origin: { kind: "chariox" }, interaction: {
   id: "call-ring-c" + n, cardType: "incoming_call", message: "Incoming call", title: "Call " + n, requestedAtMs: 1, call: { number: null, contactName: "Caller " + n, machineId: "phone", machineName: "Phone" },
   choices: [{ id: "answer", label: "Answer", style: "primary" }, { id: "decline", label: "Decline", style: "danger" }] } } })
 export const log = { bar: 0, field: 0, back: 0, escape: 0, answered: [], drawn: [] }
 let set
 function Back() { usePhoneScreenBack(() => { log.back++ }); return null }
 function Phone() {
-  const [state, setState] = useState({ calls: [], locked: false, sheet: false })
+  const [state, setState] = useState({ calls: [], locked: false, sheet: false, off: false })
   set = setState
   return h(DataProvider, { store },
     h("div", { className: "phone-status-bar", style: { height: ${statusBar} } }, h("button", { type: "button", id: "bar", onPointerDown: () => { log.bar++ }, onClick: () => { log.bar++ } }, "Quick settings")),
     h("div", { className: "shell variant-a", "data-phone-window": "true" },
       h(Back), h("textarea", { id: "field", "aria-label": "Prompt", onInput: () => { log.field++ } }),
       state.sheet ? h(Overlay, { label: "Sheet", className: "", open: true, onClose() {}, dismissible: true }, h("button", { type: "button", id: "in-sheet" }, "In the sheet")) : null,
-      state.calls.length ? h(IncomingCallSurface, { entries: state.calls.map(entry), device: { kind: "phone" }, compact: true, locked: state.locked, localKernelId: "phone-1", pendingKeys: new Set(), onAnswer: (_, choice) => { log.answered.push(choice) }, onCallScreenDrawn: card => { log.drawn.push([card, document.querySelector("dialog.call-layer").matches(":modal")]) } }) : null))
+      state.calls.length ? h(IncomingCallSurface, { entries: state.calls.map(n => entry(n, !state.off)), device: { kind: "phone" }, compact: true, locked: state.locked, localKernelId: "phone-1", pendingKeys: new Set(), onAnswer: (_, choice) => { log.answered.push(choice) }, onCallScreenDrawn: card => { log.drawn.push([card, document.querySelector("dialog.call-layer").matches(":modal")]) } }) : null))
 }
 export const calls = (...calls) => set(state => ({ ...state, calls }))
 export const lock = locked => set(state => ({ ...state, locked }))
+export const switchOff = off => set(state => ({ ...state, off }))
 export const openSheet = () => set(state => ({ ...state, sheet: true }))
 export function show() {
   document.head.append(Object.assign(document.createElement("style"), { textContent: terminalOsStyles + phoneShellStyles }))
@@ -96,7 +97,7 @@ async function openPhone(t) {
     release: () => page.evaluate(() => globalThis.release()),
     state: () => call.evaluate(dialog => ({
       modal: dialog.matches(":modal"),
-      focus: dialog.contains(document.activeElement) ? document.activeElement.textContent : `outside: ${document.activeElement?.id || document.activeElement?.tagName}`,
+      focus: document.activeElement === dialog ? "the call itself" : dialog.contains(document.activeElement) ? document.activeElement.textContent : `outside: ${document.activeElement?.id || document.activeElement?.tagName}`,
       onTop: [[206, 60], [206, 400], [10, 790]].every(([x, y]) => dialog.contains(document.elementFromPoint(x, y))),
     })),
   }
@@ -115,12 +116,13 @@ async function reachBehind({ page, call }) {
   assert.equal(await call.count(), 1, "Escape and Back leave the call on the screen")
 }
 
-/** What a reader for blind people finds: the named dialog, and the control with the focus in it. */
+/** What a reader for blind people finds: the named dialog, and what in it has the focus. */
 async function spoken(page) {
   const { nodes } = await (await page.context().newCDPSession(page)).send("Accessibility.getFullAXTree")
   const has = (node, name) => node.properties?.some(property => property.name === name && property.value.value === true)
   const dialog = nodes.find(node => node.role?.value === "dialog" && !node.ignored)
-  return { dialog: dialog?.name?.value, modal: Boolean(dialog && has(dialog, "modal")), focus: nodes.findLast(node => has(node, "focused") && node.role?.value === "button")?.name?.value }
+  const focused = nodes.findLast(node => has(node, "focused") && ["button", "dialog"].includes(node.role?.value))
+  return { dialog: dialog?.name?.value, modal: Boolean(dialog && has(dialog, "modal")), focus: focused === dialog ? "the call itself" : focused?.name?.value }
 }
 
 for (const sheet of [null, "over an open sheet", "and a sheet that opens meanwhile stays below it"]) {
@@ -144,7 +146,7 @@ for (const sheet of [null, "over an open sheet", "and a sheet that opens meanwhi
 
     await phone.release()
     await phone.modal()
-    assert.deepEqual(await phone.state(), { ...first, modal: true }, "the same control has the focus")
+    assert.deepEqual(await phone.state(), { ...first, modal: true }, "the focus stays where it was")
     assert.ok(seen.equals(await page.screenshot()), "nothing moves when it becomes modal")
     assert.deepEqual(await spoken(page), heard)
     assert.deepEqual((await phone.log()).drawn, [["call-ring-c1", false]], "the ring tone does not wait for the modal")
@@ -174,6 +176,31 @@ test("Answer works before the call is modal", async t => {
   await phone.call.waitFor({ state: "detached" })
   await phone.page.touchscreen.tap(60, 16)
   assert.ok((await phone.log()).bar > 0, "a call that ends before it is modal leaves the desktop usable")
+})
+
+test("the call keeps the focus when its buttons are off, from the start or while it rings", async t => {
+  for (const early of [true, false]) {
+    const phone = await openPhone(t)
+    if (!phone) return
+    const { page, call } = phone
+    await page.locator("#field").focus()
+    if (early) await page.evaluate(() => globalThis.phone.switchOff(true))
+    await phone.calls(1)
+    await phone.rings("Caller 1")
+    if (!early) await page.evaluate(() => globalThis.phone.switchOff(true))
+    await call.locator("button:not(:disabled)").first().waitFor({ state: "detached" })
+    if (early) assert.equal((await phone.state()).focus, "the call itself")
+    await reachBehind(phone)
+    assert.deepEqual([await phone.state(), (await phone.log()).field], [{ modal: false, focus: "the call itself", onTop: true }, 0])
+    await phone.release()
+    await phone.modal()
+    assert.deepEqual(await phone.state(), { modal: true, focus: "the call itself", onTop: true })
+    await reachBehind(phone)
+    assert.equal((await phone.log()).field, 0)
+    await phone.calls()
+    await call.waitFor({ state: "detached" })
+    assert.equal(await page.evaluate(() => document.activeElement.id), "field", "the focus goes back")
+  }
 })
 
 test("a second call and a lock while it rings keep the call on top", async t => {
