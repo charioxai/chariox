@@ -214,13 +214,13 @@ test("a link or a text an App asks about is told once, with the exact address or
   assert.deepEqual(said(copy()), ["Docs wants to copy a text on this device", "\"copied words\""])
 })
 
-test("on a computer an App's question lies over its page, which does not move", async t => {
+test("on a computer an App's question has its own place above the page", async t => {
   const style = document.createElement("style")
   style.textContent = appViewStyles
   document.head.appendChild(style)
   t.after(() => style.remove())
   const { host } = await show(t, <div className="terminal-os"><div className="workspace-app-view">{window_(machine().navigator, [link()])}</div></div>)
-  assert.equal(window.getComputedStyle(host.querySelector(".app-view-requests")!).position, "absolute")
+  assert.notEqual(window.getComputedStyle(host.querySelector(".app-view-requests")!).position, "absolute")
 })
 
 test("on the phone an App's questions are sheets, one after the other, and closing one declines it", async t => {

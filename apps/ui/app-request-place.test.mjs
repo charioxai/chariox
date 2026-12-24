@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Where an App's question lies, in a real browser: over its page and never over the bars at the top and the bottom; on the phone all that is pressed is large enough.
+// Where an App's question lies, in a real browser: above its page and over nothing of it; on the phone all that is pressed is large enough.
 import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
@@ -49,7 +49,7 @@ async function ask(t, width, height, theme = "opal-light") {
   t.after(() => browser.close())
   const page = await (await browser.newContext({ viewport: { width, height }, ...(width <= 700 ? { isMobile: true, hasTouch: true } : {}) })).newPage()
   const bar = (name, side, words) => `<div id="${name}" style="position:absolute;${side}:0;left:0;right:0;height:96px;display:flex;gap:8px;align-items:center;padding:0 12px;border-block:1px solid #ccc">${words.map(word => `<button>${word}</button>`).join("")}</div>`
-  await page.route("**/*", route => route.fulfill({ contentType: "text/html", body: `<!doctype html><meta name="viewport" content="width=device-width"><body style="margin:0"><div class="terminal-os"><div class="shell"><section class="workspace-app-view" style="position:absolute;inset:0;overflow:hidden">${bar("top", "top", ["Songs", "Radio", "Folder"])}${bar("bottom", "bottom", ["Previous", "Play", "Next"])}<div id="ask"></div></section></div></div>` }))
+  await page.route("**/*", route => route.fulfill({ contentType: "text/html", body: `<!doctype html><meta name="viewport" content="width=device-width"><body style="margin:0"><div class="terminal-os"><div class="shell"><section class="workspace-app-view" style="position:absolute;inset:0;overflow:hidden"><div id="ask" style="display:contents"></div><div class="app-view-workspace"><div class="app-view-stage"><div id="page" class="app-view-frame">${bar("top", "top", ["Songs", "Radio", "Folder"])}${bar("bottom", "bottom", ["Previous", "Play", "Next"])}</div></div></div></section></div></div>` }))
   await page.goto(origin)
   await page.addScriptTag({ content: client.text })
   await page.evaluate(theme => globalThis.asked.show(theme), theme)
@@ -57,18 +57,19 @@ async function ask(t, width, height, theme = "opal-light") {
   return page
 }
 
-for (const [width, height] of [[520, 560], [1000, 700]]) test(`an App's question leaves the bars of a ${width} px wide window free`, async t => {
-  // A window is narrower than the screen: the media rules see the screen, the popup its window.
+for (const [width, height] of [[520, 560], [1000, 700]]) test(`an App's question covers nothing of its page in a ${width} px wide window`, async t => {
+  // A window is narrower than the screen: the media rules see the screen, the question its window.
   const page = await ask(t, 1440, 900)
   if (!page) return
   await page.locator(".workspace-app-view").evaluate((view, [width, height]) => { Object.assign(view.style, { inset: "0 auto auto 0", width: width + "px", height: height + "px" }) }, [width, height])
   const popup = page.locator(".app-view-requests"), approve = popup.getByRole("button", { name: "Approve", exact: true })
-  const box = await popup.boundingBox(), top = await page.locator("#top").boundingBox(), bottom = await page.locator("#bottom").boundingBox()
-  assert.ok(box.y >= top.y + top.height && box.y + box.height <= bottom.y, JSON.stringify({ box, top, bottom }))
-  assert.ok(box.x >= 16 && box.x + box.width <= width - 16 && Math.abs(box.x * 2 + box.width - width) <= 1, `in the middle: ${JSON.stringify(box)}`)
+  const places = async () => ({ box: await popup.boundingBox(), under: await page.locator("#page").boundingBox() })
+  const free = ({ box, under }) => assert.ok(box.y === 0 && box.width === width && Math.abs(under.y - box.height) <= 1 && Math.abs(under.y + under.height - height) <= 1 && under.height >= height / 2 - 1, JSON.stringify({ box, under }))
+  free(await places())
   await popup.getByRole("textbox").fill("/no/such/folder")
   await approve.click()
   await popup.getByRole("alert").waitFor()
+  free(await places())
   assert.ok(await approve.isVisible(), "and it stays whole with the reason in it")
 })
 
