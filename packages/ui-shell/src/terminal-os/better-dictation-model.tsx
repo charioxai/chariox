@@ -21,7 +21,9 @@ export function BetterDictationModel({ better, busy, download, use }: {
   const start = (mobileData: boolean) => { void download(mobileData).then(setAskMobileData) }
   if (better.model.state === "downloading") {
     const { receivedBytes, totalBytes } = better.model
-    return <div className="status-row" role="status"><Icon name="mic" /><span>Downloading the better model — {Math.min(100, Math.floor(receivedBytes * 100 / Math.max(1, totalBytes)))}%. The small one works until then.</span></div>
+    // All of it is there: unpacking takes minutes on a phone.
+    const now = receivedBytes >= totalBytes ? "Unpacking the better model, this takes a few minutes." : `Downloading the better model — ${Math.floor(receivedBytes * 100 / Math.max(1, totalBytes))}%.`
+    return <div className="status-row" role="status"><Icon name="mic" /><span>{now} The small one works until then.</span></div>
   }
   if (better.model.state === "ready") {
     if (better.inUse && !better.smallModelReady) return <div className="status-row" role="status"><Icon name="mic" /><span>Using the better model</span></div>

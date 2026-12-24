@@ -67,6 +67,12 @@ test("Row 1974: a stopped download says why and can be started again", async t =
   assert.ok(button("download-better-dictation-model"))
 })
 
+test("Row 1974: when everything is fetched, the phone says that it unpacks", async t => {
+  const { text, button } = await openDictation(t, { state: "unpacking", inUse: false, smallReady: true, onWifi: true })
+  assert.match(text(), /Unpacking the better model, this takes a few minutes\. The small one works until then\./)
+  assert.equal(button("download-better-dictation-model"), null)
+})
+
 test("Row 1974: a machine with one model offers nothing", async t => {
   const { text, button } = await openDictation(t, null)
   assert.doesNotMatch(text(), /better model/)

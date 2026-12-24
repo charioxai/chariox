@@ -54,7 +54,8 @@ pub(super) fn install(archive: &Path, model: &Path) -> Result<(), String> {
     let output = command("install")
         .arg(archive)
         .arg(model)
-        .output_with_deadline(Duration::from_secs(600))
+        // Two minutes on a server; a phone's small cores need several times as long.
+        .output_with_deadline(Duration::from_secs(1800))
         .map_err(|e| {
             format!("Cannot unpack Parakeet. Check Python 3 and free space, then retry ({e}).")
         })?;

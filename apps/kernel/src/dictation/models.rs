@@ -177,13 +177,15 @@ impl Better {
     pub(super) fn begin(
         &self,
         dir: &Path,
-        free: Option<u64>,
+        free: impl FnOnce() -> Option<u64>,
     ) -> Result<Option<Arc<AtomicU64>>, String> {
         let mut download = self.download();
         if self.ready(dir) || matches!(*download, Download::Running(_)) {
             return Ok(None);
         }
-        let room = self.room(dir);
+        // An unpacking that was ended while the kernel went on takes no space from this one.
+        parakeet::clear_interrupted(dir);
+        let (room, free) = (self.room(dir), free());
         if free.is_some_and(|free| free < room) {
             return Err(format!(
                 "The better speech model needs {} GB of free space, and this machine has {} GB. Free some space, then try again.",

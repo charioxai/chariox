@@ -96,5 +96,5 @@ def serve(directory, runtime, threads):
 
 
 if __name__ == "__main__":
-    signal.alarm({"install": 540, "library": 240}.get(sys.argv[1], 120))
+    signal.alarm({"install": 1740, "library": 240}.get(sys.argv[1], 120))
     {"install": install, "library": library, "check": check, "serve": serve}[sys.argv[1]](*map(Path, sys.argv[2:]))

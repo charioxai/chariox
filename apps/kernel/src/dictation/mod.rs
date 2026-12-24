@@ -361,7 +361,7 @@ impl DictationService {
             self.keep_choice(true)?;
         }
         let _ = std::fs::create_dir_all(&self.dir);
-        let free = crate::runtime::app_snapshot_broker::free_bytes(&self.dir);
+        let free = || crate::runtime::app_snapshot_broker::free_bytes(&self.dir);
         let begun = better
             .begin(&self.dir, free)
             .map_err(|message| refuse("dictation_no_space", &message, true))?;
