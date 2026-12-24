@@ -57,8 +57,12 @@ impl DaemonApp {
         for EnrolledRoom { session, agents } in enrollment.rooms {
             // An agent may have changed since it was read: only its owner is set.
             for agent in agents {
-                self.agents
-                    .enroll_agent_owner(agent.id(), DEFAULT_LOCAL_USER_ID, owner);
+                let followed = self.agents.enroll_agent_owner(
+                    &self.durable_state,
+                    DEFAULT_LOCAL_USER_ID,
+                    &agent,
+                );
+                first_error = first_error.or(followed.err());
             }
             let runs = self
                 .providers

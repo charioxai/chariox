@@ -109,8 +109,28 @@ impl AgentServiceStore {
         self.write().restore_agent(agent)
     }
 
-    pub(crate) fn enroll_agent_owner(&self, agent_id: &str, old: &str, owner: &str) {
-        self.write().enroll_agent_owner(agent_id, old, owner);
+    /// Gives an agent of `old` the owner that `stored` already has in the durable state. An
+    /// agent that changed since it was read for that, a new name for instance, is stored
+    /// once more, so a restart keeps the change too.
+    pub(crate) fn enroll_agent_owner(
+        &self,
+        durable_state_store: &DurableKernelStateStore,
+        old: &str,
+        stored: &AgentInstance,
+    ) -> Result<(), DaemonError> {
+        let mut agents = self.write();
+        agents.enroll_agent_owner(stored.id(), old, stored.owner_user_id());
+        match agents.get_agent(stored.id()) {
+            Ok(current) if current != *stored => durable_state_store
+                .append_event(
+                    "agent.updated",
+                    Some(stored.id().to_owned()),
+                    serde_json::json!({ "agent": &current }),
+                )
+                .map(|_| ()),
+            // The same, or removed meanwhile.
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn assign_missing_default_aliases(&self) -> usize {

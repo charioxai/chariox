@@ -380,6 +380,7 @@ async fn desks_stay_through_sign_in_on_an_own_relay_connect_and_sign_out() {
     let mut state = sample_state(&daemon_id, "before the sign-in");
     let own_relay = Some("wss://own-relay.example.test".to_owned());
     config.relay_url.clone_from(&own_relay);
+    config.relay_token = Some("own-relay-token".into());
     save_as(
         &router(config.clone()),
         None,
@@ -404,6 +405,7 @@ async fn desks_stay_through_sign_in_on_an_own_relay_connect_and_sign_out() {
     ];
     for (index, (step, profile, relay_url, signed_out)) in steps.into_iter().enumerate() {
         config.cloud_relay = profile;
+        config.relay_token = relay_url.as_ref().map(|_| "relay-token".to_owned());
         config.relay_url = relay_url;
         config.signed_out_owner_user_id = signed_out;
         let router = router(config.clone());

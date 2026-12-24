@@ -616,3 +616,52 @@ fn row1902_every_table_of_a_person_is_handed_over_or_named_here() {
         .collect::<BTreeSet<_>>();
     assert_eq!(found, named, "decide what the first sign-in does with it");
 }
+
+/// The agents are read before the transaction. A rename that is stored in between lies
+/// before the handed-over agent in the log and must still be there after a restart.
+#[test]
+fn row1902_a_rename_during_the_sign_in_is_kept_after_a_restart() {
+    crate::test_support::isolated_env_test!();
+    let computer = Computer::with_work("row1902-renamed");
+    let (agents, store) = (&computer.app.agents, &computer.app.durable_state);
+    let store_agent = |agent: &crate::agent::AgentInstance| {
+        store
+            .append_event(
+                "agent.updated",
+                Some(agent.id().to_owned()),
+                serde_json::json!({ "agent": agent }),
+            )
+            .unwrap();
+    };
+    let mut handed_over = agents.get_agent(&computer.agent).unwrap();
+    handed_over.set_owner_user_id(PERSON);
+    let renamed = agents
+        .alias_agent(&computer.agent, Some("renamed".into()))
+        .unwrap();
+    store_agent(&renamed);
+    store_agent(&handed_over);
+
+    let events = "SELECT count(*) FROM durable_state_events WHERE kind='agent.updated'";
+    let before = count(&computer.state(), events);
+    for _ in 0..2 {
+        let current = agents.get_agent(&computer.agent).unwrap();
+        let stored = if current.owner_user_id() == PERSON {
+            &current
+        } else {
+            &handed_over
+        };
+        agents
+            .enroll_agent_owner(store, DEFAULT_LOCAL_USER_ID, stored)
+            .unwrap();
+        assert_eq!(
+            count(&computer.state(), events),
+            before + 1,
+            "stored once more, and only because it had changed"
+        );
+    }
+
+    let computer = computer.start_again();
+    let agent = computer.app.agents.get_agent(&computer.agent).unwrap();
+    assert_eq!(agent.alias(), Some("renamed"));
+    assert_eq!(agent.owner_user_id(), PERSON);
+}
