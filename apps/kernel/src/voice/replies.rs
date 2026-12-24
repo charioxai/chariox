@@ -106,8 +106,8 @@ enum Start {
     Whole,
     /// Nothing was handed out yet, and a long first sentence may start with its first part.
     FirstPart,
-    /// Pieces for a voice that can only be heard once a whole piece is worked out, and works hardly faster than it
-    /// speaks: a short one first, then as much as it works out while the pieces before are heard.
+    /// Pieces for a voice that can only be heard once a whole piece is worked out: a short one first, then as much as
+    /// it works out while the pieces before are heard.
     Growing { first: usize, said: usize },
 }
 
@@ -117,9 +117,6 @@ const FIRST_PART: usize = 16;
 const LAST_PART: usize = 12;
 /// A sentence up to this length is said as a whole: its sound is ready soon enough.
 const SHORT_SENTENCE: usize = 60;
-/// A growing piece may be longer than the first one by one byte for this many that are said already. The phone's own
-/// English voice works about 0.8 s for each second of sound, so 0.2 s of it are gained with every second.
-const GAINED: usize = 4;
 /// Words of the phone's own voices, English and Spanish, that a new group of words begins with.
 const GROUP_STARTS: &[&str] = &[
     "about", "al", "and", "at", "because", "between", "but", "by", "con", "de", "del", "desde",
@@ -230,7 +227,9 @@ impl Start {
             Self::FirstPart if sentence.is_some_and(|end| end <= SHORT_SENTENCE) => None,
             Self::FirstPart => first_part_end(&rest[..sentence.unwrap_or(rest.len())]),
             Self::Growing { first, said } => {
-                let room = first + said / GAINED;
+                // The phone's own voice works less than half as long as its sound lasts, so with every piece it gains
+                // the time for at least one more of that length.
+                let room = first + said;
                 let begun = rest.len() - rest.trim_start().len();
                 let length = sentence.unwrap_or(rest.len()).saturating_sub(begun);
                 if length <= room {
