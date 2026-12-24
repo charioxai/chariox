@@ -110,7 +110,7 @@ test("row 2135 the banner of a machine that can no longer save leads to its Soft
   t.after(async () => { await act(async () => root.unmount()); host.remove() })
   const other = () => { throw new Error("another place") }
   const targets = { openSoftwareUpdate: (kernelId: string) => { opened.push(kernelId) }, openMessages: other, openAccounts: other, openRoom: other, openNotifications: other, onMarkRead: other }
-  await act(async () => root.render(<NotificationBanners waiting={[]} entries={[entry]} loadedKernels={new Set(["k1"]) as never} doNotDisturb={false} quietKernels={new Set()} hidden={false} compact={false} targets={targets as never} />))
+  await act(async () => root.render(<NotificationBanners waiting={[]} entries={[entry]} loadedKernels={new Set(["k1"]) as never} doNotDisturb={false} quietKernels={new Set()} call={null} unlocked={{ current: null }} hidden={false} compact={false} targets={targets as never} />))
   assert.match(host.textContent ?? "", /This machine can no longer save\s*Look for a newer Chariox in Settings under Software Update\. Nothing saved before is lost\./)
   const words = [...host.querySelectorAll<HTMLElement>("button")].find(button => button.textContent?.includes("no longer save"))
   assert.ok(words)
