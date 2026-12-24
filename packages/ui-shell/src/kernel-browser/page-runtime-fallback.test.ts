@@ -573,6 +573,38 @@ test("row 2099: after a resize a click that waited keeps its place from the top,
   }
 })
 
+test("row 2099: keys that go down and up: a refused way down goes out whole on the next video, one that waits too, and Shift alone does not", async () => {
+  let broken = false
+  const view = videoView(area => broken && area === 0), key = (phase: "down" | "up", press: number, name = "a", more = {}) =>
+    view.runtime.input((phase === "down" ? { kind: "keystroke", phase, press, key: name, code: "KeyA", key_code: 65, modifiers: 0, ...more } : { kind: "keystroke", phase, press, modifiers: 0 }) as any)
+  await view.start()
+  key("down", 1); key("down", 1, "a", { repeat: true }); key("up", 1); await tick()
+  assert.deepEqual(view.sent.map(entry => `${entry.value.phase}${entry.value.repeat ? " again" : ""}`), ["down", "down again", "up"])
+  view.sent.length = 0; broken = true
+  key("down", 2, "Shift"); key("down", 3, "B", { modifiers: 8 }); await tick(); await tick()
+  key("down", 4, "c"); key("down", 4, "c", { repeat: true }); key("up", 4); key("up", 3); key("up", 2)
+  await view.until(() => view.sent.length >= 2)
+  key("down", 5, "d"); await tick()
+  assert.deepEqual(view.sent, [{ area: 1, value: { kind: "key", key: "B" } }, { area: 1, value: { kind: "key", key: "c" } }, { area: 1, value: { kind: "keystroke", phase: "down", press: 5, key: "d", code: "KeyA", key_code: 65, modifiers: 0 } }])
+  await view.runtime.close()
+  assert.deepEqual(view.sent.at(-1), { area: 1, value: { kind: "keystroke", phase: "cancel", press: 5 } }, "the view closes: the key goes up")
+  assert.deepEqual(view.errors, [])
+})
+
+test("rows 1448/2099: a button that goes down while no video takes it goes out whole after its release, in its place among the keys, and never on another page", async () => {
+  for (const moved of [false, true]) {
+    const documents = ["video-1", "video-1"], view = videoView(() => false, [], documents, 1, 150), press = (phase: string, x = 10) => view.runtime.input({ kind: "press", phase, press: 1, x, y: 20 } as any)
+    await view.start()
+    view.areas[0]!.fail(); await new Promise(resolve => setTimeout(resolve, 40))
+    view.runtime.input({ kind: "key", key: "a" }); press("down")
+    if (moved) documents[1] = "video-2"
+    press("up"); view.runtime.input({ kind: "key", key: "b" })
+    await view.until(() => view.sent.length >= 3 || view.errors.some(message => message.startsWith("Another page")), 3000)
+    assert.deepEqual(view.sent.map(entry => entry.value), moved ? [] : [{ kind: "key", key: "a" }, { kind: "click", x: 10, y: 20 }, { kind: "key", key: "b" }], JSON.stringify(view.errors))
+    await view.runtime.close()
+  }
+})
+
 test("row 2099: a press for the page before is not repeated on the next page, and a video that keeps refusing is not replaced over and over", async () => {
   const documents = ["video-1"]
   const moved = videoView(() => true, [], documents)

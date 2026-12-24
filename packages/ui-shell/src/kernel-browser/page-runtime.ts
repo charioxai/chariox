@@ -894,34 +894,40 @@ export function startBrowserPage(options: {
   // A video that ended takes nothing more, also while it is still being closed: what is typed then waits for the next one.
   const videoTakesInput=()=>Boolean(transition?.showing||display&&display!==endedDisplay)
   const videoShowsDocument=()=>videoTakesInput()&&(!videoReportsDocuments()||Boolean(videoDocument()))
+  // The answer itself goes back, so that refusals are taken up in the order in which the kernel gave them.
+  const sentNow=(pending:Promise<unknown>)=>{displayInputs.add(pending);void pending.then(()=>cadence.wake(),()=>{}).finally(()=>displayInputs.delete(pending));return pending}
   const sendDisplayInput=(value:KernelBrowserInput,again=false)=>{
     if(!active||options.inputAllowed?.()===false)return
     const area=transition?.showing?undefined:display,page=videoDocument()
     const pending=transition?.showing?transition.input(value):display!.input(value)
-    displayInputs.add(pending)
-    void pending.then(()=>cadence.wake()).catch(error=>{
+    void sentNow(pending).catch(error=>{
       if(!active||options.inputAllowed?.()===false)return
       if(!again&&area&&isRetiredDisplayReference(error)){keepRefused(area,{value,page,spot:spotOf(value,area.viewport)});return}
       options.onError(browserInputRefused(browserFailureReason(error)))
-    }).finally(()=>displayInputs.delete(pending))
+    })
   }
-  // Row 1448: a held button belongs to the video it went down on; a refused one goes out whole, by the way of every click.
+  // Row 1448: a held button belongs to the video it went down on; one that no video took goes out whole, by the way of every click.
   const presses=pressSender<{input(value:KernelBrowserInput):Promise<unknown>}>({
-    target:()=>transition?.showing?transition:display,
+    target:()=>transition?.showing?transition:videoTakesInput()?display:undefined,
     send:(target,value)=>{
       const pending=target.input(value)
       if(value.phase!=='down'&&value.phase!=='up')return pending
-      displayInputs.add(pending)
-      return pending.then(()=>cadence.wake()).finally(()=>displayInputs.delete(pending))
+      return sentNow(pending)
     },
     refusedUnsent:isRetiredDisplayReference,
-    whole:value=>{if(active)sendDisplayInput(value)},
+    page:()=>shownPage.document_id,
+    whole:(value,refusedBy)=>{
+      if(!active)return
+      const area=refusedBy as typeof display
+      if(area&&area===display)keepRefused(area,{value,page:shownPage.document_id,spot:spotOf(value,area.viewport)});else inputTo(value)
+    },
+    elsewhere:()=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused("user_domain_stale_reference"))},
     failed:error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))},
   })
   // Row 2099: a key goes down, repeats and goes up on one video. A way down that the kernel refused goes out whole on the next.
   const strokes=strokeSender<{input(value:KernelBrowserInput):Promise<unknown>}>({
-    target:()=>transition?.showing?transition:display,
-    send:(target,value)=>{const pending=target.input(value);displayInputs.add(pending);return pending.then(()=>cadence.wake()).finally(()=>displayInputs.delete(pending))},
+    target:()=>transition?.showing?transition:videoTakesInput()?display:undefined,
+    send:(target,value)=>sentNow(target.input(value)),
     refusedUnsent:isRetiredDisplayReference,
     page:target=>target===transition?undefined:(target as NonNullable<typeof display>).documentId,
     refused:(target,input,page)=>{
@@ -1039,8 +1045,9 @@ export function startBrowserPage(options: {
     if(rest.length)probe.noteAnswer()
     if(lost&&active&&options.inputAllowed?.()!==false){const notice=browserInputRefused("user_domain_stale_reference");if(typing.waiting)lostNotice=notice;options.onError(notice)}
   }
+  let inputTo:(value:KernelBrowserInput)=>void=()=>{}
   const done=run().finally(async()=>{releaseHeld();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{})})
-  return {
+  const page={
     /** Snapshot the current navigation commit epoch so stale history replies cannot overwrite newer commits. */
     historyEpoch(): number | undefined { return active ? previewHistoryEpoch?.() : undefined },
     /** Show a warm BFCache iframe immediately once the kernel confirms a history navigation URL. */
@@ -1096,7 +1103,8 @@ export function startBrowserPage(options: {
       this.input({ kind: "key", key: "a", modifiers: 2 })
     },
     input(value: KernelBrowserInput) {
-      if(value.kind==="press"&&value.phase!=="down"){presses.input(value);return}
+      // With input waiting before it, or no video, a button's way down waits too: the whole press goes out after its way up.
+      if(value.kind==="press"){if(value.phase!=="down")presses.input(value);else if(active&&options.inputAllowed?.()!==false)presses.input(value,!heldTyping.length&&!refusedInputs.length&&!(videoView&&typing.waiting));return}
       if(value.kind==="keystroke"){
         if(value.phase!=="down"||value.repeat){strokes.input(value);return}
         if(active&&options.inputAllowed?.()!==false&&videoShowsDocument()&&!heldTyping.length&&!refusedInputs.length&&!(videoView&&typing.waiting)){clickLost=false;strokes.input(value);return}
@@ -1126,9 +1134,10 @@ export function startBrowserPage(options: {
         if(heldTyping.length||refusedInputs.length||(typed?!videoShowsDocument():!videoTakesInput())){holdForVideo({value,page,spot});return}
       }
       if(!videoTakesInput()){options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
-      if(value.kind==="press")presses.input(value)
-      else sendDisplayInput(value)
+      sendDisplayInput(value)
     },
     async close() {presses.cancel();strokes.cancel();active=false;options.canvas.removeEventListener?.("pointerdown",notePress,true);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
   }
+  inputTo=value=>page.input(value)
+  return page
 }

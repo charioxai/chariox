@@ -24,18 +24,18 @@ const bundle = await build({
   bundle: true, format: 'iife', globalName: 'View', write: false,
   plugins: [{ name: 'workspace', setup(b) { b.onResolve({ filter: /^@chariox\/kernel-transport\// }, args => ({ path: path.join(tree, `packages/kernel-transport/src/${args.path.split('/').slice(2).join('/')}.ts`) })) } }],
 })
-const markup = `<!doctype html><meta charset="utf-8"><title>keys</title><body tabindex="-1"><input id="field"><script>
+const markup = `<!doctype html><meta charset="utf-8"><title>keys</title><body tabindex="-1"><input id="field"><button id="button" onclick="log.push(['clicked'])">go</button><script>
 window.log=[];for(const type of ['keydown','keypress','beforeinput','input','keyup'])addEventListener(type,e=>{
- if(['Shift','Control','Alt'].includes(e.key))return;
+ if(!window.modifiersToo&&['Shift','Control','Alt'].includes(e.key))return;
  log.push(type.startsWith('key')?[type,e.key,e.code,(e.shiftKey?'S':'')+(e.ctrlKey?'C':'')+(e.altKey?'A':''),e.repeat]:[type,e.data])},true)</script>`
 
-const viewer = async (browser, width, platform) => {
+const viewer = async (browser, width, platform, protocol = 1051) => {
   const page = await browser.newPage({ viewport: { width, height: 700 } })
   if (platform) await page.addInitScript(platform => Object.defineProperty(Navigator.prototype, 'platform', { get: () => platform }), platform)
   if (platform) await page.goto('about:blank')
   await page.setContent('<!doctype html><canvas id="video" tabindex="0" width="300" height="200"></canvas>')
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
-  await page.evaluate(() => { window.sent = []; View.bindBrowserCanvasInput(document.getElementById('video'), value => sent.push(value), 1051, true); document.getElementById('video').focus() })
+  await page.evaluate(protocol => { window.sent = []; window.release = View.bindBrowserCanvasInput(document.getElementById('video'), value => sent.push(value), protocol, true); document.getElementById('video').focus() }, protocol)
   return page
 }
 const press = keys => async page => { for (const key of keys) await page.keyboard.press(key) }
@@ -90,7 +90,7 @@ const level = (chars, name) => async page => {
   for (const [index, char] of [...chars].entries()) {
     if (char === ' ') continue
     const code = CODES[index], wvk = /^(Key|Digit)/.test(code) ? code.at(-1).charCodeAt(0) : 186 + index % 7
-    await keyEvent(cdp, 'rawKeyDown', char, code, wvk, { modifiers }); await keyEvent(cdp, 'char', char, code, wvk, { text: char, unmodifiedText: char }); await keyEvent(cdp, 'keyUp', char, code, wvk, { modifiers })
+    await keyEvent(cdp, 'rawKeyDown', char, code, wvk, { modifiers }); await keyEvent(cdp, 'char', char, code, wvk, { text: char, unmodifiedText: char, modifiers: modifiers & 8 }); await keyEvent(cdp, 'keyUp', char, code, wvk, { modifiers })
   }
   for (const [key, code, wvk] of extra) await keyEvent(cdp, 'keyUp', key, code, wvk)
 }
@@ -117,6 +117,19 @@ const cases = [
   ['a held key that repeats, on macOS', async page => { for (let i = 0; i < 4; i++) await page.keyboard.down('e'); await page.keyboard.up('e') }, 'held'],
   ['pasted text', paste('two words'), 'text'],
   ...Object.entries(LAYOUTS).flatMap(([layout, levels]) => Object.entries(levels).map(([name, chars]) => [`every key of ${layout}, ${name}`, level(chars, name), 'layout', chars.replaceAll(' ', '') + 'b'])),
+]
+
+// Protocol 1093: the video gets each key's way down, its repeats and its way up.
+const holding = (...keys) => async page => { for (const [action, key] of keys) await page.keyboard[action](key) }
+const strokeCases = [
+  ['Shift, Control and Alt alone', press(['Shift', 'Control', 'Alt', 'ShiftRight']), 'events'],
+  ['a held letter that repeats', holding(['down', 'a'], ['down', 'a'], ['down', 'a'], ['up', 'a']), 'events'],
+  ['a held arrow that repeats', holding(['down', 'ArrowLeft'], ['down', 'ArrowLeft'], ['up', 'ArrowLeft']), 'events'],
+  ['two keys held together', holding(['down', 'w'], ['down', 'd'], ['up', 'w'], ['up', 'd']), 'events'],
+  ['Shift let go before its letter', holding(['down', 'Shift'], ['down', 'A'], ['up', 'Shift'], ['up', 'A']), 'events'],
+  ['marking words with Shift and the arrows', press(['x', 'y', 'Shift+ArrowLeft', 'z']), 'events'],
+  ['shortcuts', press(['x', 'Control+KeyA', 'Alt+KeyQ', 'Control+Shift+ArrowLeft']), 'events'],
+  ['the number pad', steps(one('5', 'Numpad5', 101), one('+', 'NumpadAdd', 107), one('.', 'NumpadDecimal', 110)), 'events'],
 ]
 
 /** The page copy: the viewer's renderer, fed by the host's own packets. */
@@ -148,7 +161,7 @@ async function copyView(browser, host, tab, generation) {
   return { page, sent, errors, async close() { open = false; await pump; await page.close() }, settled: async () => { await page.waitForTimeout(60); await queue.catch(() => {}) } }
 }
 
-for (const show of ['the video', 'the page copy']) test(`row 2099: typing on ${show} reaches the page as in a plain Chrome`, { timeout: 200_000 }, async t => {
+for (const show of ['the video', 'the video that takes keys down and up', 'the page copy']) test(`row 2099: typing on ${show} reaches the page as in a plain Chrome`, { timeout: 200_000 }, async t => {
   const root = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT ?? tmpdir(), 'video-typing-'))
   const server = createServer((_request, response) => { response.setHeader('Content-Type', 'text/html'); response.end(markup) })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -164,14 +177,16 @@ for (const show of ['the video', 'the page copy']) test(`row 2099: typing on ${s
   const bound = { tab_id: tab.tab_id, generation: opened.generation, document_id: (await host.request({ op: 'state' })).tabs.find(each => each.tab_id === tab.tab_id).document_id }
   const plain = await browser.newPage(); await plain.goto(url)
   const reset = where => `log.length=0;field.value='';${where === 'field' ? 'field.focus()' : 'field.blur();getSelection().removeAllRanges();document.body.focus()'}`
+  const strokes = show === 'the video that takes keys down and up'
+  if (strokes) { await plain.evaluate('window.modifiersToo=true'); await evaluate('window.modifiersToo=true') }
   const copy = show === 'the page copy' ? await copyView(browser, host, tab.tab_id, opened.generation) : null
   const read = "({value:field.value,log:log.map(e=>e.join(' '))})"
   /** Types it through the view and returns what was sent for it. */
   const through = async (type, where, platform) => {
     if (!copy) {
-      const view = await viewer(browser, 1280, platform); await type(view); await view.waitForTimeout(30)
+      const view = await viewer(browser, 1280, platform, strokes ? 1093 : undefined); await type(view); await view.waitForTimeout(30)
       const sent = await view.evaluate(() => window.sent); await view.close()
-      for (const input of sent) await host.request({ op: 'input', ...bound, input })
+      for (const input of sent) await host.request({ op: 'input', ...bound, _display_input: true, input })
       return sent
     }
     await copy.page.waitForFunction(where => { const own = window.copy.frame?.contentDocument, field = own?.getElementById('field'); return field && field.value === '' && (own.activeElement === field) === (where === 'field') }, where, { timeout: 5000 })
@@ -184,7 +199,7 @@ for (const show of ['the video', 'the page copy']) test(`row 2099: typing on ${s
     return [...copy.sent]
   }
   // A plain letter after each: nothing that was typed may leave the keyboard dead.
-  for (const [name, type, kind, characters] of cases) for (const where of ['field', 'page']) {
+  for (const [name, type, kind, characters] of strokes ? [...cases, ...strokeCases] : cases) for (const where of ['field', 'page']) {
     if (kind === 'layout' && where === 'page') continue
     // Chrome offers no composition where nothing can be typed; in the copy that is so on a page without a field.
     if (copy && where === 'page' && ['text', 'chosen'].includes(kind) && name !== 'pasted text') continue
@@ -195,7 +210,14 @@ for (const show of ['the video', 'the page copy']) test(`row 2099: typing on ${s
     for (let i = 0; i < 60 && await evaluate("log.filter(e=>e[0]==='keyup'&&e[1]==='b').length") !== await plain.evaluate("log.filter(e=>e[0]==='keyup'&&e[1]==='b').length"); i++) await new Promise(resolve => setTimeout(resolve, 25))
     const ours = await evaluate(read), own = await plain.evaluate(read), keys = ours.log.filter(line => line.startsWith('key'))
     if (process.env.TYPING_REPORT) console.log(`RESULT ${show} | ${where} | ${name} | plain ${JSON.stringify(own.value)} ours ${JSON.stringify(ours.value)} | b ${keys.filter(line => line === 'keydown b KeyB  false').length} | sent ${JSON.stringify(sent)}`)
-    if (kind === 'layout') {
+    const modifier = line => /^key\w+ (Shift|Control|Alt) /.test(line), dead = line => / (Dead|Process) /.test(line)
+    if (strokes && (['events', 'letters', 'held'].includes(kind) || kind === 'layout' && /, (alone|Shift)$/.test(name))) {
+      // As on the person's own screen, to the last event.
+      assert.deepEqual(ours, { ...own, log: own.log.filter(line => !dead(line)) }, `sent ${JSON.stringify(sent)}`); if (kind === 'layout') assert.equal(ours.value, characters)
+    } else if (strokes && kind === 'layout') {
+      assert.equal(own.value, characters, 'the plain Chrome'); assert.equal(ours.value, characters, `sent ${JSON.stringify(sent)}`)
+      assert.deepEqual(ours.log.filter(modifier), own.log.filter(modifier), 'Option and Shift themselves')
+    } else if (kind === 'layout') {
       assert.equal(own.value, characters, 'the plain Chrome'); assert.equal(ours.value, characters, `sent ${JSON.stringify(sent)}`)
       assert.equal(sent.map(writes).join(''), characters, 'with the keys of a US keyboard')
     } else if (kind === 'held') { // each repeat is a press of its own: no repeat mark, but as many letters
@@ -205,13 +227,47 @@ for (const show of ['the video', 'the page copy']) test(`row 2099: typing on ${s
     else {
       assert.equal(ours.value, own.value, `sent ${JSON.stringify(sent)}`); if (where === 'field') assert.ok(own.value.endsWith('b'))
       // No key press is made up for text; the letter after it is one. A letter with a key of its own is a key press in the copy.
-      const real = own.log.filter(line => line.startsWith('key')), after = real.filter(line => line.includes(' b KeyB')), names = lines => lines.map(line => line.split(' ').slice(0, 2).join(' '))
+      const real = own.log.filter(line => line.startsWith('key') && !modifier(line)), after = real.filter(line => line.includes(' b KeyB')), names = lines => lines.map(line => line.split(' ').slice(0, 2).join(' '))
       if (kind === 'letters' && (copy || name.startsWith('signs'))) assert.deepEqual(names(keys), names(real).filter(line => !line.endsWith('Dead')), `sent ${JSON.stringify(sent)}`)
-      else assert.deepEqual(keys.filter(line => kind !== 'chosen' || !line.includes('Backspace') && !line.endsWith('true')), [...(kind === 'chosen' ? real.filter(line => line.includes(' e KeyE') && !line.endsWith('true')) : []), ...after], `sent ${JSON.stringify(sent)}`)
+      else assert.deepEqual(keys.filter(line => !modifier(line)).filter(line => kind !== 'chosen' || !line.includes('Backspace') && !line.endsWith('true')), [...(kind === 'chosen' ? real.filter(line => line.includes(' e KeyE') && !line.endsWith('true')) : []), ...after], `sent ${JSON.stringify(sent)}`)
     }
   })
   }
   if (copy) { await copy.close(); return }
+  if (strokes) {
+    const settle = async (own, line) => { for (let i = 0; i < 60 && !(await evaluate(read)).log.includes(line); i++) await new Promise(resolve => setTimeout(resolve, 25)); await new Promise(resolve => setTimeout(resolve, 60)); return [(await evaluate(read)).log, own && (await plain.evaluate(read)).log] }
+    const onButton = "log.length=0;document.getElementById('button').focus()"
+    await t.test('Space presses the button that has the focus when it goes up, as in Chrome', async () => {
+      await plain.evaluate(onButton); await evaluate(onButton); await press(['Space'])(plain); await through(press(['Space']), 'page')
+      const [ours, own] = await settle(true, 'clicked'); assert.deepEqual(ours, own); assert.equal(ours.filter(line => line === 'clicked').length, 1)
+    })
+    // The view's window or field loses the keyboard, the view closes: what is down goes up, no letter is typed, no button is pressed.
+    for (const [name, away] of [['the window loses the keyboard', 'window.dispatchEvent(new Event("blur"))'], ['the field loses the keyboard', 'document.activeElement.blur()'], ['the view closes', 'release()']]) await t.test(`a held key when ${name}`, async () => {
+      for (const [key, start, log] of [['a', reset('field'), ['keydown a KeyA  false', 'keyup a KeyA  false']], ['Space', onButton, ['keydown   Space  false', 'keyup Unidentified   false']]]) {
+        await evaluate(start)
+        const sent = await through(async page => { await page.keyboard.down(key); await page.evaluate(away); await page.keyboard.up(key) }, 'page')
+        const [ours] = await settle(false, log[1])
+        assert.deepEqual(ours.filter(line => line.startsWith('keyd') || line.startsWith('keyu') || line === 'clicked'), log, `sent ${JSON.stringify(sent)}`)
+      }
+    })
+    await t.test('a held key when the line breaks: three seconds without a word', async () => {
+      await evaluate(reset('field'))
+      await host.request({ op: 'input', ...bound, _display_input: true, input: { kind: 'keystroke', phase: 'down', press: 900, key: 'a', code: 'KeyA', key_code: 65 } })
+      const from = Date.now(); while (!(await evaluate(read)).log.some(line => line.startsWith('keyup')) && Date.now() - from < 6000) await new Promise(resolve => setTimeout(resolve, 50))
+      const { value } = await evaluate(read); assert.equal(value, 'a'); assert.ok(Date.now() - from > 2500 && Date.now() - from < 4500, `${Date.now() - from} ms`)
+      assert.equal(host.heldKeys.entries.size, 0)
+    })
+    await t.test('a held key when the page changes types nothing on the next one', async () => {
+      await evaluate(reset('field'))
+      const stroke = (phase, more) => host.request({ op: 'input', ...bound, _display_input: true, input: { kind: 'keystroke', phase, press: 901, ...(phase === 'down' ? { key: 'a', code: 'KeyA', key_code: 65 } : {}), ...more } })
+      await stroke('down'); await host.request({ op: 'navigate', tab_id: bound.tab_id, generation: bound.generation, document_id: bound.document_id, url: `${url}?next` })
+      for (let i = 0; i < 200 && !await evaluate("location.search==='?next'&&document.readyState==='complete'&&!!window.log").catch(() => false); i++) await new Promise(resolve => setTimeout(resolve, 25))
+      await evaluate('field.focus()'); await stroke('down', { repeat: true }).catch(() => {}); await stroke('up').catch(() => {})
+      const { value, log } = await evaluate(read); assert.equal(value, ''); assert.equal(log.some(line => line.startsWith('keydown')), false, JSON.stringify(log))
+      assert.equal(host.heldKeys.entries.size, 0)
+    })
+    return
+  }
   await t.test('letters tapped on the phone keyboard, at 390 px', async () => {
     await plain.evaluate(reset('field')); await evaluate(reset('field')); await press(['a', 'Shift+KeyB', '1'])(plain)
     const view = await viewer(browser, 390)

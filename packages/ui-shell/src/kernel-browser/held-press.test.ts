@@ -10,10 +10,10 @@ const at = (phase: PressInput["phase"], x = 10, y = 20, press = 1): PressInput =
 const settled = () => new Promise(resolve => setImmediate(resolve))
 const retired = Object.assign(Error("retired"), { retired: true })
 function sender(answer: (input: PressInput) => Promise<unknown> = async () => {}) {
-  const sent: string[] = [], whole: KernelBrowserInput[] = [], failed: unknown[] = []
-  const presses = pressSender<string>({ target: () => "video-a", send: (target, input) => { sent.push(`${target} ${input.phase} ${input.x},${input.y}`); return answer(input) },
+  const sent: string[] = [], whole: KernelBrowserInput[] = [], failed: unknown[] = [], view = { target: "video-a" as string | undefined, page: "page-a", elsewhere: 0 }
+  const presses = pressSender<string>({ target: () => view.target, page: () => view.page, elsewhere: () => { view.elsewhere++ }, send: (target, input) => { sent.push(`${target} ${input.phase} ${input.x},${input.y}`); return answer(input) },
     refusedUnsent: error => error === retired, whole: input => { whole.push(input) }, failed: error => { failed.push(error) } })
-  return { presses, sent, whole, failed }
+  return { presses, sent, whole, failed, view }
 }
 
 test("a press goes to its video as it happens", async () => {
@@ -45,6 +45,15 @@ test("a given-up press never comes back as a click, and an uncertain down is nev
   const lost = sender(input => input.phase === "down" ? Promise.reject(Error("timeout")) : Promise.resolve())
   lost.presses.input(at("down")); await settled(); lost.presses.input(at("up")); await settled()
   assert.deepEqual(lost.whole, []); assert.equal(lost.failed.length, 1)
+})
+
+test("no video takes the way down: the press goes out whole after its way up, but never on another page", () => {
+  const { presses, sent, whole, view } = sender()
+  view.target = undefined
+  presses.input(at("down")); presses.input(at("up")); assert.deepEqual(whole, [{ kind: "click", x: 10, y: 20 }])
+  view.target = "video-a"; presses.input(at("down", 10, 20, 2), false); presses.input(at("cancel", 10, 20, 2)); presses.input(at("up", 10, 20, 2)); assert.equal(whole.length, 1, "given up")
+  presses.input(at("down", 10, 20, 3), false); view.page = "page-b"; presses.input(at("up", 10, 20, 3))
+  assert.equal(whole.length, 1); assert.equal(view.elsewhere, 1); assert.deepEqual(sent, [])
 })
 
 test("a second down cancels the first press", async () => {

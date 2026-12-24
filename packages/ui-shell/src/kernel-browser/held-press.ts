@@ -23,12 +23,17 @@ export function pressSender<Target>(options: {
   target(): Target | undefined
   send(target: Target, input: PressInput): Promise<unknown>
   refusedUnsent(error: unknown): boolean
-  whole(input: KernelBrowserInput): void
+  /** The page the person sees. A press never goes out whole on another page than it began on: `elsewhere` says so instead. */
+  page(): string | undefined
+  /** `refusedBy`: that video refused the press just now, after its release; it keeps its place among what else was refused. */
+  whole(input: KernelBrowserInput, refusedBy?: Target): void
+  elsewhere(): void
   failed(error: unknown): void
 }) {
-  type Press = { target: Target; down: PressInput; up?: PressInput; dragged: boolean; refused: boolean; timer?: ReturnType<typeof setInterval> | undefined }
+  type Press = { target: Target | undefined; down: PressInput; up?: PressInput; page: string | undefined; dragged: boolean; refused: boolean; timer?: ReturnType<typeof setInterval> | undefined }
   let current: Press | undefined
-  const quiet = (press: Press, input: PressInput) => { void options.send(press.target, input).catch(() => {}) }
+  const quiet = (press: Press, input: PressInput) => { if (press.target !== undefined) void options.send(press.target, input).catch(() => {}) }
+  const whole = (press: Press, up: PressInput, refusedBy?: Target) => { if (options.page() === press.page) options.whole(pressAsWhole(press.down, up, press.dragged), refusedBy); else options.elsewhere() }
   const stop = (press: Press) => { clearInterval(press.timer); press.timer = undefined; if (current === press) current = undefined }
   const cancel = () => {
     const press = current
@@ -40,19 +45,20 @@ export function pressSender<Target>(options: {
     press.down = { ...press.down, phase: "cancel" }
   }
   return {
-    input(value: PressInput) {
+    /** `free`: nothing that was done before waits for a video. */
+    input(value: PressInput, free = true) {
       if (value.phase === "down") {
         cancel()
-        const target = options.target()
-        if (!target) return
-        const press: Press = { target, down: value, dragged: false, refused: false }
+        const target = free ? options.target() : undefined
+        const press: Press = { target, down: value, page: options.page(), dragged: false, refused: !target }
         current = press
+        if (!target) return
         press.timer = setInterval(() => { if (!press.refused) quiet(press, { ...value, phase: "hold" }) }, PRESS_HOLD_MS)
         void options.send(target, value).catch(error => {
           if (press.down.phase === "cancel") return
           if (!options.refusedUnsent(error)) { stop(press); options.failed(error); return }
           press.refused = true
-          if (press.up) options.whole(pressAsWhole(press.down, press.up, press.dragged))
+          if (press.up) whole(press, press.up, target)
         })
         return
       }
@@ -67,7 +73,7 @@ export function pressSender<Target>(options: {
       if (value.phase !== "up") return
       stop(press)
       press.up = value
-      if (press.refused) options.whole(pressAsWhole(press.down, value, press.dragged))
+      if (press.refused) whole(press, value)
       else quiet(press, value)
     },
     cancel,
