@@ -84,7 +84,7 @@ impl CallTexts {
 }
 
 /// Whether a guest, or an agent of theirs, wrote in this turn.
-fn a_guest_wrote(
+pub(super) fn a_guest_wrote(
     turn: &crate::session::PromptQueueItem,
     clients: &AttachmentServiceStore,
     config: &crate::runtime::projection::DaemonConfigProjectionStore,

@@ -506,6 +506,7 @@ impl KernelRuntimeState {
                 text,
                 shown,
                 workflow,
+                for_a_guest,
             } = self.wake_batch(room, agent, &event, &batch, work.as_deref(), &tasks, None)?;
             let workflow_attachment = workflow.as_ref().map(|(run, _)| {
                 crate::scheduler::runtime::workflow_prompt_source_attachment_id(run)
@@ -542,7 +543,8 @@ impl KernelRuntimeState {
             let from_a_guests_agent = std::iter::once(&event)
                 .chain(&batch)
                 .any(|row| self.is_from_a_guests_agent(row));
-            if from_a_guests_agent {
+            // A running turn is not the guest's because work for a guest wakes in it.
+            if from_a_guests_agent || (for_a_guest && active.is_none()) {
                 prompt.mark_written_by(PromptWriter::Guest, crate::session::unix_epoch_ms());
             }
             if let Some(active) = active.as_ref().filter(|_| leased) {
@@ -1946,6 +1948,8 @@ pub(super) struct WakeBatch {
     pub text: String,
     pub shown: Vec<u64>,
     pub workflow: Option<(String, String)>,
+    /// It wakes a task that a guest wrote in.
+    pub for_a_guest: bool,
 }
 
 impl KernelRuntimeState {
@@ -2010,7 +2014,8 @@ impl KernelRuntimeState {
             }
         };
         let rows: Vec<_> = std::iter::once(lead).chain(batch).cloned().collect();
-        let workflow = match ledger::batch_woken_task(tasks, &rows, prompt) {
+        let woken = ledger::batch_woken_task(tasks, &rows, prompt);
+        let workflow = match woken {
             Some(task) => self.owned.agent_workflow_task_context(task)?,
             None => None,
         };
@@ -2018,6 +2023,7 @@ impl KernelRuntimeState {
             text,
             shown,
             workflow,
+            for_a_guest: woken.is_some_and(|task| task.for_a_guest),
         })
     }
 }

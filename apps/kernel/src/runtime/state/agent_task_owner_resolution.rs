@@ -202,7 +202,7 @@ impl KernelRuntimeState {
             }
         };
         let attachment = self.ensure_agent_message_attachment(&task.room_id, &agent)?;
-        let prompt = crate::session::PromptQueueItem::new(
+        let mut prompt = crate::session::PromptQueueItem::new(
             self.owned.session_store.reserve_prompt_id(),
             &attachment,
             agent.id(),
@@ -210,6 +210,10 @@ impl KernelRuntimeState {
             crate::session::PromptStatus::Queued,
         )
         .with_durable_operation(&spawn_key, &spawn_key);
+        if task.for_a_guest {
+            let guest = crate::session::PromptWriter::Guest;
+            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
+        }
         Box::pin(
             self.submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
                 session_id: task.room_id.clone(),

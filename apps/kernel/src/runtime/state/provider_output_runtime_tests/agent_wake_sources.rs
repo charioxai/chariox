@@ -6477,6 +6477,129 @@ async fn row_1936_a_turn_that_a_guests_agent_began_has_no_words_of_calls() {
     }
 }
 
+/// Decision 221: work that a guest wrote in goes on for the guest. The turn that a wake starts after a wait has no words
+/// of calls, also when the person writes into it.
+#[tokio::test]
+async fn row_1936_work_a_guest_wrote_in_stays_the_guests_after_a_wait() {
+    use crate::session::PromptWriter;
+    for guest in [false, true] {
+        let f = fixture(&format!("guest-work-after-a-wait-{guest}"), true).await;
+        let owned = &f.runtime.owned;
+        let session = || owned.session_store.get_session(&f.room).unwrap();
+        let active = || {
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session(), &f.agent)
+        };
+        let task = f.begin(&f.prompt_id);
+        let wake = f.arm(&task, "wake-a").unwrap();
+        if guest {
+            f.runtime
+                .note_someone_writes(&f.room, &f.agent, Ok((PromptWriter::Guest, None)))
+                .expect("the turn runs");
+        }
+        let ending = active().expect("the turn runs");
+        owned
+            .ensure_agent_task(&f.room, &f.agent, &ending, Some(&f.run))
+            .unwrap();
+        assert_eq!(f.task(&task.task_id).for_a_guest, guest);
+        f.wait_on(&task, &wake.registration_id);
+        owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+
+        f.runtime
+            .wake_sink(KIND)
+            .occurred(f.occurrence("wake-a", "line-1", None))
+            .unwrap();
+        f.runtime
+            .deliver_agent_inbox(&f.room, &f.agent)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while active().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the wake starts a turn");
+        assert_ne!(active().unwrap().id(), ending.id());
+        f.runtime
+            .note_someone_writes(&f.room, &f.agent, Ok((PromptWriter::Person, None)))
+            .expect("the wake's turn runs");
+        assert_eq!(
+            f.runtime.person_asked_at(&session(), &f.agent).is_some(),
+            !guest,
+            "guest {guest}: the person wrote into the next turn"
+        );
+    }
+}
+
+/// Decision 221: the fresh agent that takes over a turn after a provider switch that could not go on works for the guest
+/// who wrote in that turn.
+#[tokio::test]
+async fn row_1936_a_fresh_agent_goes_on_with_a_guests_turn_as_the_guests() {
+    use crate::session::PromptWriter;
+    for guest in [false, true] {
+        let f = fixture(&format!("fresh-agent-for-a-guest-{guest}"), true).await;
+        let owned = &f.runtime.owned;
+        let session = || owned.session_store.get_session(&f.room).unwrap();
+        let task = f.begin(&f.prompt_id);
+        if guest {
+            f.runtime
+                .note_someone_writes(&f.room, &f.agent, Ok((PromptWriter::Guest, None)))
+                .expect("the turn runs");
+        }
+        let ending = owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session(), &f.agent)
+            .expect("the turn runs");
+        owned
+            .ensure_agent_task(&f.room, &f.agent, &ending, Some(&f.run))
+            .unwrap();
+        f.store()
+            .agent_lifecycle(Operation::Block {
+                task: task.task_id.clone(),
+                prompt: task.prompt_id.clone(),
+                reason: "The provider switch cannot fit the request in the new provider's turn."
+                    .into(),
+            })
+            .unwrap();
+        owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+
+        f.runtime
+            .try_resolve_agent_task_owner_action(
+                &f.task(&task.task_id),
+                super::super::agent_task_owner_resolution::OwnerTaskAction::StartFreshAgent,
+            )
+            .await
+            .unwrap();
+        let fresh = owned
+            .agent_store
+            .get_session_agents(&f.room)
+            .into_iter()
+            .find(|agent| {
+                agent
+                    .spawn_key()
+                    .is_some_and(|key| key.starts_with("switch-recovery:"))
+            })
+            .expect("a fresh agent goes on");
+        let session = session();
+        let prompts = &owned.prompt_state_owner;
+        let prompt = prompts
+            .active_prompt_for_agent(&session, fresh.id())
+            .or_else(|| {
+                session
+                    .queued_prompts_for_agent(fresh.id())
+                    .and_then(|queued| queued.front().cloned())
+            })
+            .expect("it has the work");
+        assert_eq!(prompt.a_guest_wrote(), guest, "guest {guest}");
+    }
+}
+
 /// What an agent of the person sends from a turn that a guest wrote in is the guest's too, also once that turn ended.
 #[tokio::test]
 async fn row_1936_a_message_sent_from_a_turn_a_guest_wrote_in_counts_as_the_guests() {

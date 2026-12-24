@@ -173,6 +173,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         Operation::TimeoutGoal { task, prompt, now } => {
             super::goals::timeout(tx, task, prompt, now)
         }
+        Operation::MarkForAGuest { task } => {
+            let mut task = load(tx, &task)?;
+            task.for_a_guest = true;
+            save(tx, &task)?;
+            Ok(Outcome::Task(task))
+        }
         Operation::BindGoalCheckLease {
             task,
             prompt,

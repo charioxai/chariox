@@ -58,6 +58,7 @@ fn agent_task_projection_shape_is_bound_to_protocol452() {
         last_progress_at_ms: 1,
         correction_used: false,
         pending_prompt_id: None,
+        for_a_guest: false,
     };
     let mut session = room_session();
     session.set_agent_tasks(vec![task.clone()]);

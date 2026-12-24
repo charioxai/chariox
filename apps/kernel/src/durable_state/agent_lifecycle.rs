@@ -2738,6 +2738,7 @@ fn new_task(
         last_progress_at_ms: now,
         correction_used: false,
         pending_prompt_id: None,
+        for_a_guest: false,
     }
 }
 /// The source of a task's publication claim (`ClaimTaskPublication`).

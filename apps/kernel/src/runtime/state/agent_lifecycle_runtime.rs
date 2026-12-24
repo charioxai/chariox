@@ -111,6 +111,18 @@ impl KernelRuntimeOwnedState {
             };
             task
         };
+        if !task.for_a_guest
+            && super::call_texts::a_guest_wrote(
+                prompt,
+                &self.attachment_store,
+                &self.config_projection,
+            )
+        {
+            self.durable_state_store
+                .agent_lifecycle(Operation::MarkForAGuest {
+                    task: task.task_id.clone(),
+                })?;
+        }
         // A workflow node turn dispatched before an upgrade keeps its live node, so
         // the run stays supervised and its continuation stays in the invocation.
         let live_run = prompt.workflow_run_id().is_some_and(|run| {
@@ -2251,11 +2263,15 @@ impl KernelRuntimeState {
             Some((run, node)) => prompt.with_workflow_context(run, node),
             None => prompt,
         };
-        let prompt = if is_check {
+        let mut prompt = if is_check {
             prompt.with_prompt_origin(crate::session::PromptOrigin::CompletionCheck)
         } else {
             prompt
         };
+        if task.for_a_guest {
+            let guest = crate::session::PromptWriter::Guest;
+            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
+        }
         self.log_task_continuation_decision(task);
         let mut submission = self
             .submit_prepared_prompt_with_queue_policy(
