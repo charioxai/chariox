@@ -217,17 +217,15 @@ impl CommandRouter {
                 _ => false,
             },
             LocalDaemonRequest::RespondToInteraction(respond) => {
-                respond.interaction_id.starts_with("call-ring-")
-                    && matches!(
-                        respond.choice_id.as_str(),
-                        "answer" | "decline" | "agent_answers"
-                    )
-                    && respond
-                        .custom_reply
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty()
+                crate::runtime::state::calls_runtime::answerable_while_locked(
+                    &respond.interaction_id,
+                    &respond.choice_id,
+                ) && respond
+                    .custom_reply
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
             }
             _ => false,
         };

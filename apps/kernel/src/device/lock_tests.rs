@@ -1186,14 +1186,21 @@ async fn locked_phone_allows_emergency_calls_incoming_ring_and_privacy_safe_noti
         );
     }
 
-    // Incoming call answer/decline/agent_answers interactions (without custom_reply) pass
-    // authorize_device_lock; custom_reply and non-call interactions remain refused `device_locked`.
+    // The answers of the two call cards (without custom_reply) pass authorize_device_lock: a ringing call and
+    // its agent's request to take over. custom_reply, another card's choice and every other card remain refused
+    // `device_locked`.
     for (interaction_id, choice_id, custom_reply, should_block) in [
         ("call-ring-test-1", "answer", None, false),
         ("call-ring-test-1", "decline", None, false),
         ("call-ring-test-1", "agent_answers", None, false),
         ("call-ring-test-1", "agent_answers", Some("secret"), true),
         ("call-ring-test-1", "answer", Some("secret"), true),
+        ("call-hand-over-test-1", "take_over", None, false),
+        ("call-hand-over-test-1", "decline", None, false),
+        ("call-hand-over-test-1", "take_over", Some("secret"), true),
+        ("call-hand-over-test-1", "answer", None, true),
+        ("call-ring-test-1", "take_over", None, true),
+        ("perm-req-1", "take_over", None, true),
         ("perm-req-1", "approve", None, true),
     ] {
         let res = harness

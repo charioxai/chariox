@@ -699,11 +699,10 @@ impl Feed {
                     let caller = self.authorize_locked_feed_read(
                         &LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
                     )?;
-                    let response =
-                        crate::runtime::person_inbox::locked_incoming_call_inbox_response(
-                            &self.router.runtime_state(),
-                            &caller,
-                        )?;
+                    let response = crate::runtime::person_inbox::locked_call_inbox_response(
+                        &self.router.runtime_state(),
+                        &caller,
+                    )?;
                     Self::project(&response)
                 } else {
                     self.read_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))

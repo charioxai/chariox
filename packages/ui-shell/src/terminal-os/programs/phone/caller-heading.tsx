@@ -66,20 +66,22 @@ ${shell} dialog.call-layer[open] {
 ${shell} .call-layer { --muted: var(--glass-secondary); }
 `
 
+// Locked phone mounts dialog.call-layer directly under .terminal-os (outside .shell), so every call-screen rule matches both.
+const callSurface = ":is(.shell .phone-incall, .call-layer .phone-incall, .shell [data-agent-call-fullscreen], .call-layer[data-agent-call-fullscreen])"
 const conversationStyles = `
 ${contactAvatarStyles}
 .terminal-os .phone-incall > .contacts-avatar { justify-self: center; }
-.terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions {
+.terminal-os ${callSurface} .phone-conversation-actions {
   display: flex; align-items: center; justify-content: center; gap: calc(var(--px) * 24);
 }
-.terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-danger[data-solid=true] {
+.terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true] {
   flex: none; width: calc(68 * var(--px)); height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding: 0;
   display: grid; place-items: center; border-radius: 50%; corner-shape: round;
 }
 .terminal-os .phone-conversation-actions .icon-phone {
   transform: rotate(135deg); width: calc(30 * var(--px)); height: calc(30 * var(--px));
 }
-.terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-inverted {
+.terminal-os ${callSurface} .phone-conversation-actions > button.button-inverted {
   flex: none; width: auto; height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding-inline: calc(24 * var(--px)); border-radius: calc(999 * var(--px)); corner-shape: round;
 }
 `

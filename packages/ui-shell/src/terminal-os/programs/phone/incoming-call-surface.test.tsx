@@ -2579,14 +2579,16 @@ test("active Agent Call row-2 Take over and Hang up buttons lock to identical 68
   // Take over must explicitly lock height + min-height to calc(68 * var(--px)), matching red Hang up.
   assert.match(
     css,
-    /\.terminal-os \.shell :is\(\.phone-incall,\s*\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-inverted\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
+    /\.terminal-os :is\(\.shell \.phone-incall, \.call-layer \.phone-incall, \.shell \[data-agent-call-fullscreen\], \.call-layer\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-inverted\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
     "Take over sets explicit 68px height + min-height matching red Hang up at container-scoped specificity",
   )
   assert.match(
     css,
-    /\.terminal-os \.shell :is\(\.phone-incall,\s*\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-danger\[data-solid=true\]\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
+    /\.terminal-os :is\(\.shell \.phone-incall, \.call-layer \.phone-incall, \.shell \[data-agent-call-fullscreen\], \.call-layer\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-danger\[data-solid=true\]\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
     "Hang up sets matching 68px height + min-height at container-scoped specificity",
   )
+  // Row 2279: the two answers of the agent's request to take over are as large as Mute and Speaker below them.
+  assert.match(css, /dialog\.call-layer \.center-card-actions > button\.work-choice \{ flex: 1 1 0; height: auto; min-height: calc\(var\(--px\) \* 48\);/)
 })
 
 test("reconnecting call banners render a quiet Reconnecting badge and disable call actions across full-screen, desktop agent, remote audio, and person call banners", async t => {
@@ -3024,6 +3026,36 @@ test("row 2266: a call the agent has on the locked phone keeps its screen and wo
     "the locked call has its four buttons and nothing that leads elsewhere",
   )
   assert.ok(!agentScreen("call-agent")!.querySelector("textarea, input, a"), "no guidance field on a locked phone")
+
+  // Row 2279: the agent asks the person to take over. The kernel sends a locked phone the card without the reason.
+  const cardId = "call-hand-over-call-agent"
+  const showCard = async (cards: unknown[]) => {
+    await act(async () => {
+      phone.kernelAccessInteractions = cards as typeof phone.kernelAccessInteractions
+      await phone.pushResources()
+    })
+    await settle()
+  }
+  await showCard([{
+    ...incomingCallInteraction("handover", "+12025550123"), id: cardId, card_type: "call_hand_over", message: "Take over the call?",
+    choices: [{ id: "take_over", label: "Take over", style: "primary" }, { id: "decline", label: "Decline" }],
+  }])
+  const card = agentScreen("call-agent")!.querySelector<HTMLElement>(`[data-interaction-id='${cardId}']`)
+  assert.ok(card, "the request to take over is on the locked phone's call")
+  assert.ok(card.textContent?.includes("Take over the call?"))
+  assert.deepEqual(
+    [...agentScreen("call-agent")!.querySelectorAll("button")].map(button => button.dataset.action ?? button.dataset.choiceId).sort(),
+    ["decline", "phone-hangup", "phone-mute", "phone-speaker", "take_over"],
+    "one Take over, and nothing that leads elsewhere",
+  )
+  assert.ok(!agentScreen("call-agent")!.querySelector("textarea, input, a"), "no field and no link in the card")
+  await click(`[data-interaction-id='${cardId}'] [data-choice-id='decline']`)
+  assert.deepEqual(
+    phone.requests.filter(request => "RespondToInteraction" in request).map(request => request.RespondToInteraction),
+    [{ session_id: "kernel-access", interaction_id: cardId, choice_id: "decline", custom_reply: null }],
+  )
+  await showCard([])
+  assert.ok(agentScreen("call-agent")!.querySelector("[data-choice-id='take_over']"), "without the card its own button is back")
 
   // Longer than the lock screen waits before it goes dark.
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 6_500)) })

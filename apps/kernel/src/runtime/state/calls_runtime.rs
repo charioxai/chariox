@@ -3,6 +3,7 @@
 //! Row 1029: the person's phone calls. The call watcher follows ModemManager; a ringing call is one card on the
 //! kernel-wide board (every client of the owner and the Inbox) until it is answered, declined or ends. Every change
 //! is stored in the call history and moves the `calls` kernel resource.
+use super::call_tools::HAND_OVER_CARD_TYPE;
 use super::*;
 use crate::calls::watcher::{follow_modem_manager, installed, ModemSignal};
 use crate::calls::{AgentBinding, PlaceOutcome};
@@ -84,6 +85,36 @@ pub(super) fn call_peer_label(call: &CallSnapshot) -> String {
 
 /// The agent's hand-over card of a call: `call-hand-over-<call id>`.
 pub(crate) const HAND_OVER_CARD_PREFIX: &str = "call-hand-over-";
+
+/// A card that belongs to a call on this phone: it rings, or its agent asks the person to take over.
+pub(crate) fn is_call_card(card_type: &str) -> bool {
+    matches!(card_type, CALL_CARD_TYPE | HAND_OVER_CARD_TYPE)
+}
+
+/// What the phone's own locked screen may answer: the buttons of the two call cards. Every other card waits for the
+/// unlock.
+pub(crate) fn answerable_while_locked(card_id: &str, choice_id: &str) -> bool {
+    if card_id.starts_with("call-ring-") {
+        matches!(choice_id, "answer" | "decline" | "agent_answers")
+    } else {
+        card_id.starts_with(HAND_OVER_CARD_PREFIX) && matches!(choice_id, "take_over" | "decline")
+    }
+}
+
+/// A call card as the phone's own locked screen gets it: only the choices it may answer, and the agent's request to
+/// take over without the reason, which tells what was said in the call. `None` for every other card.
+pub(crate) fn call_card_while_locked(mut card: RuntimeInteraction) -> Option<RuntimeInteraction> {
+    if !is_call_card(card.card_type()) {
+        return None;
+    }
+    let card_id = card.id().to_owned();
+    card.retain_choices(|choice| answerable_while_locked(&card_id, choice.id()));
+    if card.card_type() == HAND_OVER_CARD_TYPE {
+        let request = card_copy(HAND_OVER_CARD_TYPE, "message", &[("reason", "")]);
+        card = card.with_message(request.trim_end().to_owned());
+    }
+    Some(card)
+}
 
 /// A request from the phone's own client: its local socket, a connection from the same machine,
 /// or a terminal client whose public-key thumbprint was previously verified as this device's own
