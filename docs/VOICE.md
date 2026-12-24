@@ -384,9 +384,9 @@ microphone and speaker.
   setting in Settings → Voice (`VoiceStatus.live_voice`, set with `VoiceCommand::SetLiveVoice { live_voice: {mode,
   provider, voice} }`) serves calls and any other live conversation. Its key is in the Vault (the per-owner voice
   entry; the voice `capabilities` reply names each provider's `vault_key` and whether it is `configured`).
-  On the page the row is **Calls and Talk**: "Live voice, with a saved key" (`auto`) or "Step by step" (`off`). The
-  machine reads it when a call or a conversation starts; one that already runs keeps its voice. The page keeps the
-  chosen provider and voice; choosing those has no row yet.
+  On the page it is the row **Agent voice in calls** under Call agent: "Live" (`auto`) or "Standard" (`off`). It says when
+  Live cannot talk because the key is missing or the Vault is locked, and, after a call whose live voice failed, what the
+  machine said about it: whether an account has credit is only known from a call. A call that runs keeps its voice.
   - **Which voice a call uses** (`LiveVoiceSettings::pick`, through `CallService::plan_call_voice` before the call
     is answered or placed, for the owner of the call agent's Room): `auto` (default) uses the chosen live provider,
     or with none chosen the first one whose key is saved; without that key, or with the Vault locked, the call talks

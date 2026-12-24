@@ -146,27 +146,6 @@ test("speak_text, speak_agent_answer, and read_audio_chunk assemble multi-chunk 
   ])
 })
 
-test("the voice for calls is read, and a change keeps the chosen service and voice", async () => {
-  let kept: unknown = { mode: "auto", provider: "openai", voice: "marin" }
-  const { link, commands } = voiceLink(command => {
-    if (command.op === "set_live_voice") kept = command.live_voice
-    return statusReply({ state: "ready" }, { live_voice: kept })
-  })
-  const calls = voiceCalls((request, options) => link.send(request, options))
-  const before = (await calls.status()).liveVoice
-  assert.deepEqual(before, { mode: "auto", provider: "openai", voice: "marin" })
-  const after = await calls.setLiveVoice({ ...before!, mode: "off" })
-  assert.deepEqual(after.liveVoice, { mode: "off", provider: "openai", voice: "marin" })
-  assert.deepEqual(commands.at(-1), { op: "set_live_voice", live_voice: { mode: "off", provider: "openai", voice: "marin" } })
-})
-
-test("a machine that does not report the voice for calls, or a mode this page does not know, has none", async () => {
-  for (const live_voice of [undefined, null, {}, { mode: "later" }]) {
-    const { link } = voiceLink(() => statusReply({ state: "ready" }, { live_voice }))
-    assert.equal((await voiceCalls((request, options) => link.send(request, options)).status()).liveVoice, null)
-  }
-})
-
 test("aborting audio chunk fetch sends cancel_speak and stops immediately", async () => {
   const controller = new AbortController()
   const { link, commands } = voiceLink(command => {

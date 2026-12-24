@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useState } from "react"
+import { memo, useState, type ReactNode } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
   validateCallAgentPromptAdditions,
@@ -16,6 +16,7 @@ import {
   type CallAgentOption,
   type CallAgentSettingsModel,
 } from "../../data/use-call-agent-settings.js"
+import { CallVoiceRow } from "./call-voice-row.js"
 
 const callAgentSettingsStyles = `
 .terminal-os .call-agent-settings-header { display: grid; gap: calc(var(--density-pad-block) * 0.75); }
@@ -57,11 +58,13 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
   model,
   machineName,
   openVault,
+  voiceRow,
 }: {
   readonly model: CallAgentSettingsModel
   readonly machineName?: string | null | undefined
   /** Opens this machine's Vault ready to unlock; none when the machine cannot be found. */
   readonly openVault?: (() => void) | undefined
+  readonly voiceRow?: ReactNode
 }) {
   // Undefined follows the phone's saved choice. Null is an unsaved choice of Off.
   useHeadStyle("phone-call-agent-settings", callAgentSettingsStyles)
@@ -236,6 +239,8 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
         change={value => selection && value !== currentAccount && edit({ ...selection, account_id: value || null })}
       />
 
+      {voiceRow}
+
       {missingModels.length > 0 ? (
         <p className="call-agent-settings-note">No models available for {missingModels.map(option => option.label).join(", ")}.</p>
       ) : null}
@@ -373,5 +378,7 @@ export const CallAgentSettings = memo(function CallAgentSettings({
   readonly agents?: readonly CallAgentOption[] | undefined
 }) {
   const model = useCallAgentSettings(navigator, kernelId, agents)
-  return <CallAgentSettingsView key={kernelId} model={model} machineName={machineName} openVault={openVault} />
+  return <CallAgentSettingsView key={kernelId} model={model} machineName={machineName} openVault={openVault} voiceRow={kernelId
+    ? <CallVoiceRow navigator={navigator} kernelId={kernelId} machineName={machineName} openVault={openVault} openCalls={model.openCalls ?? 0} />
+    : null} />
 })
