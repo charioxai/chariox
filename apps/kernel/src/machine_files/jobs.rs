@@ -684,8 +684,8 @@ impl Run {
             // A link that stayed down leaves the staged files, so the same transfer continues.
             Err(reason) if link_stayed_down(reason) => {}
             Err(_) => {
-                let stage = stage.clone();
-                let cleaned = tokio::task::spawn_blocking(move || stage.cleanup())
+                let (stage, target) = (stage.clone(), destination.to_owned());
+                let cleaned = tokio::task::spawn_blocking(move || clean_up(&stage, &target))
                     .await
                     .unwrap_or_else(|error| Err(error.to_string()));
                 if let Err(error) = cleaned {
@@ -1005,6 +1005,15 @@ fn publish_folder(
     Ok(())
 }
 
+/// Removes what a failed transfer staged. A move can also fail once its folder is published, when
+/// the source cannot be deleted: nothing is staged then.
+fn clean_up(stage: &Stage, destination: &Path) -> Result<(), String> {
+    if stage.is_published_at(destination) {
+        return Ok(());
+    }
+    stage.cleanup()
+}
+
 fn remove_any(path: &Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(path)?.is_dir() {
         std::fs::remove_dir_all(path)
@@ -1283,5 +1292,28 @@ mod copy_each_tests {
         .await;
         assert!(outcome.unwrap_err().contains("stayed unreachable"));
         assert!(!stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_failure_after_publication_finds_nothing_staged_to_remove() {
+        let base = tempfile::tempdir().unwrap();
+        let (staged, target) = (base.path().join(".staged"), base.path().join("copy"));
+        let stage = Stage::open(staged.clone()).unwrap();
+        std::fs::write(staged.join("file"), "text").unwrap();
+        publish_folder(&stage, &target, false, None).unwrap();
+        assert_eq!(clean_up(&stage, &target), Ok(()));
+        assert_eq!(std::fs::read(target.join("file")).unwrap(), b"text");
+    }
+
+    #[test]
+    fn a_failure_before_publication_removes_what_was_staged() {
+        let base = tempfile::tempdir().unwrap();
+        let (staged, target) = (base.path().join(".staged"), base.path().join("copy"));
+        std::fs::create_dir(&target).unwrap();
+        let stage = Stage::open(staged.clone()).unwrap();
+        std::fs::write(staged.join("file"), "text").unwrap();
+        assert_eq!(clean_up(&stage, &target), Ok(()));
+        assert!(!staged.exists());
+        assert!(target.exists(), "another folder of that name is left alone");
     }
 }
