@@ -686,9 +686,6 @@ pub async fn run_live_voice(
                         ) {
                             break 'voice None;
                         }
-                        if reply.begun {
-                            conversation.set_speaking(true, None);
-                        }
                     }
                 }
                 Ok(DuplexAction::StopPlayback) => {
@@ -1045,6 +1042,8 @@ fn write_due_playback(
             len = len.min(reply.earlier);
         }
         let frame: Vec<u8> = outbound.drain(..len).collect();
+        // Before its first sound is out: other threads ask whether the agent speaks.
+        conversation.set_speaking(true, None);
         if sink.write_16khz_pcm(&frame).is_err() {
             return false;
         }
