@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // What an App asks of the person (files, a folder, a link, a text to copy, a file to save), on its own window: the cards of the machine's Inbox.
-// They lie over the App's page, which never moves for them; on the phone each is a sheet, one after the other.
+// They stand above the App's page, which begins below them; on the phone each is a sheet, one after the other.
 import { customReplyProblem, grantAppFiles, takeAppFile, takeAppHostAction, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { memo, useContext, useMemo, useState } from "react"
 import { ActionControl } from "../action-control.js"
