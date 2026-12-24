@@ -191,7 +191,7 @@ fn without_keys(path: &str, answer: Vec<u8>) -> Result<Vec<u8>, DaemonError> {
     let route = path.split('?').next().unwrap_or_default();
     if !matches!(
         route,
-        "/api/agent" | "/api/config" | "/api/integration" | "/api/model" | "/api/provider"
+        "/api/agent" | "/api/config" | "/api/model" | "/api/provider"
     ) {
         return Ok(answer);
     }
@@ -209,10 +209,6 @@ fn without_keys(path: &str, answer: Vec<u8>) -> Result<Vec<u8>, DaemonError> {
         answer = models.into();
     } else {
         empty_settings(&mut answer);
-        // The mark is a provider without a use: neither a choice nor something to sign in to.
-        if let Some(listed) = answer["data"].as_array_mut() {
-            listed.retain(|entry| entry["id"] != super::MODEL_LIST_END);
-        }
     }
     serde_json::to_vec(&answer).map_err(unreadable)
 }

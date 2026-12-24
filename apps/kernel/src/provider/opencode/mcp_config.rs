@@ -7,10 +7,6 @@ use crate::provider::LaunchProviderRequest;
 
 const OPENCODE_CONFIG_CONTENT_ENV: &str = "OPENCODE_CONFIG_CONTENT";
 
-/// A provider without models. OpenCode adds the providers of its settings last, so once this
-/// one is there, only the models of a gateway can still follow.
-pub(in crate::provider) const MODEL_LIST_END: &str = "chariox-model-list-end";
-
 pub(super) fn runtime_mcp_env(
     request: Option<&LaunchProviderRequest>,
 ) -> Result<BTreeMap<String, String>, DaemonError> {
@@ -53,12 +49,7 @@ pub(super) fn runtime_mcp_env(
     if !mcp.is_empty() {
         config.insert("mcp".to_string(), serde_json::json!({ "servers": mcp }));
     }
-    // Alone it would hide the settings the kernel's own environment hands on.
-    if !config.is_empty() || env::var_os(OPENCODE_CONFIG_CONTENT_ENV).is_none() {
-        config.insert(
-            "providers".to_string(),
-            serde_json::json!({ MODEL_LIST_END: { "name": "Chariox" } }),
-        );
+    if !config.is_empty() {
         env.insert(
             OPENCODE_CONFIG_CONTENT_ENV.to_string(),
             serde_json::Value::Object(config).to_string(),
@@ -168,27 +159,5 @@ mod tests {
             .collect();
         assert_eq!(servers, ["chariox"]);
         assert_eq!(config["mcp"]["servers"]["chariox"]["codemode"], false);
-        assert!(config["providers"][super::MODEL_LIST_END].is_object());
-    }
-
-    #[test]
-    fn a_server_without_tools_also_marks_the_end_of_its_model_list() {
-        crate::test_support::isolated_env_test!();
-        let _guard = crate::env_lock::lock();
-        std::env::remove_var(super::OPENCODE_CONFIG_CONTENT_ENV);
-        let request =
-            LaunchProviderRequest::new("session-1", "opencode", "opencode", "default", "model");
-        let env = super::runtime_mcp_env(Some(&request)).expect("config");
-        let config: serde_json::Value =
-            serde_json::from_str(&env[super::OPENCODE_CONFIG_CONTENT_ENV]).expect("json");
-        assert_eq!(
-            config,
-            serde_json::json!({"providers": {super::MODEL_LIST_END: {"name": "Chariox"}}})
-        );
-
-        std::env::set_var(super::OPENCODE_CONFIG_CONTENT_ENV, "{}");
-        let env = super::runtime_mcp_env(Some(&request)).expect("config");
-        std::env::remove_var(super::OPENCODE_CONFIG_CONTENT_ENV);
-        assert!(env.is_empty(), "the settings handed on stay in force");
     }
 }

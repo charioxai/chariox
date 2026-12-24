@@ -42,7 +42,6 @@ impl WindowServer {
                         "/api/session/ses_1/view" => (204, ""),
                         "/api/session/ses_1/message" => (200, large.as_str()),
                         "/api/config" | "/api/config?location=x" => (200, CONFIG),
-                        "/api/integration" => (200, INTEGRATIONS),
                         "/api/provider" => (200, PROVIDERS),
                         "/api/model" => (200, MODELS),
                         _ => (404, r#"{"message":"unknown"}"#),
@@ -281,9 +280,7 @@ const CONFIG: &str = r#"[{"type":"directory","path":"/home/a/.config/opencode"},
     {"type":"document","info":{"model":"made/m1","providers":{"made":{"settings":{"apiKey":"key-1"}}}}},
     {"type":"document","info":{"mcp":{"servers":{"chariox":{"headers":{"Authorization":"Bearer key-2"}}}}}}]"#;
 const PROVIDERS: &str = r#"{"data":[{"id":"made","name":"Made","settings":{"apiKey":"key-3"},
-    "headers":{"x-key":"key-4"},"body":{"key":"key-5"}},{"id":"chariox-model-list-end","name":"Chariox"}]}"#;
-const INTEGRATIONS: &str = r#"{"data":[{"id":"made","name":"Made","methods":[{"type":"key"}]},
-    {"id":"chariox-model-list-end","name":"Chariox","methods":[{"type":"key"}]}]}"#;
+    "headers":{"x-key":"key-4"},"body":{"key":"key-5"}}]}"#;
 const MODELS: &str = r#"{"data":[{"id":"m1","providerID":"made","settings":{"apiKey":"key-6"},
     "variants":[{"id":"high","settings":{"reasoningEffort":"high"},"headers":{"x-key":"key-7"}}]}]}"#;
 
@@ -296,10 +293,6 @@ async fn no_answer_carries_a_key_from_opencodes_settings() {
     for (path, expected) in [
         ("/api/config", config.clone()),
         ("/api/config?location=x", config),
-        (
-            "/api/integration",
-            serde_json::json!({"data": [{"id": "made", "name": "Made", "methods": [{"type": "key"}]}]}),
-        ),
         (
             "/api/provider",
             serde_json::json!({"data": [{"id": "made", "name": "Made", "settings": {},

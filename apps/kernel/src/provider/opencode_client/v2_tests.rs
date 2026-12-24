@@ -31,7 +31,7 @@ fn answer(line: &str, look: usize) -> (u16, String) {
         ),
         "GET /api/provider" => (
             200,
-            r#"{"data":[{"id":"opencode","name":"OpenCode"},{"id":"anthropic","name":"Anthropic"},{"id":"chariox-model-list-end"}]}"#,
+            r#"{"data":[{"id":"opencode","name":"OpenCode"},{"id":"anthropic","name":"Anthropic"}]}"#,
         ),
         "GET /api/config" => (
             200,
@@ -197,73 +197,31 @@ fn the_model_list_waits_until_it_is_loaded_and_leaves_out_switched_off_models() 
     assert_eq!(model.variants.keys().collect::<Vec<_>>(), ["high", "low"]);
 }
 
-/// OpenCode 2.6.7 with a key and a provider in its settings: one model, the same one again for
-/// 1 s, then all three.
+/// OpenCode 2.6.7 while it loads: one model of a listed provider, the same one again for 1 s, then
+/// all three. A gateway, a signed-in account and a local server add theirs like this.
 fn in_steps(line: &str, look: usize) -> (u16, String) {
-    let first =
-        r#"{"data":[{"id":"sonnet","providerID":"anthropic","name":"Sonnet","enabled":true}]}"#;
     match line {
-        "GET /api/model" if look < 5 => (200, first.to_string()),
+        "GET /api/model" if look < 5 => (
+            200,
+            r#"{"data":[{"id":"sonnet","providerID":"anthropic","name":"Sonnet","enabled":true}]}"#
+                .to_string(),
+        ),
         "GET /api/model" => (200, MODELS.to_string()),
-        "GET /api/provider" if look < 5 => (200, r#"{"data":[{"id":"anthropic"}]}"#.to_string()),
         _ => answer(line, look),
-    }
-}
-
-/// The same from a server whose settings allow no other provider, so it never shows the end mark.
-fn in_steps_without_an_end(line: &str, look: usize) -> (u16, String) {
-    match line {
-        "GET /api/provider" => (200, r#"{"data":[{"id":"anthropic"}]}"#.to_string()),
-        _ => in_steps(line, look),
     }
 }
 
 #[test]
 fn a_model_list_that_stands_still_for_a_moment_is_not_taken_for_whole() {
-    for (answer, looks) in [
-        (in_steps as fn(&str, usize) -> (u16, String), 6..=6),
-        (in_steps_without_an_end, 7..=30),
-    ] {
-        let server = Server::start_with(answer);
-        let catalog = server.healthy_client().provider_catalog().unwrap();
-        assert_eq!(catalog.connected, ["anthropic", "opencode"]);
-        assert!(
-            catalog
-                .all
-                .iter()
-                .all(|provider| provider.id != crate::provider::opencode::MODEL_LIST_END),
-            "the end mark is no provider to choose"
-        );
-        let asked = server.sent("GET /api/model").len();
-        assert!(looks.contains(&asked), "{asked} looks");
-    }
-}
-
-/// The end mark is there from the first look; a gateway of the settings answers 1 s later.
-fn with_a_slow_gateway(line: &str, look: usize) -> (u16, String) {
-    let gate = r#"{"id":"one","providerID":"gate","name":"One","enabled":true}"#;
-    match line {
-        "GET /api/model" if look < 4 => (200, MODELS.to_string()),
-        "GET /api/model" => (200, MODELS.replace("\"data\":[", &format!("\"data\":[{gate},"))),
-        "GET /api/config" => (
-            200,
-            r#"[{"type":"document","info":{"providers":{"gate":{"discovery":true}}}},
-              {"type":"document","info":{"providers":{"chariox-model-list-end":{"name":"Chariox"}}}}]"#
-                .to_string(),
-        ),
-        _ => answer(line, look),
-    }
+    let server = Server::start_with(in_steps);
+    let catalog = server.healthy_client().provider_catalog().unwrap();
+    assert_eq!(catalog.connected, ["anthropic", "opencode"]);
 }
 
 #[test]
-fn models_a_gateway_adds_after_the_end_mark_are_not_missed() {
-    let server = Server::start_with(with_a_slow_gateway);
-    let catalog = server.healthy_client().provider_catalog().unwrap();
-    assert_eq!(catalog.connected, ["anthropic", "gate", "opencode"]);
-
-    // An agent waits for its own model only.
-    for (model, looks) in [("opencode/big-pickle", 1), ("gate/one", 5)] {
-        let server = Server::start_with(with_a_slow_gateway);
+fn an_agent_waits_for_its_own_model_and_no_longer() {
+    for (model, looks) in [("anthropic/sonnet", 1), ("opencode/big-pickle", 6)] {
+        let server = Server::start_with(in_steps);
         let found = server.healthy_client().validated_model(Some(model));
         assert_eq!(found.unwrap().as_deref(), Some(model));
         assert_eq!(server.sent("GET /api/model").len(), looks, "{model}");
