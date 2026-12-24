@@ -26,7 +26,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { displayTiming, slowMark, timestamp, timedHostRequests } from './kernel-browser-timing.mjs';
+import { displayTiming, slowMark, stallWatch, timestamp, timedHostRequests } from './kernel-browser-timing.mjs';
 import { hostErrorLabel, hostFailureMessage, classifyBrowserExit, browserExitSummary, isCrashExit } from './kernel-browser-error-label.mjs';
 // The kernel's daemon log carries the lines of the controller's stderr that start with this prefix (fixed labels only).
 const LAUNCH_FAILURES_BEFORE_REBUILD = 3;
@@ -170,9 +170,7 @@ export class KernelBrowserHost {
     this.shownTimer.unref?.();
     this.timing = displayTiming(root);
     this.visitedLinks = new VisitedLinks();
-    // r55: a Node event loop that stalls delays every request behind it without any step to name: mark the stall itself.
-    let tick = timestamp();
-    setInterval(() => { const now = timestamp(), late = now - tick - 100; tick = now; if (late > 400) this.timing('node_loop_stall', now - late); }, 100).unref();
+    this.stalls = stallWatch(this.timing);
     this.busyInputs = new BusyInputQueue(this.requestNow.bind(this), command => this.parkedState(command.observed_by ?? "adapter"), { lane: command => this.inputLane(command), sameDocument: command => command.generation === this.generation && typeof command.document_id === 'string' && this.tabs.get(command.tab_id)?.document_id === command.document_id, event: (name, cause) => this.timing(cause ? hostErrorLabel(cause).replace('host_error', `busy_${name} by`) : `busy_${name}`, timestamp()) });
     this.retiredEpochs = new Map();
     this.chromium = chromium;
@@ -2844,9 +2842,9 @@ export class KernelBrowserHost {
     const use = request.method !== 'health' && request.method !== 'host.downloads.wait' && !(request.method === 'host.browser' && (request.params?.op === 'state_signal'
       || request.params?.op === 'display_park' && request.params.parked === true));
     if (!use) return this.handleNow(request, options);
-    this.running++;
+    this.running++; this.stalls.begin();
     try { await this.wakeShown(); return await this.handleNow(request, options); }
-    finally { this.running--; this.usedAt = Date.now(); }
+    finally { this.running--; this.stalls.end(); this.usedAt = Date.now(); }
   }
   async handleNow(request, { signal } = {}) {
     if (request.method === "host.downloads.wait") {

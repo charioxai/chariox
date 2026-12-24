@@ -607,3 +607,92 @@ test('Row 448: headless Linux HostChromium creates no LinuxOwnedDesktop and keep
  const headedHost = new KernelBrowserHost('/nonexistent', { chromium: headed, browserFactory: () => null });
  assert.equal(headedHost.viewport().device_scale_factor, 1, 'headed Linux owned desktop viewport must stay at 1x');
 });
+
+// A Chrome that speaks just enough of its private pipe, under the real supervisor. A helper of its own keeps that pipe open after it.
+async function supervisedChrome(run) {
+ const {writeFile, readFile, chmod} = await import('node:fs/promises');
+ const {processIdentity, descendants} = await import('./linux-owned-process.mjs');
+ // As above: the browser lives beside, not inside, the root. No App storage: hiding one rebuilds its parents, folder by folder,
+ // and a folder of another test that goes away meanwhile ends the launch.
+ const [root, bin] = await Promise.all(['', 'chrome-'].map(name => mkdtemp(tmpdir() + '/chariox-supervised-' + name)));
+ const chrome = path.join(bin, 'chrome');
+ await writeFile(chrome, `#!${process.execPath}
+const fs=require('node:fs'),helper=require('node:child_process').spawn('/usr/bin/sleep',['60'],{stdio:['ignore','ignore','ignore',3,4]});
+fs.writeFileSync('${bin}/helper',String(helper.pid));process.on('SIGTERM',()=>process.exit(0));
+const out=fs.createWriteStream(null,{fd:4});let buffer='';
+new (require('node:net').Socket)({fd:3,writable:false}).on('data',chunk=>{buffer+=chunk;let end;while((end=buffer.indexOf('\\0'))>=0){const {id,method}=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);
+ if(method==='Browser.close')process.exit(0);
+ out.write(JSON.stringify({id,result:method==='SystemInfo.getProcessInfo'?{processInfo:[{type:'browser',id:process.pid}]}:{product:'Chrome/155.0.8059.79'}})+'\\0')}});
+setInterval(()=>{},60000);
+`); await chmod(chrome, 0o755); await chmod(bin, 0o755);
+ const host = new HostChromium(root, {appStorageRoot: '/chariox-no-app-storage', environment: {...process.env, CHARIOX_KERNEL_BROWSER_EXECUTABLE: chrome}});
+ let roots = [], helper = null;
+ host.desktop = {binding: () => ({}), isLive: () => true, runtime: root, start: async () => ({environment: {...process.env}}), stop: async () => {}, stopBrowser: async () => {}, close: async () => {},
+  recordOwned: async child => { roots = [await processIdentity(child.pid)]; }, browserProcesses: () => descendants(roots)};
+ try {
+  const connection = await host.start();
+  helper = Number(await readFile(path.join(bin, 'helper'), 'utf8'));
+  const closed = new Promise(resolve => connection.subscribe(event => { if (event.method === 'Chariox.browserDisconnected') resolve(performance.now()); }));
+  await run({host, identity: (await descendants(roots)).find(item => item.pid === host.browserPid), connection, chrome: host.browserPid, supervisor: host.child.pid, helper, closedWithin: ms => Promise.race([closed, new Promise(resolve => setTimeout(resolve, ms, null))])});
+ } finally {
+  if (helper) try { process.kill(helper, 'SIGKILL'); } catch {}
+  await host.stop().catch(() => {});
+  await Promise.all([root, bin].map(name => rm(name, {recursive: true, force: true})));
+ }
+}
+const linuxOnly = {skip: process.platform !== 'linux'};
+
+test('row 2072 a Chrome that ends is known at once from its supervisor, also while a helper keeps its pipe open', linuxOnly, async () => {
+ const {isOwnedAlive} = await import('./linux-owned-process.mjs');
+ for (const [signal, cause] of [['SIGSEGV', 'browser_crashed_sigsegv'], ['SIGKILL', 'browser_killed_sigkill'], ['SIGTERM', 'browser_exited_cleanly']])
+  await supervisedChrome(async ({host, identity, connection, chrome, closedWithin}) => {
+   await new Promise(resolve => setTimeout(resolve, 30));
+   // Counted from the end itself: writing a crash's memory out comes before it and takes its own time.
+   process.kill(chrome, signal);
+   const sent = performance.now(); let from = sent;
+   while (isOwnedAlive(identity) && from - sent < 5000) { await new Promise(resolve => setTimeout(resolve, 1)); from = performance.now(); }
+   const closed = await closedWithin(3000);
+   assert(closed && closed - from < 250, `${signal}: known after ${closed ? Math.round(closed - from) : 'more than 3000'} ms`);
+   await new Promise(resolve => setTimeout(resolve, 50));
+   assert.equal((await host.awaitExitInfo(80, connection))?.cause, cause);
+  });
+});
+
+test('row 2072 a killed supervisor ends the connection at once', linuxOnly, async () => {
+ await supervisedChrome(async ({chrome, supervisor, closedWithin}) => {
+  const from = performance.now(); process.kill(supervisor, 'SIGKILL');
+  try { const closed = await closedWithin(3000); assert(closed && closed - from < 250, `known after ${closed ? Math.round(closed - from) : 'more than 3000'} ms`); }
+  finally { process.kill(chrome, 'SIGKILL'); }
+ });
+});
+
+test('row 2072 the end of another process of the browser leaves the connection alone', linuxOnly, async () => {
+ await supervisedChrome(async ({connection, helper, closedWithin}) => {
+  process.kill(helper, 'SIGKILL');
+  assert.equal(await closedWithin(700), null); assert.equal(connection.isOpen(), true);
+ });
+});
+
+test('row 2072 a supervisor that reports nothing still leaves the slow look', linuxOnly, async () => {
+ const {spawn} = await import('node:child_process');
+ const {processIdentity} = await import('./linux-owned-process.mjs');
+ const child = spawn('sleep', ['60']), host = new HostChromium('/unused'); let closed = 0;
+ host.connection = {close: async () => { closed++; }};
+ try {
+  host.watchBrowserProcess(host.connection, await processIdentity(child.pid), {interval: 20});
+  await new Promise(resolve => setTimeout(resolve, 100)); assert.equal(closed, 0);
+  child.kill('SIGKILL'); await new Promise(resolve => child.once('exit', resolve));
+  await new Promise(resolve => setTimeout(resolve, 60)); assert.equal(closed, 1);
+ } finally { host.stopWatchingBrowser(); child.kill('SIGKILL'); }
+});
+
+test('row 2072 at rest the host asks its helper threads for nothing', linuxOnly, async () => {
+ const {createHook} = await import('node:async_hooks');
+ await supervisedChrome(async () => {
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const seen = []; const hook = createHook({init(id, type) { if (/^(FSREQ|FILEHANDLE|Timeout)/i.test(type)) seen.push(type); }}).enable();
+  await new Promise(resolve => setTimeout(resolve, 1300)); hook.disable();
+  assert.deepEqual(seen.filter(type => type !== 'Timeout'), [], 'no file is read through the thread pool');
+  assert(seen.length <= 1, `${seen.length - 1} looks in 1.3 seconds`);
+ });
+});

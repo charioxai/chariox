@@ -77,6 +77,25 @@ class SessionTests(unittest.TestCase):
         self.assertIn('CHARIOX-BROWSER-EXIT code=0', proc.stderr)
         self.assertNotIn('CHARIOX-BROWSER-EXIT code=9', proc.stderr)
 
+    def test_each_end_is_reported_at_once_by_pid_also_while_others_live_on(self):
+        import os, subprocess, sys, time
+        script = str(Path(__file__).with_name('linux-desktop-session.py'))
+        env = dict(os.environ, CHARIOX_SUPERVISOR_REPORT_EXIT='1')
+        # The main child leaves an unfinished line and a child that lives on; only then does it end, with code 0.
+        main = 'import os, subprocess, sys; left = subprocess.Popen(["sleep", "30"], stderr=subprocess.DEVNULL); os.write(2, b"unfinished"); print(os.getpid(), left.pid, flush=True)'
+        proc = subprocess.Popen([sys.executable, script, sys.executable, '-c', main], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            pid, left = map(int, proc.stdout.readline().split())
+            self.assertEqual(proc.stderr.readline(), 'unfinished\n')
+            self.assertEqual(proc.stderr.readline(), f'CHARIOX-BROWSER-ENDED pid={pid} code=0\n')
+            self.assertIsNone(proc.poll(), 'the supervisor lives on with the other child')
+            os.kill(left, signal.SIGSEGV)
+            rest = proc.communicate(timeout=5)[1]
+            self.assertIn(f'CHARIOX-BROWSER-ENDED pid={left} signal=SIGSEGV code=139\n', rest)
+        finally:
+            proc.kill()
+            proc.wait()
+
 
 if __name__ == '__main__':
     unittest.main()

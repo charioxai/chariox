@@ -28,6 +28,8 @@ function platformPolicy(platform) {
 // A cold Chromium on a busy host answers its first command after several seconds; later
 // commands keep the running browser's request bound.
 const STARTUP_ANSWER_MS = 30_000;
+// Row 2072: the supervisor reports the browser's end at once. This look is only for a supervisor that cannot (it is stopped).
+const BROWSER_LOOK_MS = 5000;
 export function headlessLaunch(platform, environment) { return platformPolicy(platform).headless(environment); }
 
 export async function executable(environment = process.env, platform = process.platform) {
@@ -165,7 +167,7 @@ export class HostChromium {
   }
   // MP-08/MP-10: a supervisor or orphan can hold CDP open after Chrome dies.
   // Observe only the verified browser identity; this watcher never signals it.
-  watchBrowserProcess(connection, identity, { alive = isOwnedAlive, interval = 500 } = {}) {
+  watchBrowserProcess(connection, identity, { alive = isOwnedAlive, interval = BROWSER_LOOK_MS } = {}) {
     if (!validOwnedPid(identity?.pid) || !identity.started) throw new Error('MP-11: missing owned browser identity');
     this.stopWatchingBrowser();
     const watch = this.browserWatch = { connection, identity };
@@ -309,6 +311,9 @@ export class HostChromium {
       const piece = chunk.toString('utf8');
       if (!launchState.started && startupStderr.length < 8192) startupStderr += piece.slice(0, 8192 - startupStderr.length);
       launchState.stderr = (launchState.stderr + piece).slice(-8192);
+      readReports();
+    };
+    const readReports = () => {
       if (launchState.started && !launchState.stopping && launchState.observedCode === null) {
         const match = /^CHARIOX-BROWSER-EXIT (?:signal=([A-Z0-9]+) )?code=(\d+)$/m.exec(launchState.stderr);
         if (match) {
@@ -318,7 +323,19 @@ export class HostChromium {
           recordUnexpectedExit(launchState.observedCode, launchState.observedSignal);
           resolveExitWaiters();
         }
+        for (const [, pid, signal, code] of launchState.stderr.matchAll(/^CHARIOX-BROWSER-ENDED pid=(\d+) (?:signal=([A-Z0-9]+) )?code=(\d+)\n/gm))
+          if (Number(pid) === this.browserPid && this.activeLaunch === launchState) { browserEnded(Number(code), signal ?? null); break; }
       }
+    };
+    // The browser itself ended. Its supervisor may live on with other children, and one of those may hold the CDP pipe open.
+    const browserEnded = (code, signal) => {
+      launchState.observedCode ??= code;
+      launchState.observedSignal ??= signal;
+      clearTimeout(launchState.cdpTimer); launchState.cdpTimer = null;
+      recordUnexpectedExit(launchState.observedCode, launchState.observedSignal);
+      resolveExitWaiters();
+      if (this.connection === connection) this.stopWatchingBrowser();
+      void connection.close('browser_process_gone');
     };
     child.stderr.on('data', collectStderr);
     const connection = connectCdpPipe(child.stdio[3], child.stdio[4]);
@@ -369,6 +386,7 @@ export class HostChromium {
       launchState.started = true;
       startupStderr = '';
       this.lastExit = null;
+      readReports();
       return connection;
     }
     catch(startupError){
