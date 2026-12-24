@@ -1,8 +1,6 @@
 import type { FastifyReply, FastifyRequest } from "fastify"
 import { decodeBody, invokeHttpTrigger, sendPageMessage, visitorCookie, visitorOfCookies, type AgentHttpOptions, type HttpTriggerKernel, type HttpTriggerResponse, type Invocation, type TriggerReply } from "@chariox/agent-trigger-gateway/http-trigger"
 import { agentTriggerErrorPage } from "@chariox/agent-trigger-gateway/page"
-import { visitorConversation } from "@chariox/agent-trigger-gateway"
-import type { VisitorPage } from "@chariox/agent-trigger-gateway/types"
 export type AgentTriggerBinding = {kernelId: string; sessionId: string; triggerId: string}
 
 export type TriggerIngressConnection = {
@@ -20,25 +18,7 @@ function ingressKernel(kernel: TriggerIngressConnection, binding: AgentTriggerBi
   }
 }
 
-/**
- * The conversation of the visitor this browser is, as the kernel gives it: their own requests and the answers to them.
- * It is passed on and kept nowhere here. A browser the kernel does not know gets an empty one.
- */
-export async function readVisitorConversation(request: FastifyRequest, reply: FastifyReply, binding: AgentTriggerBinding, connect: () => Promise<TriggerIngressConnection>): Promise<unknown> {
-  reply.header("Cache-Control", "no-store")
-  const cursor = (request.query as {before?: unknown}).before
-  const before = cursor === undefined ? null : typeof cursor === "string" && /^\d{1,15}$/.test(cursor) ? Number(cursor) : NaN
-  if (Number.isNaN(before)) return reply.code(400).send({error: "invalid history cursor"})
-  const visitor = visitorOfCookies(request.headers.cookie)
-  const kernel = await connect()
-  try {
-    const read = await kernel.send<{AgentTriggerTranscript: {page: VisitorPage}}>({ReadAgentTriggerTranscript: {session_id: binding.sessionId, trigger_id: binding.triggerId,
-      ...(visitor === undefined ? {} : {visitor}), ...(before === null ? {} : {before})}})
-    return reply.send(visitorConversation(read.AgentTriggerTranscript.page))
-  } finally {await kernel.close().catch(() => {})}
-}
-
-// MP-08 / MP-09 / MP-10 / MP-11: ingress accepts work and reads only its own visitor's part of it; it never attaches to output.
+// MP-08 / MP-09 / MP-10 / MP-11: ingress accepts work and reads only its own firing's reply; it never attaches to output.
 // `path` is the request path below the trigger's base; "send" is the trigger page's own message box.
 export async function invokeAgentTrigger(request: FastifyRequest, reply: FastifyReply, binding: AgentTriggerBinding,
   base: string, path: string, connect: () => Promise<TriggerIngressConnection>): Promise<unknown> {

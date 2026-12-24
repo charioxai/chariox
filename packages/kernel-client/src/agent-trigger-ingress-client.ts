@@ -87,10 +87,10 @@ export class AgentTriggerIngressClient {
     finally { clearTimeout(timer) }
   }
 
-  /** An ingress invokes its trigger and reads its options and what one visitor of it may read. */
+  /** An ingress invokes its trigger and reads only what routing it and a sync reply need. */
   async send<T = Record<string, unknown>>(request: unknown): Promise<T> {
     const kind = request && typeof request === "object" && !Array.isArray(request) && Object.keys(request).length === 1 ? Object.keys(request)[0]! : ""
-    if (!["InvokeAgentTrigger", "ReadAgentTriggerHttpOptions", "ReadAgentTriggerReply", "ReadAgentTriggerTranscript"].includes(kind)) throw Error("Only HTTP trigger invocation is admitted")
+    if (!["InvokeAgentTrigger", "ReadAgentTriggerHttpOptions", "ReadAgentTriggerReply"].includes(kind)) throw Error("Only HTTP trigger invocation is admitted")
     const id = randomUUID()
     if (!this.peer || this.closed) throw Error("agent offline")
     const encrypted_request = (await encryptRelayPayload(this.peer, JSON.stringify({ command_id: id, request }), this.keypair)).payload
