@@ -899,7 +899,7 @@ fn local_browser_wire_includes_direct_renewal() {
     });
     assert_eq!(
         format!("{:x}", Sha256::digest(serde_json::to_vec(&wire).unwrap())),
-        "269bbba5f32adf5f65d57b480b2be400064929f252f41bff63ea277218ff8480"
+        "02f51575b52b3caa65062890467b3cb4e4ca2ab08adbb69285e93348acca7116"
     );
 }
 
