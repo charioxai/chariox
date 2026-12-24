@@ -8,6 +8,7 @@ pub mod agent_loop;
 pub mod alsa_bridge;
 mod book;
 pub mod bridge;
+mod call_output;
 pub mod callaudiod;
 pub mod context;
 pub mod dsp_bridge;
