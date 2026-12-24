@@ -66,6 +66,37 @@ const paste = text => async page => {
   const cdp = await cdpOf(page)
   await keyEvent(cdp, 'keyDown', 'v', 'KeyV', 86, { modifiers: 2, commands: ['paste'] }); await keyEvent(cdp, 'keyUp', 'v', 'KeyV', 86, { modifiers: 2 })
 }
+// Every printing key of a person's keyboard, in the order of its rows. A blank: a dead key, or no character.
+const CODES = ['Backquote', ...[...'1234567890'].map(digit => `Digit${digit}`), 'Minus', 'Equal', ...[...'QWERTYUIOP'].map(letter => `Key${letter}`), 'BracketLeft', 'BracketRight',
+  ...[...'ASDFGHJKL'].map(letter => `Key${letter}`), 'Semicolon', 'Quote', 'Backslash', 'IntlBackslash', ...[...'ZXCVBNM'].map(letter => `Key${letter}`), 'Comma', 'Period', 'Slash']
+const LAYOUTS = {
+  'a Spanish Mac keyboard': {
+    alone: "º1234567890'¡" + 'qwertyuiop +' + 'asdfghjklñ ç' + '<zxcvbnm,.-', Shift: 'ª!"·$%&/()=?¿' + 'QWERTYUIOP *' + 'ASDFGHJKLÑ Ç' + '>ZXCVBNM;:_',
+    Option: '\\|@#¢∞¬÷“”≠ ‚' + 'œæ€®†¥  øπ[]' + 'å∫∂ƒ\uf8ff™¶§ ~{}' + '≤Ω∑©√ß µ„…–', 'Shift and Option': '°ı˝•£‰ ⁄‘’≈¸˛' + 'ŒÆ€ ‡   Ø∏ ±' + 'Å  ﬁﬂ    ˜«»' + '≥  ◊    … —',
+  },
+  'a German Mac keyboard': {
+    alone: ' 1234567890ß ' + 'qwertzuiopü+' + 'asdfghjklöä#' + '<yxcvbnm,.-', Shift: '°!"§$%&/()=? ' + 'QWERTZUIOPÜ*' + "ASDFGHJKLÖÄ'" + '>YXCVBNM;:_',
+    Option: "„¡“¶¢[]|{}≠¿'" + '«∑€®†Ω¨⁄øπ•±' + 'å‚∂ƒ©ªº∆@œæ‘' + '≤¥≈ç√∫~µ∞…–', 'Shift and Option': '“¬”#£ﬁ^\\˜·¯˙˚' + '»„‰¸˝ˇÁÛØ∏° ' + 'ÅÍ™ÏÌÓıˆﬂŒÆ’' + '≥‡ÙÇ◊‹›˘˛÷—',
+  },
+  'a Spanish Windows keyboard': { AltGr: '\\|@#~€¬' + ' '.repeat(6) + '  €' + ' '.repeat(7) + '[]' + ' '.repeat(10) + '{}' + ' '.repeat(11) },
+}
+const held = { alone: 0, Shift: 8, Option: 1, 'Shift and Option': 9, AltGr: 0 }
+/** Types one level of a layout: the key names its character and the modifiers held, and the character comes with it, as the system gives it. */
+const level = (chars, name) => async page => {
+  assert.equal([...chars].length, CODES.length, name)
+  const cdp = await cdpOf(page), modifiers = held[name], extra = [['Alt', 'AltLeft', 18, 1], ['Shift', 'ShiftLeft', 16, 8]].filter(([, , , bit]) => modifiers & bit)
+  if (name === 'AltGr') await page.evaluate(() => { const own = KeyboardEvent.prototype.getModifierState; KeyboardEvent.prototype.getModifierState = function (which) { return which === 'AltGraph' || own.call(this, which) } })
+  for (const [key, code, wvk] of extra) await keyEvent(cdp, 'rawKeyDown', key, code, wvk, { modifiers })
+  for (const [index, char] of [...chars].entries()) {
+    if (char === ' ') continue
+    const code = CODES[index], wvk = /^(Key|Digit)/.test(code) ? code.at(-1).charCodeAt(0) : 186 + index % 7
+    await keyEvent(cdp, 'rawKeyDown', char, code, wvk, { modifiers }); await keyEvent(cdp, 'char', char, code, wvk, { text: char, unmodifiedText: char }); await keyEvent(cdp, 'keyUp', char, code, wvk, { modifiers })
+  }
+  for (const [key, code, wvk] of extra) await keyEvent(cdp, 'keyUp', key, code, wvk)
+}
+// The kernel's browser runs with a US keyboard: what its own keys write for what the viewer sent. A shortcut writes nothing.
+const US = ["`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./", '~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:"ZXCVBNM<>?']
+const writes = ({ kind, text, key, modifiers = 0 }) => kind === 'text' ? text : kind !== 'key' ? '' : modifiers & 7 ? `[shortcut ${key}]` : modifiers & 8 && US[0].includes(key) ? US[1][US[0].indexOf(key)] : key
 // events: the page sees the same key events; text: the same text once, with no key press made up for it.
 const cases = [
   ['letters', press(['a', 'z', 'q']), 'events'],
@@ -85,6 +116,7 @@ const cases = [
   ['a letter chosen while its key is held', chosen('e', 'é'), 'chosen'],
   ['a held key that repeats, on macOS', async page => { for (let i = 0; i < 4; i++) await page.keyboard.down('e'); await page.keyboard.up('e') }, 'held'],
   ['pasted text', paste('two words'), 'text'],
+  ...Object.entries(LAYOUTS).flatMap(([layout, levels]) => Object.entries(levels).map(([name, chars]) => [`every key of ${layout}, ${name}`, level(chars, name), 'layout', chars.replaceAll(' ', '') + 'b'])),
 ]
 
 /** The page copy: the viewer's renderer, fed by the host's own packets. */
@@ -152,17 +184,21 @@ for (const show of ['the video', 'the page copy']) test(`row 2099: typing on ${s
     return [...copy.sent]
   }
   // A plain letter after each: nothing that was typed may leave the keyboard dead.
-  for (const [name, type, kind] of cases) for (const where of ['field', 'page']) {
+  for (const [name, type, kind, characters] of cases) for (const where of ['field', 'page']) {
+    if (kind === 'layout' && where === 'page') continue
     // Chrome offers no composition where nothing can be typed; in the copy that is so on a page without a field.
     if (copy && where === 'page' && ['text', 'chosen'].includes(kind) && name !== 'pasted text') continue
     await t.test(`${name}, ${where === 'field' ? 'in a text field' : 'on a page that listens for keys'}`, async () => {
     await plain.evaluate(reset(where)); await evaluate(reset(where))
     const typed = steps(type, press(['b']))
-    await typed(plain); const sent = await through(typed, where, ['chosen', 'held'].includes(kind) ? 'MacIntel' : undefined)
+    await typed(plain); const sent = await through(typed, where, name.includes('Windows') ? 'Win32' : ['chosen', 'held', 'layout'].includes(kind) ? 'MacIntel' : undefined)
     for (let i = 0; i < 60 && await evaluate("log.filter(e=>e[0]==='keyup'&&e[1]==='b').length") !== await plain.evaluate("log.filter(e=>e[0]==='keyup'&&e[1]==='b').length"); i++) await new Promise(resolve => setTimeout(resolve, 25))
     const ours = await evaluate(read), own = await plain.evaluate(read), keys = ours.log.filter(line => line.startsWith('key'))
     if (process.env.TYPING_REPORT) console.log(`RESULT ${show} | ${where} | ${name} | plain ${JSON.stringify(own.value)} ours ${JSON.stringify(ours.value)} | b ${keys.filter(line => line === 'keydown b KeyB  false').length} | sent ${JSON.stringify(sent)}`)
-    if (kind === 'held') { // each repeat is a press of its own: no repeat mark, but as many letters
+    if (kind === 'layout') {
+      assert.equal(own.value, characters, 'the plain Chrome'); assert.equal(ours.value, characters, `sent ${JSON.stringify(sent)}`)
+      assert.equal(sent.map(writes).join(''), characters, 'with the keys of a US keyboard')
+    } else if (kind === 'held') { // each repeat is a press of its own: no repeat mark, but as many letters
       const presses = log => log.filter(line => line.startsWith('keydown e KeyE')).length
       assert.equal(ours.value, own.value, `sent ${JSON.stringify(sent)}`); assert.equal(presses(ours.log), presses(own.log), `sent ${JSON.stringify(sent)}`); assert.equal(presses(ours.log), 4)
     } else if (kind === 'events') assert.deepEqual(ours, own, `sent ${JSON.stringify(sent)}`)
