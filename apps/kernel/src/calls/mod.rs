@@ -9,6 +9,7 @@ pub mod alsa_bridge;
 pub(crate) mod answering;
 mod book;
 pub mod bridge;
+mod call_output;
 pub mod callaudiod;
 pub mod context;
 pub mod dsp_bridge;
