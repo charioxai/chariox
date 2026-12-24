@@ -3220,7 +3220,7 @@ Rules:
   it. A message of an agent that a guest owns, or sent from a turn a guest wrote in, counts as the guest's from the
   moment the turn gets or reads it, and so does a message from another machine, which does not say who asked for
   it; only a phone's own fixed sentence that a requested call ended is nobody's message. What an agent sends with a kernel request counts the same way. An agent started in a turn a guest wrote in,
-  alone, in a batch or by a workflow, stays the guest's for its whole life (`works_for_a_guest` on the agent, only
+  alone, in a batch, by a workflow or as a fork, stays the guest's for its whole life (`works_for_a_guest` on the agent, only
   when true); what the turn was given before stays given. Otherwise
   `read` answers `call_text_not_asked` and `history` leaves the words out. While the phone is locked an agent's
   `read` and `history` answer `call_text_locked`. An agent outside Chariox gets no words at all: `read` answers

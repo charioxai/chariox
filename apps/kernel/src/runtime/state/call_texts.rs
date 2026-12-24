@@ -203,13 +203,19 @@ impl KernelRuntimeState {
                 .acts_for_kernel_owner(&crate::runtime::command::command_caller_user_id(command))
             || self
                 .agent_behind(command)
-                .and_then(|agent_id| self.owned.agent_store.get_agent(&agent_id).ok())
-                .is_some_and(|agent| {
-                    self.owned
-                        .session_store
-                        .get_session(agent.session_id())
-                        .is_ok_and(|session| self.sends_for_a_guest(&session, &agent))
-                })
+                .is_some_and(|agent_id| self.agent_sends_for_a_guest(&agent_id))
+    }
+
+    pub(super) fn agent_sends_for_a_guest(&self, agent_id: &str) -> bool {
+        self.owned
+            .agent_store
+            .get_agent(agent_id)
+            .is_ok_and(|agent| {
+                self.owned
+                    .session_store
+                    .get_session(agent.session_id())
+                    .is_ok_and(|session| self.sends_for_a_guest(&session, &agent))
+            })
     }
 
     /// The agent of this kernel whose turn sent the command, with its usual rights or with elevated ones.
@@ -226,8 +232,8 @@ impl KernelRuntimeState {
     }
 
     /// Whether this inbox event is a message that an agent sent for a guest: the sending turn may have ended since, so
-    /// the event itself says so. One on another kernel counts as a guest's too: who asked it is not known here. So does
-    /// one that is gone. A phone's own sentence that a call has ended is nobody's message.
+    /// the event itself says so. One on another kernel counts as a guest's too: who asked it is not known here. A phone's
+    /// own sentence that a call has ended is nobody's message.
     pub(super) fn is_from_a_guests_agent(
         &self,
         event: &crate::durable_state::agent_lifecycle::InboxEvent,
@@ -240,11 +246,11 @@ impl KernelRuntimeState {
             return true;
         }
         match &payload["sender_kernel_id"] {
-            serde_json::Value::Null => !self
+            serde_json::Value::Null => self
                 .owned
                 .agent_store
                 .get_agent(&event.source_id)
-                .is_ok_and(|sender| self.acts_for_kernel_owner(sender.owner_user_id())),
+                .is_ok_and(|sender| !self.acts_for_kernel_owner(sender.owner_user_id())),
             kernel => {
                 let alone = payload["attachments"].as_array().is_none_or(Vec::is_empty);
                 let (kernel, message) = (kernel.as_str(), payload["message"].as_str());
