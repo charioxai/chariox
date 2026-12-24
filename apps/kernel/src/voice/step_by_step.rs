@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use super::conversation::{Captions, Shared};
+use super::spoken::{prepare_spoken_text, DEFAULT_MAX_SPOKEN_CHARS};
 use crate::calls::CallTranscriber;
 use crate::config::UserCredentialVaultConfig;
 use crate::dictation::streaming::{BargeInDetector, BargeInEvent};
@@ -122,7 +123,7 @@ async fn answer(
     if let Err(error) = super::conversation::say(
         &parts.voice,
         &parts.owner_id,
-        &reply,
+        &prepare_spoken_text(&reply, DEFAULT_MAX_SPOKEN_CHARS).text,
         parts.vault.clone(),
         shared,
     )

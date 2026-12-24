@@ -99,7 +99,12 @@ impl Piece {
         } else {
             spoken::prepare_spoken_text
         };
-        prepare(&self.text, max_chars).text
+        let words = prepare(&self.text, max_chars).text;
+        if words.contains(char::is_alphanumeric) {
+            words
+        } else {
+            String::new()
+        }
     }
 
     /// What a voice is given for `text`, the prepared words of this piece. A comma tells it that the sentence goes on.
@@ -158,12 +163,7 @@ impl SentenceSplitter {
         }
     }
 
-    /// The sentences this piece completes.
-    pub fn push(&mut self, piece: &ReplyText) -> Vec<String> {
-        texts(self.pieces(piece))
-    }
-
-    /// The same, and whether each is a sentence or only the start of one.
+    /// What this piece completes: sentences, or the start of one.
     pub fn pieces(&mut self, piece: &ReplyText) -> Vec<Piece> {
         if !self.texts.contains_key(&piece.merge_key) {
             self.order.push(piece.merge_key.clone());
@@ -203,10 +203,6 @@ impl SentenceSplitter {
     }
 
     /// What is left unsaid once the reply went quiet, in the order the reply wrote it.
-    pub fn flush(&mut self) -> Vec<String> {
-        texts(self.last_pieces())
-    }
-
     pub fn last_pieces(&mut self) -> Vec<Piece> {
         let mut rest = Vec::new();
         for key in &self.order {
@@ -231,10 +227,6 @@ fn mid_line(text: &str, handed: usize) -> bool {
     let start = text.len() - text[handed..].trim_start().len();
     let line = text[..start].rsplit('\n').next().unwrap_or_default();
     !line.trim().is_empty()
-}
-
-fn texts(pieces: Vec<Piece>) -> Vec<String> {
-    pieces.into_iter().map(|piece| piece.text).collect()
 }
 
 impl Start {

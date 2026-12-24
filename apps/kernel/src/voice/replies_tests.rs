@@ -1,5 +1,20 @@
 use super::{Piece, ReplyListeners, ReplyText, SentenceSplitter};
 
+/// The same as text alone.
+impl SentenceSplitter {
+    fn push(&mut self, piece: &ReplyText) -> Vec<String> {
+        texts(self.pieces(piece))
+    }
+
+    fn flush(&mut self) -> Vec<String> {
+        texts(self.last_pieces())
+    }
+}
+
+fn texts(pieces: Vec<Piece>) -> Vec<String> {
+    pieces.into_iter().map(|piece| piece.text).collect()
+}
+
 fn added(merge_key: &str, text: &str) -> ReplyText {
     ReplyText {
         merge_key: Some(merge_key.to_owned()),
@@ -355,4 +370,25 @@ fn row_1409_code_in_the_rest_of_a_line_is_not_announced() {
     };
     assert_eq!(piece(true).words(600), "", "words came before it");
     assert_eq!(piece(false).words(600), "Done. I updated the code.");
+    let full_stop = Piece {
+        text: "`cargo test --workspace --all-features --locked`.".to_owned(),
+        ..piece(true)
+    };
+    assert_eq!(full_stop.words(600), "", "only its full stop is left");
+}
+
+#[test]
+fn row_2158_a_code_block_that_opens_after_other_words_is_left_out() {
+    let answer = "Run this on your computer: ```sh\ncargo build --release\n```\nThen tell me.";
+    for splitter in [
+        SentenceSplitter::default,
+        SentenceSplitter::starting_early,
+        SentenceSplitter::growing,
+    ] {
+        let mut splitter = splitter();
+        let mut pieces = splitter.pieces(&added("a", answer));
+        pieces.extend(splitter.last_pieces());
+        let heard: Vec<_> = pieces.iter().map(|piece| piece.words(600)).collect();
+        assert_eq!(heard.join(" "), "Run this on your computer: Then tell me.");
+    }
 }

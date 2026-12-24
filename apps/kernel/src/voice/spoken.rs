@@ -48,7 +48,10 @@ fn prepare(raw: &str, max_chars: usize, mut mid_line: bool) -> SpokenSummary {
     for raw_line in cleaned_input.lines() {
         let trimmed = raw_line.trim();
         if std::mem::take(&mut mid_line) {
-            if !is_markdown_table_line(trimmed) && !is_raw_log_line(trimmed) {
+            fence = opening_fence(trimmed);
+            if fence.is_some() {
+                saw_blank = true;
+            } else if !is_markdown_table_line(trimmed) && !is_raw_log_line(trimmed) {
                 segments.push((clean_inline_markdown(trimmed), false));
             }
             continue;

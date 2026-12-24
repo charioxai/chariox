@@ -994,6 +994,68 @@ async fn phone_with_a_cloud_voice(
     (service, engine, vault)
 }
 
+/// Row 2158: with the speaker on, a reply is read aloud piece by piece, and no piece loses its words.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_2158_a_reply_read_aloud_keeps_the_time_after_a_colon() {
+    use crate::local::VoiceConversationTarget;
+    use crate::voice::conversation::{NewReadAloud, VoiceConversations};
+    let tmp = TestTempDir::new("voice-read-aloud");
+    let nobody = "http://127.0.0.1:1/speech".to_owned();
+    let (service, engine, _) = phone_with_a_cloud_voice(&tmp, nobody, true).await;
+    service
+        .set_service(OWNER, VoiceProvider::Local, None)
+        .unwrap();
+    let (_lock, lock_changes) = tokio::sync::watch::channel(false);
+    let conversations = VoiceConversations::new(
+        crate::voice_capabilities::DuplexSessionManager::new(),
+        lock_changes,
+    );
+    conversations
+        .start_read_aloud(NewReadAloud {
+            owner_id: OWNER.to_owned(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room".to_owned(),
+                agent_id: "agent".to_owned(),
+            },
+            agent_name: "Sol".to_owned(),
+            voice: service.clone(),
+            vault: None,
+            vault_open: None,
+        })
+        .await
+        .unwrap();
+    let reply = "Two trains go there today: at 7:45 and at 8:15. The command is: \
+                 `chariox trains --from here --to there --today`. Shall I wake you?";
+    service
+        .replies()
+        .publish("room", "agent", None, reply.as_bytes(), false);
+    let said = || -> Vec<String> {
+        let seen = engine.seen.lock().unwrap();
+        seen.iter().map(|(_, text)| text.clone()).collect()
+    };
+    let started = Instant::now();
+    while said().last().is_none_or(|last| last != "Shall I wake you?") {
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", said());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        said(),
+        [
+            "Two trains go there today:",
+            "at 7:45 and at 8:15.",
+            "The command is:",
+            "Shall I wake you?",
+        ]
+    );
+    assert_eq!(
+        conversations.list(OWNER).len(),
+        1,
+        "code alone does not end the reading"
+    );
+}
+
 /// Two sentences of an answer: the phone's own voice says both, soon, and the Room says why, once.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 async fn own_voice_speaks(url: String, locked: bool, reason: &str) {
