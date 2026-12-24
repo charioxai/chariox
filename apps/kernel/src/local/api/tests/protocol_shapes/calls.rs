@@ -9,7 +9,7 @@ fn calls_1040_snapshot() {
     let bytes = include_bytes!("calls-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "87bf797d89daf83ce4cf5faa55137ae37b4cd9f0128e060211a2fae352018162"
+        "ed3fb0d4dca8783fd6ae8a0e7deb497a6279f03c22578ec660644fa266b56ecf"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let card: crate::session::RuntimeInteraction =
@@ -194,4 +194,31 @@ fn call_agent_system_prompt_and_audit_version_round_trip() {
         serde_json::from_value::<crate::local::CallAudit>(encoded_audit).unwrap(),
         audit
     );
+}
+
+#[test]
+fn call_policy_1100_omits_removed_outbound_fields() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1100);
+    };
+    let encoded = serde_json::to_value(crate::calls::CallPolicy::default()).unwrap();
+    assert!(
+        encoded.get("outbound_requires_confirmation").is_none(),
+        "{encoded}"
+    );
+    assert!(
+        encoded.get("outbound_allowed_numbers").is_none(),
+        "{encoded}"
+    );
+    let with_removed = serde_json::json!({
+        "inbound_mode": "ask_owner",
+        "allowed_numbers": [],
+        "blocked_numbers": ["+14155550199"],
+        "outbound_requires_confirmation": true,
+        "outbound_allowed_numbers": ["+14155550111"],
+        "max_call_duration_secs": 600,
+        "quiet_hours": null
+    });
+    let parsed: crate::calls::CallPolicy = serde_json::from_value(with_removed).unwrap();
+    assert_eq!(parsed.blocked_numbers, vec!["+14155550199".to_string()]);
 }

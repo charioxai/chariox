@@ -3227,6 +3227,9 @@ Rules:
   `call_text_only_in_chariox`. The same agent's `person_inbox` says that a call took place, without
   the summary. A forwarded `Call` or Inbox request says that the person asked in the optional
   `on_behalf_of.person_asked`, sent only to a kernel that advertises `person_asked_v1`; absent means not asked.
+  Local 1100: `CallPolicy` drops `outbound_requires_confirmation` and `outbound_allowed_numbers`. An agent dials
+  when the person asks without a confirmation card and without checking `blocked_numbers` (which apply to incoming
+  calls only; emergency numbers remain refused).
   A withheld number, missing contact name or unavailable machine name is `null`.
   The title gives the caller's name, number or “Unknown caller”. A viewer on
   another machine can add the phone's name once.

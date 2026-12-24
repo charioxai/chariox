@@ -229,19 +229,6 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
       <button
         type="button"
         role="switch"
-        aria-checked={policy.outbound_requires_confirmation}
-        className="inner-list-row nav-row nav-row-compact"
-        data-calls-outbound-confirm
-        disabled={busy}
-        onClick={() => { void savePolicy({ ...policy, outbound_requires_confirmation: !policy.outbound_requires_confirmation }) }}
-      >
-        <span className="settings-kernel-name">Confirm outbound calls</span>
-        <small className="nav-row-count">{policy.outbound_requires_confirmation ? "On" : "Off"}</small>
-      </button>
-
-      <button
-        type="button"
-        role="switch"
         aria-checked={policy.quiet_hours !== null}
         className="inner-list-row nav-row nav-row-compact"
         data-calls-quiet-hours-toggle

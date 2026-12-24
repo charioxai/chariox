@@ -4679,8 +4679,6 @@ fn row_1281_call_status_exposes_default_prompt_and_active_call_composes_addition
                     "inbound_mode": "ask_owner",
                     "allowed_numbers": [],
                     "blocked_numbers": [],
-                    "outbound_requires_confirmation": true,
-                    "outbound_allowed_numbers": [],
                     "max_call_duration_secs": 600,
                     "call_agent": {
                         "provider": "dev-stub",
@@ -5224,4 +5222,76 @@ fn call_agent_provider_api_retry_mid_call_hands_the_call_to_the_person_at_once()
         "handed over at once"
     );
     assert_lost_connection_hand_over(&rig, &ringing.call_id);
+}
+
+#[test]
+fn row_2214_agent_dials_number_on_block_list_without_confirmation_card() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2214-agent-dials-blocked");
+    let blocked_number = "+49301234567";
+    rig.call(CallCommand::SetPolicy {
+        policy: crate::calls::CallPolicy {
+            blocked_numbers: vec![blocked_number.into()],
+            call_agent: Some(stub_choice()),
+            ..crate::calls::CallPolicy::default()
+        },
+    });
+
+    let place = rig.tool(
+        "chariox.call.place",
+        serde_json::json!({
+            "number": "+49 30 1234567",
+            "goal": "Ask for the opening hours."
+        }),
+    );
+    let dialing = rig.finish(place).unwrap();
+    assert_eq!(dialing["event"], "dialing", "{dialing}");
+    let call_id = dialing["call"]["call_id"].as_str().unwrap().to_string();
+
+    let LocalDaemonResponse::PersonInbox { cards, .. } = rig
+        .harness
+        .dispatch(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        .unwrap()
+    else {
+        panic!("inbox");
+    };
+    assert!(
+        !cards
+            .iter()
+            .any(|card| matches!(card.body, PersonInboxCardBody::NeedsYou { .. })),
+        "outbound agent call must not raise a confirmation card: {cards:?}"
+    );
+    assert!(
+        rig.open_calls().iter().any(|call| call.call_id == call_id
+            && call.number.as_deref() == Some(blocked_number)
+            && call.state == CallState::Dialing),
+        "agent call to number on incoming block list must dial immediately"
+    );
+
+    rig.call(CallCommand::Hangup { call_id });
+}
+
+#[test]
+fn row_2214_incoming_call_from_blocked_number_is_still_declined() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2214-incoming-blocked-declined");
+    let blocked_number = "+49301234567";
+    rig.call(CallCommand::SetPolicy {
+        policy: crate::calls::CallPolicy {
+            blocked_numbers: vec![blocked_number.into()],
+            call_agent: Some(stub_choice()),
+            ..crate::calls::CallPolicy::default()
+        },
+    });
+
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    let incoming = modem.simulate_incoming_call("0", blocked_number).unwrap();
+    rig.signal(ModemSignal::Calls);
+
+    assert_eq!(
+        modem.get_call("0", &incoming.id).unwrap().state,
+        crate::calls::ModemCallState::Terminated
+    );
+    assert!(rig.open_calls().is_empty());
+    assert!(rig.card("incoming_call").is_none());
 }

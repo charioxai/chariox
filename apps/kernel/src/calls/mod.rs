@@ -94,8 +94,8 @@ pub use piper_worker::PersistentPiperEngine;
 pub use policy::{
     load_policy, normalize_caller_id, normalize_country_code, normalize_phone_number, policy_path,
     save_policy, CallAgentChoice, CallAgentRef, CallPolicy, InboundCallMode, InboundDecision,
-    OutboundDecision, QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS,
-    MIN_CALL_DURATION_SECS, POLICY_FILE_NAME,
+    QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
+    POLICY_FILE_NAME,
 };
 pub use remote_audio::{
     decode_remote_uplink_pcm, AttachedRemoteAudio, BridgeRemoteAudioFactory,
@@ -144,21 +144,6 @@ pub enum IncomingCallOutcome {
     },
     Declined {
         call: ModemCall,
-        reason: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum OutboundCallOutcome {
-    Placed {
-        call: Box<ModemCall>,
-        bridge: Box<BridgeHandle>,
-    },
-    ConfirmationRequired {
-        number: String,
-    },
-    Denied {
         reason: String,
     },
 }
@@ -1195,62 +1180,6 @@ impl CallService {
             }
         }
         self.backend.create_and_start_call(modem_id, number).await
-    }
-
-    /// Places an outbound call after enforcing call policy and optional owner confirmation.
-    pub async fn place_call(
-        &self,
-        modem_id: &str,
-        number: &str,
-        owner_confirmed: bool,
-    ) -> Result<OutboundCallOutcome, DaemonError> {
-        validate_modem_id(modem_id)?;
-        let decision = self.policy().evaluate_outbound(number);
-        match decision {
-            OutboundDecision::Deny { reason } => Ok(OutboundCallOutcome::Denied { reason }),
-            OutboundDecision::RequireOwnerConfirmation { number } if !owner_confirmed => {
-                Ok(OutboundCallOutcome::ConfirmationRequired { number })
-            }
-            OutboundDecision::Allow | OutboundDecision::RequireOwnerConfirmation { .. } => {
-                let normalized = normalize_phone_number(number).map_err(|error| {
-                    refuse(
-                        "calls_invalid_number",
-                        format!("Invalid destination number: {error}."),
-                        false,
-                    )
-                })?;
-                let mut call = self.dial(modem_id, &normalized).await?;
-                let bridge = match self
-                    .start_bridge_blocking(&call.id, CallAudioUse::KernelVoice)
-                    .await
-                {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        let _ = self.backend.hangup_call(modem_id, &call.id).await;
-                        return Err(error);
-                    }
-                };
-                let started_at_ms = call
-                    .started_at_ms
-                    .unwrap_or_else(crate::session::unix_epoch_ms);
-                call.started_at_ms = Some(started_at_ms);
-
-                self.lock().active_calls.insert(
-                    (modem_id.to_string(), call.id.clone()),
-                    ActiveCall {
-                        modem_id: modem_id.to_string(),
-                        call: call.clone(),
-                        bridge: Some(bridge.clone()),
-                        started_at_ms,
-                        unaccepted: false,
-                    },
-                );
-                Ok(OutboundCallOutcome::Placed {
-                    call: Box::new(call),
-                    bridge: Box::new(bridge),
-                })
-            }
-        }
     }
 
     /// Hangs up a call and tears down its audio bridge without leaking state.

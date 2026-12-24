@@ -934,4 +934,4 @@ pub use workspace::*;
 /// and none while the phone is locked. Optional `OnBehalfOf.person_asked`, sent only with a `Call` or Inbox request
 /// to a kernel that advertises `person_asked_v1`; refusals `call_text_locked`, `call_text_not_asked` and, for an agent
 /// outside Chariox, `call_text_only_in_chariox`.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1075;
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1100;

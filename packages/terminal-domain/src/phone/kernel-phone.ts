@@ -127,8 +127,6 @@ export interface CallPolicy {
   readonly inbound_mode?: string
   readonly allowed_numbers?: readonly string[]
   readonly blocked_numbers?: readonly string[]
-  readonly outbound_requires_confirmation?: boolean
-  readonly outbound_allowed_numbers?: readonly string[]
   readonly max_call_duration_secs?: number
   readonly quiet_hours?: unknown
   readonly default_country_code?: string | null

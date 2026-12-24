@@ -45,7 +45,6 @@ fn normalize_phone_number_accepts_e164_and_rejects_malformed_inputs() {
 fn call_policy_defaults_ring_the_person_and_blocklist_always_wins() {
     let default_policy = CallPolicy::default();
     assert_eq!(default_policy.inbound_mode, InboundCallMode::AskOwner);
-    assert!(default_policy.outbound_requires_confirmation);
     assert_eq!(
         default_policy.max_call_duration_secs,
         DEFAULT_MAX_CALL_DURATION_SECS
@@ -63,29 +62,17 @@ fn call_policy_defaults_ring_the_person_and_blocklist_always_wins() {
         .evaluate_inbound("+14155550101", 600),
         InboundDecision::Decline { .. }
     ));
-    assert_eq!(
-        default_policy.evaluate_outbound("+1 (415) 555-0101"),
-        OutboundDecision::RequireOwnerConfirmation {
-            number: "+14155550101".to_string()
-        }
-    );
 
-    // Blocklist beats allowlist for both inbound and outbound.
+    // Blocklist beats allowlist for inbound calls.
     let policy = CallPolicy {
         inbound_mode: InboundCallMode::AutoAnswerAllowed,
         allowed_numbers: vec!["+1 (415) 555-0101".to_string()],
         blocked_numbers: vec!["+14155550101".to_string()],
-        outbound_requires_confirmation: false,
-        outbound_allowed_numbers: vec!["+14155550101".to_string()],
         ..CallPolicy::default()
     };
     assert!(matches!(
         policy.evaluate_inbound("+14155550101", 600),
         InboundDecision::Decline { .. }
-    ));
-    assert!(matches!(
-        policy.evaluate_outbound("+1-415-555-0101"),
-        OutboundDecision::Deny { .. }
     ));
 }
 
@@ -164,8 +151,6 @@ fn call_policy_validation_and_persistence_roundtrip() {
         inbound_mode: InboundCallMode::AutoAnswerAllowed,
         allowed_numbers: vec!["+1 (415) 555-0102".to_string(), "+14155550102".to_string()],
         blocked_numbers: vec!["+1-415-555-0199".to_string()],
-        outbound_requires_confirmation: true,
-        outbound_allowed_numbers: vec!["+44 20 7946 0958".to_string()],
         max_call_duration_secs: 300,
         quiet_hours: Some(QuietHours {
             start_minute: 22 * 60,
@@ -178,10 +163,6 @@ fn call_policy_validation_and_persistence_roundtrip() {
     let saved = save_policy(dir.path(), &policy).expect("save policy");
     assert_eq!(saved.allowed_numbers, vec!["+14155550102".to_string()]);
     assert_eq!(saved.blocked_numbers, vec!["+14155550199".to_string()]);
-    assert_eq!(
-        saved.outbound_allowed_numbers,
-        vec!["+442079460958".to_string()]
-    );
     assert!(policy_path(dir.path()).exists());
 
     let loaded = load_policy(dir.path()).expect("load policy");
@@ -212,8 +193,6 @@ fn stored_call_policy_rejects_retired_l20_call_agent_fields() {
                 "inbound_mode": "auto_answer_allowed",
                 "allowed_numbers": ["+14155550102"],
                 "blocked_numbers": ["+14155550199"],
-                "outbound_requires_confirmation": true,
-                "outbound_allowed_numbers": [],
                 "max_call_duration_secs": 600,
                 "call_agent": agent
             })
@@ -237,8 +216,6 @@ fn stored_call_policy_rejects_retired_l20_call_agent_fields() {
             "inbound_mode": "auto_answer_allowed",
             "allowed_numbers": ["+14155550102"],
             "blocked_numbers": ["+14155550199"],
-            "outbound_requires_confirmation": true,
-            "outbound_allowed_numbers": [],
             "max_call_duration_secs": 600,
             "call_agent": {
                 "provider": "claude-p",
@@ -493,78 +470,6 @@ async fn vo_08_inbound_ask_owner_waits_until_owner_answers() {
     assert_eq!(answered.state, ModemCallState::Active);
     service.audio_settled().await;
     assert!(bridge.is_bridged(&incoming.id));
-}
-
-#[tokio::test]
-async fn vo_08_outbound_confirmation_gating_and_remote_lifecycle() {
-    let dir = TestTempDir::new("calls-vo08-outbound");
-    let backend = Arc::new(MockModemBackend::new());
-    let bridge = Arc::new(LoopbackCallBridge::new());
-    let service =
-        CallService::with_parts(dir.path().to_path_buf(), backend.clone(), bridge.clone());
-
-    service
-        .update_policy(CallPolicy {
-            blocked_numbers: vec!["+14155550666".to_string()],
-            outbound_requires_confirmation: true,
-            outbound_allowed_numbers: vec!["+14155550111".to_string()],
-            ..CallPolicy::default()
-        })
-        .expect("update policy");
-
-    // Blocked destination is denied even when owner_confirmed = true.
-    let blocked = service
-        .place_call("0", "+14155550666", true)
-        .await
-        .expect("blocked call");
-    assert!(matches!(blocked, OutboundCallOutcome::Denied { .. }));
-    assert!(bridge.started_history().is_empty());
-
-    // Non-allowlisted destination requires confirmation.
-    let needs_confirm = service
-        .place_call("0", "+1 (415) 555-0222", false)
-        .await
-        .expect("needs confirm");
-    assert_eq!(
-        needs_confirm,
-        OutboundCallOutcome::ConfirmationRequired {
-            number: "+14155550222".to_string()
-        }
-    );
-    assert!(bridge.started_history().is_empty());
-
-    // Same destination succeeds once owner confirms.
-    let placed = service
-        .place_call("0", "+1 (415) 555-0222", true)
-        .await
-        .expect("confirmed place");
-    let OutboundCallOutcome::Placed { call, .. } = placed else {
-        panic!("expected placed call, got {placed:?}");
-    };
-    assert_eq!(call.direction, ModemCallDirection::Outgoing);
-    assert_eq!(call.state, ModemCallState::Dialing);
-    assert!(bridge.is_bridged(&call.id));
-
-    // Remote answers, then remote hangs up.
-    let active = backend.remote_answer("0", &call.id).expect("remote answer");
-    assert_eq!(active.state, ModemCallState::Active);
-    service
-        .send_dtmf("0", &call.id, "9*1")
-        .await
-        .expect("send dtmf");
-    assert_eq!(backend.dtmf_history(&call.id), vec!["9*1".to_string()]);
-
-    let ended = backend.remote_hangup("0", &call.id).expect("remote hangup");
-    assert_eq!(ended.state, ModemCallState::Terminated);
-    service.hangup_call("0", &call.id).await.expect("cleanup");
-    assert!(!bridge.is_bridged(&call.id));
-
-    // Pre-allowed outbound destination dials without owner_confirmed = true.
-    let preallowed = service
-        .place_call("0", "+14155550111", false)
-        .await
-        .expect("preallowed place");
-    assert!(matches!(preallowed, OutboundCallOutcome::Placed { .. }));
 }
 
 #[tokio::test]
@@ -1129,8 +1034,6 @@ fn row_1281_policy_persists_per_agent_prompt_additions_and_validates_bounds() {
         "inbound_mode": "ask_owner",
         "allowed_numbers": [],
         "blocked_numbers": [],
-        "outbound_requires_confirmation": true,
-        "outbound_allowed_numbers": [],
         "max_call_duration_secs": 600,
         "call_agent": {
             "provider": "claude",
@@ -1166,8 +1069,6 @@ fn row_1281_policy_persists_per_agent_prompt_additions_and_validates_bounds() {
         "inbound_mode": "ask_owner",
         "allowed_numbers": [],
         "blocked_numbers": [],
-        "outbound_requires_confirmation": true,
-        "outbound_allowed_numbers": [],
         "max_call_duration_secs": 600,
         "call_agent": {
             "provider": "claude",
@@ -1186,8 +1087,6 @@ fn row_1281_policy_persists_per_agent_prompt_additions_and_validates_bounds() {
         "inbound_mode": "ask_owner",
         "allowed_numbers": [],
         "blocked_numbers": [],
-        "outbound_requires_confirmation": true,
-        "outbound_allowed_numbers": [],
         "max_call_duration_secs": 600,
         "call_agent": {
             "provider": "claude",
@@ -1299,4 +1198,55 @@ esac
         !log.contains("--voice-hangup-all"),
         "must never hang up all calls; log:\n{log}"
     );
+}
+
+#[test]
+fn row_2214_stored_policy_ignores_removed_outbound_fields_and_does_not_serialize_them() {
+    let dir = TestTempDir::new("calls-policy-row2214");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    std::fs::write(
+        policy_path(dir.path()),
+        serde_json::json!({
+            "inbound_mode": "auto_answer_allowed",
+            "allowed_numbers": ["+14155550102"],
+            "blocked_numbers": ["+14155550199"],
+            "outbound_requires_confirmation": true,
+            "outbound_allowed_numbers": ["+14155550111"],
+            "max_call_duration_secs": 300
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let loaded = load_policy(dir.path()).expect("saved policy with old outbound fields loads");
+    assert_eq!(loaded.inbound_mode, InboundCallMode::AutoAnswerAllowed);
+    assert_eq!(loaded.allowed_numbers, vec!["+14155550102".to_string()]);
+    assert_eq!(loaded.blocked_numbers, vec!["+14155550199".to_string()]);
+    assert_eq!(loaded.max_call_duration_secs, 300);
+
+    std::fs::write(
+        policy_path(dir.path()),
+        serde_json::json!({
+            "inbound_mode": "ask_owner",
+            "allowed_numbers": [],
+            "blocked_numbers": ["+14155550199"],
+            "removed_unknown_field": true,
+            "max_call_duration_secs": 600
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let loaded_unknown =
+        load_policy(dir.path()).expect("unknown top-level policy field is ignored");
+    assert_eq!(
+        loaded_unknown.blocked_numbers,
+        vec!["+14155550199".to_string()]
+    );
+
+    let saved = save_policy(dir.path(), &loaded).expect("re-save policy");
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(policy_path(dir.path())).unwrap()).unwrap();
+    assert!(raw.get("outbound_requires_confirmation").is_none(), "{raw}");
+    assert!(raw.get("outbound_allowed_numbers").is_none(), "{raw}");
+    assert_eq!(saved.blocked_numbers, vec!["+14155550199".to_string()]);
 }

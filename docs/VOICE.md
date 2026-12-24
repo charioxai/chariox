@@ -311,11 +311,12 @@ microphone and speaker.
 - Device-specific call audio comes from the device pack (`docs/DEVICE_SERVICE_V1.md`): the OnePlus 6 device pack's
   manifest asks for the kernel's built-in q6 DSP bridge (`audio`: `builtin:qcom-q6-dsp`) and gives its card and
   mixer names; its call-audio kernel modules come from the public SDM845 BSP. Without a pack the call audio is generic.
-- **Person's rules (`CallPolicy`)**: Inbound and outbound calls are governed by
-  explicit kernel-enforced rules—allowed numbers/contacts, auto-answer vs ask
-  the owner first, quiet hours, maximum call duration, and outbound call
-  confirmation—tested deterministically against `MockModemBackend` and on the
-  Debian VM (`lima-phone1-vm`).
+- **Person's rules (`CallPolicy`)**: Inbound calls are governed by
+  explicit kernel-enforced rules—allowed and blocked numbers, auto-answer vs ask
+  the owner first, quiet hours, and maximum call duration—tested deterministically
+  against `MockModemBackend` and on the Debian VM (`lima-phone1-vm`). Outbound
+  calls an agent places dial when asked without a confirmation card and are not
+  checked against the inbound block list (only emergency numbers remain refused).
 - **Calls on the kernel (protocol 1026, row 1029)**: a `gdbus monitor` child follows ModemManager on the
   system bus (it moves to zbus with the device services); after each call or modem signal the kernel reads
   ModemManager's calls (`mmcli`) and brings its calls in line, so a call answered or ended in the phone shell shows
@@ -514,7 +515,7 @@ it back with Whisper (no human ears required):
 | `VO-05` | P2 | Streaming dictation of recorded speech sample yields progressive partial transcripts while speaking and accurate final text on stop. |
 | `VO-06` | P2 | Conversation mode barge-in: speaking while TTS plays stops playback within measured latency budget (< 150 ms) and captures the interruption. |
 | `VO-07` | P3 | Provider registry tags (`listen` / `speak` / `duplex`), App declaring `duplex` filters setup to only duplex providers; duplex voice front calls Chariox agent as a tool. |
-| `VO-08` | P4 | Mocked ModemManager + `CallPolicy` rules: inbound allowed call answered & bridged, disallowed caller declined/gated, outbound call obeys owner rules. |
+| `VO-08` | P4 | Mocked ModemManager + `CallPolicy` rules: inbound allowed call answered & bridged, disallowed/blocked caller declined or gated, agent outbound call dials without confirmation card (refusing emergency numbers). |
 | `AP-11` | P4 | Call audio + VoLTE on O2 and Vodafone — `BLOCKED: device` (awaiting OnePlus 6). |
 | `AP-12` | P4 | On-device TTS speed on Snapdragon 845 — `BLOCKED: device` (awaiting OnePlus 6). |
 | `AP-13` | P4 | Kiosk mic under phoc + PipeWire — `BLOCKED: device` (awaiting OnePlus 6). |
