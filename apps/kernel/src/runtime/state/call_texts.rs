@@ -72,6 +72,64 @@ impl CallTexts {
     }
 }
 
+/// Whether a guest, or an agent of theirs, wrote in this turn.
+fn a_guest_wrote(
+    turn: &crate::session::PromptQueueItem,
+    clients: &AttachmentServiceStore,
+    config: &crate::runtime::projection::DaemonConfigProjectionStore,
+) -> bool {
+    turn.a_guest_wrote()
+        || turn
+            .source_user_id()
+            .map(str::to_owned)
+            .or_else(|| {
+                let client = clients.get_attachment(turn.source_attachment_id()).ok()?;
+                Some(client.owner_user_id().to_owned())
+            })
+            .is_some_and(|user| !config.is_the_kernel_owners_login(&user))
+}
+
+/// Whether the agent that starts this one works for a guest now: the new agent then does for its whole life. Every way
+/// to create an agent asks here, before the agent is there.
+pub(crate) fn is_started_for_a_guest(
+    request: &crate::agent::CreateAgentRequest,
+    agents: &AgentServiceStore,
+    sessions: &SessionStateStore,
+    turns: &crate::runtime::prompt_state::PromptStateOwner,
+    clients: &AttachmentServiceStore,
+    config: &crate::runtime::projection::DaemonConfigProjectionStore,
+) -> bool {
+    request
+        .parent_agent_id
+        .as_ref()
+        .and_then(|parent| agents.get_agent(parent.agent_id()).ok())
+        .is_some_and(|parent| {
+            parent.works_for_a_guest()
+                || !config.is_the_kernel_owners_login(parent.owner_user_id())
+                || sessions
+                    .get_session(parent.session_id())
+                    .ok()
+                    .and_then(|session| turns.active_prompt_for_agent(&session, parent.id()))
+                    .is_some_and(|turn| a_guest_wrote(&turn, clients, config))
+        })
+}
+
+impl KernelRuntimeOwnedState {
+    pub(super) fn is_started_for_a_guest(
+        &self,
+        request: &crate::agent::CreateAgentRequest,
+    ) -> bool {
+        is_started_for_a_guest(
+            request,
+            &self.agent_store,
+            &self.session_store,
+            &self.prompt_state_owner,
+            &self.attachment_store,
+            &self.config_projection,
+        )
+    }
+}
+
 impl KernelRuntimeState {
     /// When the person last wrote to this agent in the turn it works on now: the message that began it, or one sent
     /// into it. `None`: another agent's message, an event, a schedule, a text message, a workflow or one of the
@@ -98,23 +156,20 @@ impl KernelRuntimeState {
         session: &crate::session::RuntimeSession,
         agent_id: &str,
     ) -> bool {
-        let works_for_one = self
-            .owned
+        self.owned
             .agent_store
             .get_agent(agent_id)
-            .is_ok_and(|agent| agent.works_for_a_guest());
-        works_for_one
+            .is_ok_and(|agent| agent.works_for_a_guest())
             || self
                 .owned
                 .prompt_state_owner
                 .active_prompt_for_agent(session, agent_id)
-                .is_some_and(|prompt| {
-                    prompt.a_guest_wrote()
-                        || self
-                            .owned
-                            .prompt_source_attribution(&prompt)
-                            .1
-                            .is_some_and(|user| !self.acts_for_kernel_owner(&user))
+                .is_some_and(|turn| {
+                    a_guest_wrote(
+                        &turn,
+                        &self.owned.attachment_store,
+                        &self.owned.config_projection,
+                    )
                 })
     }
 
@@ -129,22 +184,34 @@ impl KernelRuntimeState {
             || self.a_guest_wrote_in_the_turn(session, sender.id())
     }
 
-    /// Whether the agent that this one is started by works for a guest now: the new agent then does for its whole life.
-    pub(super) fn is_started_for_a_guest(
-        &self,
-        request: &crate::agent::CreateAgentRequest,
-    ) -> bool {
-        let Some(parent) = request
-            .parent_agent_id
-            .as_ref()
-            .and_then(|parent| self.owned.agent_store.get_agent(parent.agent_id()).ok())
-        else {
-            return false;
-        };
-        self.owned
-            .session_store
-            .get_session(parent.session_id())
-            .is_ok_and(|session| self.sends_for_a_guest(&session, &parent))
+    /// Whether a prompt that this command sends counts as a guest's own words: a guest's login sent it, or an agent that
+    /// sends for a guest now. One of another kernel does too: who asked that agent is not known here.
+    pub(crate) fn is_sent_for_a_guest(&self, command: &KernelCommand) -> bool {
+        command.forwarded_for_agent.is_some()
+            || !self
+                .acts_for_kernel_owner(&crate::runtime::command::command_caller_user_id(command))
+            || self
+                .agent_behind(command)
+                .and_then(|agent_id| self.owned.agent_store.get_agent(&agent_id).ok())
+                .is_some_and(|agent| {
+                    self.owned
+                        .session_store
+                        .get_session(agent.session_id())
+                        .is_ok_and(|session| self.sends_for_a_guest(&session, &agent))
+                })
+    }
+
+    /// The agent of this kernel whose turn sent the command, with its usual rights or with elevated ones.
+    fn agent_behind(&self, command: &KernelCommand) -> Option<String> {
+        if command.is_sudo_command() {
+            let run = self
+                .owned
+                .provider_store
+                .get_run(command.provider_run_id.as_deref()?);
+            return run.ok()?.agent_instance_id().map(str::to_owned);
+        }
+        self.reach_for_id(&command.caller.caller_id)
+            .map(|reach| reach.agent_id)
     }
 
     /// Whether this inbox event is a message that an agent sent for a guest: the sending turn may have ended since, so

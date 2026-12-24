@@ -814,6 +814,88 @@ async fn row_1936_another_agents_request_is_not_the_person_asking_until_the_pers
     }
 }
 
+/// Decision 221: what the owner's agent sends with a kernel request from a turn that a guest wrote in counts as the
+/// guest's, as its messages do. So does what an agent of another kernel sends: who asked it is not known here.
+#[tokio::test]
+async fn row_1936_a_kernel_request_of_an_agent_from_a_guests_turn_counts_as_the_guests() {
+    use crate::session::PromptWriter;
+    for (guest, elsewhere) in [(false, false), (true, false), (false, true)] {
+        let what = format!("guest {guest}, from another kernel {elsewhere}");
+        let room = setup_room(&format!("r1936-request-{guest}-{elsewhere}"));
+        let state = room.router.runtime_state();
+        let run = {
+            let app = room.app.lock().await;
+            let run = app
+                .providers()
+                .get_run_for_agent(&room.session_id, &room.agent_id);
+            run.unwrap().id().to_string()
+        };
+        let other = state
+            .spawn_agent(crate::agent::CreateAgentRequest::new(
+                &room.session_id,
+                "dev-stub",
+            ))
+            .await
+            .unwrap();
+        starts_a_turn(&room, None, "Good morning.").await;
+        if guest {
+            state
+                .note_someone_writes(
+                    &room.session_id,
+                    &room.agent_id,
+                    Ok((PromptWriter::Guest, None)),
+                )
+                .expect("the turn runs");
+        }
+
+        let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: room.session_id.clone(),
+            attachment_id: attach(&room, None).await,
+            target_agent_id: Some(other.id().into()),
+            prompt: "Find out what Mia said.".into(),
+            attachments: Vec::new(),
+        });
+        let mut command = crate::runtime::command::KernelCommand::from_local_request(
+            "asks-another-agent",
+            None,
+            None,
+            &request,
+        );
+        command.caller = command
+            .caller
+            .clone()
+            .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
+        command.caller.caller_id = format!("reach:{run}");
+        if elsewhere {
+            let there = serde_json::from_value(serde_json::json!({
+                "origin_kernel": "kernel-b", "grant_id": "reach:run-there", "harness": "claude",
+            }))
+            .unwrap();
+            command.forwarded_for_agent = Some(crate::runtime::command::ForwardedAgent::of(&there));
+        }
+        room.router.dispatch(command, request).await.unwrap();
+
+        // The owner writes into that turn: it is theirs only when no guest is behind it.
+        state
+            .note_someone_writes(
+                &room.session_id,
+                other.id(),
+                Ok((PromptWriter::Person, None)),
+            )
+            .expect("the other agent's turn runs");
+        let session = {
+            let app = room.app.lock().await;
+            let session = app.sessions().get_session(&room.session_id);
+            session.unwrap()
+        };
+        assert_eq!(
+            state.person_asked_at(&session, other.id()).is_some(),
+            !guest && !elsewhere,
+            "{what}"
+        );
+    }
+}
+
 /// Row 1936: a guest who may write to the owner's agent hears nothing of the owner's calls, however they write.
 #[tokio::test]
 async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
@@ -877,6 +959,38 @@ async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
 
     starts_a_turn(&room, None, "What did Mia say?").await;
     reads("the owner's turn after that", true).await;
+
+    // A waiting message of the owner, changed by the owner or by the guest in the owner's name, starts the next turn.
+    for (who, words) in [(None, true), (Some(GUEST), false)] {
+        starts_a_turn(&room, None, "Good morning.").await;
+        let owners_client = attach(&room, None).await;
+        let submit = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: room.session_id.clone(),
+            attachment_id: owners_client.clone(),
+            target_agent_id: Some(room.agent_id.clone()),
+            prompt: "And then?".into(),
+            attachments: Vec::new(),
+        });
+        let submitted = send_as(&room, None, submit).await;
+        let LocalDaemonResponse::PromptSubmitted {
+            outcome: crate::session::PromptSubmissionOutcome::Queued { prompt },
+            ..
+        } = submitted
+        else {
+            panic!("it waits: {submitted:?}");
+        };
+        let edit =
+            LocalDaemonRequest::UpdateQueuedPrompt(crate::local::UpdateQueuedPromptRequest {
+                session_id: room.session_id.clone(),
+                attachment_id: owners_client,
+                target_agent_id: room.agent_id.clone(),
+                prompt_id: prompt.id().into(),
+                prompt: "What did Mia say?".into(),
+            });
+        send_as(&room, who, edit).await;
+        the_turn_ends(&room).await;
+        reads(&format!("a waiting message changed by {who:?}"), words).await;
+    }
 }
 
 /// Row 1936: the Inbox tells an agent that a call took place; what was said only when the person asked.

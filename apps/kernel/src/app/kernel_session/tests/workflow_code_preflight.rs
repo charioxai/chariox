@@ -90,6 +90,37 @@ fn destroy_agent_writes_durable_state_event() {
     assert_eq!(events[2].subject_id.as_deref(), Some(spawned.id()));
 }
 
+/// Decision 221: the agents that a guest's agent makes with a workflow are the guest's too.
+#[test]
+fn row_1936_the_agents_of_a_workflow_that_a_guests_agent_applies_are_the_guests() {
+    for guest in [false, true] {
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let mut service = crate::app::KernelSessionService::new(&mut app);
+        let (session, _) = service
+            .create_session(CreateSessionRequest::new("workspace", "worktree"))
+            .unwrap();
+        let mut parent = CreateAgentRequest::new(session.id(), "dev-stub").with_alias("parent");
+        parent.works_for_a_guest = guest;
+        let parent = service.spawn_agent(parent).unwrap();
+        let report = service
+            .apply_workflow_code_definition(
+                session.id(),
+                &generated_workflow_code_definition(),
+                &WorkflowCodeLimitsConfig::default(),
+                parent.owner_user_id().into(),
+                Some(parent.id().into()),
+            )
+            .unwrap();
+        assert_eq!(report.agent_ids.len(), 2);
+        for made in report.agent_ids.values() {
+            let made = app.agents().get_agent(made).unwrap();
+            assert_eq!(made.works_for_a_guest(), guest, "{made:?}");
+        }
+    }
+}
+
 #[test]
 fn workflow_code_apply_spawns_generated_agents_and_creates_workflow() {
     let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");

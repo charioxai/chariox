@@ -97,6 +97,12 @@ impl DaemonConfigProjectionStore {
         )
     }
 
+    /// Whether this login is the person's whose kernel this is, not a guest's.
+    pub(crate) fn is_the_kernel_owners_login(&self, user_id: &str) -> bool {
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+        self.room_member_user_id_in(owner, user_id) == owner
+    }
+
     pub(crate) fn workflow_invoker_matches(
         &self,
         kernel_id: &str,
