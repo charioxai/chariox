@@ -782,7 +782,12 @@ async fn a_picture_is_read_only_when_an_answer_to_this_visitor_names_it() {
         .picture_folders(&session, &desk.agent)
         .unwrap()
         .remove(0);
-    std::fs::write(std::path::Path::new(&worktree).join("map.png"), b"picture").unwrap();
+    // The start of every PNG file: it is no text, so it is answered as base64.
+    std::fs::write(
+        std::path::Path::new(&worktree).join("map.png"),
+        b"\x89PNG\r\n\x1a\n",
+    )
+    .unwrap();
     let (request, ..) = desk.send(Some(&ada), "ada-one").await;
     desk.begin(&request);
     desk.turn(
@@ -809,7 +814,7 @@ async fn a_picture_is_read_only_when_an_answer_to_this_visitor_names_it() {
     assert!(matches!(
         read(&ada, 0).await.unwrap(),
         LocalDaemonResponse::WorkspaceFileContent { content }
-            if content.content_base64.as_deref() == Some("cGljdHVyZQ==")
+            if content.content_base64.as_deref() == Some("iVBORw0KGgo=")
     ));
     assert!(read(&ada, 1).await.is_err());
     assert!(read(&ben, 0).await.is_err());
