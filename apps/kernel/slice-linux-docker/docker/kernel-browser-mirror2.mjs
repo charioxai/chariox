@@ -1054,7 +1054,8 @@ export class Mirror2 {
           this.host.timing?.('mirror2_frames', framesAt);
           return frames;
         })();
-        const [sheetOps, frames] = await Promise.all([sheetsDone, framesDone]);
+        // When the sheets end the delivery, the frames still being attached belong to it: the next one starts after them.
+        const [sheetOps, frames] = await Promise.all([sheetsDone, framesDone]).catch(async error => { await framesDone.catch(() => {}); throw error; });
         // A pruned sheet's full text follows on a quiet packet; a viewer that retains it gets it by reference now.
         const known = new Set(stream.knownSheets ?? []);
         stream.deferredSheets = [];
@@ -1244,6 +1245,7 @@ export class Mirror2 {
         }
       }
     } catch (error) {
+      if (error?.sheetsUnderWay) stream.resetAt = Math.max(stream.resetAt ?? 0, stream.issued + 1); // the page's changes were taken with it
       if (error?.mirrorReason !== 'css_incomplete') throw error;
       fallback = error.mirrorReason; source = null; reset = true; resources = []; sheets = [];
       this.host.timing?.(`mirror2_fallback_${fallback}`, timestamp());
@@ -1731,14 +1733,20 @@ export class Mirror2 {
   // Row 2285: slow is not failed. The sheets of a page queue in the one reserve, and on a slow machine they took more than the 5 s that
   // stood here: finished work was dropped and done again on the main thread of the page, which was busy already. A sheet stays under way
   // for whoever asks for it next, and is kept for them when the delivery that asked first has ended.
-  async parseAside(parts) {
-    const fresh = parts.filter(({ key }) => !this.asideSheets.has(key));
+  async parseAside(parts, world) {
+    const fresh = [...new Map(parts.filter(({ key }) => !this.asideSheets.has(key)).map(part => [part.key, part])).values()];
     if (fresh.length) {
       const run = this.askReserve(fresh.map(({ text, open, close }) => ({ text, open, close })));
       fresh.forEach(({ key }, n) => this.asideSheets.set(key, run.then(bodies => { this.asideSheets.delete(key); if (bodies) this.parsedSheets.put(key, bodies[n]); return bodies?.[n]; })));
     }
-    const bodies = await Promise.all(parts.map(({ key }) => this.asideSheets.get(key)));
-    return bodies.every(body => typeof body === 'string') ? bodies : null;
+    // The delivery waits no longer than its page may be busy and ends like one that a busy page has not answered: the next one must
+    // not queue behind it. A child frame's world has no such clock: after 5 s its own page parses the sheet, as before.
+    const ms = world.patience?.() ?? 5000; let timer;
+    const waited = new Promise((resolve, reject) => { timer = setTimeout(() => world.patience === undefined ? resolve(null) : reject(Object.assign(new Error(`browser CDP method style sheets timed out after ${ms}ms`), { code: 'browser_cdp_timeout', sheetsUnderWay: true })), ms); });
+    try {
+      const bodies = await Promise.race([Promise.all(parts.map(({ key }) => this.asideSheets.get(key))), waited]);
+      return bodies?.every(body => typeof body === 'string') ? bodies : null;
+    } finally { clearTimeout(timer); }
   }
   async askReserve(sources) {
     const target = this.host.keepaliveTarget;
@@ -1946,8 +1954,9 @@ export class Mirror2 {
     };
     for (let at = 0; at < sheets.length; at += 4) {
       const batch = await Promise.all(sheets.slice(at, at + 4).map(async sheet => {
-        // An unreadable sheet keeps its last copy; an incomplete one is never published (the stream selects video).
-        const text = await read(sheet).catch(error => { if (error?.mirrorReason === 'css_incomplete') throw error; return null; });
+        // An unreadable sheet keeps its last copy; an incomplete one is never published (the stream selects video), and a page
+        // is not published without a sheet that is still being parsed.
+        const text = await read(sheet).catch(error => { if (error?.mirrorReason === 'css_incomplete' || error?.sheetsUnderWay) throw error; return null; });
         if (text === null) return [];
         const [css, used] = Array.isArray(text) ? text : [text, null];
         return [typeof used === 'string' && used.length < css.length ? { op: 'css', id: sheet.id, css: used, full: css } : { op: 'css', id: sheet.id, css }];
@@ -2016,7 +2025,7 @@ export class Mirror2 {
     const misses = sheets.flatMap(({ text, open, close }, i) => bodies[i] === undefined ? [{ i, text, open, close }] : []);
     if (misses.length) {
       const sources = misses.map(({ text, open, close }) => ({ text, open, close }));
-      const parsed = (!world.quirks && await this.parseAside(misses.map(({ i, ...part }) => ({ key: keys[i], ...part })))) || await this.evaluate(world, `(sheets=>{${SERIALIZER}return sheets.map(s=>{let body=parse(s.text);if(s.open)body=parse(s.open+body+s.close);return body})})(${JSON.stringify(sources)})`);
+      const parsed = (!world.quirks && await this.parseAside(misses.map(({ i, ...part }) => ({ key: keys[i], ...part })), world)) || await this.evaluate(world, `(sheets=>{${SERIALIZER}return sheets.map(s=>{let body=parse(s.text);if(s.open)body=parse(s.open+body+s.close);return body})})(${JSON.stringify(sources)})`);
       misses.forEach(({ i }, n) => { bodies[i] = parsed[n]; this.parsedSheets.put(keys[i], parsed[n]); });
     }
     // Sanitizing runs here on that text (the page's own sanitizer, shared verbatim), not in the page: only each part's url()

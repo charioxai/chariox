@@ -976,6 +976,16 @@ test('Row 2285 a delivery that ends before its sheets are parsed loses no work: 
  assert.equal(await mirror.crossOriginSheet(world(),'https://cdn.example/a.css'),'/*reserve*/.a{color:red}');
  assert.equal(asked.length,2);assert.equal(parsesInPage(),0);assert.equal(mirror.asideSheets?.size,0,'nothing is left under way');
 });
+test('Row 2285 the same text twice in one sheet is parsed once',async()=>{
+ const {mirror,asked,world}=slowReserve({ms:0});
+ const css=await mirror.parseAside([{key:'k',text:'@layer a;',open:'',close:''},{key:'k',text:'@layer a;',open:'',close:''}],world());
+ assert.deepEqual(css,['/*reserve*/@layer a;','/*reserve*/@layer a;']);assert.deepEqual(asked,['@layer a;']);
+});
+test('Row 2285 a child frame, whose world has no clock, still parses the sheet itself after 5 s',async t=>{
+ let done;const {mirror,world,parsesInPage}=slowReserve({ms:0,until:new Promise(resolve=>{done=resolve})}),real=globalThis.setTimeout;
+ t.mock.method(globalThis,'setTimeout',(run,ms,...more)=>real(run,ms===5000?1:ms,...more));
+ assert.equal(await mirror.crossOriginSheet(world(),'https://cdn.example/a.css'),'.a{color:red}');assert.equal(parsesInPage(),1);done();
+});
 test('Row 2285 a sheet the blank page failed with is parsed in the page and asked for afresh next time',async()=>{
  const {mirror,asked,world,parsesInPage}=slowReserve({ms:Infinity});
  assert.equal(await mirror.crossOriginSheet(world(),'https://cdn.example/a.css'),'.a{color:red}');
@@ -1599,6 +1609,47 @@ function busyFixture(extra = {}) {
  return { mirror, stream, world };
 }
 const SNAPSHOT = { root: 'n1', nodes: [{ id: 'n1', parent: null, kind: 'element', tag: 'main' }], sheets: [], resources: [], scroll: [0, 0], focused: null, selection: null, fragment: null, snapshot_complete: false };
+
+// Row 2285: whole credits against a blank page that is slow with the page's style sheets.
+const sheetFixture = () => {
+ const f = busyFixture(), seen = { asked: [], calls: [], snapshots: 0 }, sheets = [{ id: 'n9', url: 'https://cdn.example/a.css', top: true }];
+ let done; const until = new Promise(resolve => { done = resolve; });
+ delete f.mirror.sheetOps; f.mirror.busyMs = 60; Object.assign(f.stream, { sheets });
+ Object.assign(f.mirror.host, { keepaliveTarget: 'K' });
+ Object.assign(f.mirror.host.browser, { responseBodies: { read: async () => Buffer.from('.a{color:red}') }, resolvePageTarget: async () => ({ sessionId: 'KS', connection: { send: async (method, params) => {
+  const parts = JSON.parse(params.expression.slice(params.expression.lastIndexOf('})(') + 3, -1)); seen.asked.push(...parts.map(part => part.text)); await until; return { result: { value: parts.map(part => part.text) } };
+ } } }) });
+ seen.page = { ...SNAPSHOT, sheets }; seen.drain = [];
+ f.mirror.evaluate = async (_, expression) => {
+  seen.calls.push(expression);
+  if (expression === 'm.snapshot()') { seen.snapshots++; return structuredClone(seen.page); }
+  if (expression.includes('compatMode')) return false;
+  if (expression.includes('.sheetKeys(')) return [[]];
+  return { ops: [], changed: [], resources: [], sheets: expression.includes('drain') ? seen.drain : [], scroll: [0, 0], focused: null, selection: null, fragment: null };
+ };
+ const credit = after_sequence => f.mirror.next(f.stream, { subscription_id: 's', generation: 1, after_sequence, wait_ms: 0 }, 'scope').catch(error => error);
+ return { ...f, seen, credit, done };
+};
+test('Row 2285 a credit ends as busy while the blank page is still parsing; nothing queues behind it and the sheet is not asked for again', async () => {
+ const f = sheetFixture(), started = performance.now();
+ assert.equal((await f.credit(0)).code, 'browser_cdp_timeout'); assert.ok(performance.now() - started < 1000, 'the page\'s patience, not the blank page\'s two minutes');
+ await f.stream.chain; await new Promise(resolve => setTimeout(resolve, 5)); assert.ok(!f.stream.abandoned, 'its build has ended with it');
+ const page = f.seen.page; f.seen.page = { ...page, sheets: [] }; const other = await f.credit(0);
+ assert.equal(other.reset, true, 'a page without the sheet is shown while the sheet is still under way');
+ f.seen.page = page; const before = f.seen.calls.length; f.done(); await new Promise(resolve => setTimeout(resolve, 5));
+ assert.equal(f.seen.calls.length, before, 'the ended credit asks the page nothing more');
+ const next = await f.credit(0); assert.equal(next.reset, true); assert.match(JSON.stringify(next), /\.a\{color:red\}/);
+ assert.deepEqual(f.seen.asked, ['.a{color:red}'], 'parsed once');
+});
+test('Row 2285 changes that were taken from the page with a sheet still being parsed come back with a new copy', async () => {
+ const f = sheetFixture(); f.seen.page = { ...f.seen.page, sheets: [] };
+ const first = await f.credit(0); assert.equal(first.reset, true);
+ f.seen.drain = [{ id: 'n9', url: 'https://cdn.example/a.css', top: true }];
+ let told = await f.credit(first.sequence);
+ if (!told.code) { await f.stream.chain; told = await f.credit(first.sequence); } // a credit may be answered by its own clock: then the next one is told
+ assert.equal(told.code, 'browser_cdp_timeout'); assert.equal(f.stream.resetAt, f.stream.issued + 1);
+ f.seen.drain = []; f.done(); assert.equal((await f.credit(first.sequence)).reset, true);
+});
 
 test('MP-08/MP-10/MP-11 a snapshot the busy page has not answered is awaited by the next credit, never issued twice', async () => {
  const { mirror, stream } = busyFixture({ navigationPreview: true, previewDocument: 'D1', previewWaitedDocument: 'D1' });
