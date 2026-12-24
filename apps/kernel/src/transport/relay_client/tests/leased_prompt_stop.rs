@@ -1060,11 +1060,10 @@ impl StopWorld {
         let (events, _) = store
             .load_newest_agent_events(&self.session_id, &self.agent_id, 1024 * 1024)
             .expect("the home's history should be readable");
-        let line = events.iter().rev().find(|event| {
-            serde_json::to_string(event)
-                .unwrap()
-                .contains("Stopped. Its provider turn ended")
-        });
+        let line = events
+            .iter()
+            .rev()
+            .find(|event| serde_json::to_string(event).unwrap().contains(": Stopped."));
         let newest = self.session().await.newest_output_for_test(&self.agent_id);
         line.is_some_and(|line| newest >= line.sequence)
     }
