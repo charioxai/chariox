@@ -9,6 +9,9 @@ import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {timestamp} from './kernel-browser-timing.mjs';
 
 const RENEW_MS=100,PERMISSION_MS=300,CHECK_MS=200,VERIFIED_MS=400,FIRST_PICTURE_MS=500;
+// A busy machine answers a check late. That alone is no reason to take the film away, which leaves the page's open hole
+// dark: without a fresh check the film gets no permission, so its last picture stands still, and only then it ends.
+const LATE_MS=700;
 // After the page asked for its own pictures back the film stays until the page shows them, at most this long. It is more
 // than the page itself waits (1.2 s for a picture, then its frame on the glass): ending sooner leaves the hole dark.
 const LEAVE_MS=2500;
@@ -58,12 +61,13 @@ export class FilmBelow {
   }catch{return this.end('refused');}
  }
  renew(){
-  if(!this.current()||this.now()-this.lastVerified>=VERIFIED_MS){this.end('not_current');return;}
+  const age=this.now()-this.lastVerified;
+  if(!this.current()||age>=VERIFIED_MS+LATE_MS){this.end('not_current');return;}
   if(!this.checking&&this.now()-this.lastCheck>=CHECK_MS){
    this.checking=true;this.lastCheck=this.now();
-   void this.verified().then(ok=>{this.checking=false;if(ok)this.lastVerified=this.now();else this.end('not_current');},()=>{this.checking=false;this.end('not_current');});
+   void this.verified().then(ok=>{this.checking=false;if(!ok)this.end('not_current');else if(!this.ended){const late=this.now()-this.lastVerified>=VERIFIED_MS;this.lastVerified=this.now();if(late)this.renew();}},()=>{this.checking=false;this.end('not_current');});
   }
-  this.permit();
+  if(age<VERIFIED_MS)this.permit();
  }
  // By the wall clock, which the worker reads too: performance.now() stands still while a phone sleeps.
  permit(){this.worker.notify({film_allow:{generation:this.generation,until_ms:Date.now()+PERMISSION_MS}},true);}

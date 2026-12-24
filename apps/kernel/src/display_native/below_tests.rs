@@ -358,7 +358,7 @@ fn row1363_each_picture_waits_until_the_screen_has_drawn_the_one_before() {
 }
 
 #[test]
-fn row1363_the_film_goes_when_it_is_hidden_and_when_the_permission_runs_out() {
+fn row1363_the_film_goes_when_it_is_hidden_and_a_moment_after_the_permission_ran_out() {
     let (_dir, screen) = screen(PHONE);
     let mut film = Below::open(&screen.path, SIZE, SPOT).unwrap();
     assert_eq!(next(&screen), Glass::Clear);
@@ -368,7 +368,11 @@ fn row1363_the_film_goes_when_it_is_hidden_and_when_the_permission_runs_out() {
         film.show(&picture(shade)).unwrap();
         assert_eq!(next(&screen), Glass::Picture(picture(shade)));
         if by_time {
+            // A late permission is no dark hole: the last picture stands still, and nothing new is shown.
             assert!(!film.allowed(1300.).unwrap());
+            assert!(!film.allowed(1999.).unwrap());
+            nothing_new(&screen);
+            assert!(!film.allowed(2000.).unwrap());
         } else {
             film.hide().unwrap();
         }
@@ -544,6 +548,8 @@ fn row1363_an_encoder_that_ends_leaves_the_film_on_the_glass() {
     let old = json!({"generation": 4, "until_ms": 1900.0});
     direct.film_allow(serde_json::from_value(old).unwrap(), 1000.);
     assert_eq!(direct.film_state(1500.), FilmState::default());
+    nothing_new(&screen);
+    assert_eq!(direct.film_state(2200.), FilmState::default());
     assert_eq!(next(&screen), Glass::Clear);
     // Every other retire takes the film away at once, also right behind such a line; so does a line nobody knows.
     for lines in ["6 encoder\n6\n", "8 encoders\n"] {
@@ -554,6 +560,28 @@ fn row1363_an_encoder_that_ends_leaves_the_film_on_the_glass() {
         direct.film_show(&picture(3), 1000.);
         assert_eq!(next(&screen), Glass::Clear, "{lines:?}");
     }
+}
+
+#[test]
+fn row1363_a_late_permission_lets_the_last_picture_stand_instead_of_a_dark_hole() {
+    let (_dir, screen) = screen(PHONE);
+    let (mut direct, _node) = worker(&screen);
+    allow(&mut direct, 1);
+    direct.film_show(&picture(1), 1000.);
+    assert_eq!(next(&screen), Glass::Picture(picture(1)));
+    screen.orders.send(Order::Draw).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    // Node is late: the capture is told of no film, a picture that comes anyway is not shown, and the last one stays.
+    assert_eq!(direct.film_state(1600.), FilmState::default());
+    direct.film_show(&picture(2), 1600.);
+    nothing_new(&screen);
+    // The next permission goes on with the current picture at once.
+    let again = json!({"generation": 1, "until_ms": 1900.0});
+    direct.film_allow(serde_json::from_value(again).unwrap(), 1650.);
+    let film = direct.film_state(1650.);
+    assert!(film.showing && film.ready && film.wants_picture);
+    direct.film_show(&picture(3), 1650.);
+    assert_eq!(next(&screen), Glass::Picture(picture(3)));
 }
 
 #[test]

@@ -175,6 +175,32 @@ test('row 1363 a hole that moves keeps the film; another size or a refusal ends 
  }finally{await r.close();}
 });
 
+test('row 1363 a check that is only late lets the last picture stand, and the film goes on after it',async()=>{
+ const r=rig(),allowed=()=>r.log.filter(entry=>entry.film_allow).length;
+ try{
+  assert.deepEqual(await r.ask({spot,screen}),{film:true});
+  let answer;r.source.occluded=()=>new Promise(resolve=>{answer=()=>resolve(false);});
+  await delay(650);const stood=allowed();await delay(250);
+  assert.ok(r.stream.film&&reason(r)===undefined,'a late check takes no film away');
+  assert.equal(allowed(),stood,'without a fresh check the worker gets no permission, so nothing new is shown');
+  r.source.occluded=async()=>r.state.occluded;answer();await delay(30);
+  assert.ok(allowed()>stood,'the answer lets it go on at once');
+  // The whole machine stands still for longer than a permission lasts.
+  const until=performance.now()+600;while(performance.now()<until);
+  await delay(150);assert.ok(r.stream.film,'a standstill takes no film away');
+  r.state.occluded=true;await delay(320);assert.equal(r.stream.film,null,'a check that says no still ends it');
+ }finally{await r.close();}
+});
+
+test('row 1363 a check that never answers ends the film after a moment',async()=>{
+ const r=rig();
+ try{
+  assert.deepEqual(await r.ask({spot,screen}),{film:true});
+  r.source.occluded=()=>new Promise(()=>{});await delay(1450);
+  assert.equal(r.stream.film,null);assert.equal(reason(r),'not_current');
+ }finally{await r.close();}
+});
+
 test('row 1363 the permission follows the clock the worker reads, also after the phone slept or its clock was set',async t=>{
  const r=rig(),real=Date.now;
  try{

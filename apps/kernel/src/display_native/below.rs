@@ -3,8 +3,9 @@
 //! encoder, no web page and no Node in between. The screen program must say that it can do this
 //! (`chariox_video_key_v1`); without that sign a person would see a dark hole, so nothing is opened.
 //!
-//! The film shows only while Node keeps renewing its permission (`until_ms`): when Node hangs the permission runs out,
-//! when it dies this worker ends, and either way the film is gone.
+//! The film shows new pictures only while Node keeps renewing its permission (`until_ms`). When Node is late the last
+//! picture stands still for a moment (`STAND_MS`), then the film is gone; when Node dies this worker ends and the film
+//! with it. Everything that makes the film wrong takes it away at once (`hide`).
 use std::io::{Error, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -16,6 +17,9 @@ use std::time::{Duration, Instant};
 const BUFFERS: usize = 3;
 /// A screen program that does not answer this long is given up: closing the connection removes the film.
 const ANSWER: Duration = Duration::from_millis(400);
+/// How long the last permitted picture stays once the permission ran out. Taken away at once it left the page's open hole
+/// dark whenever a busy machine renewed late. Nothing new is shown meanwhile.
+const STAND_MS: f64 = 700.;
 const SIGN: &str = "chariox_video_key_v1";
 const NAMESPACE: &str = "chariox-video";
 const DISPLAY: u32 = 1;
@@ -327,20 +331,21 @@ impl Below {
         if !until_ms.is_finite() || until_ms > now + 1000. {
             return Err(refused("permission"));
         }
-        self.until_ms = until_ms;
-        if !self.showing {
-            self.showing = true;
+        // Pictures were left out while the film was hidden or stood still.
+        if !self.showing || now >= self.until_ms {
             self.missed = true;
         }
+        self.showing = true;
+        self.until_ms = until_ms;
         Ok(())
     }
 
-    /// Whether pictures may be shown right now. A permission that ran out takes the film away.
+    /// Whether pictures may be shown right now. Without a permission the last one stands still, then the film goes.
     pub(super) fn allowed(&mut self, now: f64) -> Result<bool, String> {
-        if self.showing && now >= self.until_ms {
+        if self.showing && now >= self.until_ms + STAND_MS {
             self.hide()?;
         }
-        Ok(self.showing)
+        Ok(self.showing && now < self.until_ms)
     }
 
     /// Takes the film away and returns once the screen program has done it.

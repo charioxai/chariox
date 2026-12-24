@@ -167,10 +167,11 @@ impl Direct {
     pub(super) fn film_state(&mut self, now: f64) -> FilmState {
         let state = self.with_film(|film| {
             film.receive()?;
+            let showing = film.allowed(now)?;
             Ok(FilmState {
-                showing: film.allowed(now)?,
-                ready: film.ready(),
-                wants_picture: film.wants_picture(),
+                showing,
+                ready: showing && film.ready(),
+                wants_picture: showing && film.wants_picture(),
             })
         });
         state.unwrap_or_default()
