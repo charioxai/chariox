@@ -86,6 +86,8 @@ export const LockSettingsPage = memo(function LockSettingsPage({
   }
 
   const state = lock.state
+  // The start address says that this is the phone's own screen; the window remembers it, so no address is needed here.
+  const onPhoneScreen = kioskWindow(window, "")
   const pinConfigured = state?.pin_configured ?? false
 
   const closeSheet = () => {
@@ -258,7 +260,7 @@ export const LockSettingsPage = memo(function LockSettingsPage({
         change={value => { void handleAutoLockChange(value) }}
       />
 
-      {kernelTalksWhileLocked(host.kernel) && (state?.talk_while_locked !== undefined || kioskWindow(window, window.location.href)) ? <>
+      {kernelTalksWhileLocked(host.kernel) && (state?.talk_while_locked !== undefined || onPhoneScreen) ? <>
         <ChoiceRow
           label="Talk while locked"
           value={state?.talk_while_locked ? "on" : "off"}
