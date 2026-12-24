@@ -269,7 +269,7 @@ export function topLevelHelpText(): string {
   }
   return [
     "Usage: chariox <command> [arguments]",
-    "Run chariox without a command to open the terminal client.",
+    "Run chariox without a command for the address of the web app.",
     "Run chariox guide for agent command details and examples.",
     "General", ...general,
     ...Array.from(groups, ([title, rows]) => ["", title, ...rows]).flat(),
