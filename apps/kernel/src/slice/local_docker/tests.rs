@@ -3919,4 +3919,33 @@ exit 0
     .expect("started slice with an existing container should invoke the provisioner");
     let invocations = std::fs::read_to_string(&provisioner_log).expect("provisioner log written");
     assert_eq!(invocations.trim(), "import-provider-auth");
+
+    // The image step ends with a sentence for the person, who gets it without the log around it.
+    let failure = |last_line: &str| {
+        std::fs::write(
+            &provisioner,
+            format!("#!/bin/sh\necho '[slice-linux] progress: 0 MB' >&2\necho \"{last_line}\" >&2\nexit 1\n"),
+        )
+        .expect("failing provisioner should write");
+        match run_local_docker_slice_action(
+            &record,
+            LocalDockerSliceAction::ImportProviderAuth,
+            None,
+            Some("antigravity"),
+            None,
+            &options,
+        ) {
+            Err(DaemonError::LocalTransport { message, .. }) => message,
+            other => panic!("the provisioner failed, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        failure("[slice-image] error: The runtime image could not be downloaded."),
+        "The runtime image could not be downloaded."
+    );
+    let other = failure("[slice-linux] error: Docker is away");
+    assert!(
+        other.contains("failed with status") && other.contains("progress: 0 MB"),
+        "other failures keep their log: {other}"
+    );
 }

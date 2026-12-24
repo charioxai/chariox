@@ -11,7 +11,11 @@ helper. The former runtime inventory and builder-input jobs are retired.
 `bin/` contains `chariox`, `chariox-kernel`, `chariox-relay`,
 `chariox-app-package` and `chariox-app-wasm-worker`; Setup may also be present.
 `share/chariox/slice-build-context/` contains committed provisioner sources and
-every Dockerfile input. Linux bundles include the local installer and browser
+every Dockerfile input. Its `slice-image.json` names the prebuilt slice image of the
+release: the URL, size and SHA-256 of `chariox-<version>-slice-image-<architecture>.tar.gz`,
+a file of the same release. The first Start of a slice downloads that archive, continues an
+interrupted download, checks it and loads it into Docker; nothing is built on the person's
+machine. Linux bundles include the local installer and browser
 setup; macOS distributes a signed installer package. Licenses travel with the
 corresponding artifacts.
 

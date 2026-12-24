@@ -443,16 +443,19 @@ pub fn run_local_docker_slice_action(
         }
         return Ok(());
     }
-    Err(DaemonError::LocalTransport {
-        operation: "slice.local_docker",
-        message: format!(
-            "{} {} failed with status {} (log: {}): {}",
+    let log = command_log_preview(&log_path);
+    let message = provisioner_reason(&log).unwrap_or_else(|| {
+        format!(
+            "{} {} failed with status {} (log: {}): {log}",
             script.display(),
             action.as_str(),
             status,
             log_path.display(),
-            command_log_preview(&log_path)
-        ),
+        )
+    });
+    Err(DaemonError::LocalTransport {
+        operation: "slice.local_docker",
+        message,
     })
 }
 
@@ -1930,6 +1933,17 @@ fn command_exists(command: &str) -> bool {
         .stderr(Stdio::null())
         .bounded_status()
         .is_ok_and(|status| status.success())
+}
+
+/// The sentence the provisioner's image step ended with. It says what to do, so a person reads it as it is; the whole
+/// log stays with the slice.
+fn provisioner_reason(log: &str) -> Option<String> {
+    let reason = log
+        .lines()
+        .last()?
+        .trim()
+        .strip_prefix("[slice-image] error: ")?;
+    Some(reason.to_string())
 }
 
 fn command_log_preview(path: &Path) -> String {

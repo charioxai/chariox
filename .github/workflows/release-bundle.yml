@@ -179,8 +179,46 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The slice image every machine downloads at the first Start of a slice, one per Docker architecture.
+  slice-image:
+    needs: prepare
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-24.04
+          - architecture: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      COMMIT: ${{ needs.prepare.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Free the disk space the image build needs
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      - name: Build the slice image from the slice sources the bundles carry
+        run: |
+          node scripts/release-bundle.mjs slice-context --source-commit "$COMMIT" --output "$RUNNER_TEMP/slice-build-context"
+          "$RUNNER_TEMP/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh" build-source-image
+          node scripts/slice-image-archive.mjs export --image chariox-slice-linux:0.1.0 --output "$RUNNER_TEMP/slice-image"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slice-image-${{ matrix.architecture }}
+          path: ${{ runner.temp }}/slice-image
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
   linux:
-    needs: [prepare, build]
+    needs: [prepare, build, slice-image]
     runs-on: ubuntu-24.04
     environment: release
     timeout-minutes: 30
@@ -206,6 +244,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-linux-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: slice-image-amd64
+          path: ${{ runner.temp }}/slice-image
       - name: Bundle built-in Mail, Calendar and Camera (no signing secrets)
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
@@ -256,6 +298,7 @@ jobs:
             --glibc-floor 2.35 \
             --executables "$RUNNER_TEMP/executables" \
             --slice-build-context "$RUNNER_TEMP/slice-build-context" \
+            --slice-image "$RUNNER_TEMP/slice-image" --release-base "https://github.com/$GITHUB_REPOSITORY/releases/download" \
             --builtin-apps-dir "$RUNNER_TEMP/builtin-apps" \
             --output "$out/$BUNDLE"
           (umask 077; printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release.pem")
@@ -284,7 +327,7 @@ jobs:
           retention-days: 30
 
   linux-arm64:
-    needs: [prepare, build]
+    needs: [prepare, build, slice-image]
     runs-on: ubuntu-24.04-arm
     environment: release
     timeout-minutes: 30
@@ -310,6 +353,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-linux-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: slice-image-arm64
+          path: ${{ runner.temp }}/slice-image
       - name: Bundle built-in Mail, Calendar and Camera (no signing secrets)
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
@@ -360,6 +407,7 @@ jobs:
             --glibc-floor 2.39 \
             --executables "$RUNNER_TEMP/executables" \
             --slice-build-context "$RUNNER_TEMP/slice-build-context" \
+            --slice-image "$RUNNER_TEMP/slice-image" --release-base "https://github.com/$GITHUB_REPOSITORY/releases/download" \
             --builtin-apps-dir "$RUNNER_TEMP/builtin-apps" \
             --output "$out/$BUNDLE"
           (umask 077; printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release.pem")
@@ -388,7 +436,7 @@ jobs:
           retention-days: 30
 
   macos:
-    needs: [prepare, build]
+    needs: [prepare, build, slice-image]
     runs-on: macos-15
     environment: release
     timeout-minutes: 60
@@ -415,6 +463,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-darwin-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: slice-image-arm64
+          path: ${{ runner.temp }}/slice-image
       - name: Bundle built-in Mail, Calendar and Camera (no signing secrets, before keychain load)
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
@@ -488,6 +540,7 @@ jobs:
           node scripts/release-bundle.mjs assemble --platform darwin-arm64 --version "$VERSION" --source-commit "$COMMIT" \
             --executables "$RUNNER_TEMP/signed" \
             --slice-build-context "$RUNNER_TEMP/slice-build-context" \
+            --slice-image "$RUNNER_TEMP/slice-image" --release-base "https://github.com/$GITHUB_REPOSITORY/releases/download" \
             --builtin-apps-dir "$RUNNER_TEMP/builtin-apps" \
             --macos-signing-receipt "$RUNNER_TEMP/macos-signing-receipt.json" \
             --output "$out/$BUNDLE"
@@ -522,7 +575,7 @@ jobs:
     needs: [prepare, linux, linux-arm64, macos]
     runs-on: ubuntu-24.04
     environment: release
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -537,6 +590,16 @@ jobs:
         with:
           pattern: bundle-*
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: slice-image-*
+      - name: Name the slice images as the bundles do
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          for architecture in amd64 arm64; do
+            mv "slice-image-$architecture/chariox-slice-linux.tar.gz" "chariox-$VERSION-slice-image-$architecture.tar.gz"
+          done
       - name: Render multi-platform install.sh (Linux x64, Linux arm64, signed macOS arm64)
         env:
           VERSION: ${{ needs.prepare.outputs.version }}

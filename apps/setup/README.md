@@ -123,6 +123,20 @@ tree comes from an arm64 build). Use the Linux build instructions in
 [`release-bundle.yml`](../../.github/workflows/release-bundle.yml), including the
 Ubuntu 22.04 build for the supported glibc baseline.
 
+Every machine downloads the slice image of its release at the first Start of a slice, so each
+release has one archive per Docker architecture: `amd64` for `linux-x64`, `arm64` for
+`linux-arm64` and `darwin-arm64`. Build it on a Linux machine of that architecture, with
+Docker, from the slice sources of the release commit:
+
+```sh
+node scripts/release-bundle.mjs slice-context --source-commit "$(git rev-parse HEAD)" --output "$SLICE_CONTEXT"
+"$SLICE_CONTEXT/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh" build-source-image
+node scripts/slice-image-archive.mjs export --image chariox-slice-linux:0.1.0 --output "$SLICE_IMAGES/amd64"
+```
+
+`prepare` writes the archive's URL, size and SHA-256 into the signed bundle and refuses an
+image built from other sources; `assemble` puts the archive into the release directory.
+
 From the release checkout, prepare each platform's unsigned bundle with a version, the
 approved release public pin, the HTTPS release and control-plane origins, and the release's
 platforms. `--platforms` names every Linux platform of the release: the installer sends a
@@ -131,10 +145,11 @@ to compile Setup and emits the small signing documents separately.
 
 ```sh
 for PLATFORM in linux-x64 linux-arm64; do
+  case "$PLATFORM" in linux-x64) ARCHITECTURE=amd64 ;; *) ARCHITECTURE=arm64 ;; esac
   node scripts/prepare-linux-setup.mjs prepare --platforms linux-x64,linux-arm64 --platform "$PLATFORM" \
     --version "$VERSION" --public-key "$RELEASE_PUBLIC_HEX" --executables "$UNSIGNED_DIRECTORY/$PLATFORM" \
     --release-base "$RELEASE_BASE" --control-plane-url "$CONTROL_PLANE_URL" \
-    --builtin-apps-dir "$BUILTIN_APPS" --output "$OUTPUT/$PLATFORM"
+    --builtin-apps-dir "$BUILTIN_APPS" --slice-image "$SLICE_IMAGES/$ARCHITECTURE" --output "$OUTPUT/$PLATFORM"
 done
 ```
 
@@ -154,8 +169,10 @@ authorized publication process.
 
 ```sh
 for PLATFORM in linux-x64 linux-arm64; do
+  case "$PLATFORM" in linux-x64) ARCHITECTURE=amd64 ;; *) ARCHITECTURE=arm64 ;; esac
   node scripts/prepare-linux-setup.mjs assemble --platform "$PLATFORM" --version "$VERSION" \
-    --public-key "$RELEASE_PUBLIC_HEX" --output "$OUTPUT/$PLATFORM" --signed "signed-$PLATFORM" --assets "$RELEASE_DIRECTORY"
+    --public-key "$RELEASE_PUBLIC_HEX" --output "$OUTPUT/$PLATFORM" --signed "signed-$PLATFORM" \
+    --slice-image "$SLICE_IMAGES/$ARCHITECTURE" --assets "$RELEASE_DIRECTORY"
 done
 node scripts/prepare-linux-setup.mjs finish --version "$VERSION" --public-key "$RELEASE_PUBLIC_HEX" --assets "$RELEASE_DIRECTORY"
 ```

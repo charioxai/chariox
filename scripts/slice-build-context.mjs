@@ -1,10 +1,12 @@
 // MP-07 / MP-08 / MP-10 / MP-11: release preflight checks the distributed
 // context, never the builder checkout. This resolves local inputs; it does not
 // claim that the complete image or its runtime has passed live acceptance.
-import { glob, lstat, readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { glob, lstat, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const SLICE_DOCKERFILE = 'apps/kernel/slice-linux-docker/docker/Dockerfile';
+export const SLICE_ROOTS = 'apps/kernel/slice-linux-docker/runtime-source-roots.txt';
 
 const fail = message => { throw new Error(`slice build context: ${message}`); };
 
@@ -81,6 +83,21 @@ export function sliceInputRoot(input) {
   const root = input.slice(0, index).split('/').slice(0, -1).join('/');
   if (!root) fail(`glob must have an explicit directory: ${input}`);
   return root;
+}
+
+/** The runtime source revision the installed provisioner computes for this context (runtime_source_revision). */
+export async function sliceContextRevision(directory) {
+  const roots = (await readFile(join(directory, SLICE_ROOTS), 'utf8')).split('\n').filter(Boolean);
+  const paths = new Set();
+  for (const root of roots) {
+    if ((await lstat(join(directory, root))).isFile()) paths.add(root);
+    else for (const entry of await readdir(join(directory, root), { recursive: true, withFileTypes: true }))
+      if (entry.isFile()) paths.add(join(entry.parentPath, entry.name).slice(join(directory, '/').length));
+  }
+  const digest = createHash('sha256');
+  for (const path of [...paths].filter(path => !/\/(?:target|node_modules)\//.test(path)).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))))
+    digest.update(`${path} ${createHash('sha256').update(await readFile(join(directory, path))).digest('hex')}\n`);
+  return digest.digest('hex');
 }
 
 export async function validateSliceBuildContext(directory) {

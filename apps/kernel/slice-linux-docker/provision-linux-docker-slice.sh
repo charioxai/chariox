@@ -78,6 +78,8 @@ runtime_source_revision() {
       exit 1
     fi
     local git_status=0
+    # A repository above this directory, such as a home folder kept in Git, says nothing about these files.
+    export GIT_CEILING_DIRECTORIES="${REPO_ROOT%/*}"
     if run_with_timeout 20 git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       run_with_timeout 20 git ls-files --cached --others --exclude-standard "${roots[@]}"
     else
@@ -297,8 +299,8 @@ Usage: $(basename "$0") [build-source-image|build-image|provision|recover|status
 
 build-source-image constructs runtime layers on the release builder. Managed
 build-image/provision verifies and loads the signed image; it never builds
-missing image layers from the network. Ordinary installations build locally
-when their bundle does not ship an image.
+missing image layers from the network. An installation from a release bundle
+downloads the image of its release, a source checkout builds it.
 
 CHARIOX_SLICE_DOCKER_PIDS_LIMIT caps container processes and threads (default:
 1024). Set a positive integer to tune it for the workload. Reused containers
@@ -845,8 +847,41 @@ released_image_loaded() {
   [[ "$loaded" == "$layers," ]] && image_runtime_compatible "$ref" && image_selkies_capable "$ref"
 }
 
+# The kernel passes the sentence of a `[slice-image] error:` line on to the person as it is.
+fail_image() {
+  printf '[slice-image] error: %s\n' "$*" >&2
+  exit 1
+}
+
+# Loads a verified release archive and prints the id Docker gave the image.
+load_release_archive() {
+  local archive="$1" size="$2" layers="$3" load_output loaded
+  log "loading the signed release's runtime image ($size bytes); no build is needed"
+  if ! load_output="$({ python3 "$SCRIPT_DIR/released-slice-image.py" stream "$archive" \
+    | run_guarded_command unbounded -- docker load -q; })"; then
+    fail_image "Docker could not load the runtime image. Free disk space for Docker (about $((size * 3 / 1000000000 + 1)) GB) and start the slice again."
+  fi
+  loaded="$(sed -n 's/^Loaded image ID: \(sha256:[a-f0-9]\{64\}\)$/\1/p' <<<"$load_output" | tail -n 1)"
+  [[ -n "$loaded" ]] || fail_image "Docker did not report the loaded runtime image. Start the slice again."
+  if ! released_image_loaded "$loaded" "$layers"; then
+    docker rmi "$loaded" >/dev/null 2>&1 || true
+    fail_image "The loaded runtime image does not match the signed release; it was removed. Reinstall the Chariox release bundle."
+  fi
+  printf '%s\n' "$loaded"
+}
+
+use_released_image() {
+  local loaded="$1" tag="$2" image="$3"
+  docker tag "$loaded" "$tag"
+  docker tag "$loaded" "$image"
+  if [[ "${CHARIOX_SLICE_BUILD_CONTEXT_DIGEST:-}" =~ ^sha256:[a-f0-9]{64}$ && -n "${CHARIOX_SLICE_PROTECTED_IMAGE_PROOF_ROOT:-}" ]]; then
+    node "$REPO_ROOT/apps/kernel/slice-linux-docker/protected-image-proof.mjs" --record-standard-build "$image"
+  fi
+  log "release runtime image ready as $image (protocol $SLICE_RELAY_PEER_PROTOCOL_VERSION, runtime $SLICE_RUNTIME_SOURCE_REVISION)"
+}
+
 load_released_image() {
-  local image="$1" directory description tag archive size sha256 layers load_output loaded
+  local image="$1" directory description tag archive size sha256 layers loaded
   directory="$(released_image_directory)" || return 1
   description="$(python3 "$SCRIPT_DIR/released-slice-image.py" describe "$directory" \
     "$SLICE_RUNTIME_SOURCE_REVISION" "$SLICE_RELAY_PEER_PROTOCOL_VERSION" "$(docker_target_arch)")" || exit 1
@@ -856,24 +891,36 @@ load_released_image() {
     log "release runtime image $tag is already loaded"
     loaded="$tag"
   else
-    log "loading the signed release's runtime image ($size bytes); no build is needed"
-    if ! load_output="$({ python3 "$SCRIPT_DIR/released-slice-image.py" stream "$archive" \
-      | run_guarded_command unbounded -- docker load -q; })"; then
-      fail "docker load of the release runtime image failed. Free disk space for Docker (about $((size * 3 / 1000000000 + 1)) GB) and start the slice again."
-    fi
-    loaded="$(sed -n 's/^Loaded image ID: \(sha256:[a-f0-9]\{64\}\)$/\1/p' <<<"$load_output" | tail -n 1)"
-    [[ -n "$loaded" ]] || fail "docker load did not report the loaded release runtime image. Start the slice again."
-    if ! released_image_loaded "$loaded" "$layers"; then
-      docker rmi "$loaded" >/dev/null 2>&1 || true
-      fail "the loaded release runtime image does not match the signed release; it was removed. Reinstall the Chariox release bundle."
-    fi
+    loaded="$(load_release_archive "$archive" "$size" "$layers")" || exit 1
   fi
-  docker tag "$loaded" "$tag"
-  docker tag "$loaded" "$image"
-  if [[ "${CHARIOX_SLICE_BUILD_CONTEXT_DIGEST:-}" =~ ^sha256:[a-f0-9]{64}$ && -n "${CHARIOX_SLICE_PROTECTED_IMAGE_PROOF_ROOT:-}" ]]; then
-    node "$REPO_ROOT/apps/kernel/slice-linux-docker/protected-image-proof.mjs" --record-standard-build "$image"
+  use_released_image "$loaded" "$tag" "$image"
+}
+
+# A release bundle names its image instead of carrying it: the archive is another file of the same release. Docker keeps
+# the loaded image, so the archive goes away again; an unfinished one stays and the next start continues it.
+download_released_image() {
+  local image="$1" description tag url size sha256 layers downloads archive loaded
+  description="$(python3 "$SCRIPT_DIR/released-slice-image.py" describe-download "$REPO_ROOT/slice-image.json" \
+    "$SLICE_RUNTIME_SOURCE_REVISION" "$SLICE_RELAY_PEER_PROTOCOL_VERSION" "$(docker_target_arch)")" || exit 1
+  IFS=$'\t' read -r tag url size sha256 layers <<<"$description"
+  loaded="$tag"
+  if ! released_image_loaded "$tag" "$layers"; then
+    downloads="${XDG_CACHE_HOME:-${HOME:?}/.cache}/chariox/slice-image"
+    mkdir -p "$downloads"
+    chmod 700 "$downloads"
+    # One start downloads and loads; the lock stays with descriptor 9 until it is closed.
+    exec 9>"$downloads/lock"
+    python3 "$SCRIPT_DIR/released-slice-image.py" lock 9
+    if ! released_image_loaded "$tag" "$layers"; then
+      archive="$downloads/$sha256.tar.gz"
+      run_guarded_command unbounded -- python3 "$SCRIPT_DIR/released-slice-image.py" download "$url" "$archive" "$size" "$sha256" || exit 1
+      loaded="$(load_release_archive "$archive" "$size" "$layers")" || exit 1
+      rm -f "$archive"
+    fi
+    docker tag "$loaded" "$tag"
+    exec 9>&-
   fi
-  log "release runtime image ready as $image (protocol $SLICE_RELAY_PEER_PROTOCOL_VERSION, runtime $SLICE_RUNTIME_SOURCE_REVISION)"
+  use_released_image "$loaded" "$tag" "$image"
 }
 
 build_standard_runtime_image() {
@@ -883,6 +930,10 @@ build_standard_runtime_image() {
   fi
   if [[ -f "$SCRIPT_DIR/prebuilt/.managed-release" && "${SLICE_EXPLICIT_SOURCE_BUILD:-0}" != 1 ]]; then
     fail "prebuilt runtime image is missing; install the complete signed release before starting a slice"
+  fi
+  if [[ -f "$REPO_ROOT/slice-image.json" && "$SLICE_EXPLICIT_SOURCE_BUILD" != 1 ]]; then
+    download_released_image "$1"
+    return
   fi
 
   local image="$1"
