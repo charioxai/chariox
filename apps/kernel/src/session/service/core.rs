@@ -46,7 +46,6 @@ impl SessionService {
             max_workflow_queues_per_workflow: crate::session::DEFAULT_WORKFLOW_CODE_MAX_QUEUES
                 as usize,
             workflow_default_max_concurrent: crate::session::DEFAULT_WORKFLOW_CODE_MAX_CONCURRENT,
-            next_workspace_link_number: 0,
             launch_claims: BTreeMap::new(),
             active_focus_generations: BTreeMap::new(),
         }
@@ -1056,7 +1055,7 @@ impl SessionService {
         created_by_user_id: String,
     ) -> Result<(RuntimeSession, WorkspaceLinkDefinition), DaemonError> {
         let normalized_name = normalize_workspace_link_name(&name)?;
-        let link_id = self.next_workspace_link_id();
+        let link_id = new_workspace_link_id();
         let session =
             self.store
                 .get_mut(session_id)
@@ -1189,11 +1188,6 @@ impl SessionService {
         let link = link.clone();
         session.touch();
         Ok((session.clone(), link, detached))
-    }
-
-    fn next_workspace_link_id(&mut self) -> String {
-        self.next_workspace_link_number += 1;
-        format!("workspace-link-{}", self.next_workspace_link_number)
     }
 
     pub fn create_session_invite(

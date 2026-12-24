@@ -35,7 +35,7 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        self.change_members(session_id, "invite_created", |sessions| {
+        self.change_room(session_id, "invite_created", |sessions| {
             sessions.create_session_invite(
                 session_id,
                 invite_id,
@@ -47,9 +47,9 @@ impl KernelRuntimeState {
         })
     }
 
-    /// Changes who belongs to a Room or may join it, and stores the Room before anyone sees the
-    /// change: a restart must neither forget a member nor bring a revoked invitation back.
-    fn change_members<T>(
+    /// Changes a Room and stores it before anyone sees the change, or changes nothing: a restart
+    /// must neither forget what a person was told is done nor bring back what they took away.
+    fn change_room<T>(
         &self,
         session_id: &str,
         reason: &'static str,
@@ -90,7 +90,7 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        self.change_members(session_id, "invite_joined", |sessions| {
+        self.change_room(session_id, "invite_joined", |sessions| {
             sessions.join_session_invite(session_id, invite_id, user_id, now_ms)
         })
     }
@@ -106,7 +106,7 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        self.change_members(session_id, "invite_revoked", |sessions| {
+        self.change_room(session_id, "invite_revoked", |sessions| {
             sessions.revoke_session_invite(session_id, invite_ref)
         })
     }
@@ -123,7 +123,7 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
-        self.change_members(session_id, "workspace_link_created", |sessions| {
+        self.change_room(session_id, "workspace_link_created", |sessions| {
             sessions.create_workspace_link(session_id, name, created_by_user_id)
         })
     }
@@ -151,7 +151,7 @@ impl KernelRuntimeState {
             .get_session(session_id)?
             .workspace_live_sync_mode();
         let (session, ()) =
-            self.change_members(session_id, "workspace_live_sync_mode_changed", |sessions| {
+            self.change_room(session_id, "workspace_live_sync_mode_changed", |sessions| {
                 let session = sessions.set_workspace_live_sync_mode(session_id, mode)?;
                 Ok((session, ()))
             })?;
@@ -276,7 +276,7 @@ impl KernelRuntimeState {
         DaemonError,
     > {
         let (session, (link, attachment)) =
-            self.change_members(session_id, "workspace_link_attached", |sessions| {
+            self.change_room(session_id, "workspace_link_attached", |sessions| {
                 let (session, link, attachment) = sessions.attach_workspace_link(
                     session_id,
                     link_ref,
@@ -340,7 +340,7 @@ impl KernelRuntimeState {
         DaemonError,
     > {
         let (session, (link, detached)) =
-            self.change_members(session_id, "workspace_link_detached", |sessions| {
+            self.change_room(session_id, "workspace_link_detached", |sessions| {
                 let (session, link, detached) =
                     sessions.detach_workspace_link(session_id, link_ref, user_id, repo_root)?;
                 Ok((session, (link, detached)))

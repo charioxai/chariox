@@ -2983,5 +2983,31 @@ mod tests {
         assert_eq!(links_of(&runtime), expected);
         let session = runtime.session_snapshot(room).await.unwrap();
         assert_eq!(session.workspace_live_sync_mode(), Some(tracked));
+
+        // A link made after the restart is a link of its own: its folder goes to no older one.
+        let (_, later) = runtime
+            .create_workspace_link(room, "later".into(), owner.into())
+            .unwrap();
+        let (_, changed, _) = runtime
+            .attach_workspace_link(
+                room,
+                "later",
+                owner.into(),
+                "machine".into(),
+                "kernel".into(),
+                "/work/other".into(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            (changed.name(), changed.link_id()),
+            ("later", later.link_id())
+        );
+        let [attached, detached] = expected;
+        let expected = [attached, detached, ("later".to_string(), 1)];
+        assert_eq!(links_of(&runtime), expected);
+        let links = runtime.list_workspace_links(room).unwrap();
+        assert_eq!(links[0].attachments()[0].repo_root(), "/work/shared");
     }
 }
