@@ -276,6 +276,21 @@ function pushFixture(){
   request:async({KernelBrowser:{command}})=>{ops.push(command);return {KernelBrowser:{result:command.op==='display_subscribe'?{subscription_id:'s',generation:1}:command.op==='display_ack'?{acknowledged:true,push:'running'}:{}}}}};
  return {transport,ops,emit:frame=>listener({event:'kernel_browser_frame',subscription_id:'s',frame})};
 }
+test('row 2099: a stream that ended just after its last acknowledgement is noticed soon, and a quiet one is asked only once',async()=>{
+ for(const after of ['a picture','an input']){
+  const f=pushFixture(),real=f.transport.request;let ended=false;
+  f.transport.request=async message=>{const reply=await real(message);if(ended&&message.KernelBrowser.command.op==='display_ack')reply.KernelBrowser.result.push='failed';return reply};
+  const stream=await attachBrowserDisplay({width:1,height:1},f.transport,{tab_id:'t',generation:1},{idleMs:5000}),acks=()=>f.ops.filter(c=>c.op==='display_ack').length;
+  stream.presenter.present=async frame=>{stream.presenter.sequence=frame.sequence;return true};stream.presenter.input=()=>({op:'input'});
+  try{
+   stream.start();f.emit({sequence:1,kind:'video',key:true});await stream.next();
+   const shown=acks();await new Promise(r=>setTimeout(r,700));assert.equal(acks(),shown+1,'one question after the last picture, then the heartbeat only');
+   if(after==='a picture'){f.emit({sequence:2,kind:'video',key:false});await stream.next()}else await stream.input({kind:'key',key:'a'});
+   ended=true;const from=performance.now();await assert.rejects(stream.next(),/push pump failed/);
+   assert.ok(performance.now()-from<450,`noticed ${Math.round(performance.now()-from)} ms after ${after}`);
+  }finally{await stream.close()}
+ }
+});
 test('MP-08/MP-10 push display recovers a lost base in place with one key request',async()=>{
  const f=pushFixture();const stream=await attachBrowserDisplay({width:1,height:1},f.transport,{tab_id:'t',generation:1},{idleMs:20});
  const shown=[];stream.presenter.present=async frame=>{if(frame.fail)throw Error('MD-DISPLAY: video base lost; subscribe afresh');shown.push(frame.sequence);stream.presenter.sequence=frame.sequence;return true};
