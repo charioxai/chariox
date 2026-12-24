@@ -2894,7 +2894,8 @@ async fn row_1845_a_noise_that_goes_on_after_the_unmute_does_not_hold_the_answer
     let kit = Arc::clone(&phone.voice);
     let noise = tokio::spawn(async move {
         loop {
-            kit.speech(1);
+            // The phone's ear takes 80 ms on end for a voice, no less.
+            kit.speech(8);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
