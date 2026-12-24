@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -24,6 +26,9 @@ test('the Linux release kernel is built with native-display and pinned LGPL FFmp
   assert.match(ci, /build-libyuv\.sh --output "\$RUNNER_TEMP\/display-codecs"/);
   assert.match(ci, /CHARIOX_NATIVE_DISPLAY_LIB=\$RUNNER_TEMP\/display-codecs\/lib/);
   assert.doesNotMatch(ci, /CHARIOX_NATIVE_DISPLAY_LIB:\s*\/usr\/lib\/x86_64-linux-gnu\b/, 'CI steps must keep the pinned libyuv path ahead of system libs');
+  const codecTest = readFileSync(new URL('./native-codec-runtime.test.mjs', import.meta.url), 'utf8');
+  assert.match(codecTest, /CHARIOX_NATIVE_DISPLAY_LIB/, 'native-codec-runtime.test.mjs passes -L paths for pinned libyuv');
+  assert.ok(codecTest.indexOf('...libraryFlags') > 0 && codecTest.indexOf('...libraryFlags') < codecTest.indexOf("'-lyuv'"), '-L flags precede -lyuv');
   assert.match(workflow, /unsigned\/lib\/chariox\/display-codecs/);
   assert.match(workflow, /libva\.so\.2/);
   assert.match(workflow, /libva-drm\.so\.2/);

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-11: capture the generated entry, then execute real Setup argument admission.
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"

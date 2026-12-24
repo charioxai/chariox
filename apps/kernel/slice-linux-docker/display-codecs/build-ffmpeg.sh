@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Build pinned, LGPL-clean libavcodec/libavutil (with VAAPI h264_vaapi and V4L2 M2M h264_v4l2m2m
 # hardware encoders plus H.264 decoder) plus pinned MIT-licensed libva, libva-drm, and libdrm for
 # Chariox Linux releases.

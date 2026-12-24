@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10: bundled FFmpeg/VAAPI/OpenH264 libraries load strictly from the release directory,
 // never from host library search paths, and the codec probe reports loaded paths and versions.
 import assert from 'node:assert/strict';
@@ -13,6 +15,10 @@ const includePaths = (process.env.CHARIOX_NATIVE_DISPLAY_INCLUDE ?? '')
   .split(path.delimiter)
   .filter(Boolean);
 const includeFlags = includePaths.flatMap((dir) => ['-I', dir]);
+const libraryPaths = (process.env.CHARIOX_NATIVE_DISPLAY_LIB ?? '')
+  .split(path.delimiter)
+  .filter(Boolean);
+const libraryFlags = libraryPaths.flatMap((dir) => ['-L', dir]);
 
 async function compileProbe(root, dest) {
   const probe = path.join(root, 'probe.c');
@@ -78,6 +84,7 @@ int main(void) {
     path.join(source, 'openh264.c'),
     probe,
     '-Wl,--wrap=dlopen',
+    ...libraryFlags,
     '-lyuv',
     '-ldl',
     '-pthread',

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Build pinned, BSD-3-Clause libyuv as a static archive (libyuv.a) plus headers for
 # Chariox Linux native-display builds so every Linux runner links one verified revision.
 # Usage: build-libyuv.sh --output <prefix-dir> [--tarball <cached-libyuv.tar.gz>] [--jobs <n>]
