@@ -2734,8 +2734,8 @@ mod receipt_reconciliation {
         );
     }
 
-    // Row 1894: a message the worker puts back was already written into the conversation when it
-    // first started. Starting it again writes no second copy; one behind it is written once.
+    // Row 1894: a message the worker puts back starts again later. The conversation shows it once,
+    // where it started last; one behind it that has not started is not shown.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_message_the_worker_put_back_is_in_the_conversation_once() {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -2745,15 +2745,15 @@ mod receipt_reconciliation {
         let fixture = make_receipt_reconciliation_fixture(&relay_url, "put-back-once").await;
         let (session_id, agent_id) = (&fixture.session_id, &fixture.agent_id);
         let owned = &fixture.runtime.owned;
-        let written = |prompt_id: &str| {
-            let key = format!("prompt:{prompt_id}");
+        let shown = |prompt_id: &str| {
             owned
                 .operational_history_store
-                .load_session_history_entries(session_id, Some(agent_id))
+                .load_latest_user_prompt_events(session_id, agent_id, None, 50)
                 .expect("the conversation should load")
                 .iter()
-                .filter(|entry| entry.merge_key.as_deref() == Some(key.as_str()))
-                .count()
+                .filter(|event| event.prompt_id.as_deref() == Some(prompt_id))
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>()
         };
         let put_back = |dispatch: &crate::app::KernelRemotePromptDispatch| {
             assert!(matches!(
@@ -2772,17 +2772,22 @@ mod receipt_reconciliation {
                 .expect("it goes to the worker")
         };
         let first = fixture.dispatch.prompt_id.clone();
-        let before = written(&first);
         put_back(&fixture.dispatch);
         let again = start_next();
         assert_eq!(again.prompt_id, first, "it keeps its place");
-        assert_eq!(written(&first), before, "the first start wrote it already");
+        let second_start = shown(&first);
+        assert_eq!(second_start.len(), 1);
         put_back(&again);
         assert_eq!(start_next().prompt_id, first);
-        assert_eq!(written(&first), before, "nor does a third start");
+        let third_start = shown(&first);
+        assert_eq!(third_start.len(), 1);
+        assert!(
+            third_start > second_start,
+            "it stands where it started last"
+        );
         assert_eq!(
-            written(&fixture.successor_prompt_id),
-            0,
+            shown(&fixture.successor_prompt_id),
+            Vec::<u64>::new(),
             "the message behind it has not started"
         );
     }
