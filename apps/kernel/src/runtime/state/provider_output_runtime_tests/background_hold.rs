@@ -2477,17 +2477,27 @@ async fn row1899_a_silent_held_turn_does_not_wait_for_another_turns_own_command(
 async fn row1899_a_silent_held_turn_whose_program_ended_is_failed_not_finished() {
     let team = silent_child_with_a_call_running("row1899-program-ended").await;
     let owned = &team.runtime.owned;
-    let ended = owned
+    owned
         .provider_store
         .terminate_run_provider_only(&team.room, &team.child_run)
-        .unwrap()
-        .into_run();
-    owned.end_background_provider_tools_of_ended_run(&ended);
+        .unwrap();
+    // The row the kernel writes for such a command, older than the minute a follow-up turn has.
+    let mut closed = lifecycle("claude_background_finished");
+    closed["status"] = "cancelled".into();
+    closed["finished_at_ms"] = (crate::session::unix_epoch_ms() - 2 * MINUTE_MS).into();
+    owned.append_history_entries(
+        &team.room,
+        vec![crate::history::SessionHistoryEntry::provider_output(
+            &team.room,
+            &team.child_run,
+            Some(&team.child),
+            TerminalOutputKind::ProviderTool,
+            closed["id"].as_str().map(str::to_string),
+            closed.to_string(),
+        )],
+    );
     for _ in 0..3 {
-        team.runtime
-            .sweep_agent_lifecycle_at_for_test(crate::session::unix_epoch_ms() + 2 * MINUTE_MS)
-            .await
-            .unwrap();
+        sweep(&team).await;
     }
     assert!(!working(&team));
     let told = finishes_of_held_task(&team);
