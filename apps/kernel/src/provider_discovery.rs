@@ -150,6 +150,7 @@ fn discover_at(
         for profile in profiles
             .iter()
             .filter(|profile| needs_validation(profile, now_ms))
+            .filter(|profile| !still_signed_out_of_opencode(registry, owner_user_id, profile))
         {
             if crate::shutdown::cancelled() {
                 return outcome;
@@ -218,6 +219,28 @@ fn needs_validation(profile: &ProviderAccountProfile, now_ms: u64) -> bool {
                     .is_none_or(|checked| now_ms.saturating_sub(checked) >= LOGIN_RECHECK_MS)
         }
     }
+}
+
+/// OpenCode answered once that nobody is signed in and its login file still does not exist:
+/// asking again would start it twice only to hear the same. A login made in its CLI writes the
+/// file.
+fn still_signed_out_of_opencode(
+    registry: &ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    profile: &ProviderAccountProfile,
+) -> bool {
+    profile.provider == "opencode"
+        && profile.auth_state == ProviderAccountAuthState::NotConfigured
+        && registry
+            .resolve_environment(owner_user_id, "opencode", &profile.profile_id)
+            .ok()
+            .and_then(|environment| environment.get("XDG_DATA_HOME").map(PathBuf::from))
+            .is_some_and(|data| {
+                matches!(
+                    data.join("opencode").join("auth.json").try_exists(),
+                    Ok(false)
+                )
+            })
 }
 
 /// True when the provider CLI answered, whatever the answer was.

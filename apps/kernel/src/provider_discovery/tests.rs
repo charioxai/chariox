@@ -62,6 +62,30 @@ impl Machine {
         }
     }
 
+    /// An OpenCode that writes down how it was called; the result reads those calls.
+    fn install_opencode(&self) -> impl Fn() -> Vec<String> {
+        let calls = self.home.join("opencode-calls");
+        let opencode = self.home.join("fake-bin").join("opencode");
+        let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> 'CALLS'
+case "$1" in
+  stats) printf '{"tokens":1234,"cost":0.42}\n' ;;
+  --version) printf '1.19.0\n' ;;
+esac
+"#
+        .replace("CALLS", &calls.display().to_string());
+        std::fs::write(&opencode, script).unwrap();
+        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &opencode);
+        move || {
+            std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
     /// What the CLI answers for `name` (`default` or a directory name such as `.claude-work`).
     fn cli_answers(&self, name: &str, reply: &str) {
         std::fs::write(
@@ -476,33 +500,11 @@ fn row1435_authenticated_login_recheck_uses_10_minute_cadence() {
 fn looking_for_logins_does_not_start_opencode_for_token_counts() {
     crate::test_support::isolated_env_test!();
     let machine = Machine::new("opencode-starts");
-    let calls = machine.home.join("opencode-calls");
-    let opencode = machine.home.join("fake-bin").join("opencode");
-    std::fs::write(
-        &opencode,
-        format!(
-            r#"#!/bin/sh
-printf '%s\n' "$*" >> '{}'
-case "$1" in
-  stats) printf '{{"tokens":1234,"cost":0.42}}\n' ;;
-  --version) printf '1.19.0\n' ;;
-esac
-"#,
-            calls.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::env::set_var("CHARIOX_OPENCODE_BIN", &opencode);
-    let read_calls = || {
-        std::fs::read_to_string(&calls)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-
+    let read_calls = machine.install_opencode();
     let registry = machine.open_registry();
+    registry
+        .migrate_effective_defaults(OWNER, &machine.home)
+        .unwrap();
     machine.discover(&registry);
 
     assert_eq!(read_calls(), ["auth list", "--version"]);
@@ -523,4 +525,49 @@ esac
         .meters
         .iter()
         .any(|meter| meter.meter_id == "local/tokens" && meter.used == Some(1234.0)));
+}
+
+/// A signed-out OpenCode is asked once. After a restart only a login file makes it worth asking.
+#[test]
+fn a_signed_out_opencode_is_not_started_again_until_a_login_file_appears() {
+    crate::test_support::isolated_env_test!();
+    let machine = Machine::new("opencode-signed-out");
+    let read_calls = machine.install_opencode();
+    let registry = machine.open_registry();
+    registry
+        .migrate_effective_defaults(OWNER, &machine.home)
+        .unwrap();
+    machine.discover(&registry);
+    assert_eq!(read_calls(), ["auth list", "--version"]);
+    let profile = registry.get(OWNER, "opencode", "default").unwrap();
+    assert_eq!(profile.auth_state, ProviderAccountAuthState::NotConfigured);
+    let environment = registry
+        .resolve_environment(OWNER, "opencode", &profile.profile_id)
+        .unwrap();
+    drop(registry);
+
+    machine.age_recorded_checks(24);
+    let restarted = machine.open_registry();
+    machine.discover(&restarted);
+    assert_eq!(
+        read_calls().len(),
+        2,
+        "nothing changed since the last answer"
+    );
+
+    let login = PathBuf::from(&environment["XDG_DATA_HOME"]).join("opencode/auth.json");
+    std::fs::create_dir_all(login.parent().unwrap()).unwrap();
+    std::fs::write(
+        &login,
+        r#"{"anthropic":{"type":"api","key":"test-key-for-discovery"}}"#,
+    )
+    .unwrap();
+    machine.discover(&restarted);
+    assert_eq!(
+        restarted
+            .get(OWNER, "opencode", "default")
+            .unwrap()
+            .auth_state,
+        ProviderAccountAuthState::Authenticated
+    );
 }
