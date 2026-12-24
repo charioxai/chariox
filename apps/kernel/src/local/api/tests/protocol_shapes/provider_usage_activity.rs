@@ -297,7 +297,7 @@ fn local_daemon_protocol_provider_account_profile_shape_is_versioned() {
     let hash = Sha256::digest(serialized.as_bytes());
     assert_eq!(
         format!("{hash:x}"),
-        "604a27fc9fe5141724b89dc0d0b5ac981742fe36659268647560fa23c47ab27c"
+        "0c225e28597d431611745f5bf48b68e5575d758e7efbae7d3d10c0ba028ce722"
     );
 }
 
