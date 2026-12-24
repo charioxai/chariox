@@ -5,7 +5,7 @@ import { mountLandscape } from "../landscape.js"
 import { DownloadAnnouncementContext, useDownloadQueue } from "./download-announcement.js"
 import { RemoteJobsContext, type RemoteJobsHost } from "./data/remote-jobs-context.js"
 import type { MachinesFocus } from "./machines/machines-window.js"
-import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenContactsContext, OpenMachinesRowContext, OpenMessagesContext, OpenPhoneContext } from "./pane-turn-info.js"
+import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenContactsContext, OpenMachinesRowContext, OpenMessagesContext, OpenPhoneContext, OpenSoftwareUpdateContext } from "./pane-turn-info.js"
 import { PlaceholderView } from "./programs/program-window.js"
 import { MachineContributionsContext, type MachineContributions } from "./machine-contributions.js"
 import { useWindowPopouts, windowPopoutTarget } from "./use-window-popouts.js"
@@ -506,6 +506,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   const openContacts = useCallback((kernelId: KernelId, importPath?: string) => {
     change?.(state => openProgram(state, { programId: "contacts", kernelId, ...(importPath ? { importPath } : {}) }))
   }, [change])
+  // Software Update shows the selected machine, so the press selects the one it is about.
+  const openSoftwareUpdate = useCallback((kernelId: KernelId) => {
+    if (kernelId !== selectedMachineRef.current.kernel?.id) selectedMachineRef.current.select(kernelId)
+    openSettingsSection("updates", null)
+  }, [openSettingsSection])
   const openMachineUpdate = useCallback((kernelId: KernelId) => openSettingsSection("updates", kernelId), [openSettingsSection])
   const bannerOpenAppRef = useRef<((kernelId: KernelId, appId: string, item?: { readonly itemId?: string | null; readonly itemData?: unknown }) => boolean) | null>(null)
   const registerBannerOpenApp = useCallback((fn: ((kernelId: KernelId, appId: string, item?: { readonly itemId?: string | null; readonly itemData?: unknown }) => boolean) | null) => {
@@ -1249,8 +1254,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
         openProject={onPanelOpenProject} toggleProjectPin={onPanelToggleProjectPin} />
       : null
   ), [shellPrincipal, providerUsageState, focusedAgentKey, showPanel, onPanelOpenArchive, panelChoice, onPanelChoiceApplied, navigator, layout, openRoomByPerson, startButton, setPanelUsageOpen, assistantRows, assistantMachines, panelSelectedAssistant, openAssistant, createAssistant, onPanelNewRoom, roomFavorites, onPanelToggleFavorite, pinnedProjects, onPanelOpenProject, onPanelToggleProjectPin])
-  const bannerTargetsRef = useRef({ openMessages, openPhone, openAssistantForInbox, openAccounts, openRoom, actions, inboxCardState })
-  bannerTargetsRef.current = { openMessages, openPhone, openAssistantForInbox, openAccounts, openRoom, actions, inboxCardState }
+  const bannerTargetsRef = useRef({ openMessages, openPhone, openAssistantForInbox, openAccounts, openSoftwareUpdate, openRoom, actions, inboxCardState })
+  bannerTargetsRef.current = { openMessages, openPhone, openAssistantForInbox, openAccounts, openSoftwareUpdate, openRoom, actions, inboxCardState }
   const bannerTargets = useMemo<BannerTargets>(() => ({
     openMessages: (kernelId, threadId) => bannerTargetsRef.current.openMessages(kernelId, threadId),
     openPhone: (kernelId, tab) => bannerTargetsRef.current.openPhone(kernelId, tab),
@@ -1261,6 +1266,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
       return bannerTargetsRef.current.openRoom({ kernelId, sessionId, title: "Assistant" }).then(() => true, () => false)
     },
     openAccounts: kernelId => bannerTargetsRef.current.openAccounts(kernelId),
+    openSoftwareUpdate: kernelId => bannerTargetsRef.current.openSoftwareUpdate(kernelId),
     openRoom: room => bannerTargetsRef.current.openRoom(room),
     openNotifications: () => bannerTargetsRef.current.actions.openApp("notifications"),
     onMarkRead: entry => {
@@ -1310,7 +1316,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     <CreatingMachineContext.Provider value={cancelCreatingMachine}>
     <PersonNoticesContext.Provider value={personNotices}>
     <RemoteJobsContext.Provider value={remoteJobs ?? null}>
-    <OpenAccountsContext.Provider value={openAccounts}><OpenAssistantContext.Provider value={openAssistantForInbox}><OpenPhoneContext.Provider value={openPhone}><OpenContactsContext.Provider value={openContacts}><OpenMessagesContext.Provider value={openMessages}><StoreAvailable.Provider value={stores.length > 0}><SmsKernels.Provider value={capable}><NonSmsKernels.Provider value={nonSms}><OpenMachinesRowContext.Provider value={openMachinesRow}>
+    <OpenSoftwareUpdateContext.Provider value={openSoftwareUpdate}><OpenAccountsContext.Provider value={openAccounts}><OpenAssistantContext.Provider value={openAssistantForInbox}><OpenPhoneContext.Provider value={openPhone}><OpenContactsContext.Provider value={openContacts}><OpenMessagesContext.Provider value={openMessages}><StoreAvailable.Provider value={stores.length > 0}><SmsKernels.Provider value={capable}><NonSmsKernels.Provider value={nonSms}><OpenMachinesRowContext.Provider value={openMachinesRow}>
     <DownloadAnnouncementContext.Provider value={downloadAnnouncements}>
     <CarryProvider key={session.status === "ready" ? session.principal : identity.lastPrincipal() ?? "loading"} state={session.status === "ready" ? session.state : null} change={change ?? undefined} navigator={navigator} controlsRef={carryRef}>
     {compact && topInset && !popouts.child ? <Suspense fallback={null}><PhoneStatusBar navigator={navigator} kernel={phoneKernel}
@@ -1438,7 +1444,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     {screenLocked ? incomingCallSurface : null}
     </CarryProvider>
     </DownloadAnnouncementContext.Provider>
-    </OpenMachinesRowContext.Provider></NonSmsKernels.Provider></SmsKernels.Provider></StoreAvailable.Provider></OpenMessagesContext.Provider></OpenContactsContext.Provider></OpenPhoneContext.Provider></OpenAssistantContext.Provider></OpenAccountsContext.Provider>
+    </OpenMachinesRowContext.Provider></NonSmsKernels.Provider></SmsKernels.Provider></StoreAvailable.Provider></OpenMessagesContext.Provider></OpenContactsContext.Provider></OpenPhoneContext.Provider></OpenAssistantContext.Provider></OpenAccountsContext.Provider></OpenSoftwareUpdateContext.Provider>
     </RemoteJobsContext.Provider>
     </PersonNoticesContext.Provider>
     </CreatingMachineContext.Provider>

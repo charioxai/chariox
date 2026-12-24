@@ -6,7 +6,7 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
-import type { InboxEntry } from "./data/use-person-inbox.js"
+import { isSavingStopped, type InboxEntry } from "./data/use-person-inbox.js"
 import { Icon } from "./icon.js"
 import { BANNER_AUTO_HIDE_MS, bannerContent, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound } from "./notification-banner-state.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
@@ -24,12 +24,17 @@ export interface BannerTargets {
   readonly openApp?: (kernelId: KernelId, appId: string, item?: { readonly itemId?: string | null; readonly itemData?: unknown }) => boolean | void
   readonly openAssistant?: (kernelId: KernelId, sessionId: string | null) => boolean | Promise<boolean> | void
   readonly openAccounts: (kernelId: KernelId) => void
+  readonly openSoftwareUpdate: (kernelId: KernelId) => void
   readonly openRoom: (room: RoomLaunch) => Promise<void>
   readonly openNotifications: () => void
   readonly onMarkRead?: (entry: InboxEntry) => void
 }
 
 function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
+  if (isSavingStopped(entry)) {
+    targets.openSoftwareUpdate(entry.kernel.id)
+    return
+  }
   const markRead = () => {
     if (entry.card.kind === "notice" && !entry.card.notice.read) targets.onMarkRead?.(entry)
   }

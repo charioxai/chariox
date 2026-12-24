@@ -399,7 +399,8 @@
       "kernel_degraded_title": "This machine is degraded",
       "kernel_degraded_body": "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover.",
       "kernel_saving_stopped_title": "This machine can no longer save",
-      "kernel_saving_stopped_body": "Nothing saved before is lost. Files and terminals still work. Rooms do not open and agents take no new work. Look for a newer Chariox in Settings under Software Update.",
+      "kernel_saving_stopped_body": "Look for a newer Chariox in Settings under Software Update. Nothing saved before is lost. Files and terminals still work. Rooms do not open and agents take no new work.",
+      "kernel_saving_stopped_action": "Open Software Update",
       "kernel_saving_stopped_refusal": "This machine can no longer save. Its notice in the Notification center says what to do now."
     }
   },

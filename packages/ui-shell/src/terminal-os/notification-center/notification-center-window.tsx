@@ -32,7 +32,7 @@ import type { InteractionActions } from "../interaction-stripes.js"
 import { machinesStyles } from "../machines/machines-styles.js"
 import { MachineRowMenu } from "../machines/row-menu.js"
 import { usePasskeyHub } from "../passkey-context.js"
-import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenMessagesContext, OpenPhoneContext } from "../pane-turn-info.js"
+import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenMessagesContext, OpenPhoneContext, OpenSoftwareUpdateContext } from "../pane-turn-info.js"
 import { PlaceholderView } from "../programs/program-window.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 import type { MachineContributions } from "../machine-contributions.js"
@@ -130,7 +130,8 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
       originBadge={originBadge}
       held={!entry.answerable}
       onOpenLink={() => {}}
-      standing
+      standingAction={runtimeCardCopy.notify_person_notice_origin_agent.kernel_saving_stopped_action}
+      onAction={() => actionsRef.current.openTargetAndMarkRead(entry)}
     />
     const agent = notice.agentName ?? "this agent"
     const isAppCard = entry.card.origin.kind === "app"
@@ -299,6 +300,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   const appRules = usePersonInboxAppRules(kernels, machineFilter)
   const [notificationPrefs] = useNotificationPreferences(storage, principal)
   const openAccounts = useContext(OpenAccountsContext)
+  const openSoftwareUpdate = useContext(OpenSoftwareUpdateContext)
   const openMessages = useContext(OpenMessagesContext)
   const openPhone = useContext(OpenPhoneContext)
   const openApp = useContext(OpenAppContext)
@@ -528,10 +530,10 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     return () => releases.forEach(release => release())
   }, [passkeys, askingKernels])
 
-  const targetHandlers = { openRoom, openAssistant, openPhone, openMessages, openApp, openAccounts }
+  const targetHandlers = { openRoom, openAssistant, openPhone, openMessages, openApp, openAccounts, openSoftwareUpdate }
   const openTargetAndMarkRead = (entry: InboxEntry) => {
     const opened = openInboxTarget(entry, targetHandlers)
-    if (opened && entry.card.kind === "notice" && !entry.card.notice.read && entry.answerable) {
+    if (opened && !isSavingStopped(entry) && entry.card.kind === "notice" && !entry.card.notice.read && entry.answerable) {
       void change.run([entry], { read: true })
     }
   }

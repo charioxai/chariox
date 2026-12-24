@@ -5,12 +5,15 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { createDataStore } from "@chariox/terminal-domain"
 import { DataProvider } from "./data/data-context.js"
 import { isPersonAction, useInboxCardState, waitingCount, type InboxEntry } from "./data/use-person-inbox.js"
 import { AgentRow } from "./agents-panel/agents-panel-parts.js"
 import { KernelStatus, NotSavingContext } from "./kernel-status.js"
 import { bannerContent, emptyBannerQueueState, reconcileBannerQueue } from "./notification-banner-state.js"
+import { NotificationBanners } from "./notification-banner.js"
+import { OpenSoftwareUpdateContext } from "./pane-turn-info.js"
 import { NotificationCenterWindow } from "./notification-center/notification-center-window.js"
 import { arrangement, mount } from "./shell-test-support.js"
 
@@ -59,26 +62,47 @@ const notice = (cardId: string, more: Record<string, unknown> = {}): InboxEntry 
 const standing = "kernel-presence:k1:saving_stopped:1700000000000"
 
 async function center(t: { after(fn: () => Promise<void>): void }, entries: readonly InboxEntry[]) {
-  const asked: unknown[] = []
+  const asked: unknown[] = [], opened: string[] = []
   const navigator = { requestKernel: async (_id: string, request: unknown) => { asked.push(request); return { PersonInbox: { cards: [] } } }, watchKernelResource: () => () => {} }
   const host = document.createElement("div")
   document.body.appendChild(host)
   const root = createRoot(host)
   t.after(async () => { await act(async () => root.unmount()); host.remove() })
-  await act(async () => root.render(<DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>
+  await act(async () => root.render(<DataProvider store={createDataStore({ principal: "person-1", persistence: null })}><OpenSoftwareUpdateContext.Provider value={kernelId => { opened.push(kernelId) }}>
     <NotificationCenterWindow navigator={navigator as never} kernels={[kernel] as never} machines={undefined} entries={entries} openRoom={() => {}} openPage={() => {}} openTurn={() => {}} roomBrowser={undefined} notify={() => {}} />
-  </DataProvider>))
+  </OpenSoftwareUpdateContext.Provider></DataProvider>))
   const press = async (find: (button: HTMLButtonElement) => boolean) => { const button = [...document.querySelectorAll<HTMLButtonElement>("button")].find(find); assert.ok(button, "the button is there"); await act(async () => { button.click() }) }
-  return { host, asked, press }
+  return { host, asked, opened, press }
 }
 
-test("row 2135 the notice of a machine that can no longer save stands under Needs you, and offers no button that would promise something", async t => {
-  const { host } = await center(t, [notice(standing, { read: true })])
+test("row 2135 the notice of a machine that can no longer save stands under Needs you and offers one press: Software Update of that machine", async t => {
+  const { host, asked, opened, press } = await center(t, [notice(standing, { read: false })])
   const section = host.querySelector("section[aria-label='Needs you']")
   assert.ok(section?.querySelector(`[data-card-id='${standing}']`), "first of all, also when it was read")
   assert.equal(host.querySelector("section[aria-label='For your information']"), null)
   assert.doesNotMatch(host.textContent ?? "", /Nothing needs you/)
-  assert.deepEqual([...section!.querySelectorAll(".center-card-foot button, [aria-label='More for this card']")].map(button => button.textContent), [])
+  assert.deepEqual([...section!.querySelectorAll(".center-card-foot button, [aria-label='More for this card']")].map(button => button.textContent), ["Open Software Update"])
+  const seen = asked.length
+  await press(button => button.dataset.action === "notice-action")
+  await press(button => button.dataset.action === "open-notice-target")
+  assert.deepEqual(opened, ["k1", "k1"], "the button and the words lead to the same place")
+  assert.equal(asked.length, seen, "it is not read away by the press")
+})
+
+test("row 2135 the banner of a machine that can no longer save leads to its Software Update, and says the step first", async t => {
+  const opened: string[] = [], entry = notice(standing, { body: runtimeCardCopy.notify_person_notice_origin_agent.kernel_saving_stopped_body })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  const other = () => { throw new Error("another place") }
+  const targets = { openSoftwareUpdate: (kernelId: string) => { opened.push(kernelId) }, openMessages: other, openAccounts: other, openRoom: other, openNotifications: other, onMarkRead: other }
+  await act(async () => root.render(<NotificationBanners waiting={[]} entries={[entry]} loadedKernels={new Set(["k1"]) as never} doNotDisturb={false} quietKernels={new Set()} hidden={false} compact={false} targets={targets as never} />))
+  assert.match(host.textContent ?? "", /This machine can no longer save\s*Look for a newer Chariox in Settings under Software Update\. Nothing saved before is lost\./)
+  const words = [...host.querySelectorAll<HTMLElement>("button")].find(button => button.textContent?.includes("no longer save"))
+  assert.ok(words)
+  await act(async () => { words.click() })
+  assert.deepEqual(opened, ["k1"])
 })
 
 test("row 2135 Clear and Mark all read leave the notice of a machine that can no longer save standing", async t => {

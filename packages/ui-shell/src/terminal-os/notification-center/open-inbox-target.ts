@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared tap-to-open navigation for Inbox cards (used by both Row 1225 Notification Center and Row 1226 banners).
 import type { KernelId } from "@chariox/terminal-domain"
-import type { InboxEntry } from "../data/use-person-inbox.js"
+import { isSavingStopped, type InboxEntry } from "../data/use-person-inbox.js"
 
 export interface OpenInboxTargetHandlers {
   readonly openRoom: (entry: InboxEntry) => void
@@ -11,10 +11,16 @@ export interface OpenInboxTargetHandlers {
   readonly openMessages?: ((kernelId: KernelId, threadId?: string) => void) | null
   readonly openApp?: ((kernelId: KernelId, appId: string, item?: { readonly itemId?: string | null; readonly itemData?: unknown }) => boolean | void) | null
   readonly openAccounts?: ((kernelId: KernelId) => void) | null
+  /** Where the notice of a machine that can no longer save leads (row 2135). */
+  readonly openSoftwareUpdate?: ((kernelId: KernelId) => void) | null
 }
 
 /** Opens the exact Room, Assistant, App item, Phone recents, Messages thread, or Accounts section that raised an Inbox card. */
 export function openInboxTarget(entry: InboxEntry, handlers: OpenInboxTargetHandlers): boolean {
+  if (isSavingStopped(entry)) {
+    handlers.openSoftwareUpdate?.(entry.kernel.id)
+    return Boolean(handlers.openSoftwareUpdate)
+  }
   const target = entry.card.origin.itemTarget
   if (target) {
     switch (target.kind) {

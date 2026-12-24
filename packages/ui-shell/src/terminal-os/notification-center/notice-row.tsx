@@ -31,7 +31,7 @@ function stripRedundantNotifiedPrefix(title: string, agentName: string | null): 
   return title
 }
 
-export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held, menu, standing, onOpenLink, onDismiss, onMarkRead, onAction, onOpenTarget }: {
+export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held, menu, standingAction, onOpenLink, onDismiss, onMarkRead, onAction, onOpenTarget }: {
   readonly cardId: string
   readonly notice: PersonInboxNotice
   /** Where it comes from, in the center; null for the card in its own agent pane. */
@@ -42,8 +42,8 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   readonly kindLabel?: string
   readonly held: boolean
   readonly menu?: ReactNode
-  /** The notice of a state that lasts: it cannot be read away or dismissed, so it offers nothing. */
-  readonly standing?: boolean
+  /** The one press of a state that lasts; such a notice cannot be read away or dismissed, so it offers nothing else. */
+  readonly standingAction?: string
   /** Dismisses the notice across clients (or marks read in the agent pane). */
   readonly onDismiss?: () => void
   /** Marks an unread notice read in the center. */
@@ -84,9 +84,10 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
         : notice.action?.kind === "open_app" ? (kindLabel ?? "App")
           : notice.action ? "Sign in"
             : "Notice"
-  const actionLabel = notice.action?.kind === "open_phone"
+  const standing = standingAction !== undefined
+  const actionLabel = standingAction ?? (notice.action?.kind === "open_phone"
     ? runtimeCardCopy.missed_call_notice_origin_app.call_back_label
-    : notice.action?.label
+    : notice.action?.label)
   const detail = reading && notice.body ? <Overlay label={notice.title} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setReading(false)}>
     <div data-notice-detail={cardId}><div className="app-popup-body"><p className="interaction-message">{notice.body}</p></div></div>
   </Overlay> : null
@@ -107,7 +108,7 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
     </article>
   }
 
-  const showAction = Boolean(notice.action && onAction)
+  const showAction = Boolean((standing || notice.action) && onAction)
   const showOpenLink = Boolean(link && !held)
   const showReadIt = Boolean(!standing && !showOpenLink && !showAction && notice.body)
   const showMarkRead = Boolean(!standing && !notice.read && !notice.action && onMarkRead)

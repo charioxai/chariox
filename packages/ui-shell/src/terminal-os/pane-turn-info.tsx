@@ -8,6 +8,8 @@ import { usePaneNow } from "./pane-tick.js"
 
 /** Opens Settings at a kernel's provider accounts, where a person signs a provider in again. */
 export const OpenAccountsContext = createContext<((kernelId: KernelId) => void) | null>(null)
+/** Opens Settings > Software Update for one machine (row 2135). */
+export const OpenSoftwareUpdateContext = createContext<((kernelId: KernelId) => void) | null>(null)
 /** Opens the Messages window on a kernel, optionally focused on a specific thread or pre-filled recipient number. */
 export const OpenMessagesContext = createContext<((kernelId: KernelId, threadId?: string, peer?: string) => void) | null>(null)
 /** Opens the Phone window on a kernel, optionally focused on a specific tab or pre-filling a dial number. */
