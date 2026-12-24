@@ -3025,7 +3025,7 @@ test('MP-10/MP-11 M2: mutations during a continuation travel as deltas, never a 
       for(const op of packet.ops){
         if(op.op!=='children')continue;
         let id=0;for(const row of op.nodes){id+=row[0];assert(!seen.has(id),'a node is introduced once');seen.add(id);tail||=row[2]===0&&row[3]==='Last paragraph';appended||=row[2]===0&&row[3]==='Appended paragraph';ticks||=row[2]===0&&/^ t\d+$/.test(row[3]);}
-        if(op.id===main)mainKids=op.children;
+        if(op.id===main){if(op.splice)(mainKids=[...mainKids]).splice(...op.splice,...op.children);else mainKids=op.children;}
       }
     }
     assert(tail,'the continuation reaches the last paragraph');assert(appended,'an insertion under the walked parent arrives');assert(ticks,'changes to finished nodes arrive while it continues');
@@ -3035,7 +3035,7 @@ test('MP-10/MP-11 M2: mutations during a continuation travel as deltas, never a 
     const world=host.mirror.streams.get(subscription_id).world;
     for(let n=0;n<20&&await host.mirror.v2.evaluate(world,`${world.ref}.pending()`);n++)await next(100);
     assert.equal(await host.mirror.v2.evaluate(world,`${world.ref}.pending()`),false,'the continuation settles');
-  }));
+  }, {}, { child_splice: true })); // Row 2007: as the app asks. Whole lists went over the byte limit above.
 
 // Row 2007: every part of a large page, and every later change of a long list, named all children again.
 test('row 2007: a viewer that understands `child_splice` gets each child of a long list once, and the same page', async () => {
