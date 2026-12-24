@@ -29,8 +29,9 @@ struct WorkerKernel {
 
 impl WorkerKernel {
     async fn start(config: &DaemonConfig) -> Self {
+        // A restart: background tasks of the stopped kernel may still hold its durable state.
         let app = Arc::new(Mutex::new(
-            DaemonApp::bootstrap(config.clone()).expect("worker should bootstrap"),
+            crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await,
         ));
         let state = app.lock().await.relay_client_state();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
