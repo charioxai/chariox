@@ -8284,6 +8284,8 @@ mod lost_worker_run {
     }
 
     /// The person pressed Stop, then the home restarted: the turn ends although nobody answers.
+    /// Nothing says that the worker is away, so it gets the whole `STOP_AFTER_RESTART_GRACE` of
+    /// 3 seconds; what is above that is for a slow computer.
     async fn a_restart_ends_the_stopped_turn(
         fixture: ReceiptReconciliationFixture,
         observed: crate::session::DurablePromptDeliveryPhase,
@@ -8332,11 +8334,23 @@ mod lost_worker_run {
                 break;
             }
             assert!(
-                restarted.elapsed() < std::time::Duration::from_secs(2),
+                restarted.elapsed() < std::time::Duration::from_secs(4),
                 "the waiting message has not started after the restart; active is {active:?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        let task = owned
+            .durable_state_store
+            .agent_tasks(Some(&fixture.session_id), Some(&fixture.agent_id))
+            .unwrap()
+            .into_iter()
+            .find(|task| task.prompt_id == fixture.dispatch.prompt_id)
+            .expect("the turn's task");
+        assert_eq!(
+            task.state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+            "the stopped turn is over: {task:?}"
+        );
         assert_eq!(
             fixture.runtime.unstopped_worker_runs_for_test(),
             1,

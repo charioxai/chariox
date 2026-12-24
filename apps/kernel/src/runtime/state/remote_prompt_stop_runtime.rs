@@ -4,8 +4,9 @@
 //!
 //! The worker gets [`STOP_WORKER_ANSWER_GRACE`] to end the turn itself, which keeps its last
 //! output. After that the home ends it and stores that it still owes the worker a stop for that
-//! run (`leased_worker_stop_obligation`). A home that restarted gives it
-//! [`STOP_AFTER_RESTART_GRACE`]: it has no connection to the worker yet. The turn is over then: a
+//! run (`leased_worker_stop_obligation`). A home that restarted gives it up to
+//! [`STOP_AFTER_RESTART_GRACE`]: it has no connection to the worker yet. The worker's own ending,
+//! or the relay's word that the worker is away, ends the turn before that. The turn is over then: a
 //! late answer, receipt or output of the run finds no turn of that name and opens none.
 use super::leased_worker_stop_obligation::{same_stop, worker_did_not_settle};
 use super::remote_prompt_projection_drain_runtime::COMPLETED_RECEIPT_PROJECTION_DRAIN_LIMIT;
@@ -17,9 +18,18 @@ use crate::session::{DurablePromptDeliveryPhase, PromptStatus};
 pub(super) const STOP_WORKER_ANSWER_GRACE: std::time::Duration =
     std::time::Duration::from_millis(500);
 
-/// The same for a stop pressed before this program started. Its connection to the worker takes a
-/// second or two, and the turn may have ended over there meanwhile, with its last output kept.
+/// The longest wait for a stop pressed before this program started. The turn may have ended over
+/// there meanwhile, with its last output kept. Why 3 seconds: live, on a busy computer, the worker's
+/// first answer came 1 to 2 seconds after the start, and the stop, its refusal and the kept output
+/// took up to another second, because every agent asks at once. With less the last answer was
+/// lost; with more a person waits longer for a worker that is connected and says nothing.
 pub(super) const STOP_AFTER_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// From then on the relay's word that the worker is not connected ends such a turn. Not from the
+/// start: after an outage both machines connect again, and the relay says it of a worker that is
+/// back half a second later.
+const STOP_AWAY_AFTER_RESTART: std::time::Duration = std::time::Duration::from_millis(1_250);
+const STOP_AWAY_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long the next message waits for a worker that is away, or that still ends the run stopped
 /// before it, as long as a message is retried for a worker that is not connected.
@@ -41,12 +51,7 @@ impl KernelRuntimeState {
         agent_id: &str,
         prompt_id: &str,
     ) {
-        self.end_stopped_remote_prompt_after(
-            session_id,
-            agent_id,
-            prompt_id,
-            STOP_WORKER_ANSWER_GRACE,
-        );
+        self.end_stopped_remote_prompt_after(session_id, agent_id, prompt_id, false);
     }
 
     /// The same for a stop this program found pressed when it started.
@@ -56,12 +61,7 @@ impl KernelRuntimeState {
         agent_id: &str,
         prompt_id: &str,
     ) {
-        self.end_stopped_remote_prompt_after(
-            session_id,
-            agent_id,
-            prompt_id,
-            STOP_AFTER_RESTART_GRACE,
-        );
+        self.end_stopped_remote_prompt_after(session_id, agent_id, prompt_id, true);
     }
 
     fn end_stopped_remote_prompt_after(
@@ -69,7 +69,7 @@ impl KernelRuntimeState {
         session_id: &str,
         agent_id: &str,
         prompt_id: &str,
-        grace: std::time::Duration,
+        restarted: bool,
     ) {
         self.owned.remote_prompt_stopped.notify_waiters();
         let state = self.clone();
@@ -80,10 +80,17 @@ impl KernelRuntimeState {
         );
         tokio::spawn(async move {
             let mut attempt = 0_u32;
-            let mut wait = grace;
+            if restarted {
+                let _ = tokio::time::timeout(
+                    STOP_AFTER_RESTART_GRACE,
+                    state.worker_known_to_be_away(&agent_id),
+                )
+                .await;
+            }
             loop {
-                tokio::time::sleep(wait).await;
-                wait = STOP_WORKER_ANSWER_GRACE;
+                if !restarted || attempt > 0 {
+                    tokio::time::sleep(STOP_WORKER_ANSWER_GRACE).await;
+                }
                 match state.end_stopped_remote_prompt(&session_id, &agent_id, &prompt_id) {
                     Ok(_) => return,
                     Err(error) => {
@@ -105,6 +112,37 @@ impl KernelRuntimeState {
                 }
             }
         });
+    }
+
+    /// Resolves when the relay says that the agent's worker is not connected, some time after this
+    /// program started. A worker that is silent, or a relay out of reach, is not known to be away.
+    async fn worker_known_to_be_away(&self, agent_id: &str) {
+        tokio::time::sleep(STOP_AWAY_AFTER_RESTART).await;
+        loop {
+            let binding = self
+                .owned
+                .agent_store
+                .get_agent(agent_id)
+                .ok()
+                .and_then(|agent| agent.remote_execution().cloned());
+            if let Some(binding) = binding {
+                let asked = self
+                    .peer_request_to_worker(
+                        binding,
+                        crate::transport::relay_peer::RelayPeerRequest::Ping {
+                            value: "stopped-turn".to_string(),
+                        },
+                    )
+                    .await;
+                if matches!(
+                    asked,
+                    Ok(Err(DaemonError::RelayTransport { code, .. })) if code == "target_not_connected"
+                ) {
+                    return;
+                }
+            }
+            tokio::time::sleep(STOP_AWAY_POLL).await;
+        }
     }
 
     /// Ends the turn at home now. `None`: no turn of that name is being stopped any more.

@@ -1386,7 +1386,7 @@ fn a_home_that_restarts_after_stop_takes_the_ending_its_worker_kept() {
             let mut worker = world.worker.lock().unwrap();
             worker.away = false;
             worker.end_first_turn_of_one_run();
-            worker.connects_at = Some(Instant::now() + Duration::from_secs(2));
+            worker.connects_at = Some(Instant::now() + Duration::from_secs(1));
         }
         let state = world.router.runtime_state();
         world
@@ -1471,6 +1471,47 @@ fn a_stop_after_a_relaunch_takes_the_ending_its_worker_kept() {
     });
 }
 
+/// The relay says that the worker is not connected: the turn does not wait for the whole time a
+/// connected worker has, and the worker is still owed the stop.
+#[test]
+fn a_home_that_restarts_after_stop_ends_the_turn_soon_when_its_worker_is_away() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-restart-worker-away", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        world.worker.lock().unwrap().away = true;
+        tokio::select! {
+            stopped = world.press_stop(&first) => stopped.expect("Stop should be taken"),
+            () = world.until("the worker is asked", Duration::from_secs(10), |worker| worker.stop_asked) => {}
+        }
+
+        let world = world.restart_home().await;
+        assert_eq!(world.active().await.as_ref(), Some(&first));
+        world.worker.lock().unwrap().connects_at = Some(Instant::now() + Duration::from_secs(600));
+        let state = world.router.runtime_state();
+        let restarted = Instant::now();
+        world
+            .home
+            .run(async {
+                tokio::spawn(async move { state.recover_durable_runtime_after_restart().await });
+            })
+            .await;
+        while world.active().await.as_ref() == Some(&first) {
+            assert!(
+                restarted.elapsed() < Duration::from_secs(2),
+                "the stopped turn waits for a worker that is known to be away"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(world.owed_stops(), 1, "the worker is still owed the stop");
+        world.end().await;
+    });
+}
+
 /// The turn is still open over there when the home comes back and ends just before the stop
 /// arrives. The worker is busy, so the ending it kept takes longer to arrive than a Stop pressed
 /// now would wait: after a restart the home has longer, and the answer is not lost.
@@ -1524,12 +1565,14 @@ fn a_restarted_home_takes_the_ending(name: &'static str, trouble: fn(&mut Worker
                 tokio::spawn(async move { state.recover_durable_runtime_after_restart().await });
             })
             .await;
+        let restarted = Instant::now();
         world
-            .until("the stop is sent again", Duration::from_secs(3), |worker| {
+            .until("the stop is sent again", Duration::from_secs(2), |worker| {
                 worker.stop_asked
             })
             .await;
-        sleep(Duration::from_secs(1)).await;
+        // Late in the 3 seconds the worker has.
+        tokio::time::sleep_until((restarted + Duration::from_millis(2_200)).into()).await;
         world.worker.lock().unwrap().holds_completion = false;
         world.waiting_message_runs(&waiting).await;
         assert!(
@@ -1577,6 +1620,7 @@ fn a_home_that_restarts_after_stop_stops_the_run_a_relaunch_started() {
             assert!(worker.cancelled.is_empty());
         }
         let state = world.router.runtime_state();
+        let restarted = Instant::now();
         world
             .home
             .run(async {
@@ -1584,6 +1628,11 @@ fn a_home_that_restarts_after_stop_stops_the_run_a_relaunch_started() {
             })
             .await;
         world.waiting_message_runs(&waiting).await;
+        assert!(
+            restarted.elapsed() < Duration::from_secs(2),
+            "the worker ended the turn, and the home still waited: {:?}",
+            restarted.elapsed()
+        );
         assert!(
             world.home_shows("late answer of the stopped turn").await,
             "what the agent wrote until the stop is lost"
