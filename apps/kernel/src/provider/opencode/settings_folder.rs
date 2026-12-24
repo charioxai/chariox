@@ -506,10 +506,26 @@ mod tests {
         assert!(listed_folders(&list).is_empty());
 
         // The kernel ended without its clean-up: the system drops its file locks.
-        let mut crashed = hold();
-        crashed.held.clear();
-        drop(crashed);
+        // Run the crashed holder in its own child process so sibling test threads
+        // calling `fork()` cannot inherit its `flock` descriptor across drop.
+        let helper = format!(
+            "{}::hold_settings_folder_and_exit_without_cleanup",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = crate::process_spawn::command(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", &helper, "--test-threads=1"])
+            .env("CHARIOX_TEST_SETTINGS_FOLDER_ROOT", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "crashed-kernel helper failed: {}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
         assert!(noted(&folder));
+        assert!(listed_folders(&list).contains(&folder));
         take_back_listed(&list);
         assert_eq!(files(&folder), 0);
         assert!(listed_folders(&list).is_empty());
@@ -521,6 +537,21 @@ mod tests {
         drop(running);
         assert_eq!(files(&folder), 2);
         assert!(folder.join("node_modules/own").is_dir());
+    }
+
+    #[test]
+    #[ignore = "subprocess-only: holds settings folder notes and exits without running Drop"]
+    fn hold_settings_folder_and_exit_without_cleanup() {
+        let Some(root) = std::env::var_os("CHARIOX_TEST_SETTINGS_FOLDER_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let environment = environment(&root);
+        let list = root.join("state/list");
+        let crashed = hold_settings_folders(&environment, None, list);
+        assert!(!crashed.held.is_empty());
+        std::mem::forget(crashed);
+        std::process::exit(0);
     }
 
     #[test]
