@@ -143,6 +143,18 @@ impl Window {
             .count()
     }
 
+    /// What the Room was told, with the reason of a turn that failed.
+    fn told(&self) -> Vec<String> {
+        self.runtime
+            .owned
+            .operational_history_store
+            .load_session_history_entries(&self.room, None)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect()
+    }
+
     fn active(&self) -> Option<PromptQueueItem> {
         let session = self
             .runtime
@@ -172,11 +184,18 @@ impl Window {
             .apply_owned_structured_output_batch(&self.room, &self.run, Vec::new(), ended)
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        self.runtime
-            .settle_owned_provider_prompt(&self.room, &self.run, false, false, false)
-            .await
-            .unwrap();
+        // The output pump comes back until the turn is closed, and leaves the next one alone.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while self.active().is_some_and(|active| active.id() == self.turn) {
+                self.runtime
+                    .settle_owned_provider_prompt(&self.room, &self.run, false, false, false)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the ended turn closes");
     }
 
     /// `text` runs as a turn of its own that the kernel shows as running, and arrived once.
@@ -198,10 +217,10 @@ impl Window {
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "{text} never became a turn: read {} times, active {:?}, agent {:?}",
+                "{text} never became a turn: read {} times, active {:?}, told {:?}",
                 self.times_read(text),
                 self.active(),
-                self.runtime.owned.agent_store.get_agent(&self.agent)
+                self.told()
             )
         });
         assert!(own.prompt().contains(text), "{}", own.prompt());
