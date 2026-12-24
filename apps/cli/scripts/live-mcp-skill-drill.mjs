@@ -1,36 +1,18 @@
 import { spawn } from 'node:child_process'
-import { access, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from './lib/drill-artifacts.mjs'
-import { parseArgs, printHelp } from './lib/live-mcp-skill-drill-options.mjs'
+import { installDrillSkill, listDrillSkills } from './lib/drill-skills.mjs'
+import { drillKernelEnvironment, parseArgs, printHelp } from './lib/live-mcp-skill-drill-options.mjs'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const cliRoot = path.resolve(scriptDir, '..')
 const repoRoot = path.resolve(cliRoot, '..', '..')
 
-async function loadCliModules(runtimeDir) {
-  const [{ transformAsync }, tsPreset] = await Promise.all([
-    import('@babel/core'),
-    import('@babel/preset-typescript'),
-  ])
-  for (const rel of ['src/ipc.ts', 'src/ipc-requests.ts']) {
-    const sourcePath = path.join(cliRoot, rel)
-    const outPath = path.join(runtimeDir, path.basename(rel).replace(/\.tsx?$/, '.js'))
-    const code = await readFile(sourcePath, 'utf8')
-    const transformed = await transformAsync(code, {
-      filename: sourcePath,
-      presets: [[tsPreset.default ?? tsPreset]],
-      sourceMaps: false,
-    })
-    await writeFile(outPath, transformed?.code ?? '', 'utf8')
-  }
-  const ipcUrl = new URL(`file://${path.join(runtimeDir, 'ipc.js')}`).href
-  const requestsUrl = new URL(`file://${path.join(runtimeDir, 'ipc-requests.js')}`).href
-  const { LocalIpcClient } = await import(ipcUrl)
-  const requests = await import(requestsUrl)
-  return { LocalIpcClient, requests }
-}
+// The built client, as the restart drill uses it: a hand-picked list of its files goes stale with every new one.
+const { LocalIpcClient } = await import('../../../packages/kernel-client/dist/ipc.js')
+const requests = await import('../../../packages/kernel-client/dist/ipc-requests.js')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const unwrap = (resp, key) => resp?.[key] ?? resp
@@ -78,9 +60,9 @@ async function terminateChild(child, signal = 'SIGTERM') {
   }
 }
 
-async function waitForLocalDaemon(LocalIpcClient, kernelUrl, createSessionRequest, endSessionRequest, workspace, worktree) {
+async function waitForLocalDaemon(LocalIpcClient, kernelUrl, createSessionRequest, endSessionRequest, workspace, worktree, localAuthEnvironment) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    const probe = new LocalIpcClient(kernelUrl)
+    const probe = new LocalIpcClient(kernelUrl, { localAuthEnvironment })
     try {
       const session = unwrap(await probe.send(createSessionRequest(workspace, worktree)), 'SessionCreated').session
       await probe.send(endSessionRequest(session.id)).catch(() => {})
@@ -452,18 +434,14 @@ async function main() {
     throw new Error('--history-dir is required with --no-spawn-daemon unless --skip-live-provider is set')
   }
 
-  const runtimeDir = path.join(cliRoot, '.tmp-live-mcp-skill-drill')
   const rootDir = path.join(cliRoot, 'target', 'live-mcp-skill-drill', `${process.pid}-${Date.now()}`)
   const workspace = path.join(rootDir, 'workspace')
   const outputsDir = path.join(workspace, 'outputs')
   const historyDir = options.historyDir ?? path.join(rootDir, 'history')
   await prepareDrillArtifacts(rootDir)
-  await rm(runtimeDir, { recursive: true, force: true }).catch(() => {})
-  await mkdir(runtimeDir, { recursive: true })
   await mkdir(outputsDir, { recursive: true })
   await writeFile(path.join(workspace, 'README.md'), '# M7 MCP/skill live drill workspace\n', 'utf8')
 
-  const { LocalIpcClient, requests } = await loadCliModules(runtimeDir)
   const {
     attachToSessionRequest,
     createSessionRequest,
@@ -472,11 +450,9 @@ async function main() {
     getSessionStateRequest,
     grantAgentExtensionRequest,
     installMcpServerRequest,
-    installSkillRequest,
     launchProviderRunRequest,
     listMcpServersRequest,
     listProviderProcessesRequest,
-    listSkillsRequest,
     spawnAgentRequest,
     submitPromptRequest,
     teardownProviderProcessesRequest,
@@ -484,6 +460,7 @@ async function main() {
 
   let daemonChild = null
   let kernelUrl = options.kernel
+  let kernelEnv = process.env
   const startedAt = Date.now()
   let sessionId = null
   let succeeded = false
@@ -498,24 +475,16 @@ async function main() {
         path.join(repoRoot, 'apps/kernel/Cargo.toml'),
         'chariox-kernel',
       )
+      kernelEnv = drillKernelEnvironment({ base: process.env, rootDir, ports, historyDir })
       daemonChild = spawn(daemonBinary, [], {
         cwd: repoRoot,
-        env: {
-          ...process.env,
-          CHARIOX_KERNEL_PORT: String(ports.kernelPort),
-          CHARIOX_MCP_PORT: String(ports.mcpPort),
-          CHARIOX_OPENCODE_PORT: String(ports.opencodePort),
-          CHARIOX_CODEX_PORT: String(ports.codexPort),
-          CHARIOX_DAEMON_ID: `mcp-skill-drill-${process.pid}-${Date.now()}`,
-          CHARIOX_DAEMON_SOCKET: path.join(rootDir, 'daemon.sock'),
-          CHARIOX_SESSION_HISTORY_DIR: historyDir,
-        },
+        env: kernelEnv,
         stdio: ['ignore', 'ignore', 'inherit'],
       })
-      await waitForLocalDaemon(LocalIpcClient, kernelUrl, createSessionRequest, endSessionRequest, workspace, workspace)
+      await waitForLocalDaemon(LocalIpcClient, kernelUrl, createSessionRequest, endSessionRequest, workspace, workspace, kernelEnv)
     }
 
-    const client = new LocalIpcClient(kernelUrl)
+    const client = new LocalIpcClient(kernelUrl, { localAuthEnvironment: kernelEnv })
     const events = []
     try {
       const session = unwrap(await client.send(createSessionRequest(workspace, workspace, 'm7-mcp-skill-drill')), 'SessionCreated').session
@@ -529,22 +498,15 @@ async function main() {
 
       const markerSkillSource = await createDeterministicSkill(rootDir)
       const echoMcpSource = await createDeterministicEchoMcp(rootDir)
-      const markerInstall = unwrapVariant(
-        await client.send(installSkillRequest(workspace, markerSkillSource)),
-        'SkillInstalled',
-      )
-      const markerSkillName = markerInstall.skill.name
+      const { id: markerSkillId, name: markerSkillName } = await installDrillSkill(client, markerSkillSource)
 
       const cloned = await clonePublicSkillRepo(rootDir, options.webSkillRepo, options.requireWebSkill)
       if (cloned.sourceDirs.length > 0) {
         const installErrors = []
         for (const sourceDir of cloned.sourceDirs) {
           try {
-            const installed = unwrapVariant(
-              await client.send(installSkillRequest(workspace, sourceDir)),
-              'SkillInstalled',
-            )
-            webSkill = { installed: true, name: installed.skill.name, source: sourceDir, skippedReason: null }
+            const installed = await installDrillSkill(client, sourceDir)
+            webSkill = { installed: true, name: installed.name, source: sourceDir, skippedReason: null }
             break
           } catch (error) {
             installErrors.push(`${sourceDir}: ${error.message ?? error}`)
@@ -581,7 +543,7 @@ async function main() {
       }
 
       const listedMcps = unwrapVariant(await client.send(listMcpServersRequest(workspace)), 'McpServersListed').mcps ?? []
-      const listedSkills = unwrapVariant(await client.send(listSkillsRequest(workspace)), 'SkillsListed').skills ?? []
+      const listedSkills = await listDrillSkills(client)
       if (!listedMcps.some((mcp) => mcp.name === 'playwright')) throw new Error('Playwright MCP was not listed after install')
       if (!listedMcps.some((mcp) => mcp.name === 'echo')) throw new Error('echo MCP was not listed after install')
       if (!listedSkills.some((skill) => skill.name === markerSkillName)) throw new Error('marker skill was not listed after install')
@@ -610,12 +572,10 @@ async function main() {
 
         const grantedAgent = agents[0]
         await client.send(grantAgentExtensionRequest(workspace, grantedAgent.agent.id, 'mcp', 'playwright'))
-        await client.send(grantAgentExtensionRequest(workspace, grantedAgent.agent.id, 'skill', markerSkillName))
 
         const stateAfterGrant = unwrapVariant(await client.send(getSessionStateRequest(session.id)), 'SessionStateLoaded', 'SessionState')
         const grantedState = (stateAfterGrant.session ?? stateAfterGrant).agents.find((agent) => agent.id === grantedAgent.agent.id)
         if (!grantedState?.extension_grants?.some?.((grant) => grant.kind === 'mcp' && grant.name === 'playwright')) throw new Error('granted agent is missing playwright MCP grant')
-        if (!grantedState?.extension_grants?.some?.((grant) => grant.kind === 'skill' && grant.name === markerSkillName)) throw new Error('granted agent is missing marker skill grant')
 
         const pregrantBefore = events.filter((event) => event.event === 'assistant_message_completed').length
         await client.send(submitPromptRequest(session.id, attachment.id, grantedAgent.agent.id, [
@@ -644,14 +604,11 @@ async function main() {
         }
 
         const requestAgent = agents[1] ?? agents[0]
-        if (requestAgent.agent.id === grantedAgent.agent.id) {
-          await client.send(grantAgentExtensionRequest(workspace, requestAgent.agent.id, 'skill', markerSkillName))
-        }
         const sameTurnBefore = events.filter((event) => event.event === 'assistant_message_completed').length
         await client.send(submitPromptRequest(session.id, attachment.id, requestAgent.agent.id, [
-          'This is a Chariox runtime capability request drill.',
-          `First call \`list_extensions\` with {"kind":"skill"} and find ${JSON.stringify(markerSkillName)}.`,
-          `Then call \`request_extension\` with {"kind":"skill","name":${JSON.stringify(markerSkillName)}}.`,
+          'This is a Chariox skill loading drill.',
+          `First call \`list_skills\` and find ${JSON.stringify(markerSkillName)}.`,
+          'Then call `load_skill` with its skill_id.',
           'Read the returned skill.body and follow its same-turn marker instruction immediately.',
           'Use only Chariox workspace live sync to write the required marker file.',
           'When done, reply exactly M7_SAME_TURN_SKILL_DONE.',
@@ -678,10 +635,9 @@ async function main() {
           historyDir,
           timeoutMs: options.timeoutMs,
           pollMs: options.pollMs,
-          predicate: (update) => String(update.tool ?? '').endsWith('request_extension') &&
+          predicate: (update) => String(update.tool ?? '').endsWith('load_skill') &&
             update.status === 'completed' &&
-            update.input?.kind === 'skill' &&
-            update.input?.name === markerSkillName,
+            update.input?.skill_id === markerSkillId,
         })
 
         if (options.liveMcpUse) {
@@ -916,7 +872,6 @@ async function main() {
         includeGithubMcp: options.includeGithubMcp,
         webSkillRepo: options.webSkillRepo,
         kernelUrl,
-        runtimeDir,
         workspace,
         outputsDir,
         historyDir,
@@ -925,12 +880,7 @@ async function main() {
       },
       log: (name, details) => console.log(`[mcp-skill-drill] ${name}`, JSON.stringify(details)),
     })
-    if (succeeded || !options.keepArtifactsOnFailure) {
-      await rm(runtimeDir, { recursive: true, force: true }).catch(() => {})
-    } else {
-      console.error(`[mcp-skill-drill] kept artifacts at ${rootDir}`)
-      console.error(`[mcp-skill-drill] kept transient CLI modules at ${runtimeDir}`)
-    }
+    if (!succeeded && options.keepArtifactsOnFailure) console.error(`[mcp-skill-drill] kept artifacts at ${rootDir}`)
   }
 }
 

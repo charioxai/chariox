@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 import { createSessionRequest, endSessionRequest } from '@chariox/kernel-client'
+import { withDevStubProviderInventory } from './drill-runtime-helpers.mjs'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 export const cliRoot = path.resolve(scriptDir, '..', '..')
@@ -218,7 +219,7 @@ export function spawnedKernel(label = 'workflow-code-drill', rootDir = null) {
   const kernelPort = 45400 + Math.floor(Math.random() * 1000)
   const runId = `${label}-${process.pid}-${Date.now()}`
   const socketPath = path.join(os.tmpdir(), `${runId}.sock`)
-  const env = {
+  const env = withDevStubProviderInventory({
     ...process.env,
     CHARIOX_KERNEL_PORT: String(kernelPort),
     CHARIOX_MCP_PORT: String(kernelPort + 1000),
@@ -226,7 +227,7 @@ export function spawnedKernel(label = 'workflow-code-drill', rootDir = null) {
     CHARIOX_CODEX_PORT: String(kernelPort + 2001),
     CHARIOX_DAEMON_SOCKET: socketPath,
     CHARIOX_DAEMON_ID: runId,
-  }
+  })
   if (rootDir) {
     env.CHARIOX_HOME = path.join(rootDir, 'chariox-home')
   }
@@ -269,7 +270,7 @@ export async function waitForKernel(client, workspace, worktree, timeoutMs) {
   throw new Error(`kernel did not become ready: ${lastError?.message ?? 'unknown error'}`)
 }
 
-export function workflowCodeSource(skillName) {
+export function workflowCodeSource() {
   return `
 workflow.define({
   alias: "workflow_code_artifact_drill",
@@ -313,7 +314,6 @@ const planner = workflow.node({
   publicLabel: "Planner",
   instructions: "Read the endpoint prompt and hand a numbered task to the worker.",
   canCompleteWorkflowRun: false,
-  extensions: [{ kind: "skill", name: "${skillName}" }],
   canvas: { x: 0, y: 120 },
 });
 
@@ -487,7 +487,7 @@ workflow.endpoint(worker, { handle: "entry", alias: "entry", canvas: { x: -220, 
 `.trim()
 }
 
-export function defaultToyExpectation(skillName = null) {
+export function defaultToyExpectation() {
   return {
     nodes: 3,
     agents: 3,
@@ -496,9 +496,7 @@ export function defaultToyExpectation(skillName = null) {
     queues: 1,
     schedules: 1,
     requiredSchemas: ['handoff', 'final_output'],
-    nodeExtensions: skillName
-      ? { planner: [{ kind: 'skill', name: skillName }] }
-      : {},
+    nodeExtensions: {},
   }
 }
 

@@ -478,15 +478,6 @@ Status: strict pass for remote skill lifecycle, remote MCP conformance, and prov
 - remote skill files are available and readable
 - home/local and remote agents with different grants do not leak tools/skills to each other
 
-Remote skill drill:
-
-```bash
-node apps/cli/scripts/live-remote-skill-drill.mjs --provider opencode --model opencode/gpt-5.2 --effort low
-node apps/cli/scripts/live-remote-skill-drill.mjs --provider codex --model gpt-5.2 --effort low
-```
-
-Observed on 2026-04-18: both drills passed. The drill creates isolated relay/home/worker daemons, installs a Chariox-owned skill with an asset, verifies local-only grants do not materialize on the worker, moves a pre-granted local agent to remote and verifies grant synchronization, verifies remote-first grant-time worker materialization, deletes the worker copy and verifies prompt-time repair, verifies same-turn remote `request_extension` skill materialization, submits live remote prompts for each live scenario, and verifies the provider wrote `outputs/remote-skill-provider.txt` with the asset token and `REMOTE_SKILL_DRILL_OK`.
-
 Remote MCP conformance drill:
 
 ```bash

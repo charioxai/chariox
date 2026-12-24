@@ -2,10 +2,8 @@ import path from "node:path"
 import { chmod, mkdir, rm, writeFile } from "node:fs/promises"
 
 import { LocalIpcClient } from "../../dist/ipc.js"
-import {
-  installMcpServerRequest,
-  installSkillRequest,
-} from "../../dist/ipc-requests.js"
+import { installMcpServerRequest } from "../../dist/ipc-requests.js"
+import { installDrillSkill } from "./drill-skills.mjs"
 
 export async function installNativeDrillCapabilities({
   homeClient,
@@ -38,10 +36,7 @@ export async function installNativeDrillCapabilities({
     await syncWorkerCapabilityFiles({ mcpServerPath, skillSource })
   }
   await homeClient.send(installMcpServerRequest(workspace, mcpConfig))
-  const installedSkill = unwrapVariant(
-    await homeClient.send(installSkillRequest(workspace, skillSource)),
-    "SkillInstalled",
-  ).skill
+  const installedSkill = await installDrillSkill(homeClient, skillSource)
 
   if (options.standardHomeWorker && (workerClient || workerKernelUrl)) {
     const targetWorkerClient = workerClient ?? new LocalIpcClient(workerKernelUrl, {
@@ -51,12 +46,9 @@ export async function installNativeDrillCapabilities({
     })
     try {
       await targetWorkerClient.send(installMcpServerRequest(workspace, mcpConfig))
-      const workerSkill = unwrapVariant(
-        await targetWorkerClient.send(installSkillRequest(workspace, skillSource)),
-        "SkillInstalled",
-      ).skill
-      if (workerSkill?.name !== installedSkill?.name) {
-        throw new Error(`worker skill install returned ${workerSkill?.name ?? "no name"}; expected ${installedSkill?.name ?? skillName}`)
+      const workerSkill = await installDrillSkill(targetWorkerClient, skillSource)
+      if (workerSkill.name !== installedSkill.name) {
+        throw new Error(`worker skill install returned ${workerSkill.name}; expected ${installedSkill.name}`)
       }
     } finally {
       if (!workerClient) await targetWorkerClient.close().catch(() => {})
@@ -66,8 +58,13 @@ export async function installNativeDrillCapabilities({
   return {
     mcpName,
     mcpServerPath,
-    skillName: installedSkill?.name ?? skillName,
+    skillName: installedSkill.name,
   }
+}
+
+/** What a native terminal is started with for the installed capabilities. Skills need nothing here: agents take them from the catalog. */
+export function nativeCapabilityLaunchArgs(nativeCapabilities) {
+  return nativeCapabilities ? ["--grant-mcp", nativeCapabilities.mcpName] : []
 }
 
 export async function cleanupNativeDrillCapabilities(workspace, nativeCapabilities) {
@@ -170,11 +167,4 @@ async function createNativeDrillSkill(sourceRoot, name, nativeMarker, charioxMar
     "",
   ].join("\n"))
   return skillDir
-}
-
-function unwrapVariant(response, variant) {
-  if (!response || !(variant in response)) {
-    throw new Error(`expected ${variant}, got ${JSON.stringify(response)}`)
-  }
-  return response[variant]
 }

@@ -21,6 +21,7 @@ import {
   cleanupNativeDrillCapabilities,
   installNativeDrillCapabilities,
   waitForProviderRunMcpAdmission,
+  nativeCapabilityLaunchArgs,
 } from "./native-tui-capabilities.mjs"
 import {
   copyLocalPathToRemoteKernel,
@@ -746,7 +747,7 @@ export async function runProviderScenario({
       worktree,
       ...(machineRef ? ["--machine", machineRef] : []),
       ...(sliceRef ? ["--slice", sliceRef] : []),
-      ...(nativeCapabilities ? ["--grant-mcp", nativeCapabilities.mcpName, "--grant-skill", nativeCapabilities.skillName] : []),
+      ...nativeCapabilityLaunchArgs(nativeCapabilities),
       ...providerArgs,
       ...(provider === "claude" && !skipBaselineTurns ? ["--initial-prompt", baselinePrompt(provider, "nativeA", markers)] : []),
       ...(provider === "claude" ? ["--remote-rendered"] : []),
@@ -788,7 +789,7 @@ export async function runProviderScenario({
       worktree,
       ...(machineRef ? ["--machine", machineRef] : []),
       ...(sliceRef ? ["--slice", sliceRef] : []),
-      ...(nativeCapabilities ? ["--grant-mcp", nativeCapabilities.mcpName, "--grant-skill", nativeCapabilities.skillName] : []),
+      ...nativeCapabilityLaunchArgs(nativeCapabilities),
       ...providerArgs,
       ...(provider === "claude" && !skipBaselineTurns ? ["--initial-prompt", baselinePrompt(provider, "nativeB", markers)] : []),
       ...(provider === "claude" ? ["--remote-rendered"] : []),

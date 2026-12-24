@@ -119,7 +119,7 @@ const MATRIX = [
     deployment: "local",
     provider: "dev-stub",
     exitCriteria: [
-      "session, agent, MCP grant, skill grant, and history outline survive a kernel restart",
+      "session, agent, MCP grant, catalog skill, and history outline survive a kernel restart",
       "the active prompt keeps its identity while the provider run is relaunched and the workflow remains running",
     ],
   }),

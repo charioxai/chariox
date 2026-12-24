@@ -6,8 +6,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from './lib/drill-artifacts.mjs'
-import { makeAvailablePorts } from './lib/drill-runtime-helpers.mjs'
+import { makeAvailablePorts, withDevStubProviderInventory, withRoomWorkflows } from './lib/drill-runtime-helpers.mjs'
 import { historyOutlineText } from './lib/drill-history-outline.mjs'
+import { installDrillSkill, listDrillSkills } from './lib/drill-skills.mjs'
 import { resolveLocalRestartDrillPaths } from './lib/local-restart-drill-paths.mjs'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
@@ -162,11 +163,12 @@ async function waitForDaemon(LocalIpcClient, kernelUrl, localAuthEnvironment) {
   throw new Error(`daemon did not become ready: ${lastError?.message ?? lastError}`)
 }
 
-async function waitForState(client, getSessionStateRequest, sessionId, predicate, label, timeoutMs = 10_000) {
+async function waitForState(client, requests, sessionId, predicate, label, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs
   let lastSession = null
   while (Date.now() < deadline) {
-    lastSession = unwrap(await client.send(getSessionStateRequest(sessionId)), 'SessionState').session
+    const session = unwrap(await client.send(requests.getSessionStateRequest(sessionId)), 'SessionState').session
+    lastSession = await withRoomWorkflows(session, sessionId, (request) => client.send(request), requests)
     if (predicate(lastSession)) return lastSession
     await new Promise((resolve) => setTimeout(resolve, 250))
   }
@@ -232,7 +234,7 @@ async function main() {
   const ports = await makeAvailablePorts()
   const kernelUrl = `ws://127.0.0.1:${ports.kernelPort}`
   const daemonId = `m8-local-restart-${process.pid}-${Date.now()}`
-  const env = {
+  const env = withDevStubProviderInventory({
     ...process.env,
     CHARIOX_HOME: path.join(rootDir, 'chariox-home'),
     CHARIOX_LOG_DIR: path.join(rootDir, 'logs'),
@@ -244,9 +246,10 @@ async function main() {
     CHARIOX_CODEX_PORT: String(ports.codexPort),
     CHARIOX_CAPABILITY_ISOLATION_ROOT: path.join(rootDir, 'capabilities'),
     CHARIOX_DAEMON_ID: daemonId,
-    CHARIOX_DAEMON_SOCKET: path.join(rootDir, 'daemon.sock'),
+    // A Unix socket path has room for about 100 characters; the evidence folder is longer.
+    CHARIOX_DAEMON_SOCKET: path.join(os.tmpdir(), `m8-restart-${process.pid}.sock`),
     CHARIOX_SESSION_HISTORY_DIR: path.join(rootDir, 'history-jsonl'),
-  }
+  })
 
   let daemon = null
   let client = null
@@ -268,10 +271,8 @@ async function main() {
       endSessionRequest,
       getProviderRunRequest,
       getSessionHistoryOutlineRequest,
-      getSessionStateRequest,
       grantAgentExtensionRequest,
       installMcpServerRequest,
-      installSkillRequest,
       invokeWorkflowEndpointRequest,
       launchProviderRunRequest,
       listAgentsRequest,
@@ -334,11 +335,9 @@ async function main() {
         args: [mcpPath],
       },
     }))
-    await client.send(installSkillRequest(workspace, skillDir))
+    const skill = await installDrillSkill(client, skillDir)
     const grantedMcp = unwrap(await client.send(grantAgentExtensionRequest(workspace, workerAgent.id, 'mcp', 'm8_restart_echo')), 'AgentExtensionGranted').agent
-    const grantedSkill = unwrap(await client.send(grantAgentExtensionRequest(workspace, workerAgent.id, 'skill', 'm8-restart-skill')), 'AgentExtensionGranted').agent
     assert.equal(hasExtensionGrant(grantedMcp, 'mcp', 'm8_restart_echo'), true)
-    assert.equal(hasExtensionGrant(grantedSkill, 'skill', 'm8-restart-skill'), true)
 
     const providerRun = unwrap(
       await client.send(launchProviderRunRequest(sessionId, 'dev-stub', 'default', 'm8-restart-profile-model', 'low', workerAgent.id)),
@@ -373,7 +372,7 @@ async function main() {
 
     const preRestartState = await waitForState(
       client,
-      getSessionStateRequest,
+      requests,
       sessionId,
       (state) => state.active_provider_run_id != null
         && state.scheduler_state === 'Running'
@@ -411,7 +410,7 @@ async function main() {
 
     const restored = await waitForState(
       client,
-      getSessionStateRequest,
+      requests,
       sessionId,
       (state) => state.active_provider_run_id != null
         && activePromptForAgent(state, workerAgent.id)?.id === workflowPromptId
@@ -452,7 +451,8 @@ async function main() {
     assert.equal(restoredWorker.provider, 'dev-stub')
     assert.equal(restoredWorker.model, 'm8-restart-profile-model')
     assert.equal(hasExtensionGrant(restoredWorker, 'mcp', 'm8_restart_echo'), true)
-    assert.equal(hasExtensionGrant(restoredWorker, 'skill', 'm8-restart-skill'), true)
+    const skillKept = (await listDrillSkills(client)).some((candidate) => candidate.id === skill.id)
+    assert.equal(skillKept, true)
 
     const history = unwrap(await client.send(getSessionHistoryOutlineRequest(sessionId, [restoredWorker.id], 10)), 'SessionHistoryOutline')
     assert.equal(
@@ -479,7 +479,7 @@ async function main() {
       provider_configuration_preserved: restoredWorker.provider === 'dev-stub'
         && restoredWorker.model === 'm8-restart-profile-model',
       mcp_grant_preserved: hasExtensionGrant(restoredWorker, 'mcp', 'm8_restart_echo'),
-      skill_grant_preserved: hasExtensionGrant(restoredWorker, 'skill', 'm8-restart-skill'),
+      skill_catalog_preserved: skillKept,
       prompt_history_preserved: historyOutlineText(history, { includeUserPrompt: true }).includes(promptMarker),
       recall_index_preserved: search.events.length > 0,
     }
