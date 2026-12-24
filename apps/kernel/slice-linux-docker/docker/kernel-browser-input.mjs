@@ -403,8 +403,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         }
         if (input.kind === "press") {
           // Row 1448: only the way down. A display that does not take it leaves the press to its release (HeldPress).
-          await check(); await mirrorGuard?.(); clearLastClick();
-          if (nativePress && await nativeOnce(() => nativePress(input.x, input.y))) onDispatch?.();
+          await check(); await mirrorGuard?.();
+          if (nativePress && await nativeOnce(() => nativePress(input.x, input.y))) { clearLastClick(); onDispatch?.(); }
           return;
         }
         if (input.kind === "click") {

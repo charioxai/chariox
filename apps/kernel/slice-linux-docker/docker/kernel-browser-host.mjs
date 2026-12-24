@@ -13,7 +13,7 @@ import {REGION_KEYS,regionScreenshot} from './kernel-browser-screenshot-region.m
 import {saveResource} from './kernel-browser-save.mjs';
 import {waitForPage} from './kernel-browser-wait.mjs';
 import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
-import {captureVisiblePage,pngFallbackCommand,subscribeVisiblePage,visiblePageInputSource,viewerPageInputActive,nativeInputDocumentTarget} from './kernel-browser-page-display.mjs';
+import {captureVisiblePage,pngFallbackCommand,pressWithoutWindow,subscribeVisiblePage,visiblePageInputSource,viewerPageInputActive,nativeInputDocumentTarget} from './kernel-browser-page-display.mjs';
 import {reserveDisplay,maxDisplays} from './kernel-browser-display-admission.mjs';
 import { DesktopDisplay } from './kernel-desktop-display.mjs';
 import {displayGeometry as geometry,hostViewport,featureOn,chromeBandHeight,pageBound} from './kernel-browser-geometry.mjs';
@@ -2332,6 +2332,7 @@ export class KernelBrowserHost {
       const {regionInput,regionInputTarget}=await import('./kernel-browser-display-regions.mjs');
       return command.op==='display_input_target'?regionInputTarget(this,command,scope,signal):regionInput(this,command,scope,signal);
     }
+    if(command.op==='input'&&command.input?.kind==='press'&&!nativeDisplay) return pressWithoutWindow(this,command,scope,signal);
     if(command.op==='mirror_subscribe') {
       if (typeof command.tab_id === 'string') await this.wakeTarget(this.tabs.get(command.tab_id)?.target_id);
       return this.mirror.subscribe(command,scope);

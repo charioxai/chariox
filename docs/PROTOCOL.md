@@ -9935,14 +9935,17 @@ slider, a drag, a held arrow key or a game works as on the person's own screen.
   `text`.
 
 A way down passes every check of an ordinary click or key. While something is down the viewer sends `hold` once a second.
+A video that is not a crop of the browser's window has no button that can be held: there the kernel makes the ordinary click
+or drag of the press at its `up`. It does the same when a press began and ended while the page was too busy to take input.
+
 The kernel lets go by itself, without a click and without a letter, when three seconds pass without a word, the viewer
 closes or sends `cancel` (its window or field lost the focus), the page or the Tab changes, the display is replaced, or
 control goes to someone else. A button is then let go away from its place; Space, whose way up presses a button that has the
 focus, goes up without that press. A repeat, a `hold` or an `up` for something that is not held does nothing.
 
-A `kernel_browser_frame` event whose `frame` is `{"ended":true}`, sealed like every frame, says that this display stream is
-over: its source failed and no picture follows. The viewer closes it and opens the next one, without waiting for the reply to
-its next acknowledgement.
+A `kernel_browser_frame` event whose `frame` is `{"ended":true,subscription_id,sequence}`, sealed and numbered like every
+frame, says that this display stream is over: its source failed and no picture follows. The viewer closes it and opens the
+next one, without waiting for the reply to its next acknowledgement.
 
 A `down` refused as a stale reference had no effect; the viewer sends the whole `click`, `drag`, `key` or `text` instead.
 Older kernels refuse both kinds, so the web sends them only to kernels at 1093 or later and whole inputs to all others.

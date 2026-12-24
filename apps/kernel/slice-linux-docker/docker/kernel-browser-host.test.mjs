@@ -7042,3 +7042,20 @@ test("row 1462: agent open and navigate report DNS, connection, and HTTP load fa
   assert.ok(pageNavigateCount >= 4);
   releaseSlowHumanNavigate?.();
 }));
+
+// Row 1448: a display that is no crop of the browser's window (no H.264, no desktop, a background Tab) names no binding. Its
+// presses reach the page as the ordinary click or drag of their release, and two quick ones are a double click.
+test('Row 1448: without a window crop a press is the click or drag of its release',()=>using(async({host,sent})=>{
+ const opened=await host.request({op:'open',url:'about:blank'}),tab=opened.tabs[0];
+ const mouse=()=>sent.splice(0).filter(x=>x.method==='Input.dispatchMouseEvent').map(x=>[x.params.type,x.params.x,x.params.clickCount]);
+ const press=(phase,id,x=40,more={})=>host.request({op:'input',_display_input:true,tab_id:tab.tab_id,generation:opened.generation,document_id:tab.document_id,input:{kind:'press',phase,press:id,x,y:60},...more});
+ sent.length=0;await press('down',1);await press('hold',1);assert.deepEqual(mouse(),[],'nothing is pressed yet');
+ await press('up',1);assert.deepEqual(mouse(),[['mousePressed',40,1],['mouseReleased',40,1]]);
+ await press('up',1);assert.deepEqual(mouse(),[],'a second release does nothing');
+ await press('down',2);await press('up',2);assert.deepEqual(mouse(),[['mousePressed',40,2],['mouseReleased',40,2]],'a double click stays one');
+ await press('down',3);await press('move',3,90);await press('up',3,120);
+ const drag=mouse();assert.equal(drag[0][0],'mousePressed');assert.equal(drag.at(-1)[0],'mouseReleased');assert.deepEqual([drag[0][1],drag.at(-1)[1]],[40,120]);
+ await press('down',4);await press('cancel',4);await press('up',4);assert.deepEqual(mouse(),[]);assert.equal(host.heldPress.entry,null);
+ for(const more of [{_agent_input:true},{_display_input:undefined}])await assert.rejects(press('down',5,40,more),error=>error.code==='user_domain_not_granted');
+ await assert.rejects(press('down',6,1_000_000),error=>error.code==='user_domain_stale_reference');assert.deepEqual(mouse(),[]);
+}));

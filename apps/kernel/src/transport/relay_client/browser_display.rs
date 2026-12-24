@@ -1027,7 +1027,7 @@ mod pump_move_tests {
             serde_json::json!({
                 "event": "kernel_browser_frame",
                 "subscription_id": display,
-                "frame": {"ended": true},
+                "frame": {"ended": true, "subscription_id": display, "sequence": 5},
             })
         );
         timeout(Duration::from_secs(2), running)

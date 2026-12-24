@@ -15,7 +15,7 @@ export const PRESS_KINDS = ['down', 'move', 'hold', 'up', 'cancel'];
 export const PRESS_SILENCE_MS = 3000;
 /** How long the page may take to be told that the click of a forced release is not one. */
 const SWALLOW_MS = 100;
-const DRAG_PX = 5;
+export const DRAG_PX = 5;
 
 const place = value => Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000;
 export const validPress = input => PRESS_KINDS.includes(input?.phase) && Number.isSafeInteger(input.press) && input.press > 0 && place(input.x) && place(input.y);
@@ -65,6 +65,9 @@ export class HeldPress {
     if (entry) { clearTimeout(entry.timer); this.entry = null; }
     return entry;
   }
+
+  /** The ordinary click or drag of a press that was never held did not reach the page yet: its release may try again. */
+  giveBack(entry) { this.entry ??= entry; }
 
   /** Lets go because of something other than the person's release. Never throws; twice is once. */
   async end(reason) {

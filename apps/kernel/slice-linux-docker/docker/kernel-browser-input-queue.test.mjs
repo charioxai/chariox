@@ -142,3 +142,63 @@ test('Row 1449: stop() aborts in-flight submit attempts and active draining retr
  releaseAttempt();
  await assert.rejects(inFlight, { code: 'browser_cdp_timeout' });
 });
+
+// Row 1448: a held button while the page's renderer is busy. `entries` are what the page heard, in order.
+function pressing({ busyFor = Infinity, limit } = {}) {
+  const ran = [], state = { busy: true };
+  const run = async (command, options) => {
+    if (command.binding_id) return queue.submit('terminal:a', { ...command, binding_id: undefined }, { signal: options.signal }); // as a window crop does
+    if (state.busy) throw busy();
+    ran.push(command.input.kind === 'press' ? [command.input.phase, command.input.x] : [command.input.kind, command.input.x ?? command.input.key]); return { ok: true };
+  };
+  const queue = new BusyInputQueue(run, () => ({ parked: true }), { retryMs: 5, ...(limit ? { limit } : {}) });
+  const send = (input, binding_id = 'crop') => queue.submit('terminal:a', { tab_id: 't', binding_id, input }, {});
+  const press = (phase, x = 10, id = 1) => send({ kind: 'press', phase, press: id, x, y: 10 });
+  const drained = async () => { state.busy = false; for (let n = 0; n < 200 && queue.queues.size; n++) await new Promise(resolve => setTimeout(resolve, 5)); return ran; };
+  return { queue, send, press, drained, ran };
+}
+
+test('Row 1448: a long drag on a busy page keeps its release, and what is typed after it finds room', async () => {
+  const { press, send, drained, queue } = pressing();
+  await press('down'); // refused as busy: the first in the queue, and tried again from there
+  queue.queues.values().next().value.active = queue.queues.values().next().value.entries[0];
+  for (let x = 11; x <= 50; x++) await press('move', x);
+  await press('hold', 50); await press('up', 60);
+  for (const key of 'hello') await send({ kind: 'key', key });
+  assert.equal(queue.parked('terminal:a'), 9, 'down, two moves, up and five keys');
+  queue.queues.values().next().value.active = null;
+  assert.deepEqual(await drained(), [['down', 10], ['move', 11], ['move', 50], ['up', 60], ['key', 'h'], ['key', 'e'], ['key', 'l'], ['key', 'l'], ['key', 'o']]);
+});
+
+test('Row 1448: a press that is over before the page could hear of it goes out as one click or drag', async () => {
+  const click = pressing();
+  await click.send({ kind: 'key', key: 'a' }); await click.press('down'); await click.press('hold'); await click.press('up', 12); await click.send({ kind: 'key', key: 'b' });
+  assert.deepEqual(await click.drained(), [['key', 'a'], ['click', 10], ['key', 'b']]);
+  const drag = pressing();
+  await drag.send({ kind: 'key', key: 'a' }); await drag.press('down'); for (let x = 11; x < 60; x++) await drag.press('move', x); await drag.press('up', 60);
+  assert.deepEqual(await drag.drained(), [['key', 'a'], ['drag', 10]]);
+  const back = pressing();
+  await back.send({ kind: 'key', key: 'a' }); await back.press('down'); for (const x of [11, 40, 90, 40, 11]) await back.press('move', x); await back.press('up', 10);
+  assert.deepEqual(await back.drained(), [['key', 'a'], ['drag', 10]], 'a way there and back is no click');
+  const given = pressing();
+  await given.send({ kind: 'key', key: 'a' }); await given.press('down'); await given.press('move', 40); await given.press('cancel', 40);
+  assert.deepEqual(await given.drained(), [['key', 'a']]);
+});
+
+test('Row 1448: a button that waited its turn goes down before its own release', async () => {
+  const { press, send, drained, queue } = pressing();
+  await send({ kind: 'key', key: 'a' }); await press('down');
+  const line = queue.queues.values().next().value, [key, down] = line.entries;
+  line.active = down; await press('up', 10); line.active = null; // the finger went up while the kernel tried the way down
+  assert.deepEqual(line.entries.map(entry => entry.command.input.phase ?? 'key'), ['key', 'down', 'up']); assert.equal(line.entries[0], key);
+  assert.deepEqual(await drained(), [['key', 'a'], ['down', 10], ['up', 10]]);
+});
+
+test('Row 1448: the end of a press finds room in a full queue, and no other input does', async () => {
+  const { press, send, drained, queue } = pressing({ limit: 3 });
+  await press('down'); const line = queue.queues.values().next().value; line.active = line.entries[0];
+  await send({ kind: 'key', key: 'a' }); await send({ kind: 'key', key: 'b' });
+  await assert.rejects(send({ kind: 'key', key: 'c' }), /queue full/);
+  await press('up', 10); line.active = null;
+  assert.deepEqual(await drained(), [['down', 10], ['key', 'a'], ['key', 'b'], ['up', 10]]);
+});

@@ -2,6 +2,8 @@
 // renderer-bound fences (document, focus, sensitive-field reads). A fence that timed out before anything was
 // dispatched reached no page, so the input waits here in order and is admitted through the same fences once the
 // renderer answers. Input that may have been dispatched is never parked, so nothing is typed twice.
+import { DRAG_PX, pressAsWhole } from './kernel-browser-held-press.mjs';
+
 const LIMIT = 32, TTL_MS = 60_000, STALE_MS = 3_000;
 
 export const markDispatched = error => { if (error && typeof error === 'object') error.afterDispatch = true; return error; };
@@ -20,6 +22,11 @@ const typed = command => ['text', 'key', 'keystroke'].includes(command.input?.ki
 const sameScroll = (a, b) => a.input?.kind === 'scroll' && b.input?.kind === 'scroll' && a.tab_id === b.tab_id && a.document_id === b.document_id
   && a.binding_id === b.binding_id && a.input.x === b.input.x && a.input.y === b.input.y;
 
+// Row 1448: what belongs to one press of the person's button.
+const pressOf = command => command.input?.kind === 'press' ? command.input : null;
+const samePress = (a, b) => pressOf(a) !== null && pressOf(b) !== null && a.tab_id === b.tab_id && a.input.press === b.input.press;
+const rests = input => input.phase === 'move' || input.phase === 'hold', ends = input => input.phase === 'up' || input.phase === 'cancel';
+
 export class BusyInputQueue {
   // `lane` names the surface an input acts on (the page, or Chrome's own band): each observer has one queue per lane, so an
   // input that waits for the page's renderer never holds back the band's keys, which do not depend on it.
@@ -32,6 +39,9 @@ export class BusyInputQueue {
 
   async submit(key, command, options) {
     const slot = `${key}\0${this.lane(command)}`, queue = this.queues.get(slot);
+    // An input of a window crop asks again for the page's own input it is made of. When it waited here, that is its own turn,
+    // not a new place at the end: there a press would go down behind its own release, and in a full queue nothing would move.
+    if (queue?.active && options?.signal && options.signal === queue.active.abort.signal) return this.run(command, options);
     if (queue) return this.park(queue, command, options);
     // The first attempt is in no queue yet: a retirement that lands while its fence waits aborts it here and keeps it from parking.
     const attempt = { key, command, abort: new AbortController() };
@@ -52,7 +62,26 @@ export class BusyInputQueue {
       last.command = { ...last.command, input: { ...last.command.input, delta_x: (last.command.input.delta_x ?? 0) + (command.input.delta_x ?? 0), delta_y: (last.command.input.delta_y ?? 0) + (command.input.delta_y ?? 0) } };
       return this.reply(command, options);
     }
-    if (queue.entries.length >= this.limit) throw cause ?? Object.assign(Error('MP-08: busy page input queue full'), { code: 'browser_cdp_timeout' });
+    const press = pressOf(command);
+    const before = queue.entries.at(-2), waits = entry => entry && entry !== queue.active && samePress(entry.command, command) && rests(entry.command.input);
+    if (press && rests(press) && waits(last) && waits(before)) { // where the finger is now and the place farthest from it: a way there and back stays a drag
+      const away = entry => Math.hypot(entry.command.input.x - press.x, entry.command.input.y - press.y), moves = last.command.input.phase === 'move' || press.phase === 'move';
+      if (away(last) > away(before)) before.command = last.command;
+      last.command = { ...command, input: { ...press, phase: moves ? 'move' : 'hold' } };
+      return this.reply(command, options);
+    }
+    const down = press && ends(press) ? queue.entries.find(entry => entry !== queue.active && samePress(entry.command, command) && entry.command.input.phase === 'down') : null;
+    if (down) { // The button is up again before the page could hear that it went down: one ordinary click or drag, or nothing.
+      const { x, y } = down.command.input, own = queue.entries.filter(entry => samePress(entry.command, command));
+      const moved = own.some(entry => Math.hypot(entry.command.input.x - x, entry.command.input.y - y) >= DRAG_PX);
+      queue.entries = queue.entries.filter(entry => !own.includes(entry));
+      if (press.phase === 'cancel') { this.event('input_dropped'); return this.reply(command, options); }
+      down.command = { ...down.command, input: pressAsWhole({ x, y, moved }, press) };
+      queue.entries.push(down);
+      return this.reply(command, options);
+    }
+    // The end of a press always finds room: without it the page would keep the button down.
+    if (queue.entries.length >= (press && ends(press) ? 2 * this.limit : this.limit)) throw cause ?? Object.assign(Error('MP-08: busy page input queue full'), { code: 'browser_cdp_timeout' });
     const abort = new AbortController();
     queue.entries.push({ command, options: { ...options, signal: abort.signal }, abort, expires: Date.now() + this.ttlMs });
     this.event('input_parked', cause);

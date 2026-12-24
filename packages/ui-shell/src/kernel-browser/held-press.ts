@@ -74,7 +74,9 @@ export function pressSender<Target>(options: {
       stop(press)
       press.up = value
       if (press.refused) whole(press, value)
-      else quiet(press, value)
+      // On a video without a button of its own the release is the whole click: when it fails, the person hears of it like of
+      // every click. A page or video that went away under the press answers as stale, and that is no fault.
+      else if (press.target !== undefined) void options.send(press.target, value).catch(error => { if (!options.refusedUnsent(error)) options.failed(error) })
     },
     cancel,
   }

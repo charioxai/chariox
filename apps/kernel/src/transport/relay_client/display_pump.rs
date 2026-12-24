@@ -654,8 +654,15 @@ async fn end(
 ) {
     crate::transport::kernel_browser_display::pump_failed(error);
     pump.with(|state| state.failed = true);
-    if let Ok(event) = seal(route, private_key, serde_json::json!({ "ended": true })) {
-        pump.push(last_sent + 1, event).await;
+    // It names its stream and its place like every frame: the viewer checks both before it hands an event on.
+    let sequence = last_sent + 1;
+    let frame = serde_json::json!({
+        "ended": true,
+        "subscription_id": route.display_id,
+        "sequence": sequence,
+    });
+    if let Ok(event) = seal(route, private_key, frame) {
+        pump.push(sequence, event).await;
     }
 }
 

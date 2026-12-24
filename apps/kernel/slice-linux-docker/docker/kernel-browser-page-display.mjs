@@ -229,7 +229,7 @@ async function pressVisiblePage(host,stream,command,scope,signal){
  if(input.phase==='cancel'){await held.end('viewer');return state();}
  const entry=held.take(),tab=host.tabs.get(command.tab_id);
  // Never held: the ordinary click or drag of the whole press, with every check of its own.
- if(!entry.source){const whole=pressAsWhole(entry,input);return inputVisiblePage(host,stream,{...command,input:whole},scope,signal);}
+ if(!entry.source)return wholePress(held,entry,input,whole=>inputVisiblePage(host,stream,{...command,input:whole},scope,signal));
  try{
   await host.popupEvidence.capture(host.browser,tab,popupActionId(command),async beginDispatch=>{
    const ended=beginDispatch();
@@ -239,6 +239,29 @@ async function pressVisiblePage(host,stream,command,scope,signal){
  }catch(error){if(error?.code!=='native_input_uncertain')throw error;}
  const timer=setTimeout(()=>{void host.reconcile().catch(()=>{});},25);timer.unref?.();
  return state();
+}
+async function wholePress(held,entry,input,run){
+ try{return await run(pressAsWhole(entry,input));}
+ catch(error){if(error?.afterDispatch!==true)held.giveBack(entry);throw error;}
+}
+// A video that is not a crop of the browser's window (no H.264, no desktop, a background Tab) has no button that can be held:
+// the kernel keeps where the press began and makes the ordinary click or drag of it at the release.
+export async function pressWithoutWindow(host,command,scope,signal){
+ const held=host.heldPress,input=command.input,tab=host.ownedTab(command),state=()=>host.observe(host.tabState(),null,scope);
+ if(command._agent_input||command.focused_agent||command._display_input!==true)throw new UserDomainRefusal('not_granted');
+ if(!validPress(input))throw new Error('MD-2: unsupported input');
+ if(typeof command.document_id==='string'&&command.document_id!==tab.document_id)refuse();
+ if(input.phase==='down'){
+  const page=host.pageSize(tab.tab_id);
+  if(input.x>=page.width||input.y>=page.height)refuse();
+  await held.end('second');
+  held.start({scope,tab,input,source:null});
+  return state();
+ }
+ if(!held.is(scope,tab.tab_id,input))return state();
+ if(input.phase==='cancel'||held.entry.document_id!==tab.document_id){await held.end(input.phase==='cancel'?'viewer':'page');return state();}
+ if(input.phase!=='up'){if(input.phase==='move')held.move(input);else held.touch();return state();}
+ return wholePress(held,held.take(),input,whole=>host.request({...command,input:whole,observed_by:scope},{signal}));
 }
 function dispatchVisiblePage(host,stream,command,scope,signal){
  const {binding_id,sequence,region_document_id,...page}=command,input=command.input;

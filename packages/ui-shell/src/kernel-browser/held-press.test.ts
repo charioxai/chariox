@@ -47,6 +47,14 @@ test("a given-up press never comes back as a click, and an uncertain down is nev
   assert.deepEqual(lost.whole, []); assert.equal(lost.failed.length, 1)
 })
 
+test("a release that fails is told, one for a video that went away is not", async () => {
+  for (const [error, told] of [[Error("busy"), 1], [retired, 0]] as const) {
+    const { presses, whole, failed } = sender(input => input.phase === "up" ? Promise.reject(error) : Promise.resolve())
+    presses.input(at("down")); await settled(); presses.input(at("up")); await settled()
+    assert.deepEqual(whole, []); assert.equal(failed.length, told, error.message)
+  }
+})
+
 test("no video takes the way down: the press goes out whole after its way up, but never on another page", () => {
   const { presses, sent, whole, view } = sender()
   view.target = undefined
