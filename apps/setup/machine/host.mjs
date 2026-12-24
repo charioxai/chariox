@@ -29,6 +29,7 @@ const attachment = (path, space) => `^${space}*(profile${space}+[^{]+${space}+)?
 // Every step an administrator must take, as one program behind one sudo, so sudo asks at most once.
 // "-" leaves a step out. Its exit codes start at 40: sudo itself ends with 1 when it refuses.
 export const PREPARE = `
+umask 022
 PATH="$PATH:/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL=C DEBIAN_FRONTEND=noninteractive
 export PATH LC_ALL DEBIAN_FRONTEND
 manager=$1 bwrap=$2 linger=$3 profiles=$4 text=$5 attached=$6 limit=$7

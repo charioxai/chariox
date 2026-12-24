@@ -110,10 +110,11 @@ test("Setup leaves someone else's profile and any other protection as they are",
 async function steps(t, apt) {
   const dir = await folder(t), bin = join(dir, "bin"), profiles = join(dir, "apparmor.d"), log = join(dir, "calls")
   await mkdir(bin); await mkdir(profiles); await writeFile(log, "")
-  await tool(bin, "apt-get", `echo "apt-get $1" >>${log}\n${apt}`)
+  await tool(bin, "apt-get", `echo "apt-get $1" >>${log}\n[ "$(umask)" = 0022 ] || exit 9\n${apt}`)
   await tool(bin, "sleep", `echo sleep >>${log}`)
   for (const name of ["apparmor_parser", "loginctl"]) await tool(bin, name, `echo "${name} $*" >>${log}`)
-  const run = (script, args) => spawnSync("/bin/sh", ["-c", script, "chariox-setup", ...args], { encoding: "utf8", timeout: 20_000, env: { PATH: `${bin}:/usr/bin:/bin` } })
+  // The install script sets this umask for its own files; the system's files must stay readable.
+  const run = (script, args) => spawnSync("/bin/sh", ["-c", `umask 077\n${script}`, "chariox-setup", ...args], { encoding: "utf8", timeout: 20_000, env: { PATH: `${bin}:/usr/bin:/bin` } })
   const text = bubblewrapProfile("/usr/bin/bwrap")
   const prepare = (limit = "600") => run(PREPARE, ["apt-get", "/usr/bin/bwrap", "kim", profiles, text, '^[[:space:]]*(profile[[:space:]]+[^{]+[[:space:]]+)?"?/usr/bin/bwrap"?[[:space:]]*(flags|xattrs|[(]|[{])', limit])
   return { dir, bin, profiles, text, run, prepare, file: join(profiles, "chariox-bwrap"), calls: async () => (await readFile(log, "utf8")).trim().split("\n") }
