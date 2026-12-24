@@ -3233,7 +3233,9 @@ Rules:
   The message to `requester` says how the call ended and nothing of what was said.
   Local 1077: `Call` with `command: { op: "delete", call_id }` deletes one ended call: its entry, its text and its
   notices. The answer is `{ event: "deleted", call_id }`, also when the call was deleted before. An open call answers
-  `call_still_open`. Only the person may ask, never an agent, and not while the phone is locked.
+  `call_still_open`. An agent may send it in a turn that the person's message began; otherwise it gets
+  `call_delete_not_asked`, while the phone is locked `call_text_locked`, and outside Chariox
+  `call_delete_only_in_chariox`.
   `CallServiceStatus.deleted_calls` counts the deletions (absent while there are none); a client that shows the
   call list reads it again when the number changes.
   Local 1081: once the phone's Vault was open, the words of a call (its text, the summary, the instruction and what

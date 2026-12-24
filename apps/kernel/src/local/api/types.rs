@@ -935,7 +935,8 @@ pub use workspace::*;
 /// to a kernel that advertises `person_asked_v1`; refusals `call_text_locked`, `call_text_not_asked` and, for an agent
 /// outside Chariox, `call_text_only_in_chariox`.
 /// Local 1077 (row 1802, relay peer unchanged): the person deletes one ended call: `CallCommand::Delete`,
-/// `CallResult::Deleted` and `CallServiceStatus.deleted_calls`.
+/// `CallResult::Deleted` and `CallServiceStatus.deleted_calls`. An agent may when the person asked in its turn; else
+/// `call_delete_not_asked`, `call_text_locked` or, for an agent outside Chariox, `call_delete_only_in_chariox`.
 /// Local 1081 (row 1802, relay peer unchanged): the words of a call are kept locked and read only while the person's
 /// Vault is open: optional `CallSnapshot.text_locked` (`CallTextLock`) and `CallServiceStatus.texts_locked`.
 /// Row 1968, in the same number: a text message is locked the same way once it was read or sent; optional
