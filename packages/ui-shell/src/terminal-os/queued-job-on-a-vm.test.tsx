@@ -12,6 +12,7 @@ import { initialShellState } from "@chariox/terminal-os-model"
 import { RemoteJobsContext } from "./data/remote-jobs-context.js"
 import { RoomWork } from "./room-work.js"
 import { runShellUiAction, shellUiControl, type ShellUiContext } from "./ui-actions/shell-ui-actions.js"
+import { shellUiDeclarations } from "./ui-actions/shell-ui-catalogue.js"
 
 test("the person's click on Run on a VM moves the waiting command, and the button is named as the person's alone", async t => {
   const dom = new JSDOM('<!doctype html><main class="terminal-os"><div class="shell"><div id="app"></div></div></main>')
@@ -33,7 +34,7 @@ test("the person's click on Run on a VM moves the waiting command, and the butto
   assert.deepEqual(started, [["r", "p"]])
 })
 
-test("room.job from an agent neither orders a machine nor stops the command when it asks for run_remotely", async () => {
+test("room.job offers an agent no paid machine, and stops a command only when asked to stop it", async () => {
   const kernel = {
     id: "k1" as KernelId, name: "b3", machineName: null, lastSeenAt: null, connectivity: { state: "connected", protocol: 1060 },
     connectivityLabel: "", machinePresence: "online", availability: { listed: true }, roomList: "ready", unreadAgentCount: 0,
@@ -43,9 +44,12 @@ test("room.job from an agent neither orders a machine nor stops the command when
   const context = {
     state: initialShellState(), change: () => {}, outline: [kernel], currentKernel: kernel,
     navigator: { requestKernel: async (_kernel: KernelId, request: object) => { done.push(Object.keys(request)[0]!); return { SessionProcessesStopped: {} } } },
-    startRemoteJob: async () => { done.push("ordered a machine") },
   } as unknown as ShellUiContext
+  const job = shellUiDeclarations.find(declaration => declaration.name === "room.job")!
+  assert.deepEqual((job.inputSchema.properties as unknown as { readonly action?: { readonly enum?: readonly string[] } }).action?.enum, ["show_in_machines", "stop"])
   const invoke = async (action: string) => runShellUiAction(context, "room.job", { room: "Build", process_id: "job-1", action })
-  await assert.rejects(invoke("run_remotely"), (error: { code?: string; message?: string }) => error.code === "person_only" && /chariox\.machines\.acquire/.test(error.message ?? ""))
-  assert.deepEqual(done, [], "nothing was ordered and the command still waits")
+  await assert.rejects(invoke("run_remotely"), { code: "invalid_input" })
+  assert.deepEqual(done, [], "the command still waits")
+  assert.deepEqual(await invoke("stop"), { room: "Build", process_id: "job-1", stopped: true })
+  assert.deepEqual(done, ["StopSessionProcesses"])
 })

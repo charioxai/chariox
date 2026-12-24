@@ -1977,11 +1977,6 @@ export const shellUiDeclarations = [
           "minLength": 1,
           "maxLength": 200
         },
-        "agent": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 200
-        },
         "process_id": {
           "type": "string",
           "minLength": 1,

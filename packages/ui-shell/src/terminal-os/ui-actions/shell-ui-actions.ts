@@ -1127,8 +1127,7 @@ export function runShellUiAction(context: ShellUiContext, action: string, input:
         context.openMachinesRow(processId)
         return { room: entry.room.title, process_id: processId, action: actionArg }
       }
-      // An older kernel still lets "run_remotely" through: it must neither order a paid machine nor stop the command.
-      if (actionArg !== "stop") fail("person_only", `Only the person can do "${actionArg}" with a process. Ask for a machine of your own with chariox.machines.acquire`)
+      if (actionArg !== "stop") fail("invalid_input", `A process takes show_in_machines or stop, not "${actionArg}"`)
       return stopRoomProcess(context.navigator, kernel.id, entry.room.id, processId).then(result => {
         if (!result.ok) fail(result.code, result.reason)
         return { room: entry.room.title, process_id: processId, stopped: true }
