@@ -121,7 +121,11 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
       setActionError(null)
       return
     }
-    if (connectedSsid !== null && connectedSsid !== actionError.connectedAtError) {
+    if (
+      connectedSsid !== null
+      && actionError.connectedAtError !== undefined
+      && connectedSsid !== actionError.connectedAtError
+    ) {
       setActionError(null)
     }
   }, [actionError, connectedSsid, wifi.state?.enabled, wifi.state?.radio_available])
@@ -144,45 +148,48 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
   )
 
   const handleToggle = async (enabled: boolean) => {
+    const connectedAtError = connectedSsidRef.current
     setActionError(null)
     const outcome = await wifi.setEnabled(enabled)
     if (!outcome.ok) {
       setActionError({
         message: outcome.message,
-        connectedAtError: connectedSsidRef.current,
+        connectedAtError,
         retry: () => { void handleToggle(enabled) },
       })
     }
   }
 
   const handleScan = async () => {
+    const connectedAtError = connectedSsidRef.current
     setActionError(null)
     const outcome = await wifi.scan()
     if (!outcome.ok) {
       setActionError({
         message: outcome.message,
-        connectedAtError: connectedSsidRef.current,
+        connectedAtError,
         retry: () => { void handleScan() },
       })
     }
   }
 
   const checkStatus = async () => {
+    const connectedAtError = connectedSsidRef.current
     setActionError(null)
     const result = await wifi.refresh()
     if (!result.ok) {
-      setActionError({ message: result.message, connectedAtError: connectedSsidRef.current, checkStatus: true })
+      setActionError({ message: result.message, connectedAtError, checkStatus: true })
     }
   }
 
   const join = async (ssid: string, choice?: WifiJoinChoice) => {
+    const connectedAtError = connectedSsidRef.current
     setActionError(null)
     setChooseSsid(null)
     setDetailSsid(null)
     closePasswordForm()
     const outcome = await wifi.connect(ssid, choice)
     if (outcome.ok) return
-    const connectedAtError = connectedSsidRef.current
     const recovery = wifiRecovery(outcome.code)
     if (recovery === "choose") {
       setSelectedId("")
@@ -223,11 +230,11 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
       return
     }
     const replaceId = target.replaceId ?? (target.update && vaultEntries.length === 1 ? vaultEntries[0]!.id : null)
+    const connectedAtError = connectedSsidRef.current
     closePasswordForm()
     setActionError(null)
     const outcome = await wifi.connectWithPassword(target.ssid, raw, replaceId)
     if (outcome.ok) return
-    const connectedAtError = connectedSsidRef.current
     const meta = { ssid: target.ssid, allowWhileConnected: target.update === true, connectedAtError }
     const recovery = wifiRecovery(outcome.code)
     if (recovery === "unlock") {
@@ -260,6 +267,7 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
   const confirmForget = async () => {
     if (!forgetTarget) return
     const target = forgetTarget
+    const connectedAtError = connectedSsidRef.current
     setActionError(null)
     const outcome = await wifi.forget(target.ssid)
     if (outcome.ok) {
@@ -268,7 +276,7 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
       return
     }
     setForgetTarget(null)
-    setActionError({ message: outcome.message, retry: () => setForgetTarget(target) })
+    setActionError({ message: outcome.message, connectedAtError, retry: () => setForgetTarget(target) })
   }
 
   const state = wifi.state

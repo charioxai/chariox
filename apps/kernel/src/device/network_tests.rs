@@ -58,6 +58,8 @@ enum Joins {
     AskForAnotherPassword,
     /// The network refuses the password and NetworkManager finds nobody to ask.
     FindNobodyToAsk,
+    /// Trailing teardown signals from a previous attempt arrive before this attempt enters CONFIG.
+    TrailingFailureThenWork,
     Fail(u32),
     NeverEnd,
 }
@@ -73,6 +75,12 @@ impl Joins {
                 (NEED_AUTH, 0),
                 (FAILED, NO_SECRETS),
                 (DISCONNECTED, 0),
+            ],
+            Self::TrailingFailureThenWork => vec![
+                (FAILED, NO_SECRETS),
+                (DISCONNECTED, 0),
+                (CONFIG, 0),
+                (ACTIVATED, 0),
             ],
             Self::Fail(reason) => vec![(CONFIG, 0), (FAILED, reason), (DISCONNECTED, 0)],
             Self::NeverEnd => vec![(CONFIG, 0)],
@@ -1700,5 +1708,169 @@ async fn never_used_saved_network_with_wrong_key_asks_immediately() {
         .await
         .unwrap_err();
     assert_eq!(code(err).0, "wifi_password_wrong");
+    assert_eq!(phone.world().activated.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_kmsg_falls_back_to_link_health_self_disconnect_without_reusing_it() {
+    let phone = phone(Setup::default()).await;
+    phone.world().join_sequence = VecDeque::from([Joins::FindNobodyToAsk, Joins::Work]);
+    let health_file = phone._temp.path().join("link-health.json");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::write(
+        &health_file,
+        serde_json::json!({
+            "wifi_self_disconnect_at_ms": now_ms + 5_000,
+            "wifi_self_disconnect_bssid": "02:00:00:00:00:00",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bus = phone._bus.connect().await;
+    let wifi = super::network::Wifi::new(&bus, Duration::from_secs(2))
+        .with_kmsg_path(phone._temp.path().join("no-kmsg"))
+        .with_test_hooks(health_file.clone(), None);
+    let state = wifi
+        .run(
+            WifiCommand::Connect {
+                ssid: "Home".into(),
+                selection_id: None,
+                password_ref: None,
+                request_password: false,
+            },
+            |_, _| async { Ok(None) },
+        )
+        .await
+        .expect("link-health.json self-disconnect fallback should recover on the other AP");
+    assert!(state
+        .networks
+        .iter()
+        .any(|n| n.ssid == "Home" && n.connected));
+    assert_eq!(phone.world().activated.len(), 2);
+    assert_eq!(phone.world().activated[1].2, ap_path(1).to_string());
+
+    // The same timestamp must not be consumed a second time when later retries fail with a real wrong key.
+    phone.world().activated.clear();
+    phone.world().join_sequence = VecDeque::from([
+        Joins::FindNobodyToAsk,
+        Joins::FindNobodyToAsk,
+        Joins::FindNobodyToAsk,
+        Joins::FindNobodyToAsk,
+    ]);
+    let wifi2 = super::network::Wifi::new(&bus, Duration::from_secs(2))
+        .with_kmsg_path(phone._temp.path().join("no-kmsg"))
+        .with_test_hooks(health_file, None);
+    let err = wifi2
+        .run(
+            WifiCommand::Connect {
+                ssid: "Home".into(),
+                selection_id: None,
+                password_ref: None,
+                request_password: false,
+            },
+            |_, _| async { Ok(None) },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(err).0, "wifi_password_wrong");
+    // 1 self-disconnect retry + 3 non-self failures (first non-self is retry #1).
+    assert_eq!(phone.world().activated.len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trailing_failed_signal_from_first_attempt_does_not_abort_retry_attempt() {
+    let phone = phone(Setup::default()).await;
+    phone.world().join_sequence =
+        VecDeque::from([Joins::AskForAnotherPassword, Joins::TrailingFailureThenWork]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_hook = calls.clone();
+    let hook = Arc::new(move || {
+        if calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+            Some(Some("02:00:00:00:00:00".to_owned()))
+        } else {
+            None
+        }
+    });
+    let bus = phone._bus.connect().await;
+    let wifi = super::network::Wifi::new(&bus, Duration::from_secs(2))
+        .with_test_hooks(PathBuf::from("/nonexistent/link-health.json"), Some(hook));
+    let state = wifi
+        .run(
+            WifiCommand::Connect {
+                ssid: "Home".into(),
+                selection_id: None,
+                password_ref: None,
+                request_password: false,
+            },
+            |_, _| async { Ok(None) },
+        )
+        .await
+        .expect("trailing no-secrets from attempt 1 must not abort attempt 2");
+    assert!(state
+        .networks
+        .iter()
+        .any(|n| n.ssid == "Home" && n.connected));
+    assert_eq!(phone.world().activated.len(), 2);
+    assert_eq!(phone.world().activated[1].2, ap_path(1).to_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_health_auth_ask_scoped_to_another_network_does_not_suppress_retries() {
+    let phone = phone(Setup {
+        joins: Joins::FindNobodyToAsk,
+        ..Setup::default()
+    })
+    .await;
+    let health_file = phone._temp.path().join("link-health.json");
+    std::fs::write(
+        &health_file,
+        r#"{"wifi_auth_ask": true, "wifi_auth_ask_connection": "OtherNet"}"#,
+    )
+    .unwrap();
+    let no_self_disc = Arc::new(|| None);
+    let bus = phone._bus.connect().await;
+    let wifi = super::network::Wifi::new(&bus, Duration::from_secs(2))
+        .with_test_hooks(health_file.clone(), Some(no_self_disc.clone()));
+    let err = wifi
+        .run(
+            WifiCommand::Connect {
+                ssid: "Home".into(),
+                selection_id: None,
+                password_ref: None,
+                request_password: false,
+            },
+            |_, _| async { Ok(None) },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(err).0, "wifi_password_wrong");
+    assert_eq!(phone.world().activated.len(), 3);
+    // Attempt 1 used "/" (strongest AP = ap_path(1)); attempt 2 should prefer the other AP (ap_path(0)).
+    assert_eq!(phone.world().activated[1].2, ap_path(0).to_string());
+
+    std::fs::write(
+        &health_file,
+        r#"{"wifi_auth_ask": true, "wifi_auth_ask_connection": "Home"}"#,
+    )
+    .unwrap();
+    phone.world().activated.clear();
+    let wifi2 = super::network::Wifi::new(&bus, Duration::from_secs(2))
+        .with_test_hooks(health_file, Some(no_self_disc));
+    let err2 = wifi2
+        .run(
+            WifiCommand::Connect {
+                ssid: "Home".into(),
+                selection_id: None,
+                password_ref: None,
+                request_password: false,
+            },
+            |_, _| async { Ok(None) },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(err2).0, "wifi_password_wrong");
     assert_eq!(phone.world().activated.len(), 1);
 }

@@ -192,3 +192,86 @@ test("row 2240: stale join notice clears when connecting to another network or t
     await h.cleanup()
   }
 })
+
+test("row 2240: failed forget stays visible while already connected", async t => {
+  captureUiErrors(t)
+  const onHome: WifiState = {
+    enabled: true,
+    radio_available: true,
+    networks: [
+      { ssid: "Home", strength: 80, security: "password", connected: true, saved: true },
+      { ssid: "Neighbour", strength: 60, security: "password", connected: false, saved: true },
+    ],
+  }
+  const h = harness(onHome, async () => {
+    throw new Error("Could not forget Neighbour. (code=wifi_refused retryable=false)")
+  })
+  try {
+    await h.render()
+    const detailsBtn = h.host.querySelector<HTMLButtonElement>('[data-wifi-network="Neighbour"] [data-action="wifi-details"]')
+    assert.ok(detailsBtn, "Neighbour details button must exist")
+    await act(async () => { detailsBtn.click() })
+    await flush()
+    const forgetBtn = document.querySelector<HTMLButtonElement>('[data-action="wifi-forget"]')
+    assert.ok(forgetBtn, "Forget button must exist")
+    await act(async () => { forgetBtn.click() })
+    await flush()
+    const confirmBtn = document.querySelector<HTMLButtonElement>('[data-action="wifi-confirm-forget"]')
+    assert.ok(confirmBtn, "Confirm forget button must exist")
+    await act(async () => { confirmBtn.click() })
+    await flush()
+    const notice = h.host.querySelector("[data-wifi-action-error]")?.textContent ?? null
+    assert.match(notice ?? "", /Could not forget Neighbour/, "forget error must not disappear while connected to Home")
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test("row 2240: failed switch from Home to Neighbour keeps wrong-password notice after Home reconnects", async t => {
+  captureUiErrors(t)
+  const onHome: WifiState = {
+    enabled: true,
+    radio_available: true,
+    networks: [
+      { ssid: "Home", strength: 80, security: "password", connected: true, saved: true },
+      { ssid: "Neighbour", strength: 60, security: "password", connected: false, saved: true },
+    ],
+  }
+  const disconnected: WifiState = {
+    enabled: true,
+    radio_available: true,
+    networks: [
+      { ssid: "Home", strength: 80, security: "password", connected: false, saved: true },
+      { ssid: "Neighbour", strength: 60, security: "password", connected: false, saved: true },
+    ],
+  }
+  let push: ((next: WifiState) => Promise<void>) | null = null
+  const h = harness(onHome, async () => {
+    // NetworkManager drops Home while attempting Neighbour, then rejects Neighbour.
+    await push!(disconnected)
+    throw new Error("Wrong password for Neighbour. Try again. (code=wifi_password_wrong retryable=false)")
+  })
+  push = h.pushWifi
+  try {
+    await h.render()
+    const joinBtn = h.host.querySelector<HTMLButtonElement>('[data-wifi-network="Neighbour"] [data-action="wifi-join"]')
+    assert.ok(joinBtn, "Neighbour row button must exist")
+    await act(async () => { joinBtn.click() })
+    await flush()
+    assert.match(
+      h.host.querySelector("[data-wifi-action-error]")?.textContent ?? "",
+      /Wrong password for Neighbour/,
+    )
+
+    // Kernel restores the previous network (Home); the Neighbour wrong-password notice must remain.
+    await h.pushWifi(onHome)
+    await flush()
+    assert.match(
+      h.host.querySelector("[data-wifi-action-error]")?.textContent ?? "",
+      /Wrong password for Neighbour/,
+      "reconnecting to the previous network Home must not erase the error for Neighbour",
+    )
+  } finally {
+    await h.cleanup()
+  }
+})
