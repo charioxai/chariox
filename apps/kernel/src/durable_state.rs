@@ -2333,16 +2333,7 @@ fn run_durable_writer_with(
         });
         let records = batch.len();
         let commit_started_at = Instant::now();
-        let deletes_call = batch.iter().any(|request| {
-            matches!(
-                request.operation,
-                DurableWriteOperation::Call(calls::CallWrite::Delete { .. })
-            )
-        });
         commit_durable_write_batch(&mut connection, batch, &health, &event_writes);
-        if deletes_call {
-            empty_write_ahead_log(&connection);
-        }
         crate::runtime::perf_timing::record_durable_commit(
             records,
             commit_started_at.duration_since(received_at).as_micros(),
@@ -2394,6 +2385,20 @@ fn empty_write_ahead_log(connection: &Connection) {
             "a deleted call leaves the log file with a later checkpoint",
             serde_json::json!({ "result": format!("{emptied:?}") }),
         );
+    }
+}
+
+/// After a commit that took words away for good: the log of the state file keeps no earlier version of them. The answer
+/// to the writes comes after this, so "deleted" is true when it is said.
+fn clean_after_commit(connection: &Connection, batch: &[DurableWriteRequest]) {
+    let deletes_call = batch.iter().any(|request| {
+        matches!(
+            request.operation,
+            DurableWriteOperation::Call(calls::CallWrite::Delete { .. })
+        )
+    });
+    if deletes_call {
+        empty_write_ahead_log(connection);
     }
 }
 
@@ -2678,6 +2683,9 @@ fn commit_durable_write_batch(
         send_durable_batch_error(batch, DurableWriteError::from_sqlite(&error));
         return;
     }
+    let committed_in = commit_started.elapsed();
+    let synced_for = sync_timing::sync_us().saturating_sub(sync_started);
+    clean_after_commit(connection, &batch);
     let batch_len = batch.len() as u64;
     let max_event_sequence = batch
         .iter()
@@ -2701,8 +2709,8 @@ fn commit_durable_write_batch(
         .fetch_max(batch_len, Ordering::AcqRel);
     for (request, sequence) in batch.into_iter().zip(results) {
         if let Some(observation) = &request.observation {
-            observation.record_durable_commit(commit_started.elapsed());
-            observation.record_fsync(sync_timing::sync_us().saturating_sub(sync_started));
+            observation.record_durable_commit(committed_in);
+            observation.record_fsync(synced_for);
         }
         let _ = request.response.send(Ok(sequence));
     }
