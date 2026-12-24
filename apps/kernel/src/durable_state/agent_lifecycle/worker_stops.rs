@@ -14,8 +14,8 @@ pub(crate) struct UnstoppedWorkerRun {
     /// Failed attempts to tell the worker to stop it.
     pub attempts: u32,
     pub next_attempt_ms: u64,
-    /// The worker took the stop and may still be ending the run. It need not be told again; the
-    /// agent's next message still waits for that end.
+    /// The worker took the stop and may still be ending the run. The agent's next message waits for
+    /// that end, and what is left of the turn is asked for until then.
     #[serde(default)]
     pub taken: bool,
     /// The first of the history numbers (`history::ENDED_TURN_REST_ROWS`) the home kept free in

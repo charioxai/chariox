@@ -61,6 +61,9 @@ struct Worker {
     rest_sent: bool,
     /// A healthy worker: the stop ends the run at once.
     ends_at_stop: bool,
+    /// So many stops of the first run it confirms although that run is over: it finds out only
+    /// when it is asked for output.
+    confirms_stops: usize,
     /// The answer with the first turn's completion is on its way and does not arrive yet.
     holds_completion: bool,
     /// Its receipt of the first prompt never says that the turn is over.
@@ -435,6 +438,8 @@ impl Worker {
                         self.first_run_over = true;
                         self.rest = true;
                     }
+                } else if self.first_run_over && self.confirms_stops > 0 {
+                    self.confirms_stops -= 1;
                 } else if self.first_run_over {
                     return Some(Err(chariox_relay::protocol::RelayError {
                         code: "no_active_prompt".to_string(),
@@ -645,6 +650,7 @@ impl StopWorld {
             admitted_run: None,
             ends_before_stop: false,
             stops_not_delivered: 0,
+            confirms_stops: 0,
             said: Vec::new(),
             acknowledged: 0,
             said_sent: 0,
@@ -1675,6 +1681,9 @@ enum Meanwhile {
     Nothing,
     SendsTheNextMessage,
     RestartsTheHomeAgain,
+    /// The same, and the worker that is back confirms the stop once more before it says that the
+    /// turn is over.
+    RestartsTheHomeAgainAndTheStopIsConfirmed,
 }
 
 /// After an outage the worker pauses before it connects again, longer than a stopped turn waits.
@@ -1697,6 +1706,17 @@ fn a_late_answer_of_a_stopped_turn_stands_above_the_next_message() {
 fn a_late_answer_of_a_stopped_turn_survives_another_restart_of_the_home() {
     crate::test_support::isolated_env_test!();
     a_worker_is_back_after_the_turn_ended("stop-late-restart", Meanwhile::RestartsTheHomeAgain);
+}
+
+/// The same, and the worker takes the stop once more before it says that the turn is over: the
+/// home goes on asking and does not leave the answer there until the next message.
+#[test]
+fn a_late_answer_of_a_stopped_turn_comes_after_the_worker_confirms_the_stop_again() {
+    crate::test_support::isolated_env_test!();
+    a_worker_is_back_after_the_turn_ended(
+        "stop-late-confirmed",
+        Meanwhile::RestartsTheHomeAgainAndTheStopIsConfirmed,
+    );
 }
 
 fn a_worker_is_back_after_the_turn_ended(name: &'static str, meanwhile: Meanwhile) {
@@ -1731,13 +1751,22 @@ fn a_worker_is_back_after_the_turn_ended(name: &'static str, meanwhile: Meanwhil
         match meanwhile {
             Meanwhile::Nothing => {}
             Meanwhile::SendsTheNextMessage => next = Some(world.message(WAITING).await),
-            Meanwhile::RestartsTheHomeAgain => {
+            Meanwhile::RestartsTheHomeAgain
+            | Meanwhile::RestartsTheHomeAgainAndTheStopIsConfirmed => {
                 world = world.restart_home().await;
                 world.recovers_after_restart().await;
             }
         }
-        world.worker.lock().unwrap().connects_at = None;
-        if meanwhile == Meanwhile::RestartsTheHomeAgain {
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.connects_at = None;
+            worker.confirms_stops =
+                usize::from(meanwhile == Meanwhile::RestartsTheHomeAgainAndTheStopIsConfirmed);
+        }
+        if matches!(
+            meanwhile,
+            Meanwhile::RestartsTheHomeAgain | Meanwhile::RestartsTheHomeAgainAndTheStopIsConfirmed
+        ) {
             world.sweep().await;
         }
         world.late_answer_stands_in(&first, next.as_deref()).await;

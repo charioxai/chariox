@@ -368,7 +368,12 @@ impl KernelRuntimeState {
 
     /// Settles the stop of a turn the home has just ended without waiting for the next sweep,
     /// which goes on where this ends.
-    fn settle_ended_prompt_soon(&self, session_id: &str, agent_id: &str, prompt_id: &str) {
+    pub(super) fn settle_ended_prompt_soon(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) {
         let state = self.clone();
         let (session_id, agent_id, prompt_id) = (
             session_id.to_string(),
