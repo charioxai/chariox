@@ -3,12 +3,11 @@
 //!
 //! - `host.notify_person {title, body?, tag?}` -> `{ok: true, noticeId}`
 //! - `agents.list {}` -> `{items: [{id, kind, name, roomId, roomName, machineName, status}]}`
-//! - `agents.prompt {targetId, kind?, roomId?, machineId?, text, idempotencyKey?}` -> `{ok: true, promptId}`, or
-//!   `{ok: true, promptId: null, awaiting: "person"}` while the person's first-use card for this
-//!   App and agent is open (row 1473); `PERMISSION_DENIED` once the person denied it. A repeat
-//!   under the same `idempotencyKey` sends nothing and gets the first answer. With another
-//!   machine's `machineId`: `MACHINE_UNREACHABLE` (retryable) while it is off, and
-//!   `PERMISSION_REQUIRED` when the person has not allowed it in the picker.
+//! - `agents.prompt {targetId, kind?, roomId?, machineId?, text, idempotencyKey?}` -> `{ok: true, promptId}`
+//!   once the person picked that agent for this App; `PERMISSION_REQUIRED` when the person has not
+//!   allowed it in the picker, and `PERMISSION_DENIED` if denied. A repeat under the same
+//!   `idempotencyKey` sends nothing and gets the first answer. With another machine's `machineId`:
+//!   `MACHINE_UNREACHABLE` (retryable) while it is off.
 //!
 //! `agents.*` requires signed manifest `capabilities.agents` (`read`/`select`/`activate`
 //! to list; `activate` to prompt). App identity (`displayName`, `appId`) always comes
@@ -957,7 +956,7 @@ mod tests {
         assert_eq!(hidden_err.code, "AGENT_NOT_FOUND");
     }
 
-    /// The first-use cards open in the Room.
+    /// All interaction cards open in the Room.
     async fn open_cards(
         state: &crate::runtime::state::KernelRuntimeState,
         room: &str,
@@ -968,7 +967,6 @@ mod tests {
             .unwrap()
             .active_interactions()
             .iter()
-            .filter(|card| card.card_type() == "app_agent_prompt")
             .map(|card| card.id().to_owned())
             .collect()
     }
