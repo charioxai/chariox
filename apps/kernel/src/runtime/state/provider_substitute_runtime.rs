@@ -101,7 +101,20 @@ impl KernelRuntimeState {
                         )
                     })
                     .await?;
+                // The task moves to the substitute's run before its start, which can take minutes:
+                // a Stop during it ends the turn on that run.
+                let moved = if self.owned.config_projection.snapshot().room_agent_tools {
+                    self.owned.bind_agent_task_run(
+                        session_id,
+                        attempt.agent_id,
+                        active_prompt.id(),
+                        started.provider_run_id(),
+                    )
+                } else {
+                    Ok(())
+                };
                 let provider_run_id = self.finish_prompt_provider_start(started).await?;
+                moved?;
                 self.with_app_side_effect(|app| {
                     app.bind_turn_substitute_run(
                         session_id,

@@ -566,7 +566,19 @@ async fn a_substitute_waiting_for_its_provider_leaves_the_app_to_other_agents() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_stopped_while_its_substitute_starts_does_not_run_on_it() {
     for aimed_at_the_failed_run in [false, true] {
-        let turn = Arc::new(failing_turn(&[("dev-stub", SUBSTITUTE_A, None)]).await);
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let substitutes = [("dev-stub", SUBSTITUTE_A, None)];
+        let turn = Arc::new(failing_turn_with(&substitutes, false, "dev-stub", config).await);
+        turn.runtime
+            .owned
+            .bind_agent_task_run(
+                &turn.session_id,
+                &turn.agent_id,
+                &turn.prompt_id,
+                &turn.failed_run_id,
+            )
+            .expect("the turn is an agent task on the failed run");
         turn.runtime.start_active_turn_with_trace_id(
             &turn.session_id,
             &turn.agent_id,
@@ -626,6 +638,15 @@ async fn a_turn_stopped_while_its_substitute_starts_does_not_run_on_it() {
             .input_records()
             .iter()
             .all(|record| !String::from_utf8_lossy(&record.bytes).contains("review this change")));
+        let task = owned
+            .durable_state_store
+            .agent_turn_task(&turn.session_id, &turn.agent_id, &turn.prompt_id)
+            .unwrap()
+            .expect("the turn's task");
+        assert_eq!(
+            task.state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+        );
     }
 }
 
