@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-11: installer security/lifecycle regressions, not acceptance.
 import assert from "node:assert/strict"
 import { createServer } from "node:net"
@@ -325,6 +327,11 @@ test("MP-07/MP-08/MP-11 repair restores the original service after PATH changes"
     assert.equal((await runMachine({ ...h.request, action: "repair" }, h.options)).status, "installed")
     assert.deepEqual(await readFile(unit), original)
   } finally { process.env.PATH = previousPath }
+})
+test("both kernel units stop the kernel alone, so that Apps are stopped by it and come back after a restart", async () => {
+  const machine = unitFor("/home/u", { installId: "byom-test", port: 55129 }, "/home/u/.local/share/chariox/machines/byom-test")
+  const local = await readFile(new URL("../../../deploy/local-linux/chariox-kernel.service", import.meta.url), "utf8")
+  for (const unit of [machine, local]) assert.match(unit, /^KillMode=mixed$/m)
 })
 test("a kernel killed outside a stop systemd asked for is restarted by both kernel units", async () => {
   const machine = unitFor("/home/u", { installId: "byom-test", port: 55129 }, "/home/u/.local/share/chariox/machines/byom-test")
