@@ -445,7 +445,9 @@ mod tests {
         }
         fn compiler_uid(pid: u32) -> Option<u32> {
             let root = std::path::PathBuf::from(format!("/proc/{pid}"));
-            if std::fs::read_to_string(root.join("comm")).ok()?.trim() == "node" {
+            // Node 24 and newer rename their main thread, so `comm` does not name the program.
+            let command = std::fs::read(root.join("cmdline")).ok()?;
+            if command.split(|byte| *byte == 0).next() == Some(b"/compiler/node".as_slice()) {
                 let status = std::fs::read_to_string(root.join("status")).ok()?;
                 return status
                     .lines()
