@@ -8,6 +8,8 @@ await build({ entryPoints: { viewer: "src/agent-trigger-viewer.ts", "public-view
     "math-renderer": markdown("math-renderer-chunk.ts"), "code-highlighter": markdown("code-highlighter-chunk.ts") },
   outdir: "dist/agent-trigger-assets", bundle: true,
   splitting: true, format: "esm", target: "es2022", minify: true, loader: { ".woff2": "file", ".woff": "file", ".ttf": "file" },
-  define: { __CHARIOX_MATH_STYLESHEET_URL__: JSON.stringify("./assets/math.css"),
+  // Not a fixed address: the local page and a public one serve these files at different places.
+  inject: ["src/agent-trigger-math-stylesheet.ts"],
+  define: { __CHARIOX_MATH_STYLESHEET_URL__: "charioxMathStylesheet",
     __CHARIOX_MATH_RENDERER_URL__: JSON.stringify("./math-renderer.js"),
     __CHARIOX_CODE_HIGHLIGHTER_URL__: JSON.stringify("./code-highlighter.js") } })
