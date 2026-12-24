@@ -1,6 +1,6 @@
 // MP-07 / MP-08 / MP-11: one operation per install. A lock whose owner no longer runs is taken over by itself.
 import { randomUUID } from "node:crypto"
-import { link, lstat, mkdir, readFile, readdir, readlink, rename, rm, writeFile } from "node:fs/promises"
+import { link, lstat, mkdir, readFile, readlink, rename, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
 import { command, regular } from "./remote.mjs"
@@ -38,34 +38,14 @@ async function runs(owner) {
   const start = await startOf(owner.pid)
   return start === null || owner.start === null ? null : start === owner.start
 }
-/**
- * An unmarked lock is from Setup 0.1.0 or from the kernel's own update. Its owner started before the lock was
- * made: if no such process of this user is left, nobody owns it.
- */
-export async function unmarkedOwnerPossible(madeAt, names) {
-  if (process.platform !== "linux") return true
-  const uptime = Number((await text("/proc/uptime"))?.split(" ")[0])
-  names ??= ["chariox-setup", "chariox-kernel", await text("/proc/self/comm")]
-  if (!Number.isFinite(uptime)) return true
-  const bootedAt = Date.now() - uptime * 1000
-  for (const pid of (await readdir("/proc")).filter(name => /^\d+$/.test(name))) {
-    if (Number(pid) === process.pid || !names.includes(await text(`/proc/${pid}/comm`))) continue
-    // The kernel's own files in /proc belong to root, so the user is read from its status.
-    if (Number(/^Uid:\s+(\d+)/m.exec(await text(`/proc/${pid}/status`) ?? "")?.[1]) !== process.getuid()) continue
-    // The kernel that Setup starts for the sign-in never holds the lock, and may outlive a killed Setup.
-    if ((await text(`/proc/${pid}/cmdline`))?.includes("\0--owner-managed-")) continue
-    const start = Number(await startOf(pid))
-    if (bootedAt + start * 10 <= madeAt + 1000) return true
-  }
-  return false
-}
 /** The claim to make on a lock that nobody holds any more, and its dead owner; null while somebody holds it or may. */
 async function abandoned(lock, m) {
   const old = Date.now() - m.mtimeMs > FORGOTTEN_MS
   const gone = async holder => { const running = await runs(holder); return running === false || (running === null && old) }
   const owner = await holderOf(join(lock, OWNER)), exists = name => metadata(join(lock, name))
   let claim = `${CLAIM}${owner?.id ?? "unmarked"}`
-  if (owner ? !await gone(owner) : !old && !await exists(claim) && await unmarkedOwnerPossible(m.mtimeMs)) return null
+  // A lock without a mark is the kernel's own update, or was made this very moment: only its age can say that it is forgotten.
+  if (owner ? !await gone(owner) : !old) return null
   // A Setup that claimed the lock may have ended before it was the owner: then its claim is what the next one claims.
   while (await exists(claim)) {
     const claimant = await holderOf(join(lock, claim))

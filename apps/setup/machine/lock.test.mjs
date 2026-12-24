@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import { setupFixture } from "../fixture.mjs"
-import { requireUnlocked, takeLock, unmarkedOwnerPossible } from "./lock.mjs"
+import { requireUnlocked, takeLock } from "./lock.mjs"
 
 const linux = { skip: process.platform !== "linux" && "reads /proc" }
 async function folder(t) {
@@ -81,24 +81,16 @@ test("a takeover killed right after its claim leaves a lock that the next Setup 
 test("a takeover that was killed itself is taken over too, and a running one is not", linux, async t => {
   const dir = await folder(t), mark = async name => { await deadLock(t, join(dir, name)); return await readFile(join(dir, name, "owner.json"), "utf8") }
   const [first, second] = [await mark("first"), await mark("second")], id = value => JSON.parse(value).id
-  for (const [name, owner, claims] of [
-    ["once", first, { [`after-${id(first)}`]: second }],
-    ["unmarked", null, { "after-unmarked": first, [`after-${id(first)}`]: second }],
-  ]) {
-    const lock = join(dir, `.${name}.lock`), runs = join(dir, `.${name}-runs.lock`), other = contender(t, join(dir, `${name}-other`))
-    await other.ready; assert.equal(await other.take(), "taken")
-    for (const path of [lock, runs]) {
-      await mkdir(path); if (owner) await writeFile(join(path, "owner.json"), owner)
-      for (const [claim, by] of Object.entries(claims)) await writeFile(join(path, claim), by)
-    }
-    await writeFile(join(runs, `after-${id(second)}`), await readFile(join(dir, `${name}-other`, "owner.json")))
-    await assert.rejects(takeLock(runs), { exitCode: 75 }); await assert.rejects(requireUnlocked(runs), { exitCode: 75 })
-    await requireUnlocked(lock)
-    const all = Array.from({ length: 6 }, () => contender(t, lock)); await Promise.all(all.map(one => one.ready))
-    const said = await Promise.all(all.map(one => one.take()))
-    assert.equal(said.filter(line => line === "taken").length, 1, said.join("\n"))
-    assert.deepEqual((await readdir(lock)).filter(file => file.endsWith(".new")), [])
-  }
+  const lock = join(dir, ".dead.lock"), busy = join(dir, ".busy.lock"), other = contender(t, join(dir, "other"))
+  await other.ready; assert.equal(await other.take(), "taken")
+  for (const path of [lock, busy]) { await mkdir(path); await writeFile(join(path, "owner.json"), first); await writeFile(join(path, `after-${id(first)}`), second) }
+  await writeFile(join(busy, `after-${id(second)}`), await readFile(join(dir, "other", "owner.json")))
+  await assert.rejects(takeLock(busy), { exitCode: 75 }); await assert.rejects(requireUnlocked(busy), { exitCode: 75 })
+  await requireUnlocked(lock)
+  const all = Array.from({ length: 6 }, () => contender(t, lock)); await Promise.all(all.map(one => one.ready))
+  const said = await Promise.all(all.map(one => one.take()))
+  assert.equal(said.filter(line => line === "taken").length, 1, said.join("\n"))
+  assert.deepEqual((await readdir(lock)).filter(file => file.endsWith(".new")), [])
 })
 test("a number the system uses again, and a restart, do not keep a lock alive", linux, async t => {
   const dir = await folder(t)
@@ -116,39 +108,15 @@ test("a number the system uses again, and a restart, do not keep a lock alive", 
   const old = new Date(Date.now() - 2 * 3600_000); await utimes(lock, old, old)
   await takeLock(lock)
 })
-test("an unmarked lock is free once no Setup or kernel that is older than it runs, and after an hour at the latest", linux, async t => {
-  const dir = await folder(t), young = join(dir, ".young.lock"), left = join(dir, ".left.lock"), old = join(dir, ".old.lock")
-  await contender(t, young).ready
-  await mkdir(young)
-  await assert.rejects(takeLock(young), { exitCode: 75 }, "another node process is older than the lock and could be its owner")
-  assert.deepEqual(await readdir(young), [])
-  // A Setup of an unusual name stands for "no such process runs": the test runner itself is a node process.
-  await mkdir(left)
-  const alone = spawn("/bin/sh", ["-c", 'cp "$1" "$2/only-$$" && exec "$2/only-$$" --input-type=module -e "$3"', "sh", process.execPath, dir,
-    `import { takeLock } from ${module("./lock.mjs")}; await new Promise(r => setTimeout(r, 1500)); await takeLock(${JSON.stringify(left)})`], { stdio: "inherit" })
-  assert.equal((await once(alone, "close"))[0], await kernelOfThisUserRuns() ? 1 : 0)
-  await mkdir(old); const hours = new Date(Date.now() - 2 * 3600_000); await utimes(old, hours, hours)
-  await takeLock(old)
+test("a lock without a mark, as the kernel's own update makes it, is refused and is free after an hour", async t => {
+  const lock = join(await folder(t), ".local.lock"), hours = new Date(Date.now() - 2 * 3600_000)
+  await mkdir(lock)
+  await assert.rejects(takeLock(lock), { exitCode: 75 }); await assert.rejects(requireUnlocked(lock), { exitCode: 75 })
+  assert.deepEqual(await readdir(lock), [])
+  await utimes(lock, hours, hours)
+  await requireUnlocked(lock); await takeLock(lock)
+  await assert.rejects(takeLock(lock), { exitCode: 75 })
 })
-test("the kernel that waits for the sign-in outlives a killed Setup and is not taken for the owner", linux, async t => {
-  const dir = await folder(t), name = `kernel-${process.pid}`, program = join(dir, name)
-  await writeFile(program, "#!/bin/sh\necho up\nread -r line\n", { mode: 0o755 })
-  for (const [args, possible] of [[["--owner-managed-device-enroll-stdin"], false], [[], true]]) {
-    const kernel = spawn(program, args, { stdio: ["pipe", "pipe", "inherit"] })
-    await once(kernel.stdout, "data")
-    assert.equal(await unmarkedOwnerPossible(Date.now(), [name]), possible, args[0] ?? "a running kernel may be updating itself")
-    assert.equal(await unmarkedOwnerPossible(Date.now() - 60_000, [name]), false, "started after the lock")
-    kernel.stdin.end("end\n"); await once(kernel, "close")
-  }
-})
-async function kernelOfThisUserRuns() {
-  for (const pid of (await readdir("/proc")).filter(name => /^\d+$/.test(name))) {
-    const [name, status] = await Promise.all(["comm", "status"].map(file => readFile(`/proc/${pid}/${file}`, "utf8").catch(() => "")))
-    const helper = (await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "")).includes("\0--owner-managed-")
-    if (!helper && ["chariox-kernel", "chariox-setup"].includes(name.trim()) && Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) === process.getuid()) return true
-  }
-  return false
-}
 test("Ctrl-C and a lost connection while Setup waits for the approval leave nothing behind", async t => {
   const dir = await folder(t)
   const kernel = `#!/bin/sh

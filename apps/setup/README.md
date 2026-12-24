@@ -64,10 +64,9 @@ identity. Failure restores the old pointer/marker/service. A pending upgrade
 journal rolls back before the next operation. The exclusive install-directory
 lock names its owner (process number, start time and boot); when that process no
 longer runs, the next Setup takes the lock over by itself, and one that really
-runs is never disturbed. An unmarked lock (Setup 0.1.0, or the kernel's own
-update) is free once no Setup or kernel of this user runs that is older than it,
-and after an hour at the latest. Ctrl-C or a lost connection during the approval
-ends Setup in order. Power-loss/filesystem durability and real reboot recovery
+runs is never disturbed. An unmarked lock, as the kernel's own update makes it,
+is refused and is free after an hour. Ctrl-C or a lost connection during the
+approval ends Setup in order. Power-loss/filesystem durability and real reboot recovery
 are not established by source tests. `--uninstall` stops/disables only this
 service and removes its marked release root and CLI links; private kernel state
 and Cloud directory ownership are retained. Unlink/identity retirement remains
