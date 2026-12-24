@@ -13,13 +13,33 @@ const VALIDATION_PROFILE = '/tmp/chariox-slice-chromium-validation';
 
 async function setupStubRoot(t, { failStart = false, failScreenshot = false, failFindText = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'chariox-validate-screen-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+    for (const p of [
+      VALIDATION_PROFILE,
+      '/tmp/chariox-slice-screen-test.html',
+      '/tmp/chariox-slice-screen-test.png',
+      '/tmp/chariox-slice-screen-start.out',
+      '/tmp/chariox-slice-find-heading.json',
+    ]) {
+      await rm(p, { recursive: true, force: true });
+    }
+  });
   const logFile = join(root, 'screen-calls.log');
   const screenStub = `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s profile=%s\\n' "$1" "\${CHARIOX_SLICE_CHROME_PROFILE:-}" >> ${JSON.stringify(logFile)}
 case "$1" in
+  stop)
+    # Simulate a retiring Chromium saving Default/ during Browser.close;
+    # validate-screen.sh must remove the profile after stop and before start.
+    mkdir -p "${VALIDATION_PROFILE}/Default"
+    ;;
   start)
+    if [[ -d "${VALIDATION_PROFILE}/Default" ]]; then
+      echo "stale validation profile Default/ survived into start" >&2
+      exit 1
+    fi
     if [[ "${failStart ? '1' : '0'}" == "1" ]]; then
       echo "available=false"
       echo "missing=xorg"
@@ -97,12 +117,16 @@ test('validate-screen exports CHARIOX_SLICE_CHROME_PROFILE to every slice-screen
   assert.match(inter.stdout, /clipboard=slice clipboard ok/);
 
   const calls = (await readFile(logFile, 'utf8')).trim().split('\n');
-  for (const sub of ['start', 'screenshot', 'find-text', 'browser-dialog', 'clipboard-set', 'clipboard-get', 'status']) {
+  for (const sub of ['stop', 'start', 'screenshot', 'find-text', 'browser-dialog', 'clipboard-set', 'clipboard-get', 'status']) {
     assert.ok(
       calls.includes(`${sub} profile=${VALIDATION_PROFILE}`),
       `expected ${sub} to receive CHARIOX_SLICE_CHROME_PROFILE=${VALIDATION_PROFILE}; got:\n${calls.join('\n')}`,
     );
   }
+  assert.ok(
+    calls.indexOf(`stop profile=${VALIDATION_PROFILE}`) < calls.indexOf(`start profile=${VALIDATION_PROFILE}`),
+    `expected stop before start; got:\n${calls.join('\n')}`,
+  );
 });
 
 test('validate-screen never exits silently when start, screenshot, or heading OCR fails', async t => {

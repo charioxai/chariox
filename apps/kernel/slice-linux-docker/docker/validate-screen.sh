@@ -66,6 +66,10 @@ HTML
 }
 
 prepare() {
+  # Retire any previous desktop/browser before wiping the validation profile;
+  # otherwise Browser.close during `start` recreates $PROFILE/Default and makes
+  # slice-screen.sh launch with --restore-last-session instead of $TEST_PAGE.
+  "$SCREEN" stop >/dev/null 2>&1 || true
   rm -rf "$PROFILE"
   write_page
   if ! CHARIOX_SLICE_CHROME_PROFILE="$PROFILE" \
