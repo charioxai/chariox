@@ -9,6 +9,8 @@ import sys
 
 SENTENCE_ENDS = ".!?"
 PAUSE_SECONDS = 0.2  # after each sentence, as Piper does
+BREATH_SECONDS = 0.06  # after a piece that ends with a comma: the rest of its sentence follows
+QUIET = 0.018  # 35 dB under the loudest
 
 
 def field(number, content):
@@ -94,8 +96,10 @@ def main(runtime, piper, model, config, folder, threads):
     os.unlink(own)  # it is loaded now
     print("loaded", flush=True)
 
+    before = 0  # how loud the piece before was, while its sentence goes on
     for line in sys.stdin:
         asked = json.loads(line)
+        goes_on = asked["text"].rstrip().endswith(",")
         sounds.stdin.write(" ".join(asked["text"].split()) + "\n")
         sounds.stdin.flush()
         said, rate = [], config["audio"]["sample_rate"]
@@ -104,9 +108,17 @@ def main(runtime, piper, model, config, folder, threads):
             wanted.phoneme_codepoints = [sentence]
             sound = voice.generate(asked["text"], wanted).samples
             # To full volume, as Piper does; near silence stays quiet.
-            loudest = max(0.01, max(map(abs, sound), default=0))
+            # A sentence in pieces keeps one volume.
+            loudest = max(0.01, before, max(map(abs, sound), default=0))
+            before = 0
             said += [sample / loudest for sample in sound]
-            said += [0.0] * int(PAUSE_SECONDS * rate)
+            if not goes_on:
+                said += [0.0] * int(PAUSE_SECONDS * rate)
+        if goes_on and said:
+            before = loudest
+            while said and abs(said[-1]) < QUIET:
+                said.pop()
+            said += [0.0] * int(BREATH_SECONDS * rate)
         sherpa_onnx.write_wave(asked["output_file"], said, rate)
         print(asked["output_file"], flush=True)
 

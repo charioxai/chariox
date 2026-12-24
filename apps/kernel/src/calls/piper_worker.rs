@@ -638,6 +638,18 @@ def write_wave(name, samples, rate):
         engine
             .synthesize(dir.path(), &voice, "Again.")
             .expect("sound");
+        // A piece whose sentence goes on: hardly a pause, and the rest is said at the same volume.
+        for (piece, wanted) in [
+            ("I sent it,", [vec![16_383, -i16::MAX], vec![0; 6]].concat()),
+            ("to", [vec![3_276, -6_553], vec![0; 20]].concat()),
+            ("No", [vec![16_383, -i16::MAX], vec![0; 20]].concat()),
+        ] {
+            let audio = engine.synthesize(dir.path(), &voice, piece).expect("sound");
+            let samples: Vec<i16> = (audio.pcm.as_chunks().0.iter())
+                .map(|sample| i16::from_le_bytes(*sample))
+                .collect();
+            assert_eq!(samples, wanted, "{piece}");
+        }
         let notes = std::fs::read_to_string(library.join("notes")).expect("notes");
         assert_eq!(
             notes.lines().collect::<Vec<_>>(),
@@ -650,6 +662,9 @@ def write_wave(name, samples, rate):
                 " No",
                 "Again.",
                 &format!("cores [{small}]"),
+                "I sent it,",
+                "to",
+                "No",
             ],
             "loaded once, on the small cores; each sentence spoken by itself"
         );

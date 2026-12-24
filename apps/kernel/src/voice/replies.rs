@@ -76,26 +76,82 @@ impl ReplyListeners {
 pub struct SentenceSplitter {
     texts: HashMap<Option<String>, (String, usize)>,
     order: Vec<Option<String>>,
-    /// Nothing was handed out yet, and the first sentence may start with its first part.
-    starts_early: bool,
+    start: Start,
+}
+
+/// What is said in one go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    pub text: String,
+    /// The rest of the same sentence follows.
+    pub goes_on: bool,
+}
+
+impl Piece {
+    /// What a voice is given for `text`, the prepared words of this piece. A comma tells it that the sentence goes on.
+    pub fn for_a_voice(&self, text: String) -> String {
+        if self.goes_on && text.ends_with(char::is_alphanumeric) {
+            text + ","
+        } else {
+            text
+        }
+    }
+}
+
+/// How an answer begins to be spoken.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Start {
+    /// Whole sentences.
+    #[default]
+    Whole,
+    /// Nothing was handed out yet, and a long first sentence may start with its first part.
+    FirstPart,
+    /// Pieces for a voice that can only be heard once a whole piece is worked out, and works hardly faster than it
+    /// speaks: a short one first, then as much as it works out while the pieces before are heard.
+    Growing { first: usize, said: usize },
 }
 
 /// The least a voice can start with, so that it does not stop after a word.
 const FIRST_PART: usize = 16;
+/// The least that is left for the piece after a cut.
+const LAST_PART: usize = 12;
 /// A sentence up to this length is said as a whole: its sound is ready soon enough.
 const SHORT_SENTENCE: usize = 60;
+/// A growing piece may be longer than the first one by one byte for this many that are said already. The phone's own
+/// English voice works about 0.8 s for each second of sound, so 0.2 s of it are gained with every second.
+const GAINED: usize = 4;
+/// Words of the phone's own voices, English and Spanish, that a new group of words begins with.
+const GROUP_STARTS: &[&str] = &[
+    "about", "al", "and", "at", "because", "between", "but", "by", "con", "de", "del", "desde",
+    "en", "entre", "for", "from", "hasta", "if", "in", "of", "on", "or", "para", "pero", "por",
+    "porque", "que", "sin", "than", "that", "to", "until", "when", "whether", "which", "who",
+    "with", "y",
+];
 
 impl SentenceSplitter {
     /// For an answer somebody waits for: a long first sentence is handed out in two parts.
     pub fn starting_early() -> Self {
         Self {
-            starts_early: true,
+            start: Start::FirstPart,
+            ..Self::default()
+        }
+    }
+
+    /// The same for the phone's own voice, which needs shorter pieces to be heard soon and without gaps.
+    pub fn growing() -> Self {
+        Self {
+            start: Start::Growing { first: 0, said: 0 },
             ..Self::default()
         }
     }
 
     /// The sentences this piece completes.
     pub fn push(&mut self, piece: &ReplyText) -> Vec<String> {
+        texts(self.pieces(piece))
+    }
+
+    /// The same, and whether each is a sentence or only the start of one.
+    pub fn pieces(&mut self, piece: &ReplyText) -> Vec<Piece> {
         if !self.texts.contains_key(&piece.merge_key) {
             self.order.push(piece.merge_key.clone());
         }
@@ -118,19 +174,14 @@ impl SentenceSplitter {
             text.push_str(&piece.text);
         }
         let mut sentences = Vec::new();
-        loop {
-            let rest = &text[*handed..];
-            let sentence = sentence_end(rest);
-            let part = (self.starts_early && sentence.is_none_or(|end| end > SHORT_SENTENCE))
-                .then(|| first_part_end(&rest[..sentence.unwrap_or(rest.len())]))
-                .flatten();
-            let Some(end) = part.or(sentence) else {
-                break;
-            };
+        while let Some((end, goes_on)) = self.start.next_end(&text[*handed..]) {
             let sentence = text[*handed..*handed + end].trim();
             if !sentence.is_empty() {
-                self.starts_early = false;
-                sentences.push(sentence.to_owned());
+                self.start.said(sentence.len());
+                sentences.push(Piece {
+                    text: sentence.to_owned(),
+                    goes_on,
+                });
             }
             *handed += end;
         }
@@ -139,18 +190,94 @@ impl SentenceSplitter {
 
     /// What is left unsaid once the reply went quiet, in the order the reply wrote it.
     pub fn flush(&mut self) -> Vec<String> {
+        texts(self.last_pieces())
+    }
+
+    pub fn last_pieces(&mut self) -> Vec<Piece> {
         let mut rest = Vec::new();
         for key in &self.order {
             if let Some((text, handed)) = self.texts.get_mut(key) {
                 let tail = text[*handed..].trim();
                 if !tail.is_empty() {
-                    rest.push(tail.to_owned());
+                    rest.push(Piece {
+                        text: tail.to_owned(),
+                        goes_on: false,
+                    });
                 }
                 *handed = text.len();
             }
         }
         rest
     }
+}
+
+fn texts(pieces: Vec<Piece>) -> Vec<String> {
+    pieces.into_iter().map(|piece| piece.text).collect()
+}
+
+impl Start {
+    /// Where the next piece of `rest` ends, once enough of it is written, and whether that is inside a sentence.
+    fn next_end(self, rest: &str) -> Option<(usize, bool)> {
+        let sentence = sentence_end(rest);
+        let cut = self.cut(rest, sentence);
+        cut.map(|end| (end, true))
+            .or(sentence.map(|end| (end, false)))
+    }
+
+    fn cut(self, rest: &str, sentence: Option<usize>) -> Option<usize> {
+        match self {
+            Self::Whole => None,
+            Self::FirstPart if sentence.is_some_and(|end| end <= SHORT_SENTENCE) => None,
+            Self::FirstPart => first_part_end(&rest[..sentence.unwrap_or(rest.len())]),
+            Self::Growing { first, said } => {
+                let room = first + said / GAINED;
+                let begun = rest.len() - rest.trim_start().len();
+                let length = sentence.unwrap_or(rest.len()).saturating_sub(begun);
+                if length <= room {
+                    return None;
+                }
+                let mut cut = None;
+                for end in group_ends(&rest[begun..begun + length]) {
+                    if cut.is_some() && end > room {
+                        break;
+                    }
+                    cut = Some(begun + end);
+                }
+                cut
+            }
+        }
+    }
+
+    fn said(&mut self, length: usize) {
+        match self {
+            Self::Whole => {}
+            Self::FirstPart => *self = Self::Whole,
+            Self::Growing { first, said } => {
+                if *first == 0 {
+                    *first = length;
+                }
+                *said += length;
+            }
+        }
+    }
+}
+
+/// Where a piece of this sentence may end: after a comma, semicolon or dash, and before a word that begins a new
+/// group of words. Never so that only a word or two are left on one side.
+fn group_ends(sentence: &str) -> impl Iterator<Item = usize> + '_ {
+    let spaces = sentence
+        .char_indices()
+        .filter(|(_, ch)| ch.is_whitespace())
+        .map(|(at, _)| at);
+    spaces.filter(move |at| {
+        let (before, after) = sentence.split_at(*at);
+        let after = after.trim_start();
+        let word = after.split_whitespace().next();
+        before.len() >= FIRST_PART
+            && after.len() >= LAST_PART
+            && (before.ends_with([',', ';', '–', '—'])
+                || word.is_some_and(|word| GROUP_STARTS.contains(&word.to_lowercase().as_str())))
+    })
 }
 
 /// Where the last sentence that ends at or before `limit` ends; 0 when none does.
