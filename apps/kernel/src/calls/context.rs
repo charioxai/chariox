@@ -62,10 +62,10 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The numbers saved for what the person said: a contact of exactly that name, else every number whose contact has
+/// The numbers saved for what the person said: a contact of exactly that name with a number, else every number whose contact has
 /// all those words in its name or organization, its label or its last digits. Part of a word never counts, so "Ann"
 /// does not call Hannah.
-pub(crate) fn numbers_named(contacts: &[ContactSummary], said: &str) -> Vec<NamedNumber> {
+fn numbers_named(contacts: &[ContactSummary], said: &str) -> Vec<NamedNumber> {
     let said: Vec<String> = words(said)
         .into_iter()
         .filter(|word| word != "ending")
@@ -73,7 +73,14 @@ pub(crate) fn numbers_named(contacts: &[ContactSummary], said: &str) -> Vec<Name
     if said.is_empty() {
         return Vec::new();
     }
-    let exact = contacts.iter().any(|contact| words(&contact.name) == said);
+    // One without a number cannot be called, so it must not hide the others.
+    let exact = contacts.iter().any(|contact| {
+        words(&contact.name) == said
+            && contact
+                .phones
+                .iter()
+                .any(|phone| !digits_of(&phone.number).is_empty())
+    });
     numbers_of(contacts, |contact, phone| {
         let name = words(&contact.name);
         if exact && name != said {
@@ -93,16 +100,27 @@ pub(crate) fn numbers_named(contacts: &[ContactSummary], said: &str) -> Vec<Name
     })
 }
 
-/// The numbers of the contacts a search for `said` found by a nickname or by what their note calls them. Those it
-/// found because `said` is a piece of their name, organization or address are left out: they are somebody else.
-pub(crate) fn numbers_nicknamed(found: &[ContactSummary], said: &str) -> Vec<NamedNumber> {
-    let said = said.trim().to_lowercase();
-    numbers_of(found, |contact, _| {
-        !std::iter::once(contact.name.as_str())
-            .chain(contact.organization.as_deref())
-            .chain(contact.emails.iter().map(|email| email.address.as_str()))
-            .any(|text| text.to_lowercase().contains(&said))
-    })
+/// The numbers saved under a name, else those of the contacts the person calls so in a nickname or a note, such as
+/// "my brother". `contacts` come with these other names.
+pub(crate) fn numbers_called(
+    contacts: &[(ContactSummary, Vec<String>)],
+    said: &str,
+) -> Vec<NamedNumber> {
+    let summaries: Vec<ContactSummary> = contacts
+        .iter()
+        .map(|(contact, _)| contact.clone())
+        .collect();
+    let named = numbers_named(&summaries, said);
+    if !named.is_empty() {
+        return named;
+    }
+    let said = crate::device::other_name(said);
+    let nicknamed: Vec<ContactSummary> = contacts
+        .iter()
+        .filter(|(_, other_names)| other_names.contains(&said))
+        .map(|(contact, _)| contact.clone())
+        .collect();
+    numbers_of(&nicknamed, |_, _| true)
 }
 
 /// The numbers of `contacts` that fit, each once however it is written.
@@ -715,6 +733,44 @@ mod tests {
         // What told them apart finds exactly that one.
         for found in numbers_named(&contacts, "Ana") {
             assert_eq!(told(&found.told_apart()), [found.told_apart()]);
+        }
+    }
+
+    /// A nickname that is a piece of the name or the email address still counts, and a contact without a number
+    /// hides nobody who has one.
+    #[test]
+    fn row_2217_a_nickname_inside_the_name_or_the_address_finds_the_person() {
+        let mobile = ContactPhoneLabel::Mobile;
+        let person =
+            |name: &str, number: &str| contact(name, name, &[(number, mobile)], None, false, false);
+        let mut carlos = person("Carlos Silva", "+358 40 333 4444");
+        carlos.emails.push(crate::local::ContactEmail {
+            address: "charly.brother@example.com".into(),
+            label: None,
+        });
+        let book = vec![
+            (
+                person("Alexander Smith", "+1 202 555 0106"),
+                vec!["alex".to_owned()],
+            ),
+            (carlos, vec!["charly".to_owned(), "brother".to_owned()]),
+            (person("Brotherton Bakery", "+1 202 555 0107"), Vec::new()),
+            (contact("ana", "Ana", &[], None, false, false), Vec::new()),
+            (person("Ana Costa", "+351 91 555 0102"), Vec::new()),
+        ];
+        let told = |said: &str| -> Vec<String> {
+            numbers_called(&book, said)
+                .iter()
+                .map(NamedNumber::told_apart)
+                .collect()
+        };
+        assert_eq!(told("Alex"), ["Alexander Smith (mobile, ending 0106)"]);
+        for said in ["Charly", "brother", "my brother"] {
+            assert_eq!(told(said), ["Carlos Silva (mobile, ending 4444)"], "{said}");
+        }
+        assert_eq!(told("Ana"), ["Ana Costa (mobile, ending 0102)"]);
+        for nobody in ["Alexa", "my", ""] {
+            assert!(told(nobody).is_empty(), "{nobody}");
         }
     }
 
