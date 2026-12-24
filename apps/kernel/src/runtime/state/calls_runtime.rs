@@ -22,13 +22,24 @@ const AGENT_OFFER_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) const CALL_CARD_TYPE: &str = "incoming_call";
 pub(crate) const CALL_OPERATION_PREFIX: &str = "call:";
 /// Why the call agent cannot take a call (refusals, the ringing call's `agent_unavailable` and the status).
-pub(crate) const NO_CALL_AGENT: &str = "Choose a call agent in Phone settings.";
-const CALL_AGENT_NOT_SET_UP: &str =
-    "Your agent is not set up yet. Choose it again in Phone settings.";
-const CALL_AGENT_OTHER_OWNER: &str = "Your agent belongs to this phone's previous account. Choose it again in Phone settings to set it up for this account.";
-const CALL_AGENT_GONE: &str =
-    "Your agent was removed. Choose it again in Phone settings to set it up again.";
-const CALL_AGENT_ON_CALL: &str = "Your agent is already on a call.";
+pub(crate) fn no_call_agent() -> &'static str {
+    registered_words(CALL_CARD_TYPE, "agent_none")
+}
+fn call_agent_not_set_up() -> &'static str {
+    registered_words(CALL_CARD_TYPE, "agent_not_set_up")
+}
+fn call_agent_other_owner() -> &'static str {
+    registered_words(CALL_CARD_TYPE, "agent_other_owner")
+}
+fn call_agent_gone() -> &'static str {
+    registered_words(CALL_CARD_TYPE, "agent_gone")
+}
+fn call_agent_on_call() -> &'static str {
+    registered_words(CALL_CARD_TYPE, "agent_on_call")
+}
+fn call_agent_working() -> &'static str {
+    registered_words(CALL_CARD_TYPE, "agent_working")
+}
 fn registered_words(card: &str, key: &str) -> &'static str {
     crate::session::runtime_card_copy(card, key)
         .unwrap_or_else(|| panic!("card {card} has no registered copy `{key}`"))
@@ -60,7 +71,6 @@ fn start_block_reason(
     (registered_words(card, key), Some(remedy))
 }
 
-const CALL_AGENT_WORKING: &str = "Your agent is working on something else.";
 /// Every other agent that tries to answer or place a call (Miguel 12-11: one call agent per phone).
 pub(crate) const CALL_AGENT_ONLY: &str = "Only this phone's call agent answers and places calls. Ask it with chariox.call.request (number and goal).";
 /// The name a call agent without an alias of its own goes by.
@@ -856,7 +866,7 @@ impl KernelRuntimeState {
             state: match now.refusal {
                 None => crate::local::CallAgentState::Ready,
                 Some(refusal)
-                    if [CALL_AGENT_ON_CALL, CALL_AGENT_WORKING]
+                    if [call_agent_on_call(), call_agent_working()]
                         .contains(&refusal.reason.as_ref()) =>
                 {
                     crate::local::CallAgentState::Busy
@@ -923,14 +933,14 @@ impl KernelRuntimeState {
             .owned
             .calls
             .call_agent_ref()
-            .ok_or(CALL_AGENT_NOT_SET_UP)?;
+            .ok_or_else(call_agent_not_set_up)?;
         let room_owner = self
             .owned
             .session_store
             .session_owner_user_id(&bound.session_id)
-            .ok_or(CALL_AGENT_GONE)?;
+            .ok_or_else(call_agent_gone)?;
         if !self.owned.kernel_decision_owner_matches(&room_owner, owner) {
-            return Err(CALL_AGENT_OTHER_OWNER);
+            return Err(call_agent_other_owner());
         }
         Ok(bound)
     }
@@ -1010,9 +1020,10 @@ impl KernelRuntimeState {
             )
         }) {
             return Some((
-                format!(
-                    "Its account {} needs sign-in. Sign in to it or choose another account for the call agent in Phone settings.",
-                    account.label
+                card_copy(
+                    CALL_CARD_TYPE,
+                    "agent_account_sign_in",
+                    &[("account", &account.label)],
                 ),
                 CallAgentRemedy::Accounts,
             ));
@@ -1055,13 +1066,21 @@ impl KernelRuntimeState {
             .and_then(|limit| limit.reset_at_ms.filter(|&at| at > now))
             .or_else(|| stop.and_then(|stop| stop.resumes_at_ms.filter(|&at| at > now)))
             .or_else(|| usage.and_then(|usage| usage.usage_limit_reset_at_ms(agent.model(), now)))
-            .map(|at| format!(" until {}", super::usage_limit_runtime::clock(at)))
-            .unwrap_or_default();
+            .map(super::usage_limit_runtime::clock);
+        let account = self.owned.account_label(&agent, profile);
         Some((
-            format!(
-                "Its account {} reached its usage limit{back}. Choose another account for the call agent in Phone settings.",
-                self.owned.account_label(&agent, profile)
-            ),
+            match back {
+                Some(time) => card_copy(
+                    CALL_CARD_TYPE,
+                    "agent_account_limit_until",
+                    &[("account", &account), ("time", &time)],
+                ),
+                None => card_copy(
+                    CALL_CARD_TYPE,
+                    "agent_account_limit",
+                    &[("account", &account)],
+                ),
+            },
             CallAgentRemedy::CallAgent,
         ))
     }
@@ -1069,7 +1088,7 @@ impl KernelRuntimeState {
     fn idle_call_agent(&self) -> CallAgentNow {
         const SETTINGS: Option<CallAgentRemedy> = Some(CallAgentRemedy::CallAgent);
         if self.owned.calls.policy().call_agent.is_none() {
-            return CallAgentNow::refused(CALL_AGENT_NAME.into(), NO_CALL_AGENT, SETTINGS);
+            return CallAgentNow::refused(CALL_AGENT_NAME.into(), no_call_agent(), SETTINGS);
         }
         let owner = self.owned.config_projection.local_owner_user_id();
         let bound = match self.phone_room_binding(&owner) {
@@ -1077,7 +1096,7 @@ impl KernelRuntimeState {
             Err(reason) => return CallAgentNow::refused(CALL_AGENT_NAME.into(), reason, SETTINGS),
         };
         let Some(agent) = self.bound_call_agent(&bound) else {
-            return CallAgentNow::refused(CALL_AGENT_NAME.into(), CALL_AGENT_GONE, SETTINGS);
+            return CallAgentNow::refused(CALL_AGENT_NAME.into(), call_agent_gone(), SETTINGS);
         };
         let name = agent.alias().unwrap_or(CALL_AGENT_NAME).to_string();
         let working = || {
@@ -1093,9 +1112,9 @@ impl KernelRuntimeState {
                 .is_some()
         };
         if self.owned.calls.agent_on_call() {
-            CallAgentNow::refused(name, CALL_AGENT_ON_CALL, None)
+            CallAgentNow::refused(name, call_agent_on_call(), None)
         } else if working() {
-            CallAgentNow::refused(name, CALL_AGENT_WORKING, None)
+            CallAgentNow::refused(name, call_agent_working(), None)
         } else {
             CallAgentNow {
                 name,
@@ -1229,11 +1248,10 @@ impl KernelRuntimeState {
                     system_prompt_additions,
                 })
             }
-            (_, refusal) => Err(
-                refusal.map_or(Cow::Borrowed(CALL_AGENT_NOT_SET_UP), |refusal| {
+            (_, refusal) => Err(refusal
+                .map_or(Cow::Borrowed(call_agent_not_set_up()), |refusal| {
                     refusal.reason
-                }),
-            ),
+                })),
         }
     }
 
@@ -1960,7 +1978,7 @@ impl KernelRuntimeState {
                 Ok(call)
             }
             Err(DaemonError::RelayTransport { code, .. }) if code == "call_agent_busy" => {
-                unavailable(CALL_AGENT_ON_CALL)
+                unavailable(call_agent_on_call())
             }
             Err(error) => Err(error),
         }
