@@ -63,6 +63,7 @@ export class LinuxCapture {
  onCdp(m){
   if(m.method==='Chariox.browserDisconnected'||m.method==='Target.detachedFromTarget'&&m.params?.sessionId===this.sessionId||(m.method==='Target.targetDestroyed'||m.method==='Target.targetCrashed')&&m.params?.targetId===this.tab?.target_id||m.sessionId===this.sessionId&&(m.method==='Inspector.detached'||m.method==='Inspector.targetCrashed')){this.rejected('stale_document');this.fence();return;}
   if(m.sessionId===this.sessionId&&m.method==='Page.frameNavigated'&&!m.params?.frame?.parentId){
+   this.letGo?.('page');
    if(this.latest||this.pending||this.publishingRaw)this.rejected('stale_document');
    const loaderId=m.params?.frame?.loaderId;
    if(this.followsDocument&&this.attested&&typeof loaderId==='string'&&loaderId)this.followDocument(loaderId);
@@ -321,7 +322,7 @@ export class LinuxCapture {
    this.timing?.('native_input_uncertain',performance.timeOrigin+performance.now());this.fence();
    throw Object.assign(Error('MP-11: native input outcome uncertain'),{code:'native_input_uncertain'});
   }
-  return reply?.[{wheel:'wheeled',drag:'dragged'}[operation]??'clicked']===true;
+  return reply?.[{wheel:'wheeled',drag:'dragged',press:'pressed'}[operation]??'clicked']===true;
  }
  // MP-08/MP-10: click on the owned display (CSS coordinates); protocol 530
  // buttons 2 (middle) and 3 (right) only where the caller admitted them.
@@ -339,6 +340,13 @@ export class LinuxCapture {
   if(!this.nativeWorker||!this.valid()||!this.attested||!this.child||this.child.stdin.destroyed)return false;
   const point=this.devicePoint(x,y),to=this.devicePoint(toX,toY);
   return point&&to?this.pointer('drag',{point,to}):false;
+ }
+ // Row 1448: a person's button down, its moves, and up again (kernel-browser-held-press.mjs). The place counts only for
+ // the way down; afterwards the worker keeps the finger inside the picture.
+ press(phase,x,y){
+  if(!this.nativeWorker||!this.child||this.child.stdin.destroyed||phase==='down'&&(!this.valid()||!this.attested))return false;
+  const point=phase==='down'?this.devicePoint(x,y):[Math.floor(x*this.scale),Math.floor(y*this.scale)];
+  return point?.every(Number.isSafeInteger)?this.pointer('press',{phase,point}):false;
  }
  // MP-08/MP-10: one key press/release on the owned display (X keysym:
  // printable ASCII or a named editing key); callers fence the text target.

@@ -978,6 +978,66 @@ mod pump_move_tests {
         router.runtime_state().shutdown_cleanup().await.unwrap();
     }
 
+    // Row 2099: a page that opens anew ends the stream. The viewer hears it at once on the line its pictures take, without
+    // asking; until then it would show the old page and lose what is clicked there.
+    #[tokio::test]
+    async fn mp08_a_pump_whose_source_is_gone_tells_its_viewer() {
+        let (router, _work) = test_router("display-pump-ended");
+        let mut relay = carrier();
+        let viewer_key = crate::transport::relay_crypto::generate_private_key_base64();
+        let viewer =
+            crate::transport::relay_crypto::public_key_from_private_key_base64(&viewer_key)
+                .unwrap();
+        let display = "display-2099-ended";
+        let Delivery::Fresh(pump) = register_delivery(
+            route(&router, &relay, display, "relay-lane", &viewer),
+            7,
+            true,
+            false,
+            None,
+        )
+        .await
+        else {
+            panic!("the first registration starts a pump");
+        };
+        pump.release();
+        pump.acknowledge(7, 4, false, None, false);
+        // The real run loop: no display of this name exists, so its first credit is refused for good.
+        let running = tokio::spawn(super::super::display_pump::run(pump.clone()));
+        let mut frames = relay.frames.take().unwrap();
+        let Ok(Some(RelayEnvelope::DaemonEvent {
+            subscription_id,
+            event_id,
+            encrypted_event,
+        })) = timeout(Duration::from_secs(5), frames.recv()).await
+        else {
+            panic!("the viewer must be told");
+        };
+        assert_eq!((subscription_id.as_str(), event_id), ("relay-lane", 5));
+        let plain = crate::transport::relay_crypto::decrypt_payload_for_private_key(
+            &viewer_key,
+            &encrypted_event,
+        )
+        .unwrap()
+        .plaintext;
+        assert_eq!(&plain[..4], b"CXD1");
+        let header: serde_json::Value = serde_json::from_slice(&plain[8..]).unwrap();
+        assert_eq!(
+            header,
+            serde_json::json!({
+                "event": "kernel_browser_frame",
+                "subscription_id": display,
+                "frame": {"ended": true, "subscription_id": display, "sequence": 5},
+            })
+        );
+        timeout(Duration::from_secs(2), running)
+            .await
+            .expect("the pump ends")
+            .unwrap();
+        super::super::subscriptions::abort_subscription_tasks(&router, &relay.tasks).await;
+        router.runtime_state().shutdown_cleanup().await.unwrap();
+    }
+
     // Only the same viewer key at the same generation takes a pump over: another viewer, a new
     // generation and a 535 resume (a rotated delivery) each get a fresh pump.
     #[tokio::test]

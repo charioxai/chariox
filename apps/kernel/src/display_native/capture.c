@@ -49,6 +49,8 @@ struct Capture {
      * and a slot is compared before it can be overwritten by a new readback. */
     const uint8_t *last;
     int initialized,motion_height;
+    /* Row 1448: the person's button that is down on the X server right now, and nothing else. */
+    int held;
     double cpu[3];
     int tile_count,tiles[128][4],adjacent_count,adjacent[128][4];
     /* MP-08/MP-10: vertical scroll decomposition relative to the previous
@@ -101,8 +103,11 @@ static int bound_surface(struct Capture *c) {
         attributes.width!=c->window_width||attributes.height!=c->window_height)return 0;
     return c->desktop||(window_pid(c->display,c->window)==c->owner&&normal_window(c)&&frame_insets(c->display,c->window,insets)&&!memcmp(insets,c->insets,sizeof(insets)));
 }
+static void let_go_away(struct Capture *c);
 void cx_capture_close(struct Capture *c) {
     if (!c) return;
+    /* The X server keeps a button down when the program that pressed it is gone. */
+    if (c->display && c->held) let_go_away(c);
     if (c->display && c->pixmap && !c->desktop) XFreePixmap(c->display,c->pixmap);
     if (c->display && c->redirected && !c->retired) XCompositeUnredirectWindow(c->display,c->window,c->redirect_mode);
     if (c->display && c->damage && !c->retired) XDamageDestroy(c->display,c->damage);
@@ -721,6 +726,54 @@ static int move_pointer(struct Capture *c,int px,int py){
     return XTestFakeMotionEvent(c->display,-1,px,py,CurrentTime);
 }
 
+/* Row 1448, local protocol 1093: a person's button goes down when the finger does and up when the
+ * finger does. Between the two exactly one capture holds it (c->held). Every end other than the
+ * person's own release lets go away from the place, so that a line that breaks presses nothing:
+ * straight up, at the same x, because a slider follows the x of the pointer. The top row belongs to
+ * Chrome's own bar; where the page fills the window, the farther edge cannot be the thing pressed. */
+static void let_go_away(struct Capture *c){
+    Window root,child;int rx,ry,wx,wy;unsigned mask;
+    if(XQueryPointer(c->display,DefaultRootWindow(c->display),&root,&child,&rx,&ry,&wx,&wy,&mask)){
+        int last=DisplayHeight(c->display,DefaultScreen(c->display))-1;
+        XTestFakeMotionEvent(c->display,-1,rx,c->offset>0||ry>last/2?0:last,CurrentTime);
+    }
+    XTestFakeButtonEvent(c->display,1,False,CurrentTime);XFlush(c->display);c->held=0;
+}
+/* A worker that was killed left its button down: the next input lets go of it first. */
+static void let_go_stray(struct Capture *c){
+    Window root,child;int rx,ry,wx,wy;unsigned mask;
+    if(!c->held&&XQueryPointer(c->display,DefaultRootWindow(c->display),&root,&child,&rx,&ry,&wx,&wy,&mask)&&(mask&Button1Mask))let_go_away(c);
+}
+/* While the button is down X sends every move to the window it went down in, so a finger that leaves
+ * the picture stays on its edge and nothing else can be reached. */
+static int held_point(struct Capture *c,int x,int y,int *px,int *py){
+    Window child;int rx,ry;
+    if(!XTranslateCoordinates(c->display,c->window,DefaultRootWindow(c->display),0,0,&rx,&ry,&child))return -1;
+    x=x<0?0:x>=c->width?c->width-1:x;y=y<0?0:y>=c->height?c->height-1:y;
+    *px=rx+c->xoffset+x;*py=ry+c->offset+y;return 0;
+}
+int cx_capture_press(struct Capture *c,int x,int y){
+    if(c->desktop||c->held)return -1; /* MP-11: desktop input keeps its own admission. */
+    int px,py,target=pointer_target(c,x,y,&px,&py);
+    if(target)return target;
+    let_go_stray(c);
+    if(!move_pointer(c,px,py))return -1;
+    XTestFakeButtonEvent(c->display,1,True,CurrentTime);XFlush(c->display);c->held=1;return 0;
+}
+int cx_capture_press_move(struct Capture *c,int x,int y){
+    int px,py;
+    if(!c->held||held_point(c,x,y,&px,&py))return -1;
+    if(!move_pointer(c,px,py))return -1;
+    XFlush(c->display);return 0;
+}
+/* away: nobody released it. Otherwise the person's own release, at the place of the finger. */
+int cx_capture_let_go(struct Capture *c,int x,int y,int away){
+    int px,py;
+    if(!c->held)return -1;
+    if(away||held_point(c,x,y,&px,&py)||!move_pointer(c,px,py)){let_go_away(c);return away?0:-1;}
+    XTestFakeButtonEvent(c->display,1,False,CurrentTime);XFlush(c->display);c->held=0;return 0;
+}
+
 /* MP-08/MP-10: wheel notches into the owned window on the kernel's private X
  * server, so Chromium applies native smooth scrolling (CDP wheel deltas are
  * precise and unanimated). Callers fence the document and actor first. */
@@ -729,6 +782,7 @@ int cx_capture_wheel(struct Capture *c,int x,int y,int dx,int dy){
     if(dx<-10||dx>10||dy<-10||dy>10||(!dx&&!dy))return -1;
     int px,py,target=pointer_target(c,x,y,&px,&py);
     if(target)return target;
+    let_go_stray(c);
     if(!move_pointer(c,px,py))return -1;
     for(int i=0;i<abs(dy);i++){unsigned b=dy>0?5:4;XTestFakeButtonEvent(c->display,b,True,CurrentTime);XTestFakeButtonEvent(c->display,b,False,CurrentTime);}
     for(int i=0;i<abs(dx);i++){unsigned b=dx>0?7:6;XTestFakeButtonEvent(c->display,b,True,CurrentTime);XTestFakeButtonEvent(c->display,b,False,CurrentTime);}
@@ -739,9 +793,10 @@ int cx_capture_wheel(struct Capture *c,int x,int y,int dx,int dy){
  * round trip); the caller fenced document and actor first. Protocol 530:
  * button 2 (middle) and 3 (right) where the caller admitted them. */
 int cx_capture_button(struct Capture *c,int x,int y,int button){
-    if(c->desktop||button<1||button>3)return -1; /* MP-11: desktop input keeps its own admission. */
+    if(c->desktop||c->held||button<1||button>3)return -1; /* MP-11: desktop input keeps its own admission. */
     int px,py,target=pointer_target(c,x,y,&px,&py);
     if(target)return target;
+    let_go_stray(c);
     if(!move_pointer(c,px,py))return -1;
     XTestFakeButtonEvent(c->display,button,True,CurrentTime);XTestFakeButtonEvent(c->display,button,False,CurrentTime);
     XFlush(c->display);return 0;
@@ -752,10 +807,11 @@ int cx_capture_click(struct Capture *c,int x,int y){return cx_capture_button(c,x
  * (the band's Tab reorder). Both ends must reach the owned window; the motion
  * is stepped (~130 ms) so Chrome's drag threshold and tab animation follow. */
 int cx_capture_drag(struct Capture *c,int x,int y,int tx,int ty){
-    if(c->desktop)return -1;
+    if(c->desktop||c->held)return -1;
     int px,py,qx,qy,target=pointer_target(c,x,y,&px,&py);
     if(target)return target;
     if((target=pointer_target(c,tx,ty,&qx,&qy)))return target;
+    let_go_stray(c);
     if(!XTestFakeMotionEvent(c->display,-1,px,py,CurrentTime))return -1;
     XTestFakeButtonEvent(c->display,1,True,CurrentTime);XFlush(c->display);
     for(int i=1;i<=8;i++){

@@ -393,7 +393,7 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
       }
       // Registration can flush a burst held by the relay. Keep the bounded window and
       // recover from an independent frame just as the running stream does after a gap.
-      if(initialLost&&!independentFrame(event.frame)||size>8*1024*1024)return;
+      if(initialLost&&!independentFrame(event.frame)&&event.frame.ended!==true||size>8*1024*1024)return;
       initialLost=false;initialBytes+=size;initialEvents.push(event);return;
     }
     if (event.event !== 'kernel_browser_frame' || event.subscription_id !== binding.subscription_id) return;
@@ -606,6 +606,8 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   };
   const receiveEvent = event => {
     if (event.event !== 'kernel_browser_frame' || event.subscription_id !== binding.subscription_id || failure || closed || paused) return;
+    // Protocol 1093: the kernel says at once that the stream is over, so an old page does not stay on screen until the viewer asks.
+    if (event.frame.ended === true) { fail(Error('MD-DISPLAY: push pump failed')); return; }
     const frame = event.frame, size = frameBytes(frame);
     if (resync && Number.isSafeInteger(frame.sequence)) { resync = false; nextSequence = frame.sequence; }
     // Relay lanes and concurrent decryption may reorder; decode in sequence.

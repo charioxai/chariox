@@ -67,6 +67,7 @@ function setup(platform: string) {
     canvas as unknown as HTMLCanvasElement,
     input => sent.push(input),
     browserKeyboardModifiersMinimumProtocol,
+    true,
   )
   const sink = canvas.nextSibling as ReturnType<typeof createFakeElement>
   canvas.dispatch("focus", {})
@@ -139,6 +140,28 @@ test("bindBrowserCanvasInput ignores IME Process/keyCode 229 Enter keydowns so c
     const normalEnter = sink.dispatch("keydown", { key: "Enter", keyCode: 13, isComposing: false })
     assert.equal(normalEnter.defaultPrevented, true)
     assert.deepEqual(sent, [{ kind: "key", key: "Enter" }])
+  } finally {
+    unbind()
+  }
+})
+
+test("row 2099: a letter typed on the video reaches the page as a key press, as on the page copy; composed text stays text", () => {
+  const { sink, sent, unbind } = setup("Win32")
+  try {
+    // Text inserted without a key press never reaches a page that listens for keys: a shortcut, a game, a player.
+    for (const init of [{ key: "a" }, { key: "B", shiftKey: true }, { key: "1" }, { key: "?", shiftKey: true }]) {
+      const event = sink.dispatch("keydown", init)
+      assert.equal(event.defaultPrevented, true, `${init.key} is not sent a second time as text`)
+    }
+    assert.deepEqual(sent.splice(0), [{ kind: "key", key: "a" }, { kind: "key", key: "B" }, { kind: "key", key: "1" }, { kind: "key", key: "?" }])
+    // Another layout or Caps Lock gives a character with other Shift keys than the US one the browser runs with. The
+    // kernel adds the Shift its own keys need; with the person's, "/" (Shift+7 on a Spanish keyboard) would arrive as "?".
+    for (const init of [{ key: "/", shiftKey: true }, { key: "1", shiftKey: true }, { key: "b", shiftKey: true }, { key: "!" }, { key: "C" }]) sink.dispatch("keydown", init)
+    assert.deepEqual(sent.splice(0), [{ kind: "key", key: "/" }, { kind: "key", key: "1" }, { kind: "key", key: "b" }, { kind: "key", key: "!" }, { kind: "key", key: "C" }])
+    // A letter with no key of its own, a dead key and an input method send what they compose, once.
+    for (const init of [{ key: "é" }, { key: "Dead" }, { key: "Process", keyCode: 229 }]) assert.equal(sink.dispatch("keydown", init).defaultPrevented, false)
+    sink.dispatch("beforeinput", { inputType: "insertText", data: "é" })
+    assert.deepEqual(sent, [{ kind: "text", text: "é" }])
   } finally {
     unbind()
   }

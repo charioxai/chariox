@@ -8,6 +8,9 @@ import {reserveDisplay} from './kernel-browser-display-admission.mjs';
 import {createRegionDisplay,rebindRegion} from './kernel-browser-region-display.mjs';
 import {VisiblePageCapture,visiblePageGeometry} from './kernel-browser-visible-page.mjs';
 import {nativeRefusalReason} from './kernel-browser-native.mjs';
+import {pressAsWhole,validPress} from './kernel-browser-held-press.mjs';
+import {followStroke,strokeAsKey} from './kernel-browser-held-keys.mjs';
+import {popupActionId} from './kernel-browser-popup-evidence.mjs';
 import {observeLayout} from './kernel-browser-layout-observer.mjs';
 const refuse=()=>{throw new UserDomainRefusal('stale_reference','region_retired');};
 // MP-08/MP-10/MP-11: one shared human-viewer predicate, also used before
@@ -151,6 +154,14 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   const lease={binding_id:`host-page-region-${randomUUID()}`,document_id:document,sequence:window.window_generation,
    isAlive:alive,isCurrent:current,close:async()=>{closeVerify();closeObserver();await releaseWatch();}};
   installObserver();
+  // The source follows a commit from its admission on, the display listens only once it is set up (the lease is read again
+  // in between). A commit in that gap is taken up here: a lease that kept the page before refused every later input.
+  const followSource=stream=>{
+   const follow=next=>{document=next;lease.document_id=next;installObserver();stream.park(false);};
+   stream.regionSource.onDocument(follow);
+   const shown=stream.regionSource.tab?.document_id;
+   if(typeof shown==='string'&&shown&&shown!==lease.document_id){host.timing?.('native_followed during_setup',performance.timeOrigin+performance.now());follow(shown);}
+  };
   const args={window,viewport,attestation,followsDocument:follows,validateCurrent:current,publishCurrent:publishable,cachedCurrent:typeof window.isPageCurrentCached==='function'?()=>alive()&&window.isPageCurrentCached(tab.target_id):undefined,occluded:async()=>{
     if(typeof host.chromeWindows.inWindowOverNow!=='function')throw Error('MP-11: visible page occlusion unavailable');
     return host.chromeWindows.inWindowOverNow({left:geometry.window_region.left,top:geometry.window_region.top,width:geometry.width,height:geometry.height});
@@ -161,7 +172,7 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
     if(rebind.tab_id!==tab.tab_id||rebind.regionLease.document_id!==document)refuse();
     await rebindRegion(host,rebind,{lease,args,window,tab,policy,generation,Capture});
     leaseOwned=true;
-    if(follows)rebind.regionSource.onDocument(next=>{document=next;lease.document_id=next;installObserver();rebind.park(false);});
+    if(follows)followSource(rebind);
     return null;
    }
    const result=await createRegionDisplay({host,command,scope,signal,target:{kind:'visible_page'},lease,args,window,tab,policy,generation,Capture});
@@ -172,7 +183,8 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
    const rebindable=stream?.resizeRebind===true?{resize_rebind:true}:{};
    if(!follows)return {...result,...rebindable};
    // The commit unparks the display: the new document's first frame leaves without waiting for the viewer.
-   stream.regionSource.onDocument(next=>{document=next;lease.document_id=next;installObserver();stream.park(false);});
+   followSource(stream);
+   result.document_id=lease.document_id;
    stream.tabDisplay=true;
    return {...result,tab_display:true,...rebindable};
   }catch(error){closeVerify();closeObserver();throw error;}
@@ -192,11 +204,67 @@ export async function inputVisiblePage(host,stream,command,scope,signal){
  // The caller already re-admitted this exact source/window/document. Keep all
  // normal page target, focus, cancellation and actor checks in host.request.
  const input=command.input;
+ if(input?.kind==='press')return pressVisiblePage(host,stream,command,scope,signal);
+ if(input?.kind==='keystroke')return await followStroke(host,command,scope)??dispatchVisiblePage(host,stream,{...command,input:strokeAsKey(input)},scope,signal);
  if(!['click','drag','scroll','key','text'].includes(input?.kind))refuse();
  for(const [x,y]of input.kind==='drag'?[[input.x,input.y],[input.to_x,input.to_y]]:
   ['click','scroll'].includes(input.kind)?[[input.x,input.y]]:[])
   if(!Number.isSafeInteger(x)||!Number.isSafeInteger(y)||x<0||y<0||x>=stream.css_width||y>=stream.css_height)refuse();
- const {binding_id,sequence,region_document_id,...page}=command;
+ // One pointer, one button: whatever else presses or drags ends a press that is still down.
+ if(['click','drag'].includes(input.kind))await host.heldPress?.end('other');
+ return dispatchVisiblePage(host,stream,command,scope,signal);
+}
+// Row 1448, local protocol 1093: a person's button goes down, moves and up again. Going down passes every check of a click;
+// what follows belongs to that press alone. An `up` for a press that something else has ended does nothing.
+async function pressVisiblePage(host,stream,command,scope,signal){
+ const held=host.heldPress,input=command.input,state=()=>host.observe(host.tabState(),null,scope);
+ if(!validPress(input))refuse();
+ if(input.phase==='down'){
+  if(input.x>=stream.css_width||input.y>=stream.css_height)refuse();
+  await held.end('second');
+  return dispatchVisiblePage(host,stream,command,scope,signal);
+ }
+ if(!held.is(scope,command.tab_id,input))return state();
+ if(input.phase==='hold'||input.phase==='move'){if(input.phase==='move')held.move(input);else held.touch();host.notePersonInput?.(command);return state();}
+ if(input.phase==='cancel'){await held.end('viewer');return state();}
+ const entry=held.take(),tab=host.tabs.get(command.tab_id);
+ // Never held: the ordinary click or drag of the whole press, with every check of its own.
+ if(!entry.source)return wholePress(held,entry,input,whole=>inputVisiblePage(host,stream,{...command,input:whole},scope,signal));
+ try{
+  await host.popupEvidence.capture(host.browser,tab,popupActionId(command),async beginDispatch=>{
+   const ended=beginDispatch();
+   try{await entry.source.press('up',input.x,input.y);}finally{ended?.();}
+   host.inputChangedAt.set(tab.tab_id,performance.now());host.inputEpochs.set(tab.tab_id,(host.inputEpochs.get(tab.tab_id)??0)+1);entry.source.wake?.();
+  });
+ }catch(error){if(error?.code!=='native_input_uncertain')throw error;}
+ const timer=setTimeout(()=>{void host.reconcile().catch(()=>{});},25);timer.unref?.();
+ return state();
+}
+async function wholePress(held,entry,input,run){
+ try{return await run(pressAsWhole(entry,input));}
+ catch(error){if(error?.afterDispatch!==true)held.giveBack(entry);throw error;}
+}
+// A video that is not a crop of the browser's window (no H.264, no desktop, a background Tab) has no button that can be held:
+// the kernel keeps where the press began and makes the ordinary click or drag of it at the release.
+export async function pressWithoutWindow(host,command,scope,signal){
+ const held=host.heldPress,input=command.input,tab=host.ownedTab(command),state=()=>host.observe(host.tabState(),null,scope);
+ if(command._agent_input||command.focused_agent||command._display_input!==true)throw new UserDomainRefusal('not_granted');
+ if(!validPress(input))throw new Error('MD-2: unsupported input');
+ if(typeof command.document_id==='string'&&command.document_id!==tab.document_id)refuse();
+ if(input.phase==='down'){
+  const page=host.pageSize(tab.tab_id);
+  if(input.x>=page.width||input.y>=page.height)refuse();
+  await held.end('second');
+  held.start({scope,tab,input,source:null});
+  return state();
+ }
+ if(!held.is(scope,tab.tab_id,input))return state();
+ if(input.phase==='cancel'||held.entry.document_id!==tab.document_id){await held.end(input.phase==='cancel'?'viewer':'page');return state();}
+ if(input.phase!=='up'){if(input.phase==='move')held.move(input);else held.touch();return state();}
+ return wholePress(held,held.take(),input,whole=>host.request({...command,input:whole,observed_by:scope},{signal}));
+}
+function dispatchVisiblePage(host,stream,command,scope,signal){
+ const {binding_id,sequence,region_document_id,...page}=command,input=command.input;
  assertNotCancelled(signal);
  const inputGuard=async()=>{
   assertNotCancelled(signal);

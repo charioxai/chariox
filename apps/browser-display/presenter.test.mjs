@@ -276,6 +276,19 @@ function pushFixture(){
   request:async({KernelBrowser:{command}})=>{ops.push(command);return {KernelBrowser:{result:command.op==='display_subscribe'?{subscription_id:'s',generation:1}:command.op==='display_ack'?{acknowledged:true,push:'running'}:{}}}}};
  return {transport,ops,emit:frame=>listener({event:'kernel_browser_frame',subscription_id:'s',frame})};
 }
+test('row 2099: the kernel says that a stream is over and the viewer stops at once, without a question',async()=>{
+ for(const before of ['a picture','nothing yet','a burst during the registration']){
+  const f=pushFixture();if(before.startsWith('a burst'))f.transport.subscribeDisplay=async()=>{for(let n=1;n<12;n++)f.emit({sequence:n,kind:'video',key:n===1});f.emit({ended:true})};
+  const stream=await attachBrowserDisplay({width:1,height:1},f.transport,{tab_id:'t',generation:1},{idleMs:5000}),acks=()=>f.ops.filter(c=>c.op==='display_ack').length;
+  stream.presenter.present=async frame=>{stream.presenter.sequence=frame.sequence;return true};
+  try{
+   if(before==='a picture'){stream.start();f.emit({sequence:1,kind:'video',key:true});await stream.next();await new Promise(r=>setTimeout(r,600));}
+   const asked=acks(),from=performance.now();if(!before.startsWith('a burst'))f.emit({ended:true});
+   await assert.rejects(async()=>{if(before!=='a picture')stream.start();await stream.next()},/push pump failed/);assert.ok(performance.now()-from<100,`after ${before}: ${performance.now()-from} ms`);
+   if(before==='a picture')assert.equal(acks(),asked);
+  }finally{await stream.close()}
+ }
+});
 test('MP-08/MP-10 push display recovers a lost base in place with one key request',async()=>{
  const f=pushFixture();const stream=await attachBrowserDisplay({width:1,height:1},f.transport,{tab_id:'t',generation:1},{idleMs:20});
  const shown=[];stream.presenter.present=async frame=>{if(frame.fail)throw Error('MD-DISPLAY: video base lost; subscribe afresh');shown.push(frame.sequence);stream.presenter.sequence=frame.sequence;return true};

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { browserKeyInput } from "./input.js"
+import { browserKeyInput, browserLetterKey } from "./input.js"
 import { registerBrowserKeyboardTarget, subscribePhoneKeyboardActive } from "./phone-keyboard-sink.js"
 import { locateNode } from "../kernel/mirror-locator.js"
-import type { FocusAction, NodeLocator, Pin, TypingAction } from "../kernel/mirror-typing-hold.js"
+import type { FocusAction, NodeLocator, PagePoint, Pin, TypingAction } from "../kernel/mirror-typing-hold.js"
 
 /** Where an element sits in its document, so the replacement mirror can find the same element (ids restart per snapshot). */
 export const locateElement = (doc: Document, element: Element): NodeLocator | null => locateNode(doc, element)
@@ -92,9 +92,26 @@ function aimedRecoveryTarget(hit: Element): Element {
   return hit
 }
 
+/** A click known only by its place on the page: the element there is looked up in the copy that takes it. */
+export const pinPagePoint = (at: PagePoint): Pin => (resolve, replacement) => {
+  if (!replacement) return undefined
+  const page = replacement.contentDocument, rect = replacement.getBoundingClientRect()
+  if (!page || !rect.width || !rect.height) return undefined
+  const hit = deepHit(page, at.x * replacement.offsetWidth, at.y * replacement.offsetHeight)
+  // An inert or not-yet-laid-out replacement has no hit test. A native point names no old node that could be gone.
+  if (!hit) return undefined
+  const element = aimedRecoveryTarget(hit.element)
+  const locator = locateElement(page, element), id = locator ? resolve(locator) : null
+  const box = element.getBoundingClientRect()
+  return id ? { kind: "click", node_id: id, x: hit.x - box.left, y: hit.y - box.top } : undefined
+}
+
 export type RecoveryCapture = ((replacement?: HTMLIFrameElement) => boolean) & { refocus(): void; focus(): void }
-export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLElement, hold: (action: TypingAction | FocusAction, pin?: Pin) => void): RecoveryCapture {
-  const doc = container.ownerDocument
+/** Where a button that is still down came down: in the page copy's own pixels, on the screen, and in which window. */
+export type PressPlace = { x: number; y: number; screenX: number; screenY: number; view: Window | null }
+/** `page` names the page the person sees; `pressedAt` is where a button that is still down came down in the page copy. */
+export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLElement, hold: (action: TypingAction | FocusAction, pin?: Pin, at?: PagePoint, page?: string) => void, view: { page?(): string | undefined; pressedAt?(): PressPlace | undefined } = {}): RecoveryCapture {
+  const doc = container.ownerDocument, framePage = frame.contentWindow
   let ownsFocus = doc.activeElement === frame
   const previous = deepActiveElement(frame.contentDocument)
   const sink = doc.createElement("textarea")
@@ -112,7 +129,7 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
       else if(event.ctrlKey&&!event.metaKey&&!event.altKey&&(key==='Backspace'||key==='Delete'))key='Ctrl+'+key
       else return
     }else if(event.shiftKey&&shiftedRecoveryKeys.has(key))key='Shift+'+key
-    const action = key.startsWith('Ctrl+')||key.startsWith('Shift+')?{kind:'key' as const,key}:browserKeyInput(key)
+    const action = key.startsWith('Ctrl+')||key.startsWith('Shift+')?{kind:'key' as const,key}:browserLetterKey(key)??browserKeyInput(key)
     if (!action) return
     event.preventDefault(); hold(action)
   }
@@ -129,7 +146,7 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
     else if (active && active !== doc.body && !container.contains(active)) ownsFocus = false
   }
   const onInput = (event: Event) => {
-    if ((event as InputEvent).isComposing) return
+    if (event.type !== "compositionend" && (event as InputEvent).isComposing) return
     if (sink.value) hold({kind:"text",text:sink.value})
     sink.value = ""
   }
@@ -141,42 +158,91 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
     return rect.width > 0 && rect.height > 0
       && event.clientX >= rect.left && event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom ? rect : null
   }
+  const pagePoint = (event: MouseEvent): PagePoint => {
+    const rect = frame.getBoundingClientRect()
+    return { x: (event.clientX - rect.left) / rect.width, y: (event.clientY - rect.top) / rect.height }
+  }
   const onPress = (event: MouseEvent) => { if (inFrame(event)) { event.preventDefault(); ownsFocus = true; sink.focus({ preventScroll: true }) } }
   const clicks = new WeakSet<Event>()
   const onClick = (event: MouseEvent, windowPoint = false): boolean => {
     if (clicks.has(event)) return true
     if (windowPoint) {
       if (!inFrame(event)) return false
-      const point = { x: event.clientX, y: event.clientY }
+      const point = event
       clicks.add(event); event.preventDefault(); ownsFocus = true; sink.focus({ preventScroll: true })
       // The visible pixels are native, so the frozen document is not a hit-test
       // authority. Resolve this point when the replacement's layout has painted.
-      hold({ kind: "click", node_id: "", x: 0, y: 0 }, (resolve, replacement) => {
-        if (!replacement) return undefined
-        const page = replacement.contentDocument, rect = replacement.getBoundingClientRect()
-        if (!page || !rect.width || !rect.height) return undefined
-        const x = (point.x - rect.left) * replacement.offsetWidth / rect.width, y = (point.y - rect.top) * replacement.offsetHeight / rect.height
-        const hit = deepHit(page, x, y)
-        // An inert or not-yet-laid-out replacement has no hit test. A native point names no old node that could be gone.
-        if (!hit) return undefined
-        const element = aimedRecoveryTarget(hit.element)
-        const locator = locateElement(page, element), id = locator ? resolve(locator) : null
-        const box = element.getBoundingClientRect()
-        return id ? { kind: "click", node_id: id, x: hit.x - box.left, y: hit.y - box.top } : undefined
-      })
+      const at = pagePoint(point)
+      hold({ kind: "click", node_id: "", x: 0, y: 0 }, pinPagePoint(at), at)
       return true
     }
-    const rect = inFrame(event), page = frame.contentDocument
-    if (!rect || !page) return false
-    const x = (event.clientX - rect.left) * frame.offsetWidth / rect.width, y = (event.clientY - rect.top) * frame.offsetHeight / rect.height
-    const hit = deepHit(page, x, y)
-    if (!hit) return false
-    const element = hit.element
+    const rect = inFrame(event)
+    const click = rect && clickAt((event.clientX - rect.left) * frame.offsetWidth / rect.width, (event.clientY - rect.top) * frame.offsetHeight / rect.height)
+    if (!click) return false
     clicks.add(event)
     event.preventDefault(); ownsFocus = true; sink.focus({ preventScroll: true })
-    const box = element.getBoundingClientRect(), locator = locateElement(page, element), offset = { x: hit.x - box.left, y: hit.y - box.top }
-    hold({ kind: "click", node_id: "", ...offset }, resolve => { const id = locator ? resolve(locator) : null; return id ? { kind: "click", node_id: id, ...offset } : null })
+    hold(...click)
     return true
+  }
+  /** A click at a place in the held page, on the element that is there now. */
+  const clickAt = (x: number, y: number): [FocusAction, Pin, PagePoint] | null => {
+    const page = frame.contentDocument, hit = page && deepHit(page, x, y)
+    if (!page || !hit) return null
+    const box = hit.element.getBoundingClientRect(), locator = locateElement(page, hit.element), offset = { x: hit.x - box.left, y: hit.y - box.top }
+    return [{ kind: "click", node_id: "", ...offset }, resolve => { const id = locator ? resolve(locator) : null; return id ? { kind: "click", node_id: id, ...offset } : null }, { x: x / frame.offsetWidth, y: y / frame.offsetHeight }]
+  }
+  // A button that is down when the view changes comes up on another surface, and the browser then gives no click. The press
+  // began on the page held here, so it stays a click on that page. The pointer capture brings the release back here also when
+  // the next copy's frame, a document of its own, is under it. A finger's tap is aimed when it ends and needs none of this.
+  type Press = { click: [FocusAction, Pin, PagePoint]; page: string | undefined; x: number; y: number }
+  /** Makes the click when the button of a press comes up in one of these windows; `mine` is false when another view takes it. */
+  const awaitRelease = (press: Press, windows: (Window | null | undefined)[], mine = () => true) => {
+    const places = new Set<Window>()
+    const stop = () => { for (const place of places) { place.removeEventListener("pointerup", up, true); place.removeEventListener("pointercancel", stop, true); place.removeEventListener("pointerdown", stop, true) }; places.clear() }
+    const up = (event: PointerEvent) => {
+      if (!event.isTrusted || event.pointerType === "touch" || event.button !== 0) return
+      const ends = [...places]
+      stop()
+      // Moved: a drag, which has no page to end on any more.
+      if (!mine() || Math.hypot(event.screenX - press.x, event.screenY - press.y) >= 5) return
+      // Where the browser still gives a click of its own, this one is it.
+      const swallow = (event: Event) => { event.preventDefault(); event.stopImmediatePropagation() }
+      for (const place of ends) place.addEventListener("click", swallow, true)
+      setTimeout(() => { for (const place of ends) place.removeEventListener("click", swallow, true) }, 0)
+      hold(...press.click, press.page)
+    }
+    const add = (place: Window | null | undefined) => {
+      if (!place?.addEventListener || places.has(place)) return
+      places.add(place); place.addEventListener("pointerup", up, true); place.addEventListener("pointercancel", stop, true); place.addEventListener("pointerdown", stop, true)
+    }
+    windows.forEach(add)
+    return { add, stop, get open() { return places.size > 0 } }
+  }
+  let press: Press | undefined
+  const onPointerDown = (event: PointerEvent) => {
+    press = undefined
+    const rect = event.isPrimary && event.pointerType !== "touch" && (event.target as Node | null)?.contains?.(frame) ? inFrame(event) : null
+    const click = rect && clickAt((event.clientX - rect.left) * frame.offsetWidth / rect.width, (event.clientY - rect.top) * frame.offsetHeight / rect.height)
+    if (!click) return
+    press = { click, page: view.page?.(), x: event.screenX, y: event.screenY }
+    try { container.setPointerCapture(event.pointerId) } catch { /* the pointer is gone already */ }
+  }
+  const onPointerEnd = () => { press = undefined }
+  // A button that came down in the live copy, which is held before it comes up: the release goes to the window it came down in
+  // for as long as the copy's frame is there, also under the video. A copy that is live again ends its press itself.
+  let live: ReturnType<typeof awaitRelease> | undefined
+  const watchLive = () => {
+    const from = view.pressedAt?.()
+    if (!from || live?.open) return
+    const click = clickAt(from.x, from.y)
+    if (click) live = awaitRelease({ click, page: view.page?.(), x: from.screenX, y: from.screenY }, [doc.defaultView, framePage, from.view], () => !frame.isConnected || frame.inert)
+  }
+  watchLive()
+  const finishPress = (next: HTMLIFrameElement | undefined) => {
+    const place = next === frame ? null : next?.contentWindow
+    if (press) awaitRelease(press, [doc.defaultView, place])
+    else if (live?.open) live.add(place)
+    press = undefined
   }
   recoveryClicks.set(sink, onClick)
   activeRecoverySinks.add(sink)
@@ -184,8 +250,13 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
   doc.addEventListener("focusin", onFocus, true)
   sink.addEventListener("keydown", onKey)
   sink.addEventListener("input", onInput)
+  // The last input of a composition still belongs to it; what was composed is complete only here.
+  sink.addEventListener("compositionend", onInput)
   container.addEventListener("mousedown", onPress as EventListener, true)
   container.addEventListener("click", onClick, true)
+  container.addEventListener("pointerdown", onPointerDown, true)
+  container.addEventListener("pointerup", onPointerEnd, true)
+  container.addEventListener("pointercancel", onPointerEnd, true)
   // A sibling stays focusable when the mirror's container is inert.
   container.parentElement?.append(sink)
   const unsubscribePhoneKeyboard = subscribePhoneKeyboardActive(active => {
@@ -202,12 +273,16 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
   if (ownsFocus) sink.focus({preventScroll:true})
   const off = (replacement?: HTMLIFrameElement) => {
     const restore = doc.activeElement === sink
+    finishPress(replacement)
     unregisterPhoneTarget()
     unsubscribePhoneKeyboard()
     doc.removeEventListener("keydown", onBodyKey, true)
     doc.removeEventListener("focusin", onFocus, true)
     container.removeEventListener("mousedown", onPress as EventListener, true)
     container.removeEventListener("click", onClick, true)
+    container.removeEventListener("pointerdown", onPointerDown, true)
+    container.removeEventListener("pointerup", onPointerEnd, true)
+    container.removeEventListener("pointercancel", onPointerEnd, true)
     recoveryClicks.delete(sink)
     activeRecoverySinks.delete(sink)
     sink.remove()
@@ -226,6 +301,7 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
   return Object.assign(off, { focus() {
     ownsFocus = true; sink.focus({ preventScroll: true })
   }, refocus() {
+    watchLive()
     const active = doc.activeElement
     if (active === frame) ownsFocus = true
     else if (active && active !== sink && active !== doc.body && !container.contains(active)) ownsFocus = false

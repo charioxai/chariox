@@ -1,11 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { strokeAsWhole, strokeSender } from "./held-keys.js"
+import { pressSender } from "./held-press.js"
+import { browserCanvasInputState } from './canvas-text-input.js'
 import { BrowserNavigationTransition, browserChromeFocus, mirrorViewportSettled } from './page-navigation.js'
 import { HeldClickKeeper } from './held-click.js'
 import { browserFailureDetail, browserFailureReason, emitBrowserDiagnostic, type BrowserPageDiagnostic } from "./diagnostics.js"
 import { isBrowserUnavailableError, isDisplayUnavailableError, waitForReadiness, waitUntilDisplayReady, type DisplayReadiness } from "./display-readiness.js"
 import { browserInputRefused, browserVideoInterrupted, browserViewInterrupted } from "./failure-wording.js"
-import { type BrowserViewport } from "./input.js"
+import { browserLetterKey, type BrowserViewport } from "./input.js"
 import { browserReadCadence } from "./read-cadence.js"
 import { watchElement, type Watched } from "./watched.js"
 import { attachBrowserMirror } from "../kernel/browser-mirror.js"
@@ -17,8 +20,8 @@ import { mirrorRequiresVideo, supportsBrowserLiveResize, supportsBrowserMirror, 
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
-import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type TypingAction } from "../kernel/mirror-typing-hold.js"
-import { captureRecoveryTyping, type RecoveryCapture } from "./recovery-typing.js"
+import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type FocusAction, type PagePoint, type Pin, type TypingAction, type VideoAction } from "../kernel/mirror-typing-hold.js"
+import { captureRecoveryTyping, pinPagePoint, type RecoveryCapture } from "./recovery-typing.js"
 import { staysOnSite, type ShownPage } from "../kernel/mirror-input-page.js"
 import { LinkProbe } from "@chariox/kernel-transport/link-probe"
 import { Mirror2RegionConsumer, pageRegionMinimumProtocolVersion, type Mirror2RegionBinding } from '../kernel/browser-mirror2-regions.js'
@@ -74,6 +77,19 @@ const CANONICAL_PAGE_WIDTH=1280
 const LAYOUT_SETTLE_MS=400
 // Typing waiting for the video's first document: how many keys, and how long, before it is dropped with a notice.
 const HELD_TYPING_LIMIT=256,HELD_TYPING_MS=15_000
+/** Input that waits for a video. `spot`: a click's place as shares of the page; `placed: false`: known by that place only. */
+type HeldInput={value:KernelBrowserInput;page:string|undefined;spot?:PagePoint;placed?:false}
+/** A key for the video as the page copy names it; null for a chord the copy has no name for. */
+const copyTyping=(value:KernelBrowserInput):TypingAction|null=>{
+  if(value.kind==="text")return {kind:"text",text:value.text}
+  if(value.kind!=="key")return null
+  const {key,modifiers=0}=value
+  if(!modifiers)return {kind:"key",key}
+  if(modifiers===8)return key.length>1?{kind:"key",key:`Shift+${key}`}:{kind:"key",key}
+  if(modifiers===2&&["Backspace","Delete","Enter"].includes(key))return {kind:"key",key:`Ctrl+${key}`}
+  if(modifiers===2&&/^[zk]$/i.test(key))return {kind:"key",key:`Ctrl+${key.toUpperCase()}`}
+  return modifiers===10&&/^z$/i.test(key)?{kind:"key",key:"Ctrl+Shift+Z"}:null
+}
 // A Notes selection barrier waits this long for retained input to reach the live mirror.
 const SELECTION_DRAIN_MS=8000
 function displayLayout(container:HTMLElement):{layout_width?:number;layout_height?:number} {
@@ -89,6 +105,9 @@ function layoutChanged(a:ReturnType<typeof displayLayout>,b:ReturnType<typeof di
 // re-bind) a refused subscribe goes again every RESIZE_RETRY_MS, for RESIZE_RECONNECT_MS after the resize at most.
 const RESIZE_RECONNECT_MS=3000,RESIZE_RETRY_MS=40,RESIZE_RETRIES=40
 const RESIZE_APPLIED=Error("resize applied")
+// A video whose area the kernel no longer takes input on: how long the next page's picture may still be on its way, and how
+// long a replacement may take (and the least time between two).
+const AREA_REFUSED=Error("video area refused input"),AREA_SETTLE_MS=250,AREA_RENEW_MS=5000
 export function startBrowserPage(options: {
   client: UserAppKernelClient; binding: BrowserBinding; container: HTMLElement; canvas: HTMLCanvasElement
   onMode(mode: BrowserPaintMode, preview?: string): void; onError(message: string): void; onMirror(mirror: Mirror, wire: 1 | 2): void
@@ -139,7 +158,7 @@ export function startBrowserPage(options: {
   /** Row 668: initial backoff before standalone display-readiness `state` probes (default 1000 ms). */
   displayReadyProbeMs?: number
 }, adapters: {mirror:typeof attachBrowserMirror;mirror2?:typeof attachBrowserMirror2;display:(...args:Parameters<typeof attachBrowserDisplay>)=>Promise<Display>;preloadDisplay?:(document:Document)=>void} = {mirror:attachBrowserMirror,mirror2:attachBrowserMirror2,display:attachOptionalDisplay,preloadDisplay:preloadOptionalDisplay}) {
-  let active=true, mirror: Awaited<ReturnType<typeof attachBrowserMirror>>|undefined, mirror2: Mirror2|undefined, display: Display|undefined
+  let active=true, mirror: Awaited<ReturnType<typeof attachBrowserMirror>>|undefined, mirror2: Mirror2|undefined, display: Display|undefined, endedDisplay: Display|undefined
   let pendingSubscription: Record<string, unknown> | undefined = options.initialMirrorSubscription
   const closePendingSubscription = () => {
     const unused = pendingSubscription; pendingSubscription = undefined
@@ -174,6 +193,7 @@ export function startBrowserPage(options: {
   let movingMirrors=0
   // The live mirror's subscription, document and last packet: where typing that waited is sent again.
   let epoch:{tab_id:string;generation:number;document_id:string;subscription_id:string;sequence:number}|undefined
+  const epochOf=(packet:Mirror2Packet)=>({tab_id:packet.tab_id,generation:packet.generation,document_id:packet.document_id,subscription_id:packet.subscription_id,sequence:packet.sequence})
   const typingRequest=(request:unknown,sendOptions:NonNullable<Parameters<UserAppKernelClient['send']>[1]>)=>{
     let written=false
     return Object.assign(()=>options.client.send(request,{...sendOptions,onWritten:()=>{written=true;sendOptions.onWritten?.()}}),{written:()=>written})
@@ -185,28 +205,37 @@ export function startBrowserPage(options: {
   // returning to it is not a link outage and must not flash "Reconnecting…" or stall first input on LinkProbe.
   let parked=false
   let typingWaiting=false
+  // Part of what was held was lost while the rest still went out: the person is told when that is done, too.
+  let lostNotice=""
+  // The live video is the page the person sees and works on, from its first picture until a copy takes over again.
+  let videoView=false
+  // Its page size, for a press made while the video is being replaced.
+  let shownViewport:BrowserViewport|null=null
   // A 15 s outage plus mirror reconstruction can exceed the old 20 s limit.
   // Keep a bounded minute of typing; the existing 256-action cap still applies.
   const typing=new MirrorTypingHold({now:()=>performance.now(),maxAgeMs:60_000,max:256,retryMs:500,slowMs:1500,trace:(event,detail)=>diagnostic('typing_'+event,'ok',{detail:String(detail)}),
     page:()=>epoch?.document_id,
     ready:()=>!!(active&&!typingPaused&&displayReady?.value!==false&&mirror2&&epoch&&probe.answering),
-    prepare:(action:TypingAction)=>{
+    prepare:(held:TypingAction)=>{
+      // A key typed on the video carries its modifiers as bits: the copy names them in the key.
+      const action=held.kind==='key'&&held.modifiers?copyTyping(held)??held:held
       const request={KernelBrowser:{command:{op:'mirror_input',...epoch!,action}}}
       const commandIdentity={commandId:crypto.randomUUID()}
       return typingRequest(request,{commandIdentity,timeoutMs:2000,retryOnTimeout:false})
     },
-    pin:action=>mirror2?.renderer.pin?.(action),resolve:locator=>mirror2?.renderer.resolve?.(locator)??null,
+    pin:action=>mirror2?.renderer.pin?.(action),point:action=>mirror2?.renderer.point?.(action),resolve:locator=>mirror2?.renderer.resolve?.(locator)??null,
     frame:()=>mirror2?.renderer.painted!==false?mirror2?.renderer.frame:undefined,
+    video:()=>videoView&&active&&!(mirror2&&epoch)?(action,page)=>typeToVideo(action,page):undefined,
     refused:error=>{diagnostic('typing_refused',error,{detail:error.code??'unknown'});options.onError(browserInputRefused(browserFailureReason(error)))},
-    changed:waiting=>{typingWaiting=waiting;if(active&&!parked)options.onError(waiting?"Reconnecting… what you typed is kept and goes out when the page is back":"");if(waiting){if(displayReady?.value!==false)probe.start()}else probe.stop()}})
+    changed:waiting=>{typingWaiting=waiting;if(active&&!parked)options.onError(waiting?"Reconnecting… what you typed is kept and goes out when the page is back":lostNotice);if(!waiting)lostNotice="";if(waiting){if(displayReady?.value!==false)probe.start()}else probe.stop()}})
   // The link is back (the kernel answered after not answering): a retry wait ends now and a stalled mirror subscribes again at once.
-  const handOverTyping=(handed:Mirror2)=>handed.renderer.holdPendingTyping?.((action,page,pin)=>typing.hold(action,page,pin),outcome=>typing.awaiting(outcome))
+  const handOverTyping=(handed:Mirror2)=>handed.renderer.holdPendingTyping?.((action,page,pin,at)=>typing.hold(action,page,pin,at),outcome=>typing.awaiting(outcome))
   let wake=new AbortController(), restartMirror:((reason?:string)=>void)|undefined, previewHistory:((url:string,expectedEpoch?:number)=>boolean)|undefined, cancelHistory:((expectedEpoch?:number)=>boolean)|undefined, previewHistoryEpoch:(()=>number|undefined)|undefined
   // A stream runs only while a person can see it: the mirror is released when the page stops being watched and
   // subscribed again (one snapshot, the painted frame held meanwhile) when it is seen. The display streams follow `watched` themselves.
   // A short hide (a tab switch and back) keeps the subscription: only a hide that outlasts the grace releases it.
   let hideTimer:ReturnType<typeof setTimeout>|undefined
-  let resizedAt=-Infinity,resizeRetries=0,resizeApplied=false
+  let resizedAt=-Infinity,resizeRetries=0,resizeApplied=false,areaRefused=false
   const unwatch=watched.subscribe(value=>{
     clearTimeout(hideTimer);hideTimer=undefined
     if(value){restoreChromeFocus(true);mirror2?.wake?.()}
@@ -248,22 +277,31 @@ export function startBrowserPage(options: {
   const displayInputs=new Set<Promise<unknown>>()
   // Typing that arrives while the video has no displayed document (a new subscription before its first frame, or a
   // reconnect) is kept in order and sent once a document shows, as the mirror keeps what is typed while it reconnects.
-  const heldTyping:{value:KernelBrowserInput;page:string|undefined}[]=[]
+  const heldTyping:HeldInput[]=[]
+  // A held click went nowhere: the keys typed after it were meant for what it would have reached.
+  let clickLost=false
   // The document last on screen, as copy or as video: what is typed while the video has none was typed for it. Before the
   // tab showed any page, typing is for the first one.
   const shownPage=options.shownPage??{}
   let heldTimer:ReturnType<typeof setTimeout>|undefined
-  const dropHeldTyping=()=>{heldTyping.length=0;clearTimeout(heldTimer);heldTimer=undefined}
+  const dropHeldTyping=()=>{heldTyping.length=0;clickLost=false;clearTimeout(heldTimer);heldTimer=undefined}
   const teardownMs=options.teardownMs??3000
   let captureOff:RecoveryCapture|undefined
   // The document the person sees, which is not always the live copy's: the video or a held copy can be over it, and a page
   // visited before or the previous page stays until the next one paints.
   const seenDocument=(renderer:Mirror2['renderer'])=>
     (options.canvas.hidden===false||heldMirror&&heldMirror.renderer!==renderer?undefined:renderer.shownDocument)??shownPage.document_id
+  // A press that began on the view before this one ended here. Holding it starts the link's check anew, and a view that just
+  // painted has answered that check already.
+  const pressEnded=(click:FocusAction,page:string|undefined,pin?:Pin,at?:PagePoint)=>{
+    if(!active||options.inputAllowed?.()===false)return
+    typing.hold(click,page,pin,at)
+    if(!captureOff){probe.noteAnswer();typing.poke()}
+  }
   const captureKeys=(renderer:Mirror2['renderer'])=>{
     const frame=renderer.frame
     if(captureOff){captureOff.refocus();return}
-    captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin)=>typing.hold(action,seenDocument(renderer),pin)):undefined
+    captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin,at,page)=>captureOff&&page===undefined?typing.hold(action,seenDocument(renderer),pin,at):pressEnded(action as FocusAction,page,pin,at),{page:()=>seenDocument(renderer),pressedAt:()=>renderer.pressedAt}):undefined
   }
   function restoreChromeFocus(includeBand=false) {
     if(!active||!watched.value||options.inputAllowed?.()===false)return
@@ -289,6 +327,17 @@ export function startBrowserPage(options: {
     // close removes the held view synchronously. Its remote reply already had
     // a bounded wait at teardown and must not delay the replacement frame.
     void held?.close().catch(()=>{})
+  }
+  // The video took over from a copy: the keys caught for the next copy go to the video, those already caught first, and so
+  // does the keyboard. A page over the copy's size may get no copy for minutes; every key typed until then was lost.
+  const videoTakesTyping=()=>{
+    videoView=true
+    if(captureOff){
+      const typed=captureOff()
+      captureOff=undefined
+      if(typed)options.canvas.focus({preventScroll:true})
+    }
+    typing.poke()
   }
   // The sheets and fonts the view received outlive the subscription of each page: the next page of a site names them instead of carrying them again.
   const ownsRetention=!options.retention
@@ -396,6 +445,8 @@ export function startBrowserPage(options: {
             bgMode = false
             stopBgProbe = () => {}
             mirror2 = own
+            // A quiet page sends no further packet: what was held goes out now.
+            epoch = epochOf(promotedPacket)
             stopMirror2 = () => settle("closed")
             restartMirror = (reason = "link resumed") => settle(new Error(reason))
             applyLayoutVars()
@@ -428,6 +479,9 @@ export function startBrowserPage(options: {
       const selected=packet.selection
       mirrorSelection=selected===undefined?undefined:!!selected&&(selected.anchor_id!==selected.focus_id||selected.anchor_offset!==selected.focus_offset)
       typingPaused=false
+      // The person typed on the video this copy replaces: the keyboard goes with the page, or their next keys reach nothing.
+      const typed=videoView&&browserCanvasInputState(options.canvas).focused
+      videoView=false
       releaseHeld()
       if(first)restoreChromeFocus()
       // A window that opens, joins or reloads with the person's focus on its own chrome (its section, or the dock's Browser
@@ -440,9 +494,10 @@ export function startBrowserPage(options: {
       mirrorViewport=transition?.mirrorViewport(packet)??{width:packet.css_width,height:packet.css_height}
       mirrorPixels={width:mirrorViewport.width*packet.device_scale_factor,height:mirrorViewport.height*packet.device_scale_factor}
       if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.hidden=true
+      if(typed){(options.canvas.ownerDocument?.activeElement as HTMLElement|null)?.blur?.();mirror2?.renderer.frame?.focus?.({preventScroll:true});mirror2?.renderer.setInteractive?.(true,true)}
       videoPainted=false
       shownPage.document_id=packet.document_id
-      dropHeldTyping()
+      heldGoesToCopy(packet.document_id)
       options.onMode("mirror")
       const position = JSON.stringify([packet.scroll, packet.focused, packet.selection, packet.fragment])
       if (packet.reset || packet.nodes?.length || packet.ops?.length || packet.resources?.length || packet.tiles?.length || Object.keys(packet.sheets ?? {}).length || position !== previewPosition) options.onChanged?.()
@@ -496,11 +551,11 @@ export function startBrowserPage(options: {
           if(stage==='mirror_credit_retry'&&isTypingLinkFailure(error)&&!first&&mirror2&&!isBrowserUnavailableError(error)){typingPaused=true;handOverTyping(mirror2);captureKeys(mirror2.renderer);if(displayReady?.value!==false){probe.start(true);options.onError("Reconnecting… what you type is kept")}}
           diagnostic(stage,error,{wire:2,sequence})
         }},
-        heldTyping:(action,page,pin)=>{if(isHeldAction(action))typing.hold(action,page,pin)},
+        heldTyping:(action,page,pin,at)=>{if(isHeldAction(action))typing.hold(action,page,pin,at)},
         inputFailure:error=>{if(active&&current)options.onError(browserInputRefused(browserFailureReason(error)))},
         failure:error=>{if(current)settle(error)},packet:packet=>{
           if(!active||!current)return
-          if(!bgMode&&!packet.fallback)epoch={tab_id:packet.tab_id,generation:packet.generation,document_id:packet.document_id,subscription_id:packet.subscription_id,sequence:packet.sequence}
+          if(!bgMode&&!packet.fallback)epoch=epochOf(packet)
           if(packet.fallback){kernelFallback=true;if(!bgMode)mirrorSelection=undefined;settle(packet.fallback);return}
           if(!bgMode&&typeof packet.media_playing==='boolean')options.onMediaPlaying?.(packet.media_playing)
           present(packet)
@@ -692,7 +747,7 @@ export function startBrowserPage(options: {
     if(!active||shownSize&&shownSize.width===size.width&&shownSize.height===size.height)return
     shownSize={width:size.width,height:size.height};options.onPresentedSize?.(shownSize)
   }
-  const video=async():Promise<boolean>=>{try{return await videoLoop()}finally{clearInterruptionNotice()}}
+  const video=async():Promise<boolean>=>{try{return await videoLoop()}finally{videoView=false;clearInterruptionNotice()}}
   const videoLoop=async():Promise<boolean>=>{
     videoUnavailable=undefined
     resizeRetries=0
@@ -754,9 +809,11 @@ export function startBrowserPage(options: {
           if(probePromoted) return true
           // Row 487: the kernel applied this view's resize; the crop it retired for it is replaced now, not when its pump notices.
           if(resizeApplied){resizeApplied=false;throw RESIZE_APPLIED}
+          if(areaRefused)throw AREA_REFUSED
           if (!active) return false
           if(changed!==false && display.viewport!==null) {
             resizeRetries=0
+            shownViewport=display.viewport??shownViewport
             releaseHeld(true)
             clearInterruptionNotice()
             if(recovering||warned){recovering=false;warned=false;options.onError("")}
@@ -765,6 +822,8 @@ export function startBrowserPage(options: {
             options.canvas.hidden=false
             videoPainted=true
             options.onMode("video")
+            videoTakesTyping()
+            if(refusedBy&&refusedBy!==display&&videoShowsDocument())settleRefused(true)
             flushHeldTyping()
           }
           delay=125
@@ -773,11 +832,13 @@ export function startBrowserPage(options: {
           if(probePromoted) return true
           // An idle page waits in the cadence (up to 8 s): the resize wakes it, and the swap happens before another read.
           if(resizeApplied){resizeApplied=false;throw RESIZE_APPLIED}
+          if(areaRefused)throw AREA_REFUSED
         }
       } catch (error) {
         if (probePromoted) return true
         if (!active) return false
         if(error===RESIZE_APPLIED||resizeApplied){resizeApplied=false;reconnect=true;interrupted=true;bindingRetired=true}
+        else if(error===AREA_REFUSED||areaRefused){areaRefused=false;reconnect=true}
         else {
         diagnostic("display_error",error)
         if ((options.client.localDaemonProtocolVersion??0)<browserVideoRecoveryMinimumProtocol||/\bdisplay disabled\b/.test(String((error as Error)?.message))) {
@@ -802,6 +863,7 @@ export function startBrowserPage(options: {
         }
         }
       } finally {
+        if(!probePromoted)endedDisplay=display
         probeLoopActive=false
         clearTimeout(probeTimer);probeTimer=undefined
         if(!probePromoted&&probePromise){stopBgProbe();await bounded(probePromise,teardownMs)}
@@ -829,26 +891,163 @@ export function startBrowserPage(options: {
   // A display that reports documents is ready once it names one; one that does not report any always is.
   const videoDocument=():string|undefined=>transition?.showing?transition.shownDocument:display?.documentId
   const videoReportsDocuments=()=>Boolean(transition?.showing||display&&"documentId" in display)
-  const videoShowsDocument=()=>Boolean(transition?.showing||display&&(!videoReportsDocuments()||display.documentId))
-  const sendDisplayInput=(value:KernelBrowserInput)=>{
+  // A video that ended takes nothing more, also while it is still being closed: what is typed then waits for the next one.
+  const videoTakesInput=()=>Boolean(transition?.showing||display&&display!==endedDisplay)
+  const videoShowsDocument=()=>videoTakesInput()&&(!videoReportsDocuments()||Boolean(videoDocument()))
+  // The answer itself goes back, so that refusals are taken up in the order in which the kernel gave them.
+  const sentNow=(pending:Promise<unknown>)=>{displayInputs.add(pending);void pending.then(()=>cadence.wake(),()=>{}).finally(()=>displayInputs.delete(pending));return pending}
+  const sendDisplayInput=(value:KernelBrowserInput,again=false)=>{
     if(!active||options.inputAllowed?.()===false)return
+    const area=transition?.showing?undefined:display,page=videoDocument()
     const pending=transition?.showing?transition.input(value):display!.input(value)
-    displayInputs.add(pending)
-    void pending.then(()=>cadence.wake()).catch(error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))}).finally(()=>displayInputs.delete(pending))
+    void sentNow(pending).catch(error=>{
+      if(!active||options.inputAllowed?.()===false)return
+      if(!again&&area&&isRetiredDisplayReference(error)){keepRefused(area,{value,page,spot:spotOf(value,area.viewport)});return}
+      options.onError(browserInputRefused(browserFailureReason(error)))
+    })
+  }
+  // Row 1448: a held button belongs to the video it went down on; one that no video took goes out whole, by the way of every click.
+  const presses=pressSender<{input(value:KernelBrowserInput):Promise<unknown>}>({
+    target:()=>transition?.showing?transition:videoTakesInput()?display:undefined,
+    send:(target,value)=>{
+      const pending=target.input(value)
+      if(value.phase!=='down'&&value.phase!=='up')return pending
+      return sentNow(pending)
+    },
+    refusedUnsent:isRetiredDisplayReference,
+    page:()=>shownPage.document_id,
+    whole:(value,refusedBy)=>{
+      if(!active)return
+      const area=refusedBy as typeof display
+      if(area&&area===display)keepRefused(area,{value,page:shownPage.document_id,spot:spotOf(value,area.viewport)});else inputTo(value)
+    },
+    elsewhere:()=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused("user_domain_stale_reference"))},
+    failed:error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))},
+  })
+  // Row 2099: a key goes down, repeats and goes up on one video. A way down that the kernel refused goes out whole on the next.
+  const strokes=strokeSender<{input(value:KernelBrowserInput):Promise<unknown>}>({
+    target:()=>transition?.showing?transition:videoTakesInput()?display:undefined,
+    send:(target,value)=>sentNow(target.input(value)),
+    refusedUnsent:isRetiredDisplayReference,
+    page:target=>target===transition?undefined:(target as NonNullable<typeof display>).documentId,
+    refused:(target,input,page)=>{
+      const value=strokeAsWhole(input)
+      if(!value||!active||options.inputAllowed?.()===false)return
+      if(target===transition){options.onError(browserInputRefused("user_domain_stale_reference"));return}
+      keepRefused(target as NonNullable<typeof display>,{value,page})
+    },
+    failed:error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))},
+  })
+  // The kernel no longer takes input on this video; it says so before the input has any effect. A picture of the next page
+  // may be on its way, and then the refusal is right. A video that still shows the page the person pressed on a moment
+  // later is replaced at once and its inputs go out once more, in order: such a video refused every later press.
+  const refusedInputs:HeldInput[]=[]
+  let refusedBy:typeof display, renewedAt=-Infinity
+  const settleRefused=(send:boolean)=>{
+    const inputs=refusedInputs.splice(0);refusedBy=undefined
+    let lost=0
+    for(const entry of inputs){
+      const value=send&&active&&videoDocument()===entry.page?inputForView(entry):undefined
+      if(value)sendDisplayInput(value,true);else {lost++;if(entry.value.kind==="click")clickLost=true}
+    }
+    if(lost&&active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused("user_domain_stale_reference"))
+    flushHeldTyping()
+  }
+  const keepRefused=(area:NonNullable<typeof display>,input:(typeof refusedInputs)[number])=>{
+    refusedInputs.push(input)
+    if(refusedInputs.length>1)return
+    refusedBy=area
+    const running=()=>display===area&&area!==endedDisplay
+    setTimeout(()=>{
+      if(!active||refusedBy!==area)return
+      const renew=running()
+      if(renew){
+        if(videoDocument()!==input.page||performance.now()-renewedAt<AREA_RENEW_MS){settleRefused(false);return}
+        renewedAt=performance.now();areaRefused=true;void area.close({preserveFrame:true}).catch(()=>{});cadence.wake()
+      }
+      // The next video can take a while to open and to name its page: these wait for it as long as what was typed after them.
+      const from=performance.now(),next=()=>{
+        if(!active||refusedBy!==area)return
+        if(display!==area&&videoShowsDocument()){settleRefused(true);return}
+        const left=HELD_TYPING_MS-(performance.now()-from)
+        if(!running()&&left>0)setTimeout(next,Math.min(left,AREA_RENEW_MS));else settleRefused(false)
+      }
+      if(renew)setTimeout(next,AREA_RENEW_MS);else next()
+    },AREA_SETTLE_MS)
+  }
+  /** A click's place as shares of the page, so that it can be made on a view of another size or kind. */
+  let videoPress:{page:string|undefined;view:BrowserViewport|null|undefined}|undefined
+  const notePress=()=>{videoPress=options.canvas.hidden?undefined:{page:shownPage.document_id,view:videoViewport()}}
+  options.canvas.addEventListener?.("pointerdown",notePress,true)
+  const spotOf=(value:KernelBrowserInput,view:BrowserViewport|null|undefined):PagePoint|undefined=>
+    value.kind==="click"&&!value.button&&view&&view.width>0&&view.height>0?{x:(value.x+0.5)/view.width,y:(value.y+0.5)/view.height}:undefined
+  const videoViewport=()=>(transition?.showing?transition.viewport:display?.viewport)??(videoView?shownViewport:null)
+  /** What a waiting input is on the view shown now. A resize lays the page out anew and does not scale it, so a click made on a
+   *  video keeps its pixels; one that would fall outside the view is not made. */
+  const inputForView=({value,spot,placed}:HeldInput):KernelBrowserInput|undefined=>{
+    if(value.kind!=="click")return value
+    const view=videoViewport()
+    if(placed!==false)return view&&(value.x>=view.width||value.y>=view.height)?undefined:value
+    return spot&&view?{kind:"click",x:Math.min(view.width-1,Math.floor(spot.x*view.width)),y:Math.min(view.height-1,Math.floor(spot.y*view.height))}:undefined
+  }
+  const holdForVideo=(entry:HeldInput)=>{
+    if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
+    heldTyping.push(entry)
+    heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)options.onError("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
+    flushHeldTyping()
+  }
+  // Input caught for the next copy. The copy names an editing chord in the key; the video takes it as modifier bits.
+  const typeToVideo=(action:VideoAction,page:string|undefined)=>{
+    if(action.kind==="click"){holdForVideo({value:{kind:"click",x:0,y:0},page,spot:{x:action.x,y:action.y},placed:false});return}
+    let value:KernelBrowserInput=action
+    if(action.kind==="key"){
+      let key=action.key,modifiers=action.modifiers??0
+      for(const [name,bit] of [["Ctrl+",2],["Shift+",8]] as const)if(key.length>name.length&&key.startsWith(name)){key=key.slice(name.length);modifiers|=bit}
+      if(modifiers&2&&/^[A-Z]$/.test(key)&&!(modifiers&8))key=key.toLowerCase()
+      value=modifiers?{kind:"key",key,modifiers}:browserLetterKey(key)??{kind:"key",key}
+    }
+    holdForVideo({value,page})
   }
   // Sent without waiting for replies, like live typing: the kernel takes display input in arrival order.
   const flushHeldTyping=()=>{
     let lost=false
-    while(active&&heldTyping.length&&videoShowsDocument()){
-      const {value,page}=heldTyping.shift()!
-      if(!page||!videoReportsDocuments()||staysOnSite(page,videoDocument()))sendDisplayInput(value);else lost=true
+    while(active&&heldTyping.length&&!refusedInputs.length&&videoShowsDocument()){
+      const entry=heldTyping.shift()!,{value,page}=entry,seen=videoDocument(),known=!!page&&videoReportsDocuments()
+      if(value.kind==="text"||value.kind==="key"){
+        if(!clickLost&&(!known||staysOnSite(page,seen)))sendDisplayInput(value);else lost=true
+        continue
+      }
+      // A click is made on the page it was meant for, or not at all: then the keys typed for its target go nowhere either.
+      const press=inputForView(entry)
+      clickLost=!press||known&&page!==seen
+      if(clickLost)lost=true;else sendDisplayInput(press!)
     }
     if(lost)options.onError("Another page opened, so what you typed was dropped. Type it again.")
     shownPage.document_id=videoDocument()??shownPage.document_id
     if(!heldTyping.length){clearTimeout(heldTimer);heldTimer=undefined}
   }
+  // The copy is the view again before the video took what waited for it (or after it refused it): it goes to the copy, once
+  // and in its order. The kernel refused a refused input before it had any effect.
+  const heldGoesToCopy=(copy:string)=>{
+    const rest=[...refusedInputs.splice(0),...heldTyping];refusedBy=undefined
+    let orphaned=clickLost,lost=false
+    dropHeldTyping()
+    for(const {value,page,spot} of rest){
+      if(value.kind==="click"){
+        orphaned=!spot||!!page&&page!==copy
+        if(orphaned)lost=true;else typing.hold({kind:"click",node_id:"",x:0,y:0},page??copy,pinPagePoint(spot!),spot)
+      } else {
+        const action=orphaned?null:copyTyping(value)
+        if(action)typing.hold(action,page??copy);else lost=true
+      }
+    }
+    // Holding starts the link's check anew; the packet that brought this copy has answered it already.
+    if(rest.length)probe.noteAnswer()
+    if(lost&&active&&options.inputAllowed?.()!==false){const notice=browserInputRefused("user_domain_stale_reference");if(typing.waiting)lostNotice=notice;options.onError(notice)}
+  }
+  let inputTo:(value:KernelBrowserInput)=>void=()=>{}
   const done=run().finally(async()=>{releaseHeld();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{})})
-  return {
+  const page={
     /** Snapshot the current navigation commit epoch so stale history replies cannot overwrite newer commits. */
     historyEpoch(): number | undefined { return active ? previewHistoryEpoch?.() : undefined },
     /** Show a warm BFCache iframe immediately once the kernel confirms a history navigation URL. */
@@ -876,12 +1075,12 @@ export function startBrowserPage(options: {
      *  its retired crop at once instead of waiting for its pump to notice. */
     // Row 487: a subscription the kernel keeps across the resize (resize_rebind) needs no swap: its next
     // frame is at the new size and names the new window epoch.
-    resizeApplied() {if(!display||(display.region as {resize_rebind?:unknown}|undefined)?.resize_rebind===true)return;resizedAt=performance.now();resizeRetries=0;resizeApplied=true;void display.close({preserveFrame:true}).catch(()=>{});cadence.wake()},
+    resizeApplied() {if(!display||(display.region as {resize_rebind?:unknown}|undefined)?.resize_rebind===true)return;resizedAt=performance.now();resizeRetries=0;resizeApplied=true;endedDisplay=display;void display.close({preserveFrame:true}).catch(()=>{});cadence.wake()},
     /** The native document this view shows right now, when it shows one. */
     get documentId():string|undefined {return transition?.showing?transition.shownDocument:mirror2?.renderer.documentId||display?.documentId},
     get hasSelection():boolean|undefined {return mirrorSelection},
     get pixelSize(): {width:number;height:number}|null {if(transition?.showing)return {width:options.canvas.width,height:options.canvas.height};if(mirror2?.renderer.painted===false)return null;return mirror||mirror2||heldMirror ? mirrorPixels : display&&options.canvas.width>1 ? {width:options.canvas.width,height:options.canvas.height} : null},
-    get viewport(): BrowserViewport | null {if(transition?.showing)return transition.viewport;if(mirror2?.renderer.painted===false)return null;return mirror||mirror2||heldMirror ? mirrorViewport : display?.viewport ?? null},
+    get viewport(): BrowserViewport | null {if(transition?.showing)return transition.viewport;if(mirror2?.renderer.painted===false)return null;return mirror||mirror2||heldMirror ? mirrorViewport : display?.viewport ?? (videoView?shownViewport:null)},
     async settleSelection() {
       if(transition?.showing)await Promise.all([...displayInputs])
       else if(mirror2){await mirror2.settleInput();await typing.drained(SELECTION_DRAIN_MS)}
@@ -904,17 +1103,41 @@ export function startBrowserPage(options: {
       this.input({ kind: "key", key: "a", modifiers: 2 })
     },
     input(value: KernelBrowserInput) {
-      if(!active||options.inputAllowed?.()===false)return
-      if(active&&(value.kind==="text"||value.kind==="key")&&(heldTyping.length||!videoShowsDocument())){
-        if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
-        heldTyping.push({value,page:shownPage.document_id})
-        heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)options.onError("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
-        flushHeldTyping()
-        return
+      // With input waiting before it, or no video, a button's way down waits too: the whole press goes out after its way up.
+      if(value.kind==="press"){if(value.phase!=="down")presses.input(value);else if(active&&options.inputAllowed?.()!==false)presses.input(value,!heldTyping.length&&!refusedInputs.length&&!(videoView&&typing.waiting));return}
+      if(value.kind==="keystroke"){
+        if(value.phase!=="down"||value.repeat){strokes.input(value);return}
+        if(active&&options.inputAllowed?.()!==false&&videoShowsDocument()&&!heldTyping.length&&!refusedInputs.length&&!(videoView&&typing.waiting)){clickLost=false;strokes.input(value);return}
+        // It waits with what was typed before it, and goes out whole.
+        const whole=strokeAsWhole(value)
+        if(!whole)return
+        value=whole
       }
-      if(!display&&!transition?.showing){if(active)options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
+      if(!active||options.inputAllowed?.()===false)return
+      const typed=value.kind==="text"||value.kind==="key"
+      // The button came down on the video and up when the copy was the view again: a click on the page the video showed.
+      const pressed=videoPress
+      if(value.kind==="click"&&pressed&&options.canvas.hidden){
+        const spot=spotOf(value,pressed.view)
+        videoPress=undefined
+        if(spot){pressEnded({kind:"click",node_id:"",x:0,y:0},pressed.page,pinPagePoint(spot),spot);return}
+      }
+      if(value.kind!=="scroll"){
+        const page=shownPage.document_id,spot=spotOf(value,videoViewport())
+        // What was typed before the video took over and still waits for its answer goes first.
+        if(videoView&&typing.waiting&&(typed||spot)){
+          if(value.kind==="text"||value.kind==="key")typing.hold(value,page)
+          else typing.hold({kind:"click",node_id:"",x:0,y:0},page,pinPagePoint(spot!),spot)
+          return
+        }
+        if(!heldTyping.length&&!refusedInputs.length)clickLost=false
+        if(heldTyping.length||refusedInputs.length||(typed?!videoShowsDocument():!videoTakesInput())){holdForVideo({value,page,spot});return}
+      }
+      if(!videoTakesInput()){options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)
     },
-    async close() {active=false;closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
+    async close() {presses.cancel();strokes.cancel();active=false;options.canvas.removeEventListener?.("pointerdown",notePress,true);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
   }
+  inputTo=value=>page.input(value)
+  return page
 }

@@ -9,6 +9,11 @@ export function browserInputPoint(bounds: DOMRect, clientX: number, clientY: num
   const x=Math.floor((clientX-bounds.x-geometry.left)*viewport.width/geometry.width),y=Math.floor((clientY-bounds.y-geometry.top)*viewport.height/geometry.height)
   return x>=0&&x<viewport.width&&y>=0&&y<viewport.height ? {x,y} : null
 }
+/** A letter as the key press it is: a page that listens for keys (a shortcut, a game, a player) sees no inserted text. What
+ * no single key makes on every layout stays text. */
+export function browserLetterKey(key: string): {kind:"key";key:string} | null {
+  return key === " " ? {kind:"key",key:"Space"} : /^[\x21-\x7e]$/.test(key) ? {kind:"key",key} : null
+}
 export function browserKeyInput(key: string, modifiers = 0) {
   // protocol498: Chromium modifier bits, never arbitrary chords.
   if (!Number.isInteger(modifiers) || modifiers < 0 || modifiers > 15) return null

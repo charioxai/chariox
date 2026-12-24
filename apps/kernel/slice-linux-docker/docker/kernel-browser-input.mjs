@@ -4,6 +4,7 @@ import { uploadHostFiles } from './kernel-browser-upload.mjs';
 import { AgentToolRefusal, PointerOutsideViewport, UserDomainRefusal } from "./kernel-browser-refusal.mjs";
 import { topLevelNodeId, withLiveNode } from "./kernel-browser-node-ref.mjs";
 import { BrowserActionError, assertCurrentDocument, assertNotCancelled } from "./browser-controller-actions.mjs";
+import { isModifierKey, strokeKey } from "./kernel-browser-held-keys.mjs";
 import { knownCrossDocumentHistoryUrl, liveCommittedDocumentId, recordHistoryEntryDocument } from "./kernel-browser-header.mjs";
 // A definitive text refusal holds no keys/buttons and needs no browser reset.
 export class TextInsertionRefused extends BrowserActionError {
@@ -17,6 +18,8 @@ const canonicalViewport = { css_width: geometry.width, css_height: geometry.heig
 // MP-08: Chromium uses virtual key codes for native caret/editing commands.
 const keyCodes = { Tab: 9, Enter: 13, Escape: 27, Backspace: 8, Delete: 46,
   ArrowLeft: 37, ArrowRight: 39, ArrowUp: 38, ArrowDown: 40, Home: 36, End: 35, PageUp: 33, PageDown: 34 };
+// The letters and signs a US keyboard gives with Shift: the page sees Shift on them, as from a keyboard.
+const SHIFTED = /^[A-Z~!@#$%^&*()_+{}|:"<>?]$/;
 // MP-08/MP-10: X keysyms for owned-display viewer keys (printable ASCII maps 1:1).
 export const keysyms = { Tab: 0xff09, Enter: 0xff0d, Space: 0x20, Escape: 0xff1b, Backspace: 0xff08, Delete: 0xffff,
   ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54, Home: 0xff50, End: 0xff57, PageUp: 0xff55, PageDown: 0xff56 };
@@ -53,7 +56,7 @@ async function nativeOnce(dispatch) {
 const MULTI_CLICK_MAX_MS = 500;
 const MULTI_CLICK_MAX_PX = 4;
 
-export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
+export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, nativeWheel = null, nativeClick = null, nativePress = null, nativeKey = null, holdKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
     assertNotCancelled(signal);
     const lastClicks = (browser.chariox_last_clicks ??= new Map());
     const clearLastClick = () => lastClicks.delete(tab.target_id);
@@ -313,8 +316,11 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         const shift = !printable && typeof input.key === "string" && /^Shift\+(Enter|Tab|Space|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$/.test(input.key);
         // Ctrl only with word deletion (CDP only: the native path presses no Ctrl).
         const ctrl = !printable && typeof input.key === "string" && /^Ctrl\+(Backspace|Delete)$/.test(input.key);
-        if (!printable && !shift && !ctrl && !["BrowserBack", "BrowserForward", "Tab", "Enter", "Space", "Escape", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(input.key)) throw new Error("MD-2: unsupported key");
-        const modifiers = (input.modifiers ?? 0) | (shift ? 8 : ctrl ? 2 : 0);
+        // Row 2099: a key of the live video that goes down now and up later, with the person's own modifiers and key code.
+        const stroke = holdKey ? input.stroke : null;
+        if (!printable && !shift && !ctrl && !(stroke && isModifierKey(input.key)) && !["BrowserBack", "BrowserForward", "Tab", "Enter", "Space", "Escape", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(input.key)) throw new Error("MD-2: unsupported key");
+        const named = (input.modifiers ?? 0) | (shift ? 8 : ctrl ? 2 : 0);
+        const modifiers = named | (printable && !stroke && !(named & 7) && SHIFTED.test(input.key) ? 8 : 0);
         const chord = (modifiers & 7) !== 0;
         const name = shift ? input.key.slice(6) : ctrl ? input.key.slice(5) : input.key;
         const key = { key: name === "Space" ? " " : name, code: /^[a-z]$/i.test(name) ? `Key${name.toUpperCase()}` : name,
@@ -324,17 +330,18 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         // after the same document and mirror fences, and only
         // while the page itself has focus (never browser UI); otherwise CDP.
         const keysym = printable ? (/^[\x20-\x7e]$/.test(input.key) ? input.key.charCodeAt(0) : null) : keysyms[name];
-        if (nativeKey && !resolved && !chord && keysym != null) {
+        if (nativeKey && !stroke && !resolved && !chord && keysym != null) {
           await check();
           await mirrorGuard?.();
           assertNotCancelled(signal);
           if (documentCurrent) cachedDocument();
+          // A character's own Shift is the display's matter: it knows the key that gives it ("<" has one without Shift).
           // MP-08/MP-10/MP-11: all asynchronous owner/region admission precedes
           // the final live focus check; no later await on the fast path.
           const focused = await pageFocus();
           assertNotCancelled(signal);
           if (documentCurrent) cachedDocument(); else await check();
-          if (focused === true && nativeKey(keysym, Boolean(modifiers & 8))) { clearLastClick(); onDispatch?.(); return; }
+          if (focused === true && nativeKey(keysym, !printable && Boolean(modifiers & 8))) { clearLastClick(); onDispatch?.(); return; }
         }
         const cdpKey = printable ? withPrintableKeyDescriptor(key, name) : key;
         const down = { type: "keyDown", ...cdpKey,
@@ -346,6 +353,16 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         // session before waiting, just as for a mouse click. Cancellation or
         // navigation cannot strand the key or replay the press.
         const endDispatch = onDispatch?.();
+        if (stroke) {
+          const held = strokeKey(cdpKey, input), press = connection.send("Input.dispatchKeyEvent", { ...down, ...held, ...(stroke.repeat ? { autoRepeat: true } : {}), ...stamp }, sessionId);
+          holdKey(held, key => connection.send("Input.dispatchKeyEvent", { type: "keyUp", ...key }, sessionId));
+          // Like a wheel notch: the order is Chrome's, and the next key does not wait for the page to answer this one. Enter
+          // may leave the page or open a window, so it waits as before.
+          if (name === "Enter") { try { await press; assertNotCancelled(signal); } finally { endDispatch?.(); } return; }
+          const ack = press.finally(() => endDispatch?.());
+          ack.catch(() => {});
+          return { ack };
+        }
         try {
           const press = connection.send("Input.dispatchKeyEvent", { ...down, ...stamp }, sessionId);
           const release = connection.send("Input.dispatchKeyEvent", { type: "keyUp", ...cdpKey, ...stamp }, sessionId);
@@ -383,6 +400,12 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           onDispatch?.();
           await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: input.x * viewScale, y: input.y * viewScale, button: "none", buttons: 0, ...stamp }, sessionId);
           assertNotCancelled(signal); return;
+        }
+        if (input.kind === "press") {
+          // Row 1448: only the way down. A display that does not take it leaves the press to its release (HeldPress).
+          await check(); await mirrorGuard?.();
+          if (nativePress && await nativeOnce(() => nativePress(input.x, input.y))) { clearLastClick(); onDispatch?.(); }
+          return;
         }
         if (input.kind === "click") {
           // MP-08/MP-10: a viewer click on the owned display goes through

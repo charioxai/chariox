@@ -431,7 +431,7 @@ export class BrowserNavigationTransition {
    this.options.container.inert=false
    mirror.renderer.handover?.(focused)
    // A page without a focused element of its own still takes the keys, as Chrome's loaded page does: its document.
-   if(chrome&&this.options.canvas.ownerDocument.activeElement!==mirror.renderer.frame)mirror.renderer.frame?.focus()
+   if(focused&&this.options.canvas.ownerDocument.activeElement!==mirror.renderer.frame)mirror.renderer.frame?.focus({preventScroll:true})
    this.documentId=undefined;this.latest=undefined;this.showing=false;this.showingHistory=false;this.historyPaintPending=undefined;this.clearPendingHistory();this.commitEpoch++;this.rebound()
    if(this.display?.tabDisplay&&!this.running&&!this.pending&&!this.closed)this.watch(this.display)
    this.options.container.style.opacity='';this.options.container.inert=false;this.options.canvas.hidden=true

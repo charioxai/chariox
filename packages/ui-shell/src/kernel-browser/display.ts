@@ -216,7 +216,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
    try {
     response=await client.send(request,{timeoutMs:30_000,retryOnTimeout:false,...(lifecycle?{expectedFailure:isRetiredBrowserLifecycleFailure}:{})})
    } catch (error) {
-    if ((op==="display_next"||op==="display_ack"||op==="display_park"||op==="display_focus"||op==="display_input")&&isRetiredDisplayReference(error)) {
+    if ((op==="display_next"||op==="display_ack"||op==="display_park"||op==="display_focus")&&isRetiredDisplayReference(error)) {
      remoteRetired=true
     }
     throw error

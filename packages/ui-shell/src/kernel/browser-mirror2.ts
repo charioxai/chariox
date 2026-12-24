@@ -28,7 +28,7 @@ import { Mirror2Navigation, documentModeOf, pressesMirrorLink, writeDocumentMode
 import { browserLayoutDeltaProtocolVersion, webFeatureMinimumProtocolVersion } from '@chariox/kernel-transport/web-feature-protocol'
 import { notePageFrame, notePageSite, pageOfFrame, staysOnSite } from './mirror-input-page.js'
 import { Mirror2InputStale, aimOf, reaim, staleMirrorInput, type Aim } from './browser-mirror2-reaim.js'
-import type { HeldAction, NodeLocator, Pin } from './mirror-typing-hold.js'
+import type { HeldAction, NodeLocator, PagePoint, Pin } from './mirror-typing-hold.js'
 import { findNode, locateNode } from './mirror-locator.js'
 import type { Mirror2Action, Mirror2ContextMenuInfo, Mirror2ContextMenuRequest, Mirror2Form, Mirror2Op, Mirror2Packet, Mirror2Record, Mirror2Resource, Mirror2State, Mirror2Tile, Mirror2WirePacket } from './browser-mirror2-types.js'
 export * from './browser-mirror2-types.js'
@@ -356,8 +356,12 @@ export class BrowserMirror2Renderer {
   private selectionFailure = false
   private leavesPage = pageKeyExit()
   private pointerDown = false // a held viewer gesture owns its range, even between input receipts
-  private releasePointer = (): void => {
+  /** Where a primary press that is still down began in this page, for the view that replaces it before the button comes up. */
+  pressedAt: { x: number; y: number; screenX: number; screenY: number; view: Window | null } | undefined
+  private releasePointer = (event?: Event): void => {
     this.pointerDown = false
+    // The press itself takes the focus from the viewer's window into the copy: that blur does not end it.
+    if (event?.type !== 'blur') this.pressedAt = undefined
     for (const [id, hold] of [...this.pickedHold]) if (hold.pending === 0) this.schedulePickedHoldReconcile(id)
     this.settleFocus()
   }
@@ -2233,6 +2237,8 @@ export class BrowserMirror2Renderer {
       pressed = hit ? { el: hit.el, box: hit.el.getBoundingClientRect(), interactive: interactiveOf(hit.el) } : null
       const wantsDrag = hit && (e.pointerType === 'touch' ? touchDrags(hit.el) : forwardsDrag(doc, hit.el, e.clientX, e.clientY))
       nativePress = wantsDrag ? pageDragPoint(doc, this.frame, e.clientX, e.clientY) : null
+      const place = e.pointerType === 'touch' || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey ? null : pageDragPoint(doc, this.frame, e.clientX, e.clientY)
+      this.pressedAt = place ? { ...place, screenX: e.screenX, screenY: e.screenY, view: doc.defaultView } : undefined
       if (nativePress) {
         e.preventDefault()
         this.arrestLocalScroll()
@@ -2529,7 +2535,7 @@ export class BrowserMirror2Renderer {
     })
     on('scroll', this.scrolled)
     // An on-screen keyboard may report Shift while it only capitalises the next letter: there Shift+Enter needs a Shift key press.
-    let shiftPressed = false
+    let shiftPressed = false, repeated: ReturnType<typeof keyAction> = null
     on('keyup', event => { if ((event as KeyboardEvent).key === 'Shift') shiftPressed = false })
     on('keydown', event => {
       const { key, shiftKey, ctrlKey, metaKey, altKey, isComposing, keyCode } = event as KeyboardEvent
@@ -2539,6 +2545,7 @@ export class BrowserMirror2Renderer {
       }
       // Keys while composing belong to the viewer's IME (candidates, confirmation); its range is
       // not the kernel's either. The committed text travels on compositionend.
+      repeated = null
       if (isComposing || keyCode === 229) return
       this.clearSelectAllContextMenuSuppression()
       if (isPaneKey(event as KeyboardEvent)) { event.preventDefault(); leavePageByPaneKey(this.frame); return }
@@ -2577,6 +2584,8 @@ export class BrowserMirror2Renderer {
       // handlers (including deferred search widgets) run before insertion.
       // Paste and IME keep beforeinput/composition's committed text path.
       const action = keyAction(key, shiftKey && (key !== 'Enter' || shiftPressed || !touchFirst()))
+      // While macOS offers a held key's other letters (é for e) it types no repeats: only one that it does type goes out (beforeinput).
+      if (action?.kind === 'key' && (event as KeyboardEvent).repeat && [...key].length === 1 && key !== ' ' && (isTextRangeField(active) || isEditableElement(active)) && /Mac/.test(navigator.platform)) { repeated = action; return }
       if (action) {
         event.preventDefault()
         // Any forwarded key may scroll the kernel's page (Space, arrows, a focus jump): the kernel owns scroll from here.
@@ -2615,6 +2624,10 @@ export class BrowserMirror2Renderer {
       if (input.inputType === 'insertLineBreak' || input.inputType === 'insertParagraph') { this.flushRangeSync(); this.syncRange(); this.syncSelection(doc); this.rangeHold = null; this.supersedeLocalEcho(); this.enqueue({ kind: 'key', key: 'Enter' }); return }
       const data = input.data ?? (input.inputType.startsWith('insertFromPaste') || input.inputType === 'insertFromDrop' ? input.dataTransfer?.getData('text/plain') : null)
       if (data === composed || !data) return
+      if (repeated?.kind === 'key' && input.inputType === 'insertText' && data === repeated.key) {
+        this.handoffScrollToKernel(); this.rangeHold = null
+        this.enqueue(repeated, this.applyLocalEcho(this.active(), repeated)); return
+      }
       this.flushRangeSync(); this.syncRange(); this.syncSelection(doc); this.rangeHold = null
       const chunks = this.textChunks(data)
       const echoed = chunks.length ? this.applyLocalTextEcho(this.active(), data, chunks.length) : undefined
@@ -3972,7 +3985,7 @@ export class BrowserMirror2Renderer {
    * focus changes they depend on, each pinned to its place in this replica (ids restart in the replacement mirror).
    * In-flight inputs stay with their original transport identity; scrolls are discarded. A click or range already written
    * has no outcome yet: `awaiting` carries it, so the edits handed over behind it follow its outcome (they are never aimed). */
-  holdPendingTyping(hold: (action: Extract<Mirror2Action,{kind:'text'|'key'|'selection'|'click'|'focus'|'blur'}>, page: string, pin?: Pin) => void, awaiting?: (outcome: Promise<void>) => void): void {
+  holdPendingTyping(hold: (action: Extract<Mirror2Action,{kind:'text'|'key'|'selection'|'click'|'focus'|'blur'}>, page: string, pin?: Pin, at?: PagePoint) => void, awaiting?: (outcome: Promise<void>) => void): void {
     const queued = this.queue; this.queue = []
     this.pendingInputs -= queued.filter(item => !pointerOnly(item.action)).length; this.progressed()
     const outstanding = [...this.focusOutcomes], latest = outstanding.at(-1)?.[1]
@@ -3993,7 +4006,7 @@ export class BrowserMirror2Renderer {
       const action=mirrorTransportAction(entry.action); if(!action||!['text','key','selection','click','focus','blur'].includes(action.kind))continue
       if (unaddressed(entry.action)) { if (orphaned || this.focusBoundary && entry.serial <= this.focusBoundary.refusedThrough) { this.onInputDropped?.('focus_refused'); continue } }
       else orphaned = false
-      hold(action as Parameters<typeof hold>[0], entry.epoch.document_id, this.pin(action))
+      hold(action as Parameters<typeof hold>[0], entry.epoch.document_id, this.pin(action), this.point(action))
     }
   }
   /** Where the nodes an action addresses sit in this replica; the pin finds them in a replacement mirror. */
@@ -4006,6 +4019,19 @@ export class BrowserMirror2Renderer {
       return next as HeldAction
     }
   }
+  /** Where a primary click falls on the page this replica shows; a video that takes over has no nodes to find it by. */
+  point(action: Mirror2Action): PagePoint | undefined {
+    if (action.kind !== 'click' || (action as { button?: string }).button) return undefined
+    const element = this.dom.get(action.node_id) as Element | undefined, width = this.frame.offsetWidth, height = this.frame.offsetHeight
+    if (!element?.getBoundingClientRect || !width || !height) return undefined
+    const box = element.getBoundingClientRect()
+    let x = box.left + action.x, y = box.top + action.y
+    for (let frame = element.ownerDocument.defaultView?.frameElement as HTMLElement | null | undefined; frame && frame !== this.frame; frame = frame.ownerDocument.defaultView?.frameElement as HTMLElement | null | undefined) {
+      const outer = frame.getBoundingClientRect(), style = frame.ownerDocument.defaultView!.getComputedStyle(frame)
+      x += outer.left + frame.clientLeft + (parseFloat(style.paddingLeft) || 0); y += outer.top + frame.clientTop + (parseFloat(style.paddingTop) || 0)
+    }
+    return x >= 0 && y >= 0 && x < width && y < height ? { x: x / width, y: y / height } : undefined
+  }
   private locate(id: string): NodeLocator | null {
     const node = this.dom.get(id) ?? null
     return node && this.doc ? locateNode(this.doc, node) : null
@@ -4015,6 +4041,8 @@ export class BrowserMirror2Renderer {
     return node ? this.ids.get(node) ?? null : null
   }
   close(options?:{preserveFrame?:boolean;holdTyping?:Parameters<BrowserMirror2Renderer['holdPendingTyping']>[0]}): void {
+    // A copy that failed by itself is closed before the view that takes over asks where the button came down.
+    const pressed = options?.preserveFrame ? this.pressedAt : undefined
     this.releaseMirrorPhoneKeyboard(true)
     if(options?.preserveFrame&&options.holdTyping)this.holdPendingTyping(options.holdTyping)
     this.composingId = null
@@ -4029,7 +4057,7 @@ export class BrowserMirror2Renderer {
     this.clearAllCheckedHolds()
     this.cancelPendingMove(); if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
     this.previewUrl = undefined
-    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.disposed = true; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.disposed = true; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.pressedAt = pressed; this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const owner = this.container.ownerDocument
     owner.removeEventListener('keydown', this.holdKeys, true)
     owner.removeEventListener('pointerdown', this.arrestWheelOnThumb, true)
@@ -4081,7 +4109,7 @@ function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   const key = action.key === 'k' ? 'Ctrl+K' : action.key === 'Enter' ? 'Ctrl+Enter' : action.modifiers & 8 ? 'Ctrl+Shift+Z' : 'Ctrl+Z'
   return { kind: 'key', key }
 }
-type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'holdPendingTyping' | 'pin' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
+type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then
 // shows protected video and retries later); shorter streaks back off.
 const FAILING_MS = 15_000
@@ -4089,7 +4117,7 @@ const FAILING_MS = 15_000
 const BUSY_FAILING_MS = 120_000
 // Both are a kernel that answers late: its renderer timed out, or its serialized credits outlast the viewer's own request timeout.
 const cdpTimeout = (error: unknown): boolean => /browser_cdp_timeout|kernel request timed out/.test(String((error as Error | undefined)?.message ?? error))
-export async function attachBrowserMirror2(transport: Mirror2Transport, container: HTMLElement, binding: Binding, handlers: { failure(error: unknown): void; preparing?(packet: Mirror2Packet): void; beforeApply?(packet: Mirror2Packet): Promise<void> | undefined; prepareReset?(packet: Mirror2Packet): boolean; inputFailure?(error: unknown): void; heldTyping?(action:Mirror2Action,page:string,pin?:Pin):void; regions?(slots: Mirror2RegionSlot[]): void; regionInput?(id: string, action: Mirror2Action): Mirror2RegionSend | false; packet?(packet: Mirror2Packet): void; presented?(packet: Mirror2Packet): void; linkPress?(): void; timing?(sample:Mirror2Timing):void; diagnostic?(stage:string,error:unknown,sequence?:number):void }, { credits = CREDIT_WINDOW, liveCredits = undefined as (() => number) | undefined, waitMs = 2000, idleWaitMs = undefined as number | undefined, failingMs = FAILING_MS, busyFailingMs = BUSY_FAILING_MS, preserveFrameOnFailure=false, retention = undefined as Mirror2Retention | undefined, preattachedSubscription = undefined as Record<string, unknown> | undefined, renderer: createRenderer = (container: HTMLElement, send: ConstructorParameters<typeof BrowserMirror2Renderer>[1], retained?: Mirror2Retention): Renderer => new BrowserMirror2Renderer(container, send, undefined, retained) } = {}) {
+export async function attachBrowserMirror2(transport: Mirror2Transport, container: HTMLElement, binding: Binding, handlers: { failure(error: unknown): void; preparing?(packet: Mirror2Packet): void; beforeApply?(packet: Mirror2Packet): Promise<void> | undefined; prepareReset?(packet: Mirror2Packet): boolean; inputFailure?(error: unknown): void; heldTyping?(action:Mirror2Action,page:string,pin?:Pin,at?:PagePoint):void; regions?(slots: Mirror2RegionSlot[]): void; regionInput?(id: string, action: Mirror2Action): Mirror2RegionSend | false; packet?(packet: Mirror2Packet): void; presented?(packet: Mirror2Packet): void; linkPress?(): void; timing?(sample:Mirror2Timing):void; diagnostic?(stage:string,error:unknown,sequence?:number):void }, { credits = CREDIT_WINDOW, liveCredits = undefined as (() => number) | undefined, waitMs = 2000, idleWaitMs = undefined as number | undefined, failingMs = FAILING_MS, busyFailingMs = BUSY_FAILING_MS, preserveFrameOnFailure=false, retention = undefined as Mirror2Retention | undefined, preattachedSubscription = undefined as Record<string, unknown> | undefined, renderer: createRenderer = (container: HTMLElement, send: ConstructorParameters<typeof BrowserMirror2Renderer>[1], retained?: Mirror2Retention): Renderer => new BrowserMirror2Renderer(container, send, undefined, retained) } = {}) {
   if (!Number.isInteger(transport.protocolVersion) || transport.protocolVersion < browserMirror2MinimumProtocolVersion) throw Error('DOM mirror v2 requires protocol 550')
   const request = async (command: unknown, onWritten?:()=>void): Promise<any> => { const response = await transport.request({ KernelBrowser: { command } },onWritten?{onWritten}:undefined) as { KernelBrowser?: { result?: unknown } }; if (!response.KernelBrowser?.result) throw Error('invalid mirror response'); return response.KernelBrowser.result }
   const releaseHold = transport.prioritize?.() ?? (() => {})
@@ -4278,7 +4306,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
         if (generation === failGeneration) { failures++; failGeneration++; if(!closed) handlers.diagnostic?.(answered ? "mirror_apply_retry" : "mirror_credit_retry",error,applied) }
         if (answered) wantReset = true; else wantResend = true
         failingSince ||= performance.now()
-        if (!closed && (fatal(error) || terminal(error) || performance.now() - failingSince > (cdpTimeout(error) ? busyFailingMs : failingMs))) { closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? "mirror_fatal" : terminal(error) ? "mirror_binding_retired" : "mirror_failing_streak",error,applied); inflater?.close(); renderer.close({preserveFrame:preserveFrameOnFailure,holdTyping:(action,page,pin)=>{const held=mirrorTransportAction(action);if(held)handlers.heldTyping?.(held,page,pin)}}); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote() }
+        if (!closed && (fatal(error) || terminal(error) || performance.now() - failingSince > (cdpTimeout(error) ? busyFailingMs : failingMs))) { closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? "mirror_fatal" : terminal(error) ? "mirror_binding_retired" : "mirror_failing_streak",error,applied); inflater?.close(); renderer.close({preserveFrame:preserveFrameOnFailure,holdTyping:(action,page,pin,at)=>{const held=mirrorTransportAction(action);if(held)handlers.heldTyping?.(held,page,pin,at)}}); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote() }
       })
       .finally(() => { outstanding.splice(outstanding.indexOf(entry), 1); if (outstanding[0] && !outstanding[0].oldestAt) outstanding[0].oldestAt = performance.now(); if (resend) resendOutstanding = false; inflight--; if (!closed) { if (failures) setTimeout(fill, Math.min(4000, 250 * 2 ** (failures - 1))); else queueMicrotask(fill) } })
   }
@@ -4310,7 +4338,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
         wantReset = true
         failingSince ||= performance.now()
         if (fatal(error) || terminal(error) || performance.now() - failingSince > (cdpTimeout(error) ? busyFailingMs : failingMs)) {
-          closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? 'mirror_fatal' : terminal(error) ? 'mirror_binding_retired' : 'mirror_failing_streak', error, applied); inflater?.close(); renderer.close({ preserveFrame: preserveFrameOnFailure, holdTyping: (action, page, pin) => { const held = mirrorTransportAction(action); if (held) handlers.heldTyping?.(held, page, pin) } }); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote()
+          closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? 'mirror_fatal' : terminal(error) ? 'mirror_binding_retired' : 'mirror_failing_streak', error, applied); inflater?.close(); renderer.close({ preserveFrame: preserveFrameOnFailure, holdTyping: (action, page, pin, at) => { const held = mirrorTransportAction(action); if (held) handlers.heldTyping?.(held, page, pin, at) } }); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote()
         } else setTimeout(fill, Math.min(4000, 250 * 2 ** (failures - 1)))
       })
   } else {

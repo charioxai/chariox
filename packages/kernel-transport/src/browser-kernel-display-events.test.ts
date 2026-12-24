@@ -19,6 +19,11 @@ test("transient control display event binds to request key and never a session c
  handler.prepared(request,key);handler.prepared({KernelBrowser:{command:{op:"unsubscribe",subscription_id:"display"}}},key)
  await handler.handle(frame,"kernel");assert.equal(seen.length,1)
 })
+test("the notice that a stream is over reaches the view: it names its stream and its place like a frame",async()=>{
+ const seen:{frame?:unknown}[]=[],ended={ended:true,subscription_id:"display",sequence:1}
+ const handler=new BrowserKernelDisplayEvents(event=>seen.push(event as {frame?:unknown}),async()=>JSON.stringify({event:"kernel_browser_frame",subscription_id:"display",frame:ended}))
+ handler.prepared(request,{} as CryptoKey);await handler.handle(frame,"kernel");assert.deepEqual(seen.map(event=>event.frame),[ended])
+})
 test("display frame sequence and stream identity are validated before delivery",async()=>{
  const handler=new BrowserKernelDisplayEvents(()=>assert.fail(),async()=>JSON.stringify({event:"kernel_browser_frame",subscription_id:"display",frame:{subscription_id:"display",sequence:2}}))
  handler.prepared(request,{} as CryptoKey);await assert.rejects(handler.handle(frame,"kernel"),/Invalid/);handler.clear()

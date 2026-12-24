@@ -643,6 +643,29 @@ async fn lease_alive(route: &PumpRoute) -> bool {
         .is_some_and(|task| !task.handle.is_finished())
 }
 
+/// The source is gone for good. The viewer hears it at once, on the line its pictures take: it does not find out only when
+/// it asks, and what a person clicks on the old picture meanwhile is not lost.
+async fn end(
+    pump: &DisplayPump,
+    route: &PumpRoute,
+    private_key: &str,
+    last_sent: u64,
+    error: &DaemonError,
+) {
+    crate::transport::kernel_browser_display::pump_failed(error);
+    pump.with(|state| state.failed = true);
+    // It names its stream and its place like every frame: the viewer checks both before it hands an event on.
+    let sequence = last_sent + 1;
+    let frame = serde_json::json!({
+        "ended": true,
+        "subscription_id": route.display_id,
+        "sequence": sequence,
+    });
+    if let Ok(event) = seal(route, private_key, frame) {
+        pump.push(sequence, event).await;
+    }
+}
+
 /// Dormant until the client's first acknowledgement; credit-mode clients never ack.
 pub(super) async fn run(pump: Arc<DisplayPump>) {
     let generation = pump.with(|state| state.generation);
@@ -683,8 +706,7 @@ pub(super) async fn run(pump: Arc<DisplayPump>) {
                 }
                 Err(error) => match faults.error(&error, Instant::now()) {
                     Next::Fail => {
-                        crate::transport::kernel_browser_display::pump_failed(&error);
-                        pump.with(|state| state.failed = true);
+                        end(&pump, &route, &daemon_private_key, last_sent, &error).await;
                         return;
                     }
                     Next::Retry { delay, .. } => sleep(delay).await,
@@ -751,8 +773,7 @@ pub(super) async fn run(pump: Arc<DisplayPump>) {
             }
             Err(error) => match faults.error(&error, Instant::now()) {
                 Next::Fail => {
-                    crate::transport::kernel_browser_display::pump_failed(&error);
-                    pump.with(|state| state.failed = true);
+                    end(&pump, &route, &daemon_private_key, last_sent, &error).await;
                     return;
                 }
                 Next::Retry { delay, reset } => {
