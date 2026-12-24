@@ -3,12 +3,14 @@ import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync } from "node:crypto"
-import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readlink, realpath, readdir, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readlink, realpath, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import test from "node:test"
 import { cliCompletionText, installLocal, targetPlatform, publicUrl } from "./installer.mjs"
 import { setupFixture } from "./fixture.mjs"
+import { privateUserGroup } from "./node.mjs"
+import { linuxNodeArtifact } from "../../scripts/build-chariox-setup.mjs"
 import { launchdDefinition, launchdManager } from "./launchd.mjs"
 import { command, runMachine, requireUserManager } from "./machine/remote.mjs"
 const extractorSource = await readFile(new URL("../../deploy/runtime-release/extract-release.py", import.meta.url), "utf8")
@@ -481,4 +483,100 @@ test("Row 1164: Setup writes [store] url when --store-url is passed, preserves o
   await installLocal({ ...h2.options, installOnly: true })
   const cfgPath2 = join(h2.home, ".chariox/dev/machines/local/config.toml")
   await assert.rejects(readFile(cfgPath2, "utf8"), { code: "ENOENT" })
+})
+
+// Node.js for Apps and the browser controller: Setup's own copy, only where the kernel would find none it accepts.
+async function nodeHarness(t, { platform = "linux-x64", ...overrides } = {}) {
+  const h = await harness(t, { platform, ...overrides }), notices = [], name = `node-v24.20.0-${platform}`
+  const base = h.options.releaseBase, bin = join(h.dir, "bin"); await mkdir(bin)
+  const program = async (path, version, mode = 0o755) => {
+    await mkdir(dirname(path), { recursive: true }); await writeFile(path, `#!/bin/sh\necho v${version}\n`); await chmod(path, mode)
+  }
+  const files = join(h.dir, "node-build")
+  await program(join(files, name, "bin/node"), "24.20.0"); await program(join(files, name, "bin/npm"), "11.0.0"); await writeFile(join(files, name, "LICENSE"), "Node.js licence")
+  const archive = join(h.dir, "node.tar.gz"); execFileSync("tar", ["-czf", archive, "-C", files, name])
+  const bytes = await readFile(archive); h.responses.set(`/${name}.tar.gz`, bytes)
+  const nodeArtifact = { version: "24.20.0", url: `${base}/${name}.tar.gz`, sha256: createHash("sha256").update(bytes).digest("hex"), size: bytes.length }
+  Object.assign(h.options, { nodeArtifact, nodeSystemBins: [], providerEnv: { HOME: h.home, PATH: bin }, notice: line => notices.push(line) })
+  const folder = join(h.home, ".local/share/chariox/node")
+  return { ...h, bin, program, notices, folder, node: join(folder, "bin/node"), downloads: () => h.requests.filter(path => path.includes("/node-v")).length,
+    path: async () => (await readFile(join(h.home, ".config/systemd/user/chariox-machine-local.service"), "utf8")).match(/(?<=^Environment="PATH=).*(?="$)/gm).at(-1) }
+}
+
+for (const platform of ["linux-x64", "linux-arm64"]) test(`Setup brings Node.js for the service alone to a ${platform} machine without one`, async t => {
+  const h = await nodeHarness(t, { platform }); await installLocal(h.options)
+  assert.equal(execFileSync(h.node, ["--version"], { encoding: "utf8" }), "v24.20.0\n")
+  assert.equal(await h.path(), `${h.bin}:${h.folder}/bin`, "the person's folders go first")
+  assert.deepEqual((await readdir(h.folder)).sort(), ["LICENSE", "bin"]); assert.deepEqual(await readdir(join(h.folder, "bin")), ["node"])
+  assert.deepEqual((await readdir(join(h.home, ".local/bin"))).sort(), ["chariox", "chariox-setup"]); assert.deepEqual(await readdir(h.bin), [])
+  assert.deepEqual((await readdir(h.home)).sort(), [".chariox", ".config", ".local"], "no shell file of the person is written")
+  for (const path of [h.folder, join(h.folder, "bin"), h.node]) assert.equal((await lstat(path)).mode & 0o022, 0)
+  assert.ok(h.notices.includes(`Node.js 24.20.0: using ${h.node}`))
+})
+
+test("Setup uses a Node.js the kernel accepts and downloads none", async t => {
+  const h = await nodeHarness(t), before = process.env.PATH; await h.program(join(h.bin, "node"), "22.1.0")
+  await installLocal(h.options)
+  assert.equal(h.downloads(), 0); assert.equal(await h.path(), before); await assert.rejects(lstat(h.folder), { code: "ENOENT" })
+  assert.ok(h.notices.includes(`Node.js 22.1.0: using ${h.bin}/node`))
+})
+
+test("Setup brings its Node.js beside one the kernel refuses and leaves that one as it is", async t => {
+  for (const [version, mode] of [["18.19.1", 0o755], ["24.20.0", 0o757]]) {
+    const h = await nodeHarness(t), theirs = join(h.bin, "node"); await h.program(theirs, version, mode)
+    await installLocal(h.options)
+    assert.equal(h.downloads(), 1); assert.equal(await h.path(), `${h.bin}:${h.folder}/bin`)
+    assert.equal(execFileSync(theirs, { encoding: "utf8" }), `v${version}\n`); assert.equal((await lstat(theirs)).mode & 0o777, mode)
+  }
+})
+
+test("Setup runs no Node.js that fails its pinned checksum and publishes no service", async t => {
+  const h = await nodeHarness(t); h.options.nodeArtifact.sha256 = "0".repeat(64)
+  await assert.rejects(installLocal(h.options), /Could not install Node\.js for Chariox: the download does not match its pinned checksum\. Retry Setup/)
+  assert.deepEqual([await readdir(h.folder), await readdir(join(h.folder, "bin"))], [["bin"], []])
+  await assert.rejects(h.path(), { code: "ENOENT" })
+  h.options.nodeArtifact.sha256 = createHash("sha256").update(h.responses.get("/node-v24.20.0-linux-x64.tar.gz")).digest("hex")
+  await installLocal(h.options); assert.equal(await h.path(), `${h.bin}:${h.folder}/bin`)
+})
+
+test("Setup restores its own Node.js on repair, a second run and upgrade, and only for an install that uses it", async t => {
+  const h = await nodeHarness(t); await installLocal(h.options)
+  for (const action of ["repair", "install"]) {
+    await rm(h.node); await installLocal({ ...h.options, action }); await lstat(h.node)
+  }
+  await h.program(h.node, "22.9.0")
+  const nextDir = join(h.dir, "next"); await mkdir(nextDir); const next = await setupFixture(nextDir, { version: "0.4.0", keys: h.f.keys }); await h.serve(next)
+  await installLocal({ ...h.options, version: next.version, action: "upgrade", kernelCommand: async () => ({ connected: true }) })
+  assert.equal(execFileSync(h.node, { encoding: "utf8" }), "v24.20.0\n"); assert.equal(h.downloads(), 4)
+  await installLocal({ ...h.options, action: "repair" }); assert.equal(h.downloads(), 4, "a good file is not downloaded again")
+  const other = await nodeHarness(t); await other.program(join(other.bin, "node"), "22.1.0"); await installLocal(other.options)
+  await rm(join(other.bin, "node")); await installLocal({ ...other.options, action: "repair" }); assert.equal(other.downloads(), 0)
+})
+
+test("Setup deletes its Node.js with the last install of the user and keeps files it did not put there", async t => {
+  const h = await nodeHarness(t), second = { ...h.options, installId: "second", port: 55239 }
+  await installLocal(h.options); await installLocal(second)
+  await installLocal({ ...h.options, action: "remove" }); await lstat(h.node)
+  await installLocal({ ...second, action: "remove" }); await assert.rejects(lstat(h.folder), { code: "ENOENT" })
+  const kept = await nodeHarness(t); await installLocal(kept.options); await writeFile(join(kept.folder, "bin/notes"), "mine")
+  await installLocal({ ...kept.options, action: "remove" }); assert.deepEqual(await readdir(kept.folder), ["bin"]); assert.deepEqual(await readdir(join(kept.folder, "bin")), ["notes"])
+})
+
+test("Setup trusts group write access only in a group that is the user's alone, like the kernel", () => {
+  const passwd = "root:x:0:0::/root:/bin/sh\nkim:x:1000:1000::/home/kim:/bin/sh\n", group = "root:x:0:\nkim:x:1000:\n"
+  assert.equal(privateUserGroup(1000, 1000, passwd, group), true)
+  assert.equal(privateUserGroup(1000, 1000, passwd, "kim:x:1000:kim\n"), true)
+  assert.equal(privateUserGroup(1000, 1000, passwd, "kim:x:1000:kim,lee\n"), false)
+  assert.equal(privateUserGroup(1000, 1000, passwd, "users:x:1000:\n"), false)
+  assert.equal(privateUserGroup(1000, 1000, `${passwd}lee:x:1001:1000::/home/lee:/bin/sh\n`, group), false)
+  assert.equal(privateUserGroup(1000, 100, passwd, group), false)
+  assert.equal(privateUserGroup(1000, 1000, "", ""), false)
+})
+
+test("Each Linux Setup pins the official Node.js build of its own platform", async () => {
+  const repository = join(import.meta.dirname, "../..")
+  const [x64, arm64] = await Promise.all(["linux-x64", "linux-arm64"].map(target => linuxNodeArtifact(repository, target)))
+  assert.equal(x64.url, `https://nodejs.org/dist/v${x64.version}/node-v${x64.version}-linux-x64.tar.gz`)
+  assert.equal(arm64.url, `https://nodejs.org/dist/v${x64.version}/node-v${x64.version}-linux-arm64.tar.gz`)
+  assert.notEqual(x64.sha256, arm64.sha256); await assert.rejects(linuxNodeArtifact(repository, "darwin-arm64"), /must pin the official Node\.js build/)
 })

@@ -35,6 +35,18 @@ does not sign in to providers or change their configuration or account files.
 The Codex package's bwrap is for Codex. The kernel still needs the host's
 Bubblewrap and namespace support for its own agent confinement.
 
+Apps and the browser controller run on Node.js 22 or newer, which many distributions do not ship. If the
+kernel would accept a Node.js that is already in the PATH of the person or in a system folder, the
+service uses that and Setup downloads nothing. Otherwise, on amd64 and arm64, Setup brings the
+official build pinned with its checksum in `node-linux.lock.json`, only for Chariox: the program and
+its licence go to `~/.local/share/chariox/node`, and only the PATH of the kernel's service names that
+folder, as its last entry. The person's PATH, shell files, `~/.local/bin` and any other Node.js stay
+as they are, and one installed later in a folder of that PATH goes first. Agents and other programs
+the service starts see that PATH too. `--repair`, `--upgrade` and a second run bring a missing or
+older file of an install back; `--uninstall` deletes it with the last Chariox install of the user. An
+install made without this keeps its service as it is; `--uninstall` and a new Setup give it Node.js.
+Setup for macOS brings no Node.js: there, Apps need one that the person installed.
+
 The Linux executable carries its JavaScript runtime (no Node/Bun install); its
 libc floor is the build target's. CI also packages unsigned amd64 and arm64 `.deb`
 packages for Linux (libc 2.35+); each contains only the generic executable and metadata,

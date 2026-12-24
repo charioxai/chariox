@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { runMachine, command, regular, tree, validateRequest, requireUserManager } from "./machine/remote.mjs"
 import { download, publicUrl } from "./download.mjs"
 import { prepareProviders } from "./providers.mjs"
+import { prepareNode, removeNode, restoreNode } from "./node.mjs"
 import { launchdDefinition, launchdManager } from "./launchd.mjs"
 import { publicKeyFromHex, verifyBundle } from "../../scripts/release-bundle.mjs"
 
@@ -184,6 +185,12 @@ export async function installLocal(options) {
         home, artifacts: options.providerArtifacts, env: options.providerEnv ?? process.env, systemBins: options.providerSystemBins, notice,
       })
     }
+    if (platform.startsWith("linux") && options.nodeArtifact && action !== "remove") {
+      const node = { home, root, artifact: options.nodeArtifact, env: options.providerEnv ?? process.env, systemBins: options.nodeSystemBins, notice }
+      const providers = deps.prepareServiceEnvironment
+      deps.prepareServiceEnvironment = async () => ({ ...await providers?.(), ...await prepareNode(node) })
+      await restoreNode(node)
+    }
     const installed = await runMachine(request, { ...deps, enrollKernel: async () => { throw new Error("start requires enrollment") } })
     if (action === "remove") { await cliLink(home, root, installId, true); return installed }
     await cliLink(home, root, installId)
@@ -199,5 +206,9 @@ export async function installLocal(options) {
       return deviceEnroll(`${root}/current/bin/chariox-kernel`, { apiUrl, ...(userId ? { userId } : {}) }, env, openBrowser, notice)
     }
     return await runMachine({ ...request, releaseDigest: installed.releaseDigest ?? digest, action: "start" }, { ...deps, enrollKernel })
-  } finally { options.ticket = ""; await rm(stage, { recursive: true, force: true }) }
+  } finally {
+    options.ticket = ""
+    await rm(stage, { recursive: true, force: true })
+    if (action === "remove") await removeNode(home)
+  }
 }

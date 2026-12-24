@@ -65,6 +65,16 @@ export async function linuxProviderArtifacts(repository) {
     return [cli, { version, url: artifact.resolved, integrity: artifact.integrity }]
   }))
 }
+/** The official Node.js build one Linux Setup brings where the machine has none the kernel accepts (apps/setup/node.mjs). */
+export async function linuxNodeArtifact(repository, target) {
+  const lock = JSON.parse(await readFile(join(repository, "apps/setup/node-linux.lock.json"), "utf8")), pin = lock[target]
+  if (lock.schema !== "chariox.setup-node.v1" || !/^(?:2[2-9]|[3-9]\d)\.\d+\.\d+$/.test(lock.version) || !LINUX_SETUP_PLATFORMS[target]
+    || pin?.url !== `https://nodejs.org/dist/v${lock.version}/node-v${lock.version}-${target}.tar.gz`
+    || !/^[a-f0-9]{64}$/.test(pin.sha256) || !Number.isSafeInteger(pin.size) || pin.size < 1 || pin.size > 256 * 1024 ** 2) {
+    throw new Error(`apps/setup/node-linux.lock.json must pin the official Node.js build for ${target}`)
+  }
+  return { version: lock.version, ...pin }
+}
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2), options = {}
   for (let i = 0; i < args.length; i += 2) { if (!/^--(version|public-key|release-base|control-plane-url|target|output)$/.test(args[i]) || !args[i + 1]) throw new Error("invalid Setup build arguments"); options[args[i].slice(2)] = args[i + 1] }
@@ -78,6 +88,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const source = await readFile(join(repository, "deploy/runtime-release/extract-release.py"), "utf8")
     const providerArtifacts = options.target === "linux-x64" ? await linuxProviderArtifacts(repository) : undefined
+    if (LINUX_SETUP_PLATFORMS[options.target]) build.nodeArtifact = await linuxNodeArtifact(repository, options.target)
     const buildToolchainLock = options.target === "linux-x64"
       ? await readFile(join(repository, "apps/setup/build-toolchain-linux-x64.lock"), "utf8")
       : undefined

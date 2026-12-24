@@ -1,0 +1,14 @@
+{
+  "schema": "chariox.setup-node.v1",
+  "version": "24.20.0",
+  "linux-x64": {
+    "url": "https://nodejs.org/dist/v24.20.0/node-v24.20.0-linux-x64.tar.gz",
+    "sha256": "855d581f8a4eb1a8117e3426de25fe02770592febcfb31369aee1ffbfee9e8ec",
+    "size": 58006679
+  },
+  "linux-arm64": {
+    "url": "https://nodejs.org/dist/v24.20.0/node-v24.20.0-linux-arm64.tar.gz",
+    "sha256": "3515603e2487879a39bc75716f1a2affd027500c64ba50e845cf72cb33219013",
+    "size": 57732896
+  }
+}
