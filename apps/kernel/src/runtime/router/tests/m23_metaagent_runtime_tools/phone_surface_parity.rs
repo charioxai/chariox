@@ -694,6 +694,15 @@ async fn send_as(
     room.router.dispatch(command, request).await.unwrap()
 }
 
+/// Who may come in is read from what the kernel shows of the Room.
+async fn let_a_guest_in(room: &PhoneSurfaceRoom) {
+    let app = room.app.lock().await;
+    let mut session = app.sessions().get_session(&room.session_id).unwrap();
+    session.add_member(GUEST, None, crate::session::CollaborationLevel::Full);
+    app.sessions_mut().restore_session(session.clone());
+    app.session_state_projection_store().update(session);
+}
+
 async fn attach(room: &PhoneSurfaceRoom, who: Option<&str>) -> String {
     let attached = send_as(
         room,
@@ -989,14 +998,7 @@ async fn row_1936_an_elevated_request_from_a_guests_turn_counts_as_the_guests() 
 async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
     let room = setup_room("r1936-guest");
     keep_a_call_with_words(&room).await;
-    {
-        let app = room.app.lock().await;
-        let mut session = app.sessions().get_session(&room.session_id).unwrap();
-        session.add_member(GUEST, None, crate::session::CollaborationLevel::Full);
-        app.sessions_mut().restore_session(session.clone());
-        // Who may come in is read from what the kernel shows of the Room.
-        app.session_state_projection_store().update(session);
-    }
+    let_a_guest_in(&room).await;
     let reads = async |what: &str, words: bool| {
         let read = room.run_cmd("calls read call-1936").await;
         let text = read.payload.to_string();
@@ -1385,6 +1387,7 @@ async fn row_1802_an_agent_deletes_a_call_when_the_person_asks_for_it() {
     let room = setup_room("r1802-agent-deletes");
     keep_a_call_with_words(&room).await;
     keep_another_call(&room, "call-stays", "Ben Kohl", 60_000, true).await;
+    let_a_guest_in(&room).await;
     let store = room.app.lock().await.durable_state_store();
     let refused = |answer: crate::transport::runtime_tools::RuntimeToolResult, why: &str| {
         let text = answer.payload.to_string();
@@ -1430,7 +1433,11 @@ async fn row_1802_an_agent_deletes_a_call_when_the_person_asks_for_it() {
     assert!(!room.run_cmd("calls read call-1936").await.ok);
     let unknown = room.run_cmd("calls delete call-unknown").await;
     assert!(
-        !unknown.ok && unknown.payload.to_string().contains("There is no such call"),
+        !unknown.ok
+            && unknown
+                .payload
+                .to_string()
+                .contains("There is no such call"),
         "{:?}",
         unknown.payload
     );
