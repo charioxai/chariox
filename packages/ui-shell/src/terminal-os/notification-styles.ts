@@ -12,6 +12,8 @@ export const notificationStyles = `
 .terminal-os .agent-trigger-menu .workflow-node-field-actions > button:last-child:not(:disabled) { border-color: transparent; background: var(--action-fill); color: var(--action-label); font-weight: 500; }
 .terminal-os .visitor-permissions { margin: 0 calc(-1 * var(--density-pad-inline)); }
 .terminal-os .visitor-permissions > p { padding: 0 var(--density-pad-inline) var(--density-pad-block); }
+.terminal-os .visitor-permissions > [data-public-address] { display: flex; align-items: center; gap: var(--density-gap); }
+.terminal-os .visitor-address { flex: 1 1 auto; min-width: 0; color: var(--ink); overflow-wrap: anywhere; user-select: text; }
 .terminal-os .visitor-permissions > [aria-checked="true"] > small { color: var(--ink); font-weight: 600; }
 .terminal-os .notification-source-search { box-sizing: border-box; width: 100%; min-height: var(--density-row-compact); padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); background: var(--paper); color: var(--ink); font: inherit; }
 .terminal-os .notification-source-search::-webkit-search-cancel-button { appearance: none; }

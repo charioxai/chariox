@@ -4,7 +4,7 @@
 import "./test-dom.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
-import type { AgentRef, Navigator, RoomBanner, VisitorPermissions } from "@chariox/terminal-domain"
+import type { AgentRef, Navigator, PublicAddress, RoomBanner, VisitorPermissions } from "@chariox/terminal-domain"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { RoomWork } from "./room-work.js"
@@ -14,6 +14,7 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 const agent = { kernelId: "k", sessionId: "s1", agentId: "a1" } as AgentRef
 const off: VisitorPermissions = { change_files: false, apps: false, browser: false }
 const address = (visitorAccess?: VisitorPermissions): RoomBanner => ({ id: "trigger:t1", triggerId: "t1", triggerEnabled: true, label: "HTTP", text: "GET and POST /", counts: "0 fired", ...(visitorAccess ? { visitorAccess } : {}) })
+const withPublicAddress = (publicAddress: PublicAddress): RoomBanner => ({ ...address(off), publicAddress })
 const query = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)
 const states = () => Object.fromEntries([...document.querySelectorAll<HTMLElement>("[data-visitor-permission]")].map(row => [row.dataset.visitorPermission!, row.getAttribute("aria-checked")]))
 const press = (selector: string) => act(async () => query(selector)!.click())
@@ -131,4 +132,71 @@ test("on a phone the switches lie in the address's own sheet", async t => {
   await press("[data-visitor-permission=apps]")
   assert.equal(states().apps, "true")
   assert.deepEqual(changes, [{ apps: true }])
+})
+
+// Row 2091: strangers at a public address.
+const publicUrl = "https://cloud.example/agent-triggers/desk/"
+const everybody = () => query("[data-open-to-everybody]")?.getAttribute("aria-checked")
+const givenAddress = () => query("[data-public-address]")?.textContent
+
+async function publicPane(t: TestContext, answer: (open: boolean) => Promise<Record<string, unknown>>) {
+  const asked: unknown[] = []
+  const { show } = await pane(t, { change: request => {
+    const { open_to_everybody } = request as unknown as { open_to_everybody: boolean }
+    asked.push(request)
+    return answer(open_to_everybody)
+  } })
+  return { show, asked }
+}
+
+test("an address is closed until its owner opens it, then shows what to give away", async t => {
+  let done = (_: Record<string, unknown>) => {}
+  const { show, asked } = await publicPane(t, () => new Promise(resolve => { done = resolve }))
+  await show(withPublicAddress({ open: false }))
+  await press("[data-action=address-visitors]")
+  assert.equal(everybody(), "false")
+  assert.equal(givenAddress(), undefined)
+  assert.match(query("[data-open-to-everybody]")!.nextElementSibling!.textContent!, /You pay for the turns/)
+  await press("[data-open-to-everybody]")
+  assert.equal(everybody(), "true")
+  assert.equal(givenAddress(), "Getting the address…")
+  assert.deepEqual(asked, [{ session_id: "s1", trigger_id: "t1", open_to_everybody: true }], "nothing else changes with it")
+  await act(async () => done({ AgentTriggerUpdated: { trigger: { open_to_everybody: true, public_url: publicUrl } } }))
+  await show(withPublicAddress({ open: true, url: publicUrl }))
+  assert.ok(givenAddress()?.startsWith(publicUrl))
+  await press("[data-open-to-everybody]")
+  assert.equal(everybody(), "false")
+  assert.equal(givenAddress(), undefined, "a closed address is not offered")
+})
+
+test("the address copies", async t => {
+  const copied: string[] = [], before = Object.getOwnPropertyDescriptor(globalThis.navigator, "clipboard")
+  Object.defineProperty(globalThis.navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copied.push(text) } } })
+  t.after(() => { if (before) Object.defineProperty(globalThis.navigator, "clipboard", before); else delete (globalThis.navigator as { clipboard?: unknown }).clipboard })
+  const { show } = await publicPane(t, async () => ({}))
+  await show(withPublicAddress({ open: true, url: publicUrl }))
+  await press("[data-action=address-visitors]")
+  await press("[data-action=copy-public-address]")
+  assert.deepEqual(copied, [publicUrl])
+  assert.equal(query("[data-action=copy-public-address]")!.textContent, "Copied")
+})
+
+test("the switch goes back when Cloud or the machine refuses", async t => {
+  for (const answer of [async () => { throw Error("Chariox Cloud cannot be reached") }, async () => ({ AgentTriggerUpdated: { trigger: {} } })]) await t.test(answer.toString(), async inner => {
+    const { show } = await publicPane(inner, answer)
+    await show(withPublicAddress({ open: false }))
+    await press("[data-action=address-visitors]")
+    await press("[data-open-to-everybody]")
+    assert.equal(everybody(), "false")
+    assert.equal(givenAddress(), undefined)
+  })
+})
+
+test("a machine without Cloud says that it has no address, and an older one has no switch", async t => {
+  const { show } = await publicPane(t, async () => ({}))
+  await show(withPublicAddress({ open: true }))
+  await press("[data-action=address-visitors]")
+  assert.match(givenAddress()!, /not connected to Chariox Cloud/)
+  await show(address(off))
+  assert.equal(everybody(), undefined)
 })

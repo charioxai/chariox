@@ -3,7 +3,7 @@
 import { PhoneSheet } from "./phone-sheet.js"
 import { Fragment, memo, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
-import { createAgentHttpTriggerRequest, createAgentScheduleTriggerRequest, readAgentVisitorAccessRequest, visitorPermissions, type AgentRef, type VisitorPermission, type VisitorPermissions } from "@chariox/terminal-domain"
+import { createAgentHttpTriggerRequest, createAgentScheduleTriggerRequest, readAgentVisitorAccessRequest, visitorPermissions, type AgentRef, type RoomBanner, type VisitorPermission, type VisitorPermissions } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
@@ -72,11 +72,31 @@ const VisitorSwitches = memo(function VisitorSwitches({ access, allow }: { reado
   </div>
 })
 
-type AddressVisitorsProps = { readonly agent: AgentRef; readonly ask: Ask; readonly access: VisitorPermissions; readonly allow: Allow }
+/** Off until the owner opens it. The machine has the address from Cloud, and it stays the same when it is closed and opened again. */
+const OpenToEverybody = memo(function OpenToEverybody({ address, open }: { readonly address: NonNullable<RoomBanner["publicAddress"]>; readonly open: (open: boolean) => void }) {
+  const id = useId()
+  const [copied, setCopied] = useState(false)
+  const { url } = address
+  const clipboard = globalThis.navigator?.clipboard
+  useEffect(() => setCopied(false), [url, address.open])
+  return <div role="group" className="visitor-permissions" aria-label="Public address">
+    <ActionControl action="agent.trigger"><button type="button" role="switch" aria-checked={address.open} aria-describedby={id} className="inner-list-row nav-row nav-row-compact" data-open-to-everybody onClick={() => open(!address.open)}>
+      <span className="settings-kernel-name">Open to everybody</span><small className="nav-row-count">{address.open ? "On" : "Off"}</small></button></ActionControl>
+    <p id={id} className="settings-accounts-note">Anyone with the address can use this agent in a browser, without an account. You pay for the turns, up to a limit each day.</p>
+    {address.open ? <p className="settings-accounts-note" data-public-address aria-live="polite">{url
+      ? <><span className="visitor-address">{url}</span>{clipboard ? <ActionControl action="agent.trigger"><button type="button" className="button-ghost button-compact" data-action="copy-public-address" onClick={() => { void clipboard.writeText(url).then(() => setCopied(true), error => reportUiError("agent.trigger", error)) }}>{copied ? "Copied" : "Copy"}</button></ActionControl> : null}</>
+      : address.changing ? "Getting the address…" : "This machine is not connected to Chariox Cloud, so it has no address to give away."}</p> : null}
+  </div>
+})
+
+type AddressVisitorsProps = { readonly agent: AgentRef; readonly ask: Ask; readonly access: VisitorPermissions; readonly allow: Allow; readonly publicAddress: RoomBanner["publicAddress"]; readonly openToEverybody: (open: boolean) => void }
 
 /** Who answers the people who use an address, and what those agents may use. On a phone it lies in the address's own sheet. */
-export const AddressVisitors = memo(function AddressVisitors({ agent, ask, access, allow }: AddressVisitorsProps) {
-  return <VisitorAccess agent={agent} ask={ask} choices={<VisitorSwitches access={access} allow={allow} />} />
+export const AddressVisitors = memo(function AddressVisitors({ agent, ask, access, allow, publicAddress, openToEverybody }: AddressVisitorsProps) {
+  return <VisitorAccess agent={agent} ask={ask} choices={<>
+    {publicAddress ? <OpenToEverybody address={publicAddress} open={openToEverybody} /> : null}
+    <VisitorSwitches access={access} allow={allow} />
+  </>} />
 })
 
 /** The same beside the address's row. */

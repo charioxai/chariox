@@ -107,3 +107,13 @@ test("row 1997: an address carries what its visitors' agents may use only when t
   for (const none of [undefined, null, {}, [], "all", { not_known_here: true }]) assert.equal(Object.hasOwn(read(none), "visitorAccess"), false, JSON.stringify(none))
   assert.deepEqual(read({ browser: "true", change_files: true, apps: false, vault: 1, not_known_here: true }).visitorAccess, { change_files: true, apps: false, browser: false, vault: false })
 })
+
+test("an HTTP trigger names its public address, closed unless the machine says open", () => {
+  const read = (trigger: Record<string, unknown>) => readRoomSnapshot({ SessionState: { session: { id: "room", agents: [{ id: "a" }], agent_triggers: [
+    { id: "http", agent_id: "a", enabled: true, source: { kind: "http", route: "/", methods: ["GET"], visitor_access: { apps: false } }, ...trigger },
+  ] }, agent_activity: {} } }, "room").agents[0]!.banners[0]!.publicAddress
+  const url = "https://cloud.example/agent-triggers/desk/"
+  assert.deepEqual(read({}), { open: false })
+  assert.deepEqual(read({ open_to_everybody: true, public_url: url }), { open: true, url })
+  assert.deepEqual(read({ open_to_everybody: "yes", public_url: "javascript:alert(1)" }), { open: false })
+})

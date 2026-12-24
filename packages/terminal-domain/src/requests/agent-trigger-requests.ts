@@ -53,6 +53,21 @@ export async function requestVisitorAccess(machine: { requestKernel(kernelId: Ke
   if (readVisitorPermissions(trigger?.source?.visitor_access)?.[permission] !== allowed) throw new Error("The machine did not confirm the change.")
 }
 
+/** Protocol 1096: whether anybody may use an HTTP trigger's agent in a browser, and the address for it. A machine that is not connected to Cloud has none. */
+export type PublicAddress = { readonly open: boolean; readonly url?: string }
+
+export function readPublicAddress(trigger: { readonly open_to_everybody?: unknown; readonly public_url?: unknown }): PublicAddress {
+  const url = trigger.public_url
+  return { open: trigger.open_to_everybody === true, ...(typeof url === "string" && /^https?:\/\//.test(url) ? { url } : {}) }
+}
+
+/** Done only when the machine's own answer says so; it asks Cloud for the address before it opens. */
+export async function requestPublicAddress(machine: { requestKernel(kernelId: KernelId, request: Record<string, unknown>): Promise<Record<string, unknown>> }, kernelId: KernelId, roomId: string, triggerId: string, open: boolean): Promise<void> {
+  const reply = await machine.requestKernel(kernelId, { UpdateAgentTrigger: { session_id: roomId, trigger_id: triggerId, open_to_everybody: open } })
+  const { trigger } = (reply.AgentTriggerUpdated ?? {}) as { trigger?: Record<string, unknown> }
+  if (!trigger || readPublicAddress(trigger).open !== open) throw new Error("The machine did not confirm the change.")
+}
+
 /** Protocol 1007: an agent schedule trigger with the Workflows panel's schedule; `maxRuns` undefined keeps the default. */
 export function createAgentScheduleTriggerRequest(roomId: string, agentId: string, trigger: WorkflowScheduleTrigger, prompt: string,
   overlapPolicy: WorkflowScheduleOverlapPolicy, maxRuns?: number | null) {
