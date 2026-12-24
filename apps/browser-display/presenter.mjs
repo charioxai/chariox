@@ -393,7 +393,7 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
       }
       // Registration can flush a burst held by the relay. Keep the bounded window and
       // recover from an independent frame just as the running stream does after a gap.
-      if(initialLost&&!independentFrame(event.frame)||size>8*1024*1024)return;
+      if(initialLost&&!independentFrame(event.frame)&&event.frame.ended!==true||size>8*1024*1024)return;
       initialLost=false;initialBytes+=size;initialEvents.push(event);return;
     }
     if (event.event !== 'kernel_browser_frame' || event.subscription_id !== binding.subscription_id) return;
@@ -514,7 +514,7 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
 // they are produced; the viewer acknowledges each presented sequence (plus a
 // heartbeat), which drives the kernel's ACK gate (after Selkies' frame ACK).
 function pushDisplay(presenter, transport, request, binding, actorCommand, options) {
-  const {onTiming = () => {}, idleMs = 400, heartbeatMs = 1000, gapMs = Math.min(250, heartbeatMs), quietMs = Math.min(250, heartbeatMs), quietAgainMs = Math.min(500, heartbeatMs)} = options;
+  const {onTiming = () => {}, idleMs = 400, heartbeatMs = 1000, gapMs = Math.min(250, heartbeatMs)} = options;
   const held = new Map(), unread = [], waiters = new Set();
   const presentationQueue=new PresentationQueue(presenter,frame=>!recovering||independent(frame));
   let nextSequence = presenter.sequence + 1, ackableSequence = presenter.sequence, heldBytes = 0, failure = null, running = false, closed = false, ackedAt = 0, predictionEpoch = 0;
@@ -541,21 +541,8 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
         if(!closed&&!failure&&queuedAck){const latest=queuedAck;queuedAck=null;ack(latest.sequence,latest.lost);}
       });
   };
-  // Only the reply to an acknowledgement says that the kernel has ended the stream. When pictures stop, or after an input, ask
-  // soon and then every half second: otherwise a page that changed just after an answer stays on screen for up to two seconds
-  // (the heartbeat skips its turn when the last question is less than a second old), and what is clicked there is lost.
-  // Nobody clicks on a hidden page: there the heartbeat is enough.
-  let quietTimer = null;
-  const askWhenQuiet = (afterMs = quietMs) => {
-    clearTimeout(quietTimer);
-    quietTimer = setTimeout(() => {
-      quietTimer = null;
-      if (closed || failure || paused || document?.hidden) return;
-      ack(currentAckSequence(), recovering); askWhenQuiet(quietAgainMs);
-    }, afterMs);
-  };
   const currentAckSequence = () => options.beforeAck ? ackableSequence : presenter.sequence;
-  const visibilityChanged=()=>{if(!document.hidden&&!paused){ack(currentAckSequence(),queuedAck?.lost??false);askWhenQuiet(quietAgainMs)}};
+  const visibilityChanged=()=>{if(!document.hidden&&!paused)ack(currentAckSequence(),queuedAck?.lost??false)};
   document?.addEventListener('visibilitychange',visibilityChanged);
   // MP-08/MP-10 (1.5): a lost base, decode failure or receive gap keeps the
   // canvas, asks for an independent frame and drops dependent frames until
@@ -600,7 +587,6 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
       if (failure || closed) return;
       ackableSequence = Math.max(ackableSequence, frame.sequence);
       ack(frame.sequence);
-      askWhenQuiet();
       unread.push(frame); if (unread.length > 64) unread.shift();
       for (const wake of waiters) wake();
     }).catch(fail);
@@ -620,6 +606,8 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   };
   const receiveEvent = event => {
     if (event.event !== 'kernel_browser_frame' || event.subscription_id !== binding.subscription_id || failure || closed || paused) return;
+    // Protocol 1093: the kernel says at once that the stream is over, so an old page does not stay on screen until the viewer asks.
+    if (event.frame.ended === true) { fail(Error('MD-DISPLAY: push pump failed')); return; }
     const frame = event.frame, size = frameBytes(frame);
     if (resync && Number.isSafeInteger(frame.sequence)) { resync = false; nextSequence = frame.sequence; }
     // Relay lanes and concurrent decryption may reorder; decode in sequence.
@@ -651,7 +639,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
       .then(reply => { if (reply?.push !== 'running') fail(Error('MD-DISPLAY: push pump ' + (reply?.push ?? 'unavailable'))); }, fail);
   };
   const halt = () => {
-    paused = true; clearTimeout(gapTimer); gapTimer = null; clearTimeout(quietTimer); held.clear(); heldBytes = 0; queuedAck = null;
+    paused = true; clearTimeout(gapTimer); gapTimer = null; held.clear(); heldBytes = 0; queuedAck = null;
     if (pauseTimer === null) { pauseKernel(); pauseTimer = setInterval(pauseKernel, options.pauseKeepaliveMs ?? 20_000); }
   };
   const resume = () => { if (paused && options.watched?.value !== false) { paused = false; clearInterval(pauseTimer); pauseTimer = null; resync = true; keyRequestedAt = -Infinity; recover(); } };
@@ -674,10 +662,10 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
     // P1 (protocol 720): a Tab display sends nothing while parked; the Tab's next commit unparks it in the kernel,
     // so its first frame arrives without a request. Reception keeps running.
     park: parked => binding.tab_display === true ? request({ op: 'display_park', subscription_id: binding.subscription_id, generation: binding.generation, parked }) : Promise.reject(Error('MP-08: not a Tab display')),
-    input: async input => {presenter.prediction?.restore();const submitted={...input},sequence=presenter.sequence,epoch=++predictionEpoch;askWhenQuiet();const reply=await request(presenter.input(submitted));if(!closed&&epoch===predictionEpoch&&presenter.sequence===sequence)presenter.prediction?.predict(submitted,options.deviceScaleFactor??1);return reply;},
+    input: async input => {presenter.prediction?.restore();const submitted={...input},sequence=presenter.sequence,epoch=++predictionEpoch;const reply=await request(presenter.input(submitted));if(!closed&&epoch===predictionEpoch&&presenter.sequence===sequence)presenter.prediction?.predict(submitted,options.deviceScaleFactor??1);return reply;},
     takeover: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('takeover'));},
     release: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('release'));},
     actors: () => request(actorCommand('actors')),
-    async close(closeOptions) { closed = true; running = false; const cancel = cancelBeforeAck; cancelBeforeAck = null; cancel?.(); queuedAck=null;receiptTimes.clear();document?.removeEventListener('visibilitychange',visibilityChanged); clearInterval(heartbeat); clearInterval(pauseTimer); clearTimeout(gapTimer); clearTimeout(quietTimer); unwatch?.(); off(); presentationQueue.cancel(); presenter.close(closeOptions); await presentationQueue.tail.catch(() => {}); await options.releaseDisplay(closeOptions?.preserveFrame); },
+    async close(closeOptions) { closed = true; running = false; const cancel = cancelBeforeAck; cancelBeforeAck = null; cancel?.(); queuedAck=null;receiptTimes.clear();document?.removeEventListener('visibilitychange',visibilityChanged); clearInterval(heartbeat); clearInterval(pauseTimer); clearTimeout(gapTimer); unwatch?.(); off(); presentationQueue.cancel(); presenter.close(closeOptions); await presentationQueue.tail.catch(() => {}); await options.releaseDisplay(closeOptions?.preserveFrame); },
   };
 }
