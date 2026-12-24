@@ -14,10 +14,14 @@ pub(crate) struct UnstoppedWorkerRun {
     /// Failed attempts to tell the worker to stop it.
     pub attempts: u32,
     pub next_attempt_ms: u64,
-    /// The worker took the stop and may still be ending the run. It need not be told again; the
-    /// agent's next message still waits for that end.
+    /// The worker took the stop and may still be ending the run. The agent's next message waits for
+    /// that end, and what is left of the turn is asked for until then.
     #[serde(default)]
     pub taken: bool,
+    /// The first of the history numbers (`history::ENDED_TURN_REST_ROWS`) the home kept free in
+    /// the stopped turn for what the worker still holds of it. `None`: that is not shown.
+    #[serde(default)]
+    pub rest_from: Option<u64>,
 }
 
 impl UnstoppedWorkerRun {
@@ -33,7 +37,8 @@ impl UnstoppedWorkerRun {
 
 #[derive(Clone)]
 pub(crate) enum WorkerStopMutation {
-    /// Keeps the attempts of an obligation that is already stored.
+    /// Keeps the attempts of an obligation that is already stored, not its place in history: the
+    /// program that kept that one may have ended before the turn did, and its numbers are used.
     Open(UnstoppedWorkerRun),
     Retry {
         run: UnstoppedWorkerRun,
@@ -57,8 +62,14 @@ pub(super) fn apply(
     match mutation {
         WorkerStopMutation::Open(run) => {
             tx.execute(
-                "INSERT INTO agent_worker_stop_obligations VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
-                params![run.key().0, run.key().1, run.key().2, encode(&run)?],
+                "INSERT INTO agent_worker_stop_obligations VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET payload=json_set(payload,'$.rest_from',?5) WHERE ?5 IS NOT NULL",
+                params![
+                    run.key().0,
+                    run.key().1,
+                    run.key().2,
+                    encode(&run)?,
+                    run.rest_from.map(|from| from as i64)
+                ],
             )
             .map_err(sql)?;
         }
@@ -131,6 +142,7 @@ mod tests {
             attempts: 0,
             next_attempt_ms: 0,
             taken: false,
+            rest_from: None,
         }
     }
 
@@ -156,6 +168,23 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(1, 90_000)],
             "{stored:?}"
+        );
+        assert_eq!(stored[0].rest_from, None);
+        apply(WorkerStopMutation::Open(UnstoppedWorkerRun {
+            rest_from: Some(7),
+            ..run()
+        }));
+        apply(WorkerStopMutation::Open(run()));
+        let stored = f.store.unstopped_worker_runs().unwrap();
+        assert_eq!((stored[0].attempts, stored[0].rest_from), (1, Some(7)));
+        apply(WorkerStopMutation::Open(UnstoppedWorkerRun {
+            rest_from: Some(900),
+            ..run()
+        }));
+        assert_eq!(
+            f.store.unstopped_worker_runs().unwrap()[0].rest_from,
+            Some(900),
+            "the numbers kept by a program that ended before the turn did are used by now"
         );
         apply(WorkerStopMutation::Take(run()));
         assert!(f.store.unstopped_worker_runs().unwrap()[0].taken);

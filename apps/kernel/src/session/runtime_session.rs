@@ -870,6 +870,14 @@ impl RuntimeSession {
                 .unwrap_or(0)
     }
 
+    /// The number of the agent's newest row that counts as new output.
+    #[cfg(test)]
+    pub(crate) fn newest_output_for_test(&self, agent_id: &str) -> u64 {
+        self.agent_output_read_state
+            .get(agent_id)
+            .map_or(0, |state| state.latest_output_sequence)
+    }
+
     pub fn attachment_ids(&self) -> &BTreeSet<String> {
         &self.attachment_ids
     }

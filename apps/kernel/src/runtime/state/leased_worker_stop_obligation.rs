@@ -21,7 +21,8 @@ const MAX_RETRY_DELAY_MS: u64 = 10 * 60 * 1_000;
 
 impl KernelRuntimeState {
     /// Stores the obligation. It must be stored before the home settles the
-    /// turn: once the turn is settled nothing else knows the worker's run.
+    /// turn: once the turn is settled nothing else knows the worker's run. `rest_from`: where what
+    /// the worker still holds of the turn goes in history.
     pub(super) fn open_worker_stop_obligation(
         &self,
         room_id: &str,
@@ -29,6 +30,7 @@ impl KernelRuntimeState {
         binding: &crate::agent::RemoteAgentBinding,
         home_prompt_id: &str,
         worker_provider_run_id: &str,
+        rest_from: Option<u64>,
     ) -> Result<(), DaemonError> {
         self.owned
             .durable_state_store
@@ -42,6 +44,7 @@ impl KernelRuntimeState {
                     attempts: 0,
                     next_attempt_ms: 0,
                     taken: false,
+                    rest_from,
                 },
             )))
             .map(|_| ())
@@ -49,9 +52,10 @@ impl KernelRuntimeState {
 
     /// Asks each worker to cancel the run the home gave up on, until it answers: it
     /// no longer holds the run or its leased agent, which ends the obligation, or it
-    /// took the stop. A taken one stays stored, across a home restart, until the
-    /// agent's next message has seen the run's end. Any other answer, including
-    /// none, is asked again, spaced further apart after each failure.
+    /// took the stop. A taken one stays stored, across a home restart, and is asked
+    /// about again until the run is over: what the worker said last of the turn is
+    /// still there. Any other answer, including none, is asked again, spaced further
+    /// apart after each failure.
     pub(super) async fn discharge_worker_stop_obligations(
         &self,
         now: u64,
@@ -63,12 +67,12 @@ impl KernelRuntimeState {
             .into_iter()
             .filter(|run| run.next_attempt_ms <= now && self.home_turn_is_settled(run))
             .collect();
-        let (taken, due): (Vec<_>, Vec<_>) = due.into_iter().partition(|run| run.taken);
-        for run in taken {
-            // The next message of an agent that is gone never comes.
-            if self.owned.agent_store.get_agent(&run.agent_id).is_err() {
-                self.discharge_worker_stop(run)?;
-            }
+        // Nobody waits for the end of a taken one once its agent is gone.
+        let (over, due): (Vec<_>, Vec<_>) = due
+            .into_iter()
+            .partition(|run| run.taken && self.owned.agent_store.get_agent(&run.agent_id).is_err());
+        for run in over {
+            self.discharge_worker_stop(run)?;
         }
         let attempts = futures_util::future::join_all(due.into_iter().map(|run| async move {
             let asked = self.ask_worker_to_stop(&run).await;
@@ -79,13 +83,21 @@ impl KernelRuntimeState {
             (run, answer)
         }))
         .await;
+        let mut follow = Vec::new();
         for (run, answer) in attempts {
             // An unknown turn is asked for once more: a worker that has just come back may still
             // restore it.
             let sweep = crate::durable_state::agent_lifecycle::SWEEP_MS;
             let mutation = match answer {
                 WorkerStopAnswer::Stopped => WorkerStopMutation::Discharge(run),
-                WorkerStopAnswer::Stopping => WorkerStopMutation::Take(run),
+                WorkerStopAnswer::Stopping => {
+                    // The end is near: it is followed now, and by the next sweeps if it takes
+                    // longer.
+                    if !run.taken {
+                        follow.push(run.clone());
+                    }
+                    WorkerStopMutation::Take(run)
+                }
                 WorkerStopAnswer::Absent if run.attempts > 0 => WorkerStopMutation::Discharge(run),
                 WorkerStopAnswer::Absent => WorkerStopMutation::Retry {
                     run,
@@ -104,6 +116,9 @@ impl KernelRuntimeState {
             self.owned
                 .durable_state_store
                 .agent_lifecycle(Operation::WorkerStop(mutation))?;
+        }
+        for run in follow {
+            self.settle_ended_prompt_soon(&run.room_id, &run.agent_id, &run.home_prompt_id);
         }
         Ok(())
     }

@@ -245,6 +245,22 @@ impl KernelRuntimeOwnedState {
     }
 }
 
+async fn end_processes_left_by_dead_kernels() {
+    match tokio::task::spawn_blocking(crate::app::stop_processes_left_by_dead_kernels).await {
+        Ok(stopped) if stopped > 0 => crate::logging::warn_with_fields(
+            "durable_state.recovery",
+            "ended processes a dead kernel left behind",
+            serde_json::json!({ "processes": stopped }),
+        ),
+        Ok(_) => {}
+        Err(error) => crate::logging::error_with_fields(
+            "durable_state.recovery",
+            "failed to end processes a dead kernel left behind",
+            serde_json::json!({ "error": error.to_string() }),
+        ),
+    }
+}
+
 impl KernelRuntimeState {
     #[cfg(test)]
     pub(super) async fn run_durable_restart_recovery_for_test(
@@ -258,6 +274,23 @@ impl KernelRuntimeState {
             std::time::Duration::from_millis(1),
         )
         .await
+    }
+
+    /// The recovery on a computer that takes `leftovers` to end the processes of the old program.
+    #[cfg(test)]
+    pub(crate) async fn run_durable_restart_recovery_beside_for_test(
+        &self,
+        leftovers: impl std::future::Future<Output = ()>,
+    ) {
+        let targets = self.durable_restart_recovery_targets();
+        self.drive_durable_restart_recovery_passes(
+            leftovers,
+            &targets,
+            &BTreeSet::new(),
+            RESTART_RECOVERY_WINDOW,
+            RESTART_RECOVERY_RETRY_DELAY,
+        )
+        .await;
     }
 
     pub(crate) fn spawn_durable_restart_recovery(&self) -> DurableRestartRecoveryTask {
@@ -382,6 +415,7 @@ impl KernelRuntimeState {
     ) -> DurableRestartRecoverySummary {
         let summary = self
             .drive_durable_restart_recovery_passes(
+                end_processes_left_by_dead_kernels(),
                 recovery_targets,
                 queued_recovery_targets,
                 window,
@@ -485,8 +519,77 @@ impl KernelRuntimeState {
         }
     }
 
+    /// The turns of other machines that were stopped before the restart go on at once, beside the
+    /// others: no process of this machine belongs to them. Ending the processes of the old program
+    /// takes seconds on a busy computer, and the person would read "Stopping" for that long too.
     async fn drive_durable_restart_recovery_passes(
         &self,
+        leftovers: impl std::future::Future<Output = ()>,
+        recovery_targets: &BTreeSet<DurableRestartRecoveryTarget>,
+        queued_recovery_targets: &BTreeSet<DurableRestartRecoveryTarget>,
+        window: std::time::Duration,
+        retry_delay: std::time::Duration,
+    ) -> DurableRestartRecoverySummary {
+        let (stopped_elsewhere, others): (BTreeSet<_>, BTreeSet<_>) = recovery_targets
+            .iter()
+            .cloned()
+            .partition(|target| self.is_stopped_remote_turn(target));
+        let (mut summary, elsewhere) = tokio::join!(
+            Box::pin(self.recover_turns_after_leftovers(
+                leftovers,
+                &others,
+                queued_recovery_targets,
+                window,
+                retry_delay,
+            )),
+            Box::pin(self.recover_stopped_remote_turns(&stopped_elsewhere, window, retry_delay)),
+        );
+        summary.add(elsewhere);
+        summary
+    }
+
+    fn is_stopped_remote_turn(&self, target: &DurableRestartRecoveryTarget) -> bool {
+        let (session_id, agent_id, prompt_id) = target;
+        let Ok(session) = self.owned.session_store.get_session(session_id) else {
+            return false;
+        };
+        self.owned
+            .agent_store
+            .get_agent(agent_id)
+            .is_ok_and(|agent| agent.remote_execution().is_some())
+            && self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, agent_id)
+                .is_some_and(|prompt| {
+                    prompt.id() == prompt_id
+                        && prompt.status() == crate::session::PromptStatus::Cancelling
+                })
+    }
+
+    async fn recover_stopped_remote_turns(
+        &self,
+        targets: &BTreeSet<DurableRestartRecoveryTarget>,
+        window: std::time::Duration,
+        retry_delay: std::time::Duration,
+    ) -> DurableRestartRecoverySummary {
+        let started = std::time::Instant::now();
+        loop {
+            if targets.is_empty() || !self.owned.publication_activation.is_active() {
+                return DurableRestartRecoverySummary::default();
+            }
+            let sessions = self.owned.session_store.list_all_sessions();
+            let summary = self.recover_restart_targets(&sessions, targets).await;
+            if summary.failed_reconciliations == 0 || started.elapsed() >= window {
+                return summary;
+            }
+            tokio::time::sleep(retry_delay).await;
+        }
+    }
+
+    async fn recover_turns_after_leftovers(
+        &self,
+        leftovers: impl std::future::Future<Output = ()>,
         recovery_targets: &BTreeSet<DurableRestartRecoveryTarget>,
         queued_recovery_targets: &BTreeSet<DurableRestartRecoveryTarget>,
         window: std::time::Duration,
@@ -494,19 +597,7 @@ impl KernelRuntimeState {
     ) -> DurableRestartRecoverySummary {
         // The interrupted turns' commands may still be running: end them before any provider
         // resumes, or the resumed turn runs the same command beside them.
-        match tokio::task::spawn_blocking(crate::app::stop_processes_left_by_dead_kernels).await {
-            Ok(stopped) if stopped > 0 => crate::logging::warn_with_fields(
-                "durable_state.recovery",
-                "ended processes a dead kernel left behind",
-                serde_json::json!({ "processes": stopped }),
-            ),
-            Ok(_) => {}
-            Err(error) => crate::logging::error_with_fields(
-                "durable_state.recovery",
-                "failed to end processes a dead kernel left behind",
-                serde_json::json!({ "error": error.to_string() }),
-            ),
-        }
+        leftovers.await;
         if let Err(error) = self.recover_child_completions().await {
             tracing::warn!(%error, "could not recover pending worker answers");
         }
@@ -1014,8 +1105,31 @@ impl KernelRuntimeState {
                 }
             }
         }
+        summary.add(
+            self.recover_restart_targets(&sessions, recovery_targets)
+                .await,
+        );
+        for session in sessions {
+            self.spawn_workflow_prompt_dispatches(
+                self.owned
+                    .workflow_maybe_start_next_queued_prompt(session.id()),
+            );
+        }
+        // Workspace claims are process-local, while blocked workflow nodes are durable.  After
+        // a restart the old claim cannot still be held, so retry those nodes explicitly instead
+        // of leaving event-delivery runs parked in `BlockedOnWorkspaceClaim` forever.
+        self.spawn_workflow_prompt_dispatches(self.owned.workflow_retry_blocked_claims());
+        summary
+    }
+
+    /// Recovers those of the named turns that are still active.
+    async fn recover_restart_targets(
+        &self,
+        sessions: &[crate::session::RuntimeSession],
+        recovery_targets: &BTreeSet<DurableRestartRecoveryTarget>,
+    ) -> DurableRestartRecoverySummary {
         let mut targets = Vec::new();
-        for session in &sessions {
+        for session in sessions {
             for (agent_id, prompt_state) in session.prompt_states() {
                 let Some(prompt) = prompt_state.active_prompt().cloned() else {
                     continue;
@@ -1035,19 +1149,10 @@ impl KernelRuntimeState {
             |(session, agent_id, prompt)| self.recover_restart_target(session, agent_id, prompt),
         ))
         .await;
+        let mut summary = DurableRestartRecoverySummary::default();
         for target in recovered {
             summary.add(target);
         }
-        for session in sessions {
-            self.spawn_workflow_prompt_dispatches(
-                self.owned
-                    .workflow_maybe_start_next_queued_prompt(session.id()),
-            );
-        }
-        // Workspace claims are process-local, while blocked workflow nodes are durable.  After
-        // a restart the old claim cannot still be held, so retry those nodes explicitly instead
-        // of leaving event-delivery runs parked in `BlockedOnWorkspaceClaim` forever.
-        self.spawn_workflow_prompt_dispatches(self.owned.workflow_retry_blocked_claims());
         summary
     }
 

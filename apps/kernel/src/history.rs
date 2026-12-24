@@ -726,6 +726,10 @@ impl Drop for OperationalHistoryWriter {
     }
 }
 
+/// How many rows of a stopped turn may arrive after its end. Numbers cost nothing; a worker keeps
+/// what a turn said since the home last asked, which is seconds of output.
+pub(crate) const ENDED_TURN_REST_ROWS: u64 = 256;
+
 /// What `OperationalHistoryStore::append_prompt_settlement` did with a settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PromptSettlementWrite {
@@ -1214,6 +1218,13 @@ impl OperationalHistoryStore {
 
     pub fn reserve_sequence(&self) -> u64 {
         self.next_sequence.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Keeps `ENDED_TURN_REST_ROWS` numbers free in a turn that is about to end, for rows that
+    /// arrive later (`append_to_ended_turn`). Returns the first one.
+    pub(crate) fn reserve_rest_of_ending_turn(&self) -> u64 {
+        self.next_sequence
+            .fetch_add(ENDED_TURN_REST_ROWS, Ordering::Relaxed)
     }
 
     pub fn append_operational_event(

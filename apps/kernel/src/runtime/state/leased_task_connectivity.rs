@@ -247,6 +247,7 @@ impl KernelRuntimeState {
             binding,
             &task.prompt_id,
             run,
+            None,
         )?;
         self.settle_lost_remote_prompt_run(
             &task.room_id,

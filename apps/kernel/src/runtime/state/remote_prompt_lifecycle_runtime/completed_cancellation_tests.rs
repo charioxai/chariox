@@ -3,6 +3,18 @@ use super::*;
 // MP-08 / MP-09 / MP-10 / MP-11: a completed worker clears its active-run pointer.
 #[tokio::test]
 async fn completed_remote_cancellation_recovers_after_active_run_was_cleared() {
+    a_stopped_turn_that_ended_is_settled_after_a_restart(WORKER_RUN_ID).await;
+}
+
+// The provider was started again during the turn and finished it on a new run, then the person's
+// Stop met a restart of the home. The receipt still names the run that took the prompt.
+#[tokio::test]
+async fn a_stopped_turn_that_ended_on_the_run_after_a_relaunch_is_settled_after_a_restart() {
+    a_stopped_turn_that_ended_is_settled_after_a_restart("worker-run-after-relaunch").await;
+}
+
+/// The home restarted while it stopped a turn that `WORKER_RUN_ID` took and `ended_on` finished.
+async fn a_stopped_turn_that_ended_is_settled_after_a_restart(ended_on: &str) {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.relay_url = Some(RELAY_URL.to_string());
     config.relay_token = Some("cancel-ack-test-token".to_string());
@@ -183,6 +195,33 @@ async fn completed_remote_cancellation_recovers_after_active_run_was_cleared() {
     assert!(
         matches!(request, RelayPeerRequest::DrainLeasedRuntimeProjection { provider_run_id, .. } if provider_run_id == WORKER_RUN_ID)
     );
+    // A worker describes the run it goes on with; the home follows it to no other.
+    let later_run = (ended_on != WORKER_RUN_ID).then(|| {
+        let mut run = crate::provider::RuntimeProviderRun::new(
+            ended_on,
+            &crate::provider::LaunchProviderRequest::new(
+                &session_id,
+                "codex",
+                "codex",
+                "default",
+                "gpt-5.4",
+            )
+            .with_agent_id(&agent_id),
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                process_label: "codex:codex:gpt-5.4".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        run.mark_running();
+        run
+    });
     acknowledge_peer_request(
         &relay_state,
         id,
@@ -194,8 +233,8 @@ async fn completed_remote_cancellation_recovers_after_active_run_was_cleared() {
                 crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
                     home_session_id: session_id.clone(),
                     home_agent_id: agent_id.clone(),
-                    provider_run_id: WORKER_RUN_ID.into(),
-                    provider_run: None,
+                    provider_run_id: ended_on.into(),
+                    provider_run: later_run,
                     prompts: Vec::new(),
                     output_chunks: Vec::new(),
                     notices: Vec::new(),
@@ -231,7 +270,7 @@ async fn completed_remote_cancellation_recovers_after_active_run_was_cleared() {
         &worker_private_key,
         &home_public_key,
         RelayPeerResponse::LeasedGitObserved {
-            provider_run_id: WORKER_RUN_ID.into(),
+            provider_run_id: ended_on.into(),
             git_observations: Vec::new(),
             workspace_live_sync_change: None,
         },
