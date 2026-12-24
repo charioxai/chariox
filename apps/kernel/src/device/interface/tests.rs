@@ -420,6 +420,24 @@ fn sms_over_the_socket_sends_lists_deletes_and_delivers_new_texts() {
 }
 
 #[test]
+fn sms_without_a_time_came_now_only_when_it_arrives() {
+    run_bounded("sms_without_a_time_came_now_only_when_it_arrives", async {
+        let pack = Pack::all();
+        let backend = crate::messages::sms_backend::sms_backend_for(&pack.registry());
+        let mut incoming = backend.subscribe_incoming().await.unwrap().unwrap();
+        let before = crate::session::unix_epoch_ms();
+        pack.fake().receive_sms_at("+15550005555", "hi there", 0);
+        let received = tokio::time::timeout(Duration::from_secs(5), incoming.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!((before..=crate::session::unix_epoch_ms()).contains(&received.timestamp_ms));
+        let listed = backend.list_received().await.unwrap();
+        assert_eq!(listed[0].timestamp_ms, 0);
+    });
+}
+
+#[test]
 fn sensors_power_display_and_lock_over_the_socket() {
     let pack = Pack::all();
     let registry = pack.registry();

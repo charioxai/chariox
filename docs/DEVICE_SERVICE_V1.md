@@ -139,7 +139,7 @@ Types (field names exactly as in `packages/device-interface/src/services.rs`):
   `registered` or a connected state.
 - `Call {id, modem_id, number, direction: incoming|outgoing, state: dialing|ringing_out|ringing_in|active|held|waiting|terminated|unknown, state_reason, started_at_ms}`.
 - `Message {handle, number, text, timestamp_ms, received}`; `timestamp_ms` is 0 when the modem does not know when
-  the text came, never the time it was read.
+  the text came, never the time it was read. In a `received` event the kernel then takes the time of the event.
 - `Handle {call_id, playback, capture, sample_rate_hz, channels, mode, audio_use}`; `audio_use` is `person` (the
   person talks, the phone's microphone stays with the call) or `kernel_voice` (the kernel's voice talks: the
   phone's microphone is cut and the kernel plays into the uplink); `mode` is `{"state": "call"}`,

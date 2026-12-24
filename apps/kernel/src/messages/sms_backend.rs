@@ -30,6 +30,16 @@ pub struct ModemSmsItem {
 /// The time of a text the modem gives no readable time for. Never "now": it may be months old.
 pub const SMS_TIME_UNKNOWN: u64 = 0;
 
+impl ModemSmsItem {
+    /// A text that arrives at this moment: without a time from the modem, it came now.
+    pub fn arrived_now(mut self) -> Self {
+        if self.timestamp_ms == SMS_TIME_UNKNOWN {
+            self.timestamp_ms = crate::session::unix_epoch_ms();
+        }
+        self
+    }
+}
+
 impl std::fmt::Debug for ModemSmsItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ModemSmsItem")
@@ -263,7 +273,6 @@ impl SmsBackend for MockSmsBackend {
 #[cfg(target_os = "linux")]
 pub mod linux_dbus {
     use super::*;
-    use crate::session::unix_epoch_ms;
     use futures_util::StreamExt as _;
     use std::collections::HashMap;
     use std::time::Duration;
@@ -758,8 +767,8 @@ pub mod linux_dbus {
                             OwnedObjectPath::from(path.clone())
                         };
                         if let Some(mut item) = Self::read_sms_item(&bus, path).await {
-                            if arrived && item.timestamp_ms == SMS_TIME_UNKNOWN {
-                                item.timestamp_ms = unix_epoch_ms();
+                            if arrived {
+                                item = item.arrived_now();
                             }
                             if tx.send(item).await.is_err() {
                                 break;

@@ -174,6 +174,12 @@ impl FakePack {
 
     /// A text arrives.
     pub fn receive_sms(&self, number: &str, text: &str) {
+        let at = 1_700_000_000_001 + self.state().next_sms;
+        self.receive_sms_at(number, text, at);
+    }
+
+    /// A text arrives with this time; 0 when the modem gives none.
+    pub fn receive_sms_at(&self, number: &str, text: &str, timestamp_ms: u64) {
         let message = {
             let mut state = self.state();
             state.next_sms += 1;
@@ -181,7 +187,7 @@ impl FakePack {
                 handle: format!("in/{}", state.next_sms),
                 number: number.into(),
                 text: text.into(),
-                timestamp_ms: 1_700_000_000_000 + state.next_sms,
+                timestamp_ms,
                 received: true,
             };
             state.inbox.push(message.clone());

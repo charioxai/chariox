@@ -299,7 +299,7 @@ impl SmsBackend for SocketSmsBackend {
                         let Ok(message) = serde_json::from_value::<sms::Message>(event.data) else {
                             continue;
                         };
-                        if tx.blocking_send(sms_item(message)).is_err() {
+                        if tx.blocking_send(sms_item(message).arrived_now()).is_err() {
                             return;
                         }
                     }
