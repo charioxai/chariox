@@ -2730,6 +2730,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn row1900_a_restart_keeps_a_rooms_members_and_its_revoked_invitations() {
+        let config = crate::config::DaemonConfig::for_tests();
+        let runtime_of = |app| {
+            crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+                std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+                16,
+            )
+            .runtime_state()
+        };
+        let runtime = runtime_of(crate::DaemonApp::bootstrap(config.clone()).unwrap());
+        let worktree = crate::test_support::TestWorktree::new("row1900-members");
+        let LocalDaemonResponse::SessionCreated { session, .. } = runtime
+            .create_session_response(worktree.session_request())
+            .await
+            .unwrap()
+        else {
+            panic!("expected SessionCreated");
+        };
+        let (room, owner) = (session.id(), session.owner_user_id());
+        let invite = |id: &str| {
+            let level = crate::session::CollaborationLevel::Private;
+            runtime.create_session_invite(room, id.into(), owner.into(), None, Some(2), level)
+        };
+        for id in ["used", "revoked"] {
+            invite(id).unwrap();
+        }
+        runtime
+            .join_session_invite(room, "used", "guest".into(), 1)
+            .unwrap();
+        runtime.revoke_session_invite(room, "revoked").unwrap();
+
+        // What cannot be stored does not happen.
+        let connection =
+            install_durable_event_failure(&runtime, "fail_member_update", "session.updated");
+        assert!(runtime
+            .join_session_invite(room, "used", "late".into(), 1)
+            .is_err());
+        assert!(invite("unsaved").is_err());
+        connection
+            .execute_batch("DROP TRIGGER fail_member_update;")
+            .unwrap();
+        assert!(!runtime
+            .session_snapshot(room)
+            .await
+            .unwrap()
+            .has_member("late"));
+        drop(runtime);
+
+        let runtime = runtime_of(crate::DaemonApp::bootstrap(config).unwrap());
+        let (members, invites) = runtime.list_session_members(room).unwrap();
+        let members = members.iter().map(|m| m.user_id()).collect::<Vec<_>>();
+        assert_eq!(members, [owner, "guest"]);
+        let invites = invites
+            .iter()
+            .map(|i| (i.invite_id(), i.used_count(), i.is_revoked()))
+            .collect::<Vec<_>>();
+        assert_eq!(invites, [("used", 1, false), ("revoked", 0, true)]);
+    }
+
+    #[tokio::test]
     async fn row1291_create_session_no_default_agent_spawns_zero_agents_replays_cleanly_and_focuses_spawned_agent(
     ) {
         let worktree = crate::test_support::TestWorktree::new("row1291-no-default-agent");
@@ -2853,5 +2913,75 @@ mod tests {
             with_kernel.contains("no_default_agent") && with_kernel.contains("kernel_ref"),
             "{with_kernel}"
         );
+    }
+
+    #[tokio::test]
+    async fn row2190_a_restart_keeps_workspace_links_and_a_detached_folder_stays_detached() {
+        let config = crate::config::DaemonConfig::for_tests();
+        let runtime_of = |app| {
+            crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+                std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+                16,
+            )
+            .runtime_state()
+        };
+        let runtime = runtime_of(crate::DaemonApp::bootstrap(config.clone()).unwrap());
+        let worktree = crate::test_support::TestWorktree::new("row2190-links");
+        let LocalDaemonResponse::SessionCreated { session, .. } = runtime
+            .create_session_response(worktree.session_request())
+            .await
+            .unwrap()
+        else {
+            panic!("expected SessionCreated");
+        };
+        let (room, owner) = (session.id(), session.owner_user_id());
+        let folder = std::path::Path::new("/work/shared");
+        let detach =
+            |link: &str| runtime.detach_workspace_link(room, link, owner.into(), Some(folder));
+        for link in ["attached", "detached"] {
+            runtime
+                .create_workspace_link(room, link.into(), owner.into())
+                .unwrap();
+            runtime
+                .attach_workspace_link(
+                    room,
+                    link,
+                    owner.into(),
+                    "machine".into(),
+                    "kernel".into(),
+                    folder.display().to_string(),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        detach("detached").unwrap();
+        let tracked = crate::config::WorkspaceLiveSyncMode::Tracked;
+        runtime
+            .set_workspace_live_sync_mode(room, tracked, owner, None)
+            .unwrap();
+
+        // What cannot be stored does not happen.
+        let connection =
+            install_durable_event_failure(&runtime, "fail_link_update", "session.updated");
+        assert!(detach("attached").is_err());
+        connection
+            .execute_batch("DROP TRIGGER fail_link_update;")
+            .unwrap();
+        let links_of = |runtime: &KernelRuntimeState| {
+            let links = runtime.list_workspace_links(room).unwrap();
+            links
+                .iter()
+                .map(|link| (link.name().to_string(), link.attachments().len()))
+                .collect::<Vec<_>>()
+        };
+        let expected = [("attached".to_string(), 1), ("detached".to_string(), 0)];
+        assert_eq!(links_of(&runtime), expected);
+        drop(runtime);
+
+        let runtime = runtime_of(crate::DaemonApp::bootstrap(config).unwrap());
+        assert_eq!(links_of(&runtime), expected);
+        let session = runtime.session_snapshot(room).await.unwrap();
+        assert_eq!(session.workspace_live_sync_mode(), Some(tracked));
     }
 }
