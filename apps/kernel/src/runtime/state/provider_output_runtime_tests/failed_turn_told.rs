@@ -328,6 +328,17 @@ async fn row1477_unresponsive_provider_retries_same_request_with_backoff_before_
             .all(|notice| !notice.contains("send it again")),
         "must not emit a 'send it again' notice before automatic retry backoff runs"
     );
+    let tasks = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(room), Some(lead))
+        .unwrap();
+    assert!(
+        tasks
+            .iter()
+            .all(|task| !format!("{task:?}").contains("Send the request again")),
+        "the agent's own line must not ask for a message the kernel is about to send: {tasks:?}"
+    );
 
     // Wait for the bounded backoff retry to re-submit the exact same request.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

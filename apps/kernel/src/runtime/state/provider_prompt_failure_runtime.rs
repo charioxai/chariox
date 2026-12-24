@@ -432,7 +432,8 @@ impl KernelRuntimeState {
                         crate::durable_state::agent_lifecycle::end_failed_turn(
                             &owned.durable_state_store,
                             &task,
-                            safe_message.clone(),
+                            // Without "Send the request again.": the kernel is about to do that.
+                            failure.reason.clone(),
                         )?;
                         unresponsive_retry_to_spawn = Some((
                             session_id.to_string(),
