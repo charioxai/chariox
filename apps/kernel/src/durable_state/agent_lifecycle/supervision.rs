@@ -57,13 +57,15 @@ fn close_outlived(
     save(tx, t)
 }
 
-/// `t`'s last turn is over, Done or Blocked. The end of watched work that came while that turn ran
-/// and that no turn has read reaches the agent as an event of its own; left tied to the ended task
-/// it would expire unread (row 2129).
-pub(super) fn tell_unread_ends_after_turn(
+/// Set on an end that the correction prompt names, with the calls that settle it.
+const NAMED_IN_CORRECTION: &str = "named_in_correction";
+
+/// The ends of `t`'s watched work that no turn has read.
+fn unread_ends(
     tx: &Transaction<'_>,
     t: &AgentTaskExecution,
-) -> Result<(), DaemonError> {
+) -> Result<Vec<InboxEvent>, DaemonError> {
+    let mut ends = Vec::new();
     let sources = t
         .obligations
         .iter()
@@ -85,7 +87,33 @@ pub(super) fn tell_unread_ends_after_turn(
             .map_err(sql)?;
         for sequence in unread {
             let sequence = u64::try_from(sequence).map_err(|_| error("corrupt inbox sequence"))?;
-            let mut end = get_event(tx, &t.room_id, &t.agent_id, sequence)?;
+            ends.push(get_event(tx, &t.room_id, &t.agent_id, sequence)?);
+        }
+    }
+    Ok(ends)
+}
+
+/// `t` gets its correction turn, whose prompt names every end that is there by now.
+pub(super) fn name_unread_ends_in_correction(
+    tx: &Transaction<'_>,
+    t: &AgentTaskExecution,
+) -> Result<(), DaemonError> {
+    for mut end in unread_ends(tx, t)? {
+        end.payload[NAMED_IN_CORRECTION] = true.into();
+        save_event(tx, &end)?;
+    }
+    Ok(())
+}
+
+/// `t`'s last turn is over, Done or Blocked. The end of watched work that came while that turn ran
+/// and that no turn has read reaches the agent as an event of its own; left tied to the ended task
+/// it would expire unread (row 2129). An end the correction prompt named starts no further turn.
+pub(super) fn tell_unread_ends_after_turn(
+    tx: &Transaction<'_>,
+    t: &AgentTaskExecution,
+) -> Result<(), DaemonError> {
+    for mut end in unread_ends(tx, t)? {
+        if end.payload[NAMED_IN_CORRECTION] != true {
             end.payload["after_turn"] = true.into();
             save_event(tx, &end)?;
         }

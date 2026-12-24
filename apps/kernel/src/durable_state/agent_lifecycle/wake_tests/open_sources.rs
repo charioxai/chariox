@@ -227,6 +227,11 @@ impl Corrected {
     /// `first` ends while the first turn runs unread, so that turn is corrected; the correction
     /// turn reads it and then watches `build`.
     fn new(owed: bool) -> Self {
+        Self::with_first(owed, true)
+    }
+
+    /// `read`: the correction turn reads the end of `first` that its prompt names.
+    fn with_first(owed: bool, read: bool) -> Self {
         let f = Fixture::new();
         f.create("first", "process", None, None);
         started(&f, "first");
@@ -257,12 +262,14 @@ impl Corrected {
             run: Some("run".into()),
             now: 31,
         });
-        f.apply(Operation::MarkShown {
-            room: "room".into(),
-            agent: "agent".into(),
-            sequences: vec![f.inbox()[0].sequence],
-            reader: None,
-        });
+        if read {
+            f.apply(Operation::MarkShown {
+                room: "room".into(),
+                agent: "agent".into(),
+                sequences: vec![f.inbox()[0].sequence],
+                reader: None,
+            });
+        }
         let wake = unused(&f, "build");
         f.apply(Operation::CreateWake {
             task: "p".into(),
@@ -462,5 +469,19 @@ fn work_the_person_cancels_after_an_invalid_correction_end_wakes_nobody() {
     ended(&c.f, "build", None);
     for event in events_of(&c, "build") {
         assert!(event.payload["after_turn"].is_null(), "{event:?}");
+    }
+}
+
+/// The correction prompt named the end of `first`: ignoring it costs no further turn.
+#[test]
+fn an_end_the_correction_prompt_named_starts_no_further_turn() {
+    for owed in [false, true] {
+        let c = Corrected::with_first(owed, false);
+        ended(&c.f, "build", Some(0));
+        c.end_turn();
+        let first = events_of(&c, "first");
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].payload["after_turn"].is_null(), "{first:?}");
+        assert_eq!(c.told().payload["after_turn"], true, "{:?}", c.told());
     }
 }

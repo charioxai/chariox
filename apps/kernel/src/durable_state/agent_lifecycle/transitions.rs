@@ -921,10 +921,11 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         t.task_id
                     ));
                     t.reason="Turn ended without completing its obligations or a valid live wait; correct once".into();
+                    super::supervision::name_unread_ends_in_correction(tx, &t)?;
                 } else if only_unacknowledged_outcomes(&t) {
                     // Every source finished. Nothing is left that a person could decide: an
-                    // outcome a turn has seen stays in the inbox, one that came while this last
-                    // turn ran wakes the agent.
+                    // outcome that was there before this last turn stays in the inbox, one that came
+                    // while it ran wakes the agent.
                     for o in &mut t.obligations {
                         if o.status == "settling" {
                             o.status = "satisfied".into();
