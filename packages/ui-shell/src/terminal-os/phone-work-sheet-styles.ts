@@ -58,6 +58,7 @@ export const phoneWorkSheetStyles = `
   .terminal-os .phone-sheet-controls .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
   .terminal-os [data-phone-sheet] :is(.agent-option-choices,.app-popup-body) { max-height: none; overflow: visible; }
   .terminal-os [data-phone-sheet] :is(.nav-row,.agent-option-choice,.work-icon-action,.work-editor-actions button,.work-editor-delete,.work-editor-save) { min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
+  .terminal-os [data-phone-sheet] [data-public-address] .button-compact.button-compact { min-height: var(--touch-target); height: auto; }
   .terminal-os [data-phone-sheet] .agent-option-choice span { white-space: normal; }
   /* Skip off-screen card layout/paint and drop multi-card shadows in phone overview sheets (Rooms/Workflows/Desks). */
   .terminal-os .overview-sheet[data-phone-sheet] .overview-grid > .window-card { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 280); box-shadow: none !important; }
