@@ -1475,6 +1475,9 @@ impl KernelRuntimeOwnedState {
         prompt: &crate::session::PromptQueueItem,
         prompt_sent_at_ms: u64,
     ) -> Result<(), DaemonError> {
+        if prompt.in_conversation() {
+            return Ok(());
+        }
         let prompt_text = crate::prompt_transcript::workflow_prompt_history_text(prompt);
         self.append_user_prompt_history(
             session_id,

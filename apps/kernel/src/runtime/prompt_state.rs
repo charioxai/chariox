@@ -639,6 +639,7 @@ impl PromptStateOwner {
                 } else {
                     settled.set_status(PromptStatus::Queued);
                     settled.set_launch_wait(Some(reason.to_owned()));
+                    settled.set_in_conversation(true);
                     let after_submitted_steer = queued
                         .iter()
                         .rposition(PromptQueueItem::remote_steer_reserved)
@@ -1253,6 +1254,7 @@ impl PromptStateOwner {
             queued.attachments(),
         ));
         queued.mark_queued_text_edited();
+        queued.set_in_conversation(false);
         // MP-08/MP-11 R1: text and acquisition provenance change under one
         // queue lock. An automated edit cannot keep a human owner's request.
         *queued = queued.clone().with_source_attachment(editor);

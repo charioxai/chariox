@@ -320,18 +320,20 @@ impl<'a> KernelAgentService<'a> {
             .promoted_prompt_source_attachment_id(session_id, active.source_attachment_id())?;
         let history_text = crate::prompt_transcript::workflow_prompt_history_text(&active);
         let prompt_sent_at_ms = crate::session::unix_epoch_ms();
-        self.app.spawn_user_prompt_history_append_with_prompt_id(
-            session_id,
-            &source_attachment_id,
-            active.target_agent_id(),
-            &history_text,
-            active.attachments(),
-            active.prompt_origin(),
-            active.id(),
-            prompt_sent_at_ms,
-            active.workflow_run_id(),
-            active.workflow_node_run_id(),
-        )?;
+        if !active.in_conversation() {
+            self.app.spawn_user_prompt_history_append_with_prompt_id(
+                session_id,
+                &source_attachment_id,
+                active.target_agent_id(),
+                &history_text,
+                active.attachments(),
+                active.prompt_origin(),
+                active.id(),
+                prompt_sent_at_ms,
+                active.workflow_run_id(),
+                active.workflow_node_run_id(),
+            )?;
+        }
         self.app
             .agents
             .note_prompt_sent_at(agent_id, prompt_sent_at_ms)?;
