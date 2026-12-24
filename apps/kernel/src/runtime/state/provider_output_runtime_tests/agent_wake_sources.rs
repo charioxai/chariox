@@ -6355,16 +6355,23 @@ async fn urgent_events_pending_at_the_provider_lane_share_one_steer() {
     }
 }
 
-/// Decision 221: a guest's own agent counts as the guest, and so does one on another machine. Its message, sent into the person's turn or read there, takes
-/// the words of calls from that turn; the same message of an agent of the person does not.
+/// Decision 221: a guest's own agent counts as the guest, and so does one on another machine. Its message,
+/// sent into the person's turn or read there, takes the words of calls from that turn, also when the agent was deleted
+/// since; the same message of an agent of the person does not.
 #[tokio::test]
 async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_turn_it_comes_into()
 {
     for (way, urgent) in [("sent-into-it", true), ("read-in-it", false)] {
-        for (who, words) in [("own", true), ("guest", false), ("other-machine", false)] {
+        for (who, words) in [
+            ("own", true),
+            ("own-deleted", true),
+            ("guest", false),
+            ("guest-deleted", false),
+            ("other-machine", false),
+        ] {
             let f = fixture(&format!("agent-{way}-{who}"), true).await;
             let mut sender = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
-            if who == "guest" {
+            if who.starts_with("guest") {
                 sender = sender.with_owner_user_id("guest");
             }
             let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
@@ -6373,6 +6380,10 @@ async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_
             let asked = || f.runtime.person_asked_at(&session, &f.agent).is_some();
             let mut message = serde_json::json!({ "message": "Tell me what Mia said.", "sender_agent_id": sender.id() });
             let mut source = sender.id().to_string();
+            // The kernel writes this when the agent sends.
+            if who.starts_with("guest") {
+                message["for_a_guest"] = true.into();
+            }
             // Who asked an agent on another machine is not known here.
             if who == "other-machine" {
                 source = "peer:kernel-b:agent-x".into();
@@ -6390,6 +6401,10 @@ async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_
             );
             event.urgent = urgent;
             f.store().agent_lifecycle(Operation::Occur(event)).unwrap();
+            if who.ends_with("-deleted") {
+                let mut sessions = f.runtime.owned.session_store.write();
+                agents.destroy_agent(sender.id(), &mut sessions).unwrap();
+            }
             assert!(asked(), "{way}, {who}: before it comes in");
 
             if urgent {
