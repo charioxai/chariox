@@ -28,7 +28,7 @@ import { Mirror2Navigation, documentModeOf, pressesMirrorLink, writeDocumentMode
 import { browserLayoutDeltaProtocolVersion, webFeatureMinimumProtocolVersion } from '@chariox/kernel-transport/web-feature-protocol'
 import { notePageFrame, notePageSite, pageOfFrame, staysOnSite } from './mirror-input-page.js'
 import { Mirror2InputStale, aimOf, reaim, staleMirrorInput, type Aim } from './browser-mirror2-reaim.js'
-import type { HeldAction, NodeLocator, Pin } from './mirror-typing-hold.js'
+import type { HeldAction, NodeLocator, PagePoint, Pin } from './mirror-typing-hold.js'
 import { findNode, locateNode } from './mirror-locator.js'
 import type { Mirror2Action, Mirror2ContextMenuInfo, Mirror2ContextMenuRequest, Mirror2Form, Mirror2Op, Mirror2Packet, Mirror2Record, Mirror2Resource, Mirror2State, Mirror2Tile, Mirror2WirePacket } from './browser-mirror2-types.js'
 export * from './browser-mirror2-types.js'
@@ -3972,7 +3972,7 @@ export class BrowserMirror2Renderer {
    * focus changes they depend on, each pinned to its place in this replica (ids restart in the replacement mirror).
    * In-flight inputs stay with their original transport identity; scrolls are discarded. A click or range already written
    * has no outcome yet: `awaiting` carries it, so the edits handed over behind it follow its outcome (they are never aimed). */
-  holdPendingTyping(hold: (action: Extract<Mirror2Action,{kind:'text'|'key'|'selection'|'click'|'focus'|'blur'}>, page: string, pin?: Pin) => void, awaiting?: (outcome: Promise<void>) => void): void {
+  holdPendingTyping(hold: (action: Extract<Mirror2Action,{kind:'text'|'key'|'selection'|'click'|'focus'|'blur'}>, page: string, pin?: Pin, at?: PagePoint) => void, awaiting?: (outcome: Promise<void>) => void): void {
     const queued = this.queue; this.queue = []
     this.pendingInputs -= queued.filter(item => !pointerOnly(item.action)).length; this.progressed()
     const outstanding = [...this.focusOutcomes], latest = outstanding.at(-1)?.[1]
@@ -3993,7 +3993,7 @@ export class BrowserMirror2Renderer {
       const action=mirrorTransportAction(entry.action); if(!action||!['text','key','selection','click','focus','blur'].includes(action.kind))continue
       if (unaddressed(entry.action)) { if (orphaned || this.focusBoundary && entry.serial <= this.focusBoundary.refusedThrough) { this.onInputDropped?.('focus_refused'); continue } }
       else orphaned = false
-      hold(action as Parameters<typeof hold>[0], entry.epoch.document_id, this.pin(action))
+      hold(action as Parameters<typeof hold>[0], entry.epoch.document_id, this.pin(action), this.point(action))
     }
   }
   /** Where the nodes an action addresses sit in this replica; the pin finds them in a replacement mirror. */
@@ -4005,6 +4005,19 @@ export class BrowserMirror2Renderer {
       for (const [at, field] of fields.entries()) { const found = where[at] && resolve(where[at]!); if (!found) return null; next[field] = found }
       return next as HeldAction
     }
+  }
+  /** Where a primary click falls on the page this replica shows; a video that takes over has no nodes to find it by. */
+  point(action: Mirror2Action): PagePoint | undefined {
+    if (action.kind !== 'click' || (action as { button?: string }).button) return undefined
+    const element = this.dom.get(action.node_id) as Element | undefined, width = this.frame.offsetWidth, height = this.frame.offsetHeight
+    if (!element?.getBoundingClientRect || !width || !height) return undefined
+    const box = element.getBoundingClientRect()
+    let x = box.left + action.x, y = box.top + action.y
+    for (let frame = element.ownerDocument.defaultView?.frameElement as HTMLElement | null | undefined; frame && frame !== this.frame; frame = frame.ownerDocument.defaultView?.frameElement as HTMLElement | null | undefined) {
+      const outer = frame.getBoundingClientRect(), style = frame.ownerDocument.defaultView!.getComputedStyle(frame)
+      x += outer.left + frame.clientLeft + (parseFloat(style.paddingLeft) || 0); y += outer.top + frame.clientTop + (parseFloat(style.paddingTop) || 0)
+    }
+    return x >= 0 && y >= 0 && x < width && y < height ? { x: x / width, y: y / height } : undefined
   }
   private locate(id: string): NodeLocator | null {
     const node = this.dom.get(id) ?? null
@@ -4081,7 +4094,7 @@ function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   const key = action.key === 'k' ? 'Ctrl+K' : action.key === 'Enter' ? 'Ctrl+Enter' : action.modifiers & 8 ? 'Ctrl+Shift+Z' : 'Ctrl+Z'
   return { kind: 'key', key }
 }
-type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'holdPendingTyping' | 'pin' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
+type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then
 // shows protected video and retries later); shorter streaks back off.
 const FAILING_MS = 15_000

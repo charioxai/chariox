@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
 import { browserKeyboardModifiersMinimumProtocol } from "@chariox/kernel-transport/multidomain-protocol"
-import { browserKeyInput } from "./input.js"
+import { browserKeyInput, browserLetterKey } from "./input.js"
 import { isPaneKey, leavePageByPaneKey, pageKeyExit } from "./page-key-exit.js"
 import { isPhoneKeyboardActive, notifyBrowserKeyboardTap, registerBrowserKeyboardTarget, subscribePhoneKeyboardActive, type BrowserKeyboardTarget } from "./phone-keyboard-sink.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
@@ -22,8 +22,9 @@ const canvasInputs = new WeakMap<HTMLCanvasElement, () => {focused:boolean;compo
 export function browserCanvasInputState(canvas:HTMLCanvasElement):{focused:boolean;composing:boolean} {return canvasInputs.get(canvas)?.()??{focused:canvas.ownerDocument?.activeElement===canvas,composing:false}}
 
 /** Canvas is a replaced element: contentEditable does not give it native text
- * events. Its owned editing sink supplies IME, dictation and clipboard ingress. */
-export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: KernelBrowserInput) => void, protocolVersion = 0): () => void {
+ * events. Its owned editing sink supplies IME, dictation and clipboard ingress. `letterKeys`: a
+ * letter goes to the page as a key press, as from the page copy; Chrome's own bar and a Room's desktop type text. */
+export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: KernelBrowserInput) => void, protocolVersion = 0, letterKeys = false): () => void {
   const retainedFocus = canvas.ownerDocument.activeElement === canvas
   const sink = canvas.ownerDocument.createElement("textarea")
   sink.className = "sr-only"
@@ -35,7 +36,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   sink.spellcheck = false
   sink.tabIndex = -1
   canvas.after(sink)
-  let composing = false, composition = ""
+  let composing = false, composition = "", unnamed = false
   const ownsFocus = () => {
     const active = canvas.ownerDocument.activeElement
     return active === canvas || active === sink
@@ -43,6 +44,8 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   canvasInputs.set(canvas, () => ({ focused: ownsFocus(), composing }))
   const admitted = (event: Event) => event.isTrusted && ownsFocus()
   const text = (value: string | null) => { if (value && value.length <= 16384) send({kind:"text",text:value}) }
+  const letter = (value: string) => letterKeys ? browserLetterKey(value) : null
+  const typed = (value: string) => { for (const point of value) { const press = letter(point); if (press) send(press); else text(point) } }
   const focus = () => { sink.value = ""; sink.focus({preventScroll:true}) }
   const leavesPage = pageKeyExit()
   const keydown = (event: KeyboardEvent) => {
@@ -57,6 +60,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
       // Enter commits the native IME candidate, without also submitting the page.
       event.preventDefault(); composing = false; text(composition); composition = ""; sink.value = ""; return
     }
+    unnamed = event.key === "Unidentified" || event.keyCode === 229
     if (event.isComposing || composing || event.key === "Process" || event.keyCode === 229) return
     const platform = canvas.ownerDocument.defaultView?.navigator.platform ?? globalThis.window?.navigator.platform ?? ""
     if (isAltCharacterInput(event, platform)) return
@@ -66,11 +70,17 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     const input = protocolVersion >= browserKeyboardModifiersMinimumProtocol && (chord || (event.shiftKey && key.length>1))
       ? browserKeyInput(key, modifiers)
       : browserKeyInput(key === "Tab" && event.shiftKey ? "Shift+Tab" : key)
-    if (input?.kind === "key") { event.preventDefault(); send(input) }
+    const press = input?.kind === "text" ? letter(key) : input
+    if (press?.kind === "key") { event.preventDefault(); send(press) }
   }
   const beforeinput = (event: InputEvent) => {
     if (!admitted(event) || composing || event.isComposing) return
-    if (event.inputType.startsWith("insert") && event.data !== null) { event.preventDefault(); text(event.data) }
+    if (event.inputType.startsWith("insert") && event.data !== null) {
+      event.preventDefault()
+      // A phone's own keyboard names no key for a letter it does not compose: the letter comes only here.
+      const press = unnamed && event.inputType === "insertText" ? letter(event.data) : null
+      if (press) send(press); else text(event.data)
+    }
     else if (event.inputType === "deleteContentBackward" || event.inputType === "deleteContentForward") {
       event.preventDefault(); send({kind:"key",key:event.inputType === "deleteContentBackward" ? "Backspace" : "Delete"})
     }
@@ -118,7 +128,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   })
   const phoneTarget: BrowserKeyboardTarget = {
     element: sink,
-    sendText: value => text(value),
+    sendText: value => letterKeys ? typed(value) : text(value),
     sendKey: key => send({ kind: "key", key }),
     isConnected: () => sink.isConnected,
     dismiss: () => { sink.blur(); canvas.blur() },

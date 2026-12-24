@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { browserKeyInput } from "./input.js"
+import { browserKeyInput, browserLetterKey } from "./input.js"
 import { registerBrowserKeyboardTarget, subscribePhoneKeyboardActive } from "./phone-keyboard-sink.js"
 import { locateNode } from "../kernel/mirror-locator.js"
-import type { FocusAction, NodeLocator, Pin, TypingAction } from "../kernel/mirror-typing-hold.js"
+import type { FocusAction, NodeLocator, PagePoint, Pin, TypingAction } from "../kernel/mirror-typing-hold.js"
 
 /** Where an element sits in its document, so the replacement mirror can find the same element (ids restart per snapshot). */
 export const locateElement = (doc: Document, element: Element): NodeLocator | null => locateNode(doc, element)
@@ -92,8 +92,22 @@ function aimedRecoveryTarget(hit: Element): Element {
   return hit
 }
 
+/** A click known only by its place on the page: the element there is looked up in the copy that takes it. */
+export const pinPagePoint = (at: PagePoint): Pin => (resolve, replacement) => {
+  if (!replacement) return undefined
+  const page = replacement.contentDocument, rect = replacement.getBoundingClientRect()
+  if (!page || !rect.width || !rect.height) return undefined
+  const hit = deepHit(page, at.x * replacement.offsetWidth, at.y * replacement.offsetHeight)
+  // An inert or not-yet-laid-out replacement has no hit test. A native point names no old node that could be gone.
+  if (!hit) return undefined
+  const element = aimedRecoveryTarget(hit.element)
+  const locator = locateElement(page, element), id = locator ? resolve(locator) : null
+  const box = element.getBoundingClientRect()
+  return id ? { kind: "click", node_id: id, x: hit.x - box.left, y: hit.y - box.top } : undefined
+}
+
 export type RecoveryCapture = ((replacement?: HTMLIFrameElement) => boolean) & { refocus(): void; focus(): void }
-export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLElement, hold: (action: TypingAction | FocusAction, pin?: Pin) => void): RecoveryCapture {
+export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLElement, hold: (action: TypingAction | FocusAction, pin?: Pin, at?: PagePoint) => void): RecoveryCapture {
   const doc = container.ownerDocument
   let ownsFocus = doc.activeElement === frame
   const previous = deepActiveElement(frame.contentDocument)
@@ -112,7 +126,7 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
       else if(event.ctrlKey&&!event.metaKey&&!event.altKey&&(key==='Backspace'||key==='Delete'))key='Ctrl+'+key
       else return
     }else if(event.shiftKey&&shiftedRecoveryKeys.has(key))key='Shift+'+key
-    const action = key.startsWith('Ctrl+')||key.startsWith('Shift+')?{kind:'key' as const,key}:browserKeyInput(key)
+    const action = key.startsWith('Ctrl+')||key.startsWith('Shift+')?{kind:'key' as const,key}:browserLetterKey(key)??browserKeyInput(key)
     if (!action) return
     event.preventDefault(); hold(action)
   }
@@ -141,29 +155,22 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
     return rect.width > 0 && rect.height > 0
       && event.clientX >= rect.left && event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom ? rect : null
   }
+  const pagePoint = (event: MouseEvent): PagePoint => {
+    const rect = frame.getBoundingClientRect()
+    return { x: (event.clientX - rect.left) / rect.width, y: (event.clientY - rect.top) / rect.height }
+  }
   const onPress = (event: MouseEvent) => { if (inFrame(event)) { event.preventDefault(); ownsFocus = true; sink.focus({ preventScroll: true }) } }
   const clicks = new WeakSet<Event>()
   const onClick = (event: MouseEvent, windowPoint = false): boolean => {
     if (clicks.has(event)) return true
     if (windowPoint) {
       if (!inFrame(event)) return false
-      const point = { x: event.clientX, y: event.clientY }
+      const point = event
       clicks.add(event); event.preventDefault(); ownsFocus = true; sink.focus({ preventScroll: true })
       // The visible pixels are native, so the frozen document is not a hit-test
       // authority. Resolve this point when the replacement's layout has painted.
-      hold({ kind: "click", node_id: "", x: 0, y: 0 }, (resolve, replacement) => {
-        if (!replacement) return undefined
-        const page = replacement.contentDocument, rect = replacement.getBoundingClientRect()
-        if (!page || !rect.width || !rect.height) return undefined
-        const x = (point.x - rect.left) * replacement.offsetWidth / rect.width, y = (point.y - rect.top) * replacement.offsetHeight / rect.height
-        const hit = deepHit(page, x, y)
-        // An inert or not-yet-laid-out replacement has no hit test. A native point names no old node that could be gone.
-        if (!hit) return undefined
-        const element = aimedRecoveryTarget(hit.element)
-        const locator = locateElement(page, element), id = locator ? resolve(locator) : null
-        const box = element.getBoundingClientRect()
-        return id ? { kind: "click", node_id: id, x: hit.x - box.left, y: hit.y - box.top } : undefined
-      })
+      const at = pagePoint(point)
+      hold({ kind: "click", node_id: "", x: 0, y: 0 }, pinPagePoint(at), at)
       return true
     }
     const rect = inFrame(event), page = frame.contentDocument
@@ -175,7 +182,7 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
     clicks.add(event)
     event.preventDefault(); ownsFocus = true; sink.focus({ preventScroll: true })
     const box = element.getBoundingClientRect(), locator = locateElement(page, element), offset = { x: hit.x - box.left, y: hit.y - box.top }
-    hold({ kind: "click", node_id: "", ...offset }, resolve => { const id = locator ? resolve(locator) : null; return id ? { kind: "click", node_id: id, ...offset } : null })
+    hold({ kind: "click", node_id: "", ...offset }, resolve => { const id = locator ? resolve(locator) : null; return id ? { kind: "click", node_id: id, ...offset } : null }, pagePoint(event))
     return true
   }
   recoveryClicks.set(sink, onClick)

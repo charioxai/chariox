@@ -18,8 +18,8 @@ import { mirrorRequiresVideo, supportsBrowserLiveResize, supportsBrowserMirror, 
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
-import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type TypingAction } from "../kernel/mirror-typing-hold.js"
-import { captureRecoveryTyping, type RecoveryCapture } from "./recovery-typing.js"
+import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type PagePoint, type TypingAction, type VideoAction } from "../kernel/mirror-typing-hold.js"
+import { captureRecoveryTyping, pinPagePoint, type RecoveryCapture } from "./recovery-typing.js"
 import { staysOnSite, type ShownPage } from "../kernel/mirror-input-page.js"
 import { LinkProbe } from "@chariox/kernel-transport/link-probe"
 import { Mirror2RegionConsumer, pageRegionMinimumProtocolVersion, type Mirror2RegionBinding } from '../kernel/browser-mirror2-regions.js'
@@ -75,6 +75,19 @@ const CANONICAL_PAGE_WIDTH=1280
 const LAYOUT_SETTLE_MS=400
 // Typing waiting for the video's first document: how many keys, and how long, before it is dropped with a notice.
 const HELD_TYPING_LIMIT=256,HELD_TYPING_MS=15_000
+/** Input that waits for a video. `spot`: a click's place as shares of the page; `placed: false`: known by that place only. */
+type HeldInput={value:KernelBrowserInput;page:string|undefined;spot?:PagePoint;placed?:false}
+/** A key for the video as the page copy names it; null for a chord the copy has no name for. */
+const copyTyping=(value:KernelBrowserInput):TypingAction|null=>{
+  if(value.kind==="text")return {kind:"text",text:value.text}
+  if(value.kind!=="key")return null
+  const {key,modifiers=0}=value
+  if(!modifiers)return {kind:"key",key}
+  if(modifiers===8)return key.length>1?{kind:"key",key:`Shift+${key}`}:{kind:"key",key}
+  if(modifiers===2&&["Backspace","Delete","Enter"].includes(key))return {kind:"key",key:`Ctrl+${key}`}
+  if(modifiers===2&&/^[zk]$/i.test(key))return {kind:"key",key:`Ctrl+${key.toUpperCase()}`}
+  return modifiers===10&&/^z$/i.test(key)?{kind:"key",key:"Ctrl+Shift+Z"}:null
+}
 // A Notes selection barrier waits this long for retained input to reach the live mirror.
 const SELECTION_DRAIN_MS=8000
 function displayLayout(container:HTMLElement):{layout_width?:number;layout_height?:number} {
@@ -178,6 +191,7 @@ export function startBrowserPage(options: {
   let movingMirrors=0
   // The live mirror's subscription, document and last packet: where typing that waited is sent again.
   let epoch:{tab_id:string;generation:number;document_id:string;subscription_id:string;sequence:number}|undefined
+  const epochOf=(packet:Mirror2Packet)=>({tab_id:packet.tab_id,generation:packet.generation,document_id:packet.document_id,subscription_id:packet.subscription_id,sequence:packet.sequence})
   const typingRequest=(request:unknown,sendOptions:NonNullable<Parameters<UserAppKernelClient['send']>[1]>)=>{
     let written=false
     return Object.assign(()=>options.client.send(request,{...sendOptions,onWritten:()=>{written=true;sendOptions.onWritten?.()}}),{written:()=>written})
@@ -191,6 +205,8 @@ export function startBrowserPage(options: {
   let typingWaiting=false
   // The live video is the page the person sees and works on, from its first picture until a copy takes over again.
   let videoView=false
+  // Its page size, for a press made while the video is being replaced.
+  let shownViewport:BrowserViewport|null=null
   // A 15 s outage plus mirror reconstruction can exceed the old 20 s limit.
   // Keep a bounded minute of typing; the existing 256-action cap still applies.
   const typing=new MirrorTypingHold({now:()=>performance.now(),maxAgeMs:60_000,max:256,retryMs:500,slowMs:1500,trace:(event,detail)=>diagnostic('typing_'+event,'ok',{detail:String(detail)}),
@@ -201,13 +217,13 @@ export function startBrowserPage(options: {
       const commandIdentity={commandId:crypto.randomUUID()}
       return typingRequest(request,{commandIdentity,timeoutMs:2000,retryOnTimeout:false})
     },
-    pin:action=>mirror2?.renderer.pin?.(action),resolve:locator=>mirror2?.renderer.resolve?.(locator)??null,
+    pin:action=>mirror2?.renderer.pin?.(action),point:action=>mirror2?.renderer.point?.(action),resolve:locator=>mirror2?.renderer.resolve?.(locator)??null,
     frame:()=>mirror2?.renderer.painted!==false?mirror2?.renderer.frame:undefined,
     video:()=>videoView&&active&&!(mirror2&&epoch)?(action,page)=>typeToVideo(action,page):undefined,
     refused:error=>{diagnostic('typing_refused',error,{detail:error.code??'unknown'});options.onError(browserInputRefused(browserFailureReason(error)))},
     changed:waiting=>{typingWaiting=waiting;if(active&&!parked)options.onError(waiting?"Reconnecting… what you typed is kept and goes out when the page is back":"");if(waiting){if(displayReady?.value!==false)probe.start()}else probe.stop()}})
   // The link is back (the kernel answered after not answering): a retry wait ends now and a stalled mirror subscribes again at once.
-  const handOverTyping=(handed:Mirror2)=>handed.renderer.holdPendingTyping?.((action,page,pin)=>typing.hold(action,page,pin),outcome=>typing.awaiting(outcome))
+  const handOverTyping=(handed:Mirror2)=>handed.renderer.holdPendingTyping?.((action,page,pin,at)=>typing.hold(action,page,pin,at),outcome=>typing.awaiting(outcome))
   let wake=new AbortController(), restartMirror:((reason?:string)=>void)|undefined, previewHistory:((url:string,expectedEpoch?:number)=>boolean)|undefined, cancelHistory:((expectedEpoch?:number)=>boolean)|undefined, previewHistoryEpoch:(()=>number|undefined)|undefined
   // A stream runs only while a person can see it: the mirror is released when the page stops being watched and
   // subscribed again (one snapshot, the painted frame held meanwhile) when it is seen. The display streams follow `watched` themselves.
@@ -255,12 +271,14 @@ export function startBrowserPage(options: {
   const displayInputs=new Set<Promise<unknown>>()
   // Typing that arrives while the video has no displayed document (a new subscription before its first frame, or a
   // reconnect) is kept in order and sent once a document shows, as the mirror keeps what is typed while it reconnects.
-  const heldTyping:{value:KernelBrowserInput;page:string|undefined}[]=[]
+  const heldTyping:HeldInput[]=[]
+  // A held click went nowhere: the keys typed after it were meant for what it would have reached.
+  let clickLost=false
   // The document last on screen, as copy or as video: what is typed while the video has none was typed for it. Before the
   // tab showed any page, typing is for the first one.
   const shownPage=options.shownPage??{}
   let heldTimer:ReturnType<typeof setTimeout>|undefined
-  const dropHeldTyping=()=>{heldTyping.length=0;clearTimeout(heldTimer);heldTimer=undefined}
+  const dropHeldTyping=()=>{heldTyping.length=0;clickLost=false;clearTimeout(heldTimer);heldTimer=undefined}
   const teardownMs=options.teardownMs??3000
   let captureOff:RecoveryCapture|undefined
   // The document the person sees, which is not always the live copy's: the video or a held copy can be over it, and a page
@@ -270,7 +288,7 @@ export function startBrowserPage(options: {
   const captureKeys=(renderer:Mirror2['renderer'])=>{
     const frame=renderer.frame
     if(captureOff){captureOff.refocus();return}
-    captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin)=>typing.hold(action,seenDocument(renderer),pin)):undefined
+    captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin,at)=>typing.hold(action,seenDocument(renderer),pin,at)):undefined
   }
   function restoreChromeFocus(includeBand=false) {
     if(!active||!watched.value||options.inputAllowed?.()===false)return
@@ -414,6 +432,8 @@ export function startBrowserPage(options: {
             bgMode = false
             stopBgProbe = () => {}
             mirror2 = own
+            // A quiet page sends no further packet: what was held goes out now.
+            epoch = epochOf(promotedPacket)
             stopMirror2 = () => settle("closed")
             restartMirror = (reason = "link resumed") => settle(new Error(reason))
             applyLayoutVars()
@@ -449,7 +469,6 @@ export function startBrowserPage(options: {
       // The person typed on the video this copy replaces: the keyboard goes with the page, or their next keys reach nothing.
       const typed=videoView&&browserCanvasInputState(options.canvas).focused
       videoView=false
-      if(refusedInputs.length)settleRefused(false)
       releaseHeld()
       if(first)restoreChromeFocus()
       // A window that opens, joins or reloads with the person's focus on its own chrome (its section, or the dock's Browser
@@ -465,7 +484,7 @@ export function startBrowserPage(options: {
       if(typed){(options.canvas.ownerDocument?.activeElement as HTMLElement|null)?.blur?.();mirror2?.renderer.frame?.focus?.({preventScroll:true});mirror2?.renderer.setInteractive?.(true,true)}
       videoPainted=false
       shownPage.document_id=packet.document_id
-      dropHeldTyping()
+      heldGoesToCopy(packet.document_id)
       options.onMode("mirror")
       const position = JSON.stringify([packet.scroll, packet.focused, packet.selection, packet.fragment])
       if (packet.reset || packet.nodes?.length || packet.ops?.length || packet.resources?.length || packet.tiles?.length || Object.keys(packet.sheets ?? {}).length || position !== previewPosition) options.onChanged?.()
@@ -519,11 +538,11 @@ export function startBrowserPage(options: {
           if(stage==='mirror_credit_retry'&&isTypingLinkFailure(error)&&!first&&mirror2&&!isBrowserUnavailableError(error)){typingPaused=true;handOverTyping(mirror2);captureKeys(mirror2.renderer);if(displayReady?.value!==false){probe.start(true);options.onError("Reconnecting… what you type is kept")}}
           diagnostic(stage,error,{wire:2,sequence})
         }},
-        heldTyping:(action,page,pin)=>{if(isHeldAction(action))typing.hold(action,page,pin)},
+        heldTyping:(action,page,pin,at)=>{if(isHeldAction(action))typing.hold(action,page,pin,at)},
         inputFailure:error=>{if(active&&current)options.onError(browserInputRefused(browserFailureReason(error)))},
         failure:error=>{if(current)settle(error)},packet:packet=>{
           if(!active||!current)return
-          if(!bgMode&&!packet.fallback)epoch={tab_id:packet.tab_id,generation:packet.generation,document_id:packet.document_id,subscription_id:packet.subscription_id,sequence:packet.sequence}
+          if(!bgMode&&!packet.fallback)epoch=epochOf(packet)
           if(packet.fallback){kernelFallback=true;if(!bgMode)mirrorSelection=undefined;settle(packet.fallback);return}
           if(!bgMode&&typeof packet.media_playing==='boolean')options.onMediaPlaying?.(packet.media_playing)
           present(packet)
@@ -781,6 +800,7 @@ export function startBrowserPage(options: {
           if (!active) return false
           if(changed!==false && display.viewport!==null) {
             resizeRetries=0
+            shownViewport=display.viewport??shownViewport
             releaseHeld(true)
             clearInterruptionNotice()
             if(recovering||warned){recovering=false;warned=false;options.onError("")}
@@ -865,19 +885,19 @@ export function startBrowserPage(options: {
     displayInputs.add(pending)
     void pending.then(()=>cadence.wake()).catch(error=>{
       if(!active||options.inputAllowed?.()===false)return
-      if(!again&&area&&isRetiredDisplayReference(error)){keepRefused(area,{value,page});return}
+      if(!again&&area&&isRetiredDisplayReference(error)){keepRefused(area,{value,page,spot:spotOf(value,area.viewport)});return}
       options.onError(browserInputRefused(browserFailureReason(error)))
     }).finally(()=>displayInputs.delete(pending))
   }
   // The kernel no longer takes input on this video; it says so before the input has any effect. A picture of the next page
   // may be on its way, and then the refusal is right. A video that still shows the page the person pressed on a moment
   // later is replaced at once and its inputs go out once more, in order: such a video refused every later press.
-  const refusedInputs:{value:KernelBrowserInput;page:string|undefined}[]=[]
+  const refusedInputs:HeldInput[]=[]
   let refusedBy:typeof display, renewedAt=-Infinity
   const settleRefused=(send:boolean)=>{
     const inputs=refusedInputs.splice(0);refusedBy=undefined
     let lost=0
-    for(const {value,page} of inputs)if(send&&active&&videoDocument()===page)sendDisplayInput(value,true);else lost++
+    for(const {value,page} of inputs)if(send&&active&&videoDocument()===page)sendDisplayInput(value,true);else {lost++;if(value.kind==="click")clickLost=true}
     if(lost&&active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused("user_domain_stale_reference"))
     flushHeldTyping()
   }
@@ -894,8 +914,19 @@ export function startBrowserPage(options: {
       setTimeout(()=>{if(active&&refusedBy===area)settleRefused(false)},AREA_RENEW_MS)
     },AREA_SETTLE_MS)
   }
-  // Typing caught for the next copy. The copy names an editing chord in the key; the video takes it as modifier bits.
-  const typeToVideo=(action:{kind:"text";text:string}|{kind:"key";key:string;modifiers?:number},page:string|undefined)=>{
+  /** A click's place as shares of the page, so that it can be made on a view of another size or kind. */
+  const spotOf=(value:KernelBrowserInput,view:BrowserViewport|null|undefined):PagePoint|undefined=>
+    value.kind==="click"&&!value.button&&view&&view.width>0&&view.height>0?{x:(value.x+0.5)/view.width,y:(value.y+0.5)/view.height}:undefined
+  const videoViewport=()=>(transition?.showing?transition.viewport:display?.viewport)??(videoView?shownViewport:null)
+  const holdForVideo=(entry:HeldInput)=>{
+    if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
+    heldTyping.push(entry)
+    heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)options.onError("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
+    flushHeldTyping()
+  }
+  // Input caught for the next copy. The copy names an editing chord in the key; the video takes it as modifier bits.
+  const typeToVideo=(action:VideoAction,page:string|undefined)=>{
+    if(action.kind==="click"){holdForVideo({value:{kind:"click",x:0,y:0},page,spot:{x:action.x,y:action.y},placed:false});return}
     let value:KernelBrowserInput=action
     if(action.kind==="key"){
       let key=action.key,modifiers=action.modifiers??0
@@ -903,21 +934,45 @@ export function startBrowserPage(options: {
       if(modifiers&2&&/^[A-Z]$/.test(key)&&!(modifiers&8))key=key.toLowerCase()
       value=modifiers?{kind:"key",key,modifiers}:{kind:"key",key}
     }
-    if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
-    heldTyping.push({value,page})
-    heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)options.onError("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
-    flushHeldTyping()
+    holdForVideo({value,page})
   }
   // Sent without waiting for replies, like live typing: the kernel takes display input in arrival order.
   const flushHeldTyping=()=>{
     let lost=false
     while(active&&heldTyping.length&&!refusedInputs.length&&videoShowsDocument()){
-      const {value,page}=heldTyping.shift()!
-      if(!page||!videoReportsDocuments()||staysOnSite(page,videoDocument()))sendDisplayInput(value);else lost=true
+      const {value,page,spot,placed}=heldTyping.shift()!,seen=videoDocument(),known=!!page&&videoReportsDocuments()
+      if(value.kind==="text"||value.kind==="key"){
+        if(!clickLost&&(!known||staysOnSite(page,seen)))sendDisplayInput(value);else lost=true
+        continue
+      }
+      // A click is made on the page it was meant for, or not at all: then the keys typed for its target go nowhere either.
+      const view=videoViewport()
+      const press=placed===false?(spot&&view?{kind:"click" as const,x:Math.min(view.width-1,Math.floor(spot.x*view.width)),y:Math.min(view.height-1,Math.floor(spot.y*view.height))}:undefined):value
+      clickLost=!press||known&&page!==seen
+      if(clickLost)lost=true;else sendDisplayInput(press!)
     }
     if(lost)options.onError("Another page opened, so what you typed was dropped. Type it again.")
     shownPage.document_id=videoDocument()??shownPage.document_id
     if(!heldTyping.length){clearTimeout(heldTimer);heldTimer=undefined}
+  }
+  // The copy is the view again before the video took what waited for it (or after it refused it): it goes to the copy, once
+  // and in its order. The kernel refused a refused input before it had any effect.
+  const heldGoesToCopy=(copy:string)=>{
+    const rest=[...refusedInputs.splice(0),...heldTyping];refusedBy=undefined
+    let orphaned=clickLost,lost=false
+    dropHeldTyping()
+    for(const {value,page,spot} of rest){
+      if(value.kind==="click"){
+        orphaned=!spot||!!page&&page!==copy
+        if(orphaned)lost=true;else typing.hold({kind:"click",node_id:"",x:0,y:0},page??copy,pinPagePoint(spot!),spot)
+      } else {
+        const action=orphaned?null:copyTyping(value)
+        if(action)typing.hold(action,page??copy);else lost=true
+      }
+    }
+    // Holding starts the link's check anew; the packet that brought this copy has answered it already.
+    if(rest.length)probe.noteAnswer()
+    if(lost&&active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused("user_domain_stale_reference"))
   }
   const done=run().finally(async()=>{releaseHeld();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{})})
   return {
@@ -953,7 +1008,7 @@ export function startBrowserPage(options: {
     get documentId():string|undefined {return transition?.showing?transition.shownDocument:mirror2?.renderer.documentId||display?.documentId},
     get hasSelection():boolean|undefined {return mirrorSelection},
     get pixelSize(): {width:number;height:number}|null {if(transition?.showing)return {width:options.canvas.width,height:options.canvas.height};if(mirror2?.renderer.painted===false)return null;return mirror||mirror2||heldMirror ? mirrorPixels : display&&options.canvas.width>1 ? {width:options.canvas.width,height:options.canvas.height} : null},
-    get viewport(): BrowserViewport | null {if(transition?.showing)return transition.viewport;if(mirror2?.renderer.painted===false)return null;return mirror||mirror2||heldMirror ? mirrorViewport : display?.viewport ?? null},
+    get viewport(): BrowserViewport | null {if(transition?.showing)return transition.viewport;if(mirror2?.renderer.painted===false)return null;return mirror||mirror2||heldMirror ? mirrorViewport : display?.viewport ?? (videoView?shownViewport:null)},
     async settleSelection() {
       if(transition?.showing)await Promise.all([...displayInputs])
       else if(mirror2){await mirror2.settleInput();await typing.drained(SELECTION_DRAIN_MS)}
@@ -977,14 +1032,19 @@ export function startBrowserPage(options: {
     },
     input(value: KernelBrowserInput) {
       if(!active||options.inputAllowed?.()===false)return
-      if(active&&(value.kind==="text"||value.kind==="key")&&(heldTyping.length||refusedInputs.length||!videoShowsDocument())){
-        if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
-        heldTyping.push({value,page:shownPage.document_id})
-        heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)options.onError("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
-        flushHeldTyping()
-        return
+      const typed=value.kind==="text"||value.kind==="key"
+      if(value.kind!=="scroll"){
+        const page=shownPage.document_id,spot=spotOf(value,videoViewport())
+        // What was typed before the video took over and still waits for its answer goes first.
+        if(videoView&&typing.waiting&&(typed||spot)){
+          if(value.kind==="text"||value.kind==="key")typing.hold(value,page)
+          else typing.hold({kind:"click",node_id:"",x:0,y:0},page,pinPagePoint(spot!),spot)
+          return
+        }
+        if(!heldTyping.length&&!refusedInputs.length)clickLost=false
+        if(heldTyping.length||refusedInputs.length||(typed?!videoShowsDocument():!display&&!transition?.showing)){holdForVideo({value,page,spot});return}
       }
-      if(!display&&!transition?.showing){if(active)options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
+      if(!display&&!transition?.showing){options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)
     },
     async close() {active=false;closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},

@@ -410,7 +410,7 @@ test("row 1667: the document the person sees is the copy's, and the video's once
 })
 
 /** A page copy that falls back to video, and videos whose input the test answers. */
-function videoView(refuse: (area: number, value: any) => boolean, pending: { action: any; page?: string }[] = [], documents: (string | undefined)[] = []) {
+function videoView(refuse: (area: number, value: any) => boolean, pending: { action: any; page?: string; at?: { x: number; y: number } }[] = [], documents: (string | undefined)[] = []) {
   const { container, canvas } = fakeSurface()
   Object.assign(canvas, { hidden: true, focus() {} })
   const sent: { area: number; value: any }[] = [], errors: string[] = [], closes: number[] = [], areas: { show(): void }[] = []
@@ -427,7 +427,7 @@ function videoView(refuse: (area: number, value: any) => boolean, pending: { act
       mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
         if (probes++) return { renderer: { frame: {}, painted: false }, close: async () => {} }
         handlers = h
-        return { renderer: { frame: { focus() {} }, painted: true, documentId: "video-1", holdPendingTyping(hold: any) { for (const { action, page } of pending.splice(0)) hold(action, page) } }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
+        return { renderer: { frame: { focus() {} }, painted: true, documentId: "video-1", holdPendingTyping(hold: any) { for (const { action, page, at } of pending.splice(0)) hold(action, page, undefined, at) } }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
       }) as any,
       display: (async () => {
         const area = areas.length, waiting: ((changed: boolean) => void)[] = []
@@ -505,4 +505,94 @@ test("row 2099: a press for the page before is not repeated on the next page, an
   for (let press = 0; press < 3; press++) { stuck.runtime.input({ kind: "click", x: press, y: 20 } as any); await stuck.until(() => stuck.errors.length > press, 1500) }
   assert.equal(stuck.errors.length, 3, "every lost press is named"); assert.equal(stuck.areas.length, 2, "one replacement within the bound")
   await stuck.runtime.close()
+})
+
+test("row 2099: a click caught while the copy went away goes to the video in its place among the keys", async () => {
+  const view = videoView(() => false, [
+    { action: { kind: "key", key: "a" }, page: "video-1" }, { action: { kind: "click", node_id: "n5", x: 3, y: 4 }, page: "video-1", at: { x: 0.5, y: 0.25 } }, { action: { kind: "key", key: "b" }, page: "video-1" },
+  ])
+  await view.start()
+  view.runtime.input({ kind: "key", key: "c" })
+  await view.until(() => view.sent.length >= 4, 1500)
+  assert.deepEqual(view.sent.map(entry => entry.value), [{ kind: "key", key: "a" }, { kind: "click", x: 455, y: 115 }, { kind: "key", key: "b" }, { kind: "key", key: "c" }])
+  assert.deepEqual(view.errors.filter(message => !message.startsWith("Reconnecting")), [])
+  await view.runtime.close()
+})
+
+test("row 2099: a click for the page before is not made on the next page, and the keys typed for it are not typed there", async () => {
+  const documents: string[] = ["video-2"]
+  const view = videoView(() => false, [
+    { action: { kind: "click", node_id: "n5", x: 3, y: 4 }, page: "video-1", at: { x: 0.5, y: 0.25 } }, { action: { kind: "key", key: "b" }, page: "video-1" },
+  ], documents)
+  await view.start()
+  await view.until(() => view.errors.some(message => !message.startsWith("Reconnecting")), 1500)
+  assert.deepEqual(view.sent, [])
+  assert.deepEqual([...new Set(view.errors.filter(message => !message.startsWith("Reconnecting")))], ["Another page opened, so what you typed was dropped. Type it again."])
+  await view.runtime.close()
+})
+
+test("row 2099: on the next page of the same site too, the keys typed for a click that was not made are not typed", async () => {
+  notePageSite("video-1b", "https://shop.example/next")
+  const view = videoView(() => false, [
+    { action: { kind: "click", node_id: "n5", x: 3, y: 4 }, page: "video-1", at: { x: 0.5, y: 0.25 } }, { action: { kind: "key", key: "b" }, page: "video-1" },
+  ], ["video-1b"])
+  await view.start()
+  await view.until(() => view.errors.some(message => !message.startsWith("Reconnecting")), 1500)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(view.sent, [])
+  view.runtime.input({ kind: "key", key: "c" })
+  await view.until(() => view.sent.length > 0, 1000)
+  assert.deepEqual(view.sent.map(entry => entry.value), [{ kind: "key", key: "c" }], "what is typed on the video afterwards arrives")
+  await view.runtime.close()
+})
+
+test("row 2099: a click on a video that takes no input yet waits behind the keys before it", async () => {
+  const documents: (string | undefined)[] = ["video-1"]
+  const view = videoView(() => false, [], documents)
+  await view.start()
+  documents[0] = undefined
+  view.runtime.input({ kind: "key", key: "a" }); view.runtime.input({ kind: "click", x: 10, y: 20 } as any); view.runtime.input({ kind: "key", key: "b" })
+  await tick(); assert.deepEqual(view.sent, [])
+  documents[0] = "video-1"
+  await view.until(() => view.sent.length >= 3, 1500)
+  assert.deepEqual(view.sent.map(entry => entry.value), [{ kind: "key", key: "a" }, { kind: "click", x: 10, y: 20 }, { kind: "key", key: "b" }])
+  assert.deepEqual(view.errors, [])
+  await view.runtime.close()
+})
+
+for (const failure of ["never comes", "dies before it takes input"] as const) test(`row 2099: the video ${failure} and the copy comes back: what was held arrives there once, in order`, async () => {
+  const { container, canvas } = fakeSurface()
+  Object.assign(canvas, { hidden: true, focus() {} })
+  notePageSite("video-1", "https://shop.example/")
+  const errors: string[] = [], typed: any[] = [], click = failure === "never comes" ? [{ kind: "click", node_id: "n5", x: 3, y: 4 }] : [] // a click handed on by a video is tested in Chrome
+  const pending: any[] = [{ kind: "key", key: "a" }, ...click, { kind: "key", key: "b" }]
+  let handlers: any, copies = 0, shows = 0
+  const runtime = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1040, send: async (request: any) => { const command = request?.KernelBrowser?.command; if (command?.op === "mirror_input") typed.push(command.action); return {} as any } },
+    binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError: message => { if (message) errors.push(message) }, onMirror() {}, transientFallbackRetryMs: 300, mirrorRetryMs: 20,
+  }, {
+    mirror: async () => assert.fail("v2 required"),
+    mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+      handlers = h; copies++
+      const first = copies === 1
+      return { renderer: { frame: { focus() {} }, painted: true, documentId: "video-1", resolve: () => "n7", holdPendingTyping(hold: any) { if (first) for (const action of pending.splice(0)) hold(action, "video-1", action.kind === "click" ? () => ({ ...action, node_id: "n7" }) : undefined, action.kind === "click" ? { x: 0.5, y: 0.25 } : undefined) } }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
+    }) as any,
+    display: (async () => {
+      if (failure === "never comes") throw Object.assign(new Error("no video"), { code: "local_transport_error" })
+      let closed = false
+      return { tabDisplay: true, viewport: { width: 910, height: 460 }, documentId: undefined, park: async () => {}, next: async () => { if (closed) throw Error("closed"); if (shows++) await new Promise(resolve => setTimeout(resolve, 20)); return true }, input: async () => assert.fail("this video takes no input"), close: async () => { closed = true } }
+    }) as any,
+  })
+  await tick()
+  const packet = () => handlers.packet({ wire: 2, sequence: 1, tab_id: "t", generation: 1, document_id: "video-1", subscription_id: `copy-${copies}`, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, scroll: [0, 0] })
+  packet(); handlers.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+  if (failure !== "never comes") { for (const end = Date.now() + 2000; canvas.hidden && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 5)); await new Promise(resolve => setTimeout(resolve, 60)); runtime.input({ kind: "key", key: "c" }) }
+  for (const end = Date.now() + 5000; copies < 2 && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 10))
+  await tick(); packet()
+  const want = 3
+  for (const end = Date.now() + 3000; typed.length < want && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.deepEqual(typed, [{ kind: "key", key: "a" }, ...click.map(action => ({ ...action, node_id: "n7" })), { kind: "key", key: "b" }, ...(click.length ? [] : [{ kind: "key", key: "c" }])])
+  assert.deepEqual(errors.filter(message => /not delivered|dropped/.test(message)), [])
+  await runtime.close()
 })

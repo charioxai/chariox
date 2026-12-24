@@ -40,7 +40,7 @@ for (const elsewhere of [false, true]) test(`MP-08/MP-10 keys typed ${elsewhere 
       display: async () => { let closed = false; return { tabDisplay: true, viewport: { width: 600, height: 400 }, documentId: 'd1', park: async () => {},
         next: () => new Promise(resolve => state.shows.push(() => resolve(!closed))), input: async value => { state.sent.push(value) }, close: async () => { closed = true; for (const show of state.shows.splice(0)) show() } } },
     })
-    View.bindBrowserCanvasInput(canvas, value => state.runtime.input(value), 1051)
+    View.bindBrowserCanvasInput(canvas, value => state.runtime.input(value), 1051, true)
   })
   await page.waitForFunction(() => window.state.handlers)
   await page.evaluate(() => {
@@ -62,7 +62,7 @@ for (const elsewhere of [false, true]) test(`MP-08/MP-10 keys typed ${elsewhere 
   const out = await page.evaluate(() => ({ sent: window.state.sent, errors: window.state.errors, active: document.activeElement?.id, address: document.getElementById('address').value }))
   if (elsewhere) { assert.deepEqual(out.sent, []); assert.equal(out.active, 'address'); assert.equal(out.address, 'b') }
   else {
-    assert.deepEqual(out.sent.map(value => value.text ?? value.key), ['a', 'Enter', 'b'])
+    assert.deepEqual(out.sent, [{ kind: 'key', key: 'a' }, { kind: 'key', key: 'Enter' }, { kind: 'key', key: 'b' }], 'as key presses: text alone reaches no page that listens for keys')
     assert.deepEqual(out.errors.filter(message => !message.startsWith('Reconnecting')), [])
   }
   // The copy fits again and replaces the video: the keyboard stays with the page, or with the field the person went to.
@@ -74,5 +74,65 @@ for (const elsewhere of [false, true]) test(`MP-08/MP-10 keys typed ${elsewhere 
   const back = await page.evaluate(() => ({ typed: window.state.typed, field: window.state.copy.contentDocument.getElementById('field').value, sent: window.state.sent.length, address: document.getElementById('address').value }))
   if (elsewhere) { assert.deepEqual(back.typed, []); assert.equal(back.address, 'bc') }
   else { assert.deepEqual(back.typed, ['c'], 'the key typed after the copy came back reaches the copy'); assert.equal(back.field, 'c'); assert.equal(back.sent, 3) }
+  await page.evaluate(() => window.state.runtime.close())
+})
+
+// What a person does in the moment between the copy and the video: each press and key goes out once and in its order, to the
+// video, or to the page copy when the video fails.
+for (const outcome of ['the video comes', 'the video fails', 'the video dies before it names its page']) test(`MP-08/MP-10 a click and keys between the copy and the video arrive once, in order: ${outcome}`, async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 800, height: 600 } })
+  await page.setContent('<!doctype html><style>iframe{width:600px;height:400px;border:0}</style><div id="root" style="position:relative;width:600px;height:400px"><div id="wrap" style="position:absolute;inset:0"></div><canvas id="video" tabindex="0" hidden style="position:absolute;inset:0;width:600px;height:400px"></canvas></div>')
+  await page.addScriptTag({ content: bundle.outputFiles[0].text })
+  await page.evaluate(outcome => {
+    crypto.randomUUID ??= () => `id-${Math.random()}` // this blank page is no secure context
+    const container = document.getElementById('wrap'), canvas = document.getElementById('video'), body = '<body style="margin:0"><button id="go" style="position:absolute;left:100px;top:50px;width:80px;height:30px">Go</button><input id="field" style="position:absolute;left:100px;top:200px"></body>'
+    const state = window.state = { sent: [], typed: [], errors: [], shows: [], copies: 0, comes: false }
+    state.runtime = View.startBrowserPage({
+      client: { localDaemonProtocolVersion: 1040, send: async request => { const command = request.KernelBrowser?.command; if (command?.op === 'mirror_input') state.typed.push(command.action); return {} } }, binding: { tab_id: 't', generation: 1, device_scale_factor: 1 },
+      container, canvas, onMode: mode => { state.mode = mode }, onError: message => { if (message) state.errors.push(message) }, onMirror() {}, transientFallbackRetryMs: 1200, mirrorRetryMs: 20,
+    }, {
+      mirror: async () => { throw Error('v2 required') },
+      mirror2: async (_t, _c, _b, handlers) => {
+        const frame = document.createElement('iframe'); container.append(frame); frame.contentDocument.write(body); frame.contentDocument.close()
+        state.copies++; state.handlers = handlers; state.frame = frame
+        const node = locator => frame.contentDocument.getElementById(locator.id)
+        return { renderer: { frame, painted: true, documentId: 'd1', resolve: locator => node(locator) ? 'node-' + locator.id : null, setInteractive() {} }, close: async options => { if (options?.preserveFrame) frame.inert = true; else frame.remove() }, input: async () => {}, synchronize: async () => {}, wake() {} }
+      },
+      display: async () => {
+        if (!state.comes) await new Promise(resolve => { state.come = () => { state.comes = true; resolve() } })
+        if (outcome === 'the video fails') throw Object.assign(Error('no video'), { code: 'local_transport_error' })
+        let closed = false
+        return { tabDisplay: true, viewport: { width: 1200, height: 800 }, documentId: outcome === 'the video comes' ? 'd1' : undefined, park: async () => {},
+          next: () => closed ? Promise.reject(Error('closed')) : new Promise(resolve => setTimeout(() => resolve(true), 20)), input: async value => { state.sent.push(value) }, close: async () => { closed = true } }
+      },
+    })
+    View.bindBrowserCanvasInput(canvas, value => state.runtime.input(value), 1051, true)
+  }, outcome)
+  await page.waitForFunction(() => window.state.handlers)
+  const packet = sequence => page.evaluate(sequence => window.state.handlers.packet({ wire: 2, sequence, tab_id: 't', generation: 1, subscription_id: `s${window.state.copies}`, document_id: 'd1', reset: true, snapshot_complete: true, css_width: 600, css_height: 400, scroll: [0, 0] }), sequence)
+  await packet(1)
+  await page.evaluate(() => { const frame = window.state.frame; frame.focus(); frame.contentDocument.getElementById('field').focus(); window.state.handlers.packet({ wire: 2, sequence: 2, fallback: 'byte_budget' }) })
+  await page.waitForFunction(() => window.state.come && document.activeElement?.dataset?.browserRecoveryTyping === '')
+  await page.keyboard.press('a'); await page.mouse.click(110, 60); await page.keyboard.press('Shift+B')
+  const box = await page.evaluate(() => { const r = document.getElementById('root').getBoundingClientRect(); return [r.left, r.top] })
+  await page.evaluate(() => window.state.come())
+  if (outcome === 'the video comes') {
+    await page.waitForFunction(() => window.state.sent.length >= 3, undefined, { timeout: 3000 })
+    await page.keyboard.press('c'); await page.waitForTimeout(100)
+    const out = await page.evaluate(() => ({ sent: window.state.sent, typed: window.state.typed, errors: window.state.errors }))
+    assert.deepEqual(out.sent, [{ kind: 'key', key: 'a' }, { kind: 'click', x: (110 - box[0]) * 2, y: (60 - box[1]) * 2 }, { kind: 'key', key: 'B' }, { kind: 'key', key: 'c' }])
+    assert.deepEqual(out.typed, [])
+  } else {
+    await page.waitForFunction(() => window.state.copies > 1, undefined, { timeout: 5000 })
+    await packet(1)
+    await page.waitForFunction(() => window.state.typed.length >= 3, undefined, { timeout: 4000 }).catch(() => {})
+    await page.waitForTimeout(600)
+    const out = await page.evaluate(() => ({ sent: window.state.sent, typed: window.state.typed, errors: window.state.errors, mode: window.state.mode }))
+    assert.deepEqual(out.typed.map(action => action.kind === 'click' ? action.kind + ' ' + action.node_id : action.key), ['a', 'click node-go', 'B'], JSON.stringify(out))
+    assert.deepEqual(out.typed.filter(action => action.kind === 'click').map(action => [Math.round(action.x), Math.round(action.y)]), [[110 - box[0] - 100, 60 - box[1] - 50]])
+    assert.deepEqual(out.sent, []); assert.deepEqual(out.errors.filter(message => /not delivered|dropped/.test(message)), [])
+  }
   await page.evaluate(() => window.state.runtime.close())
 })

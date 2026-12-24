@@ -14,6 +14,7 @@ export type TypingAction =
 /** Moves the kernel's focus: never ahead of typing that waits, since replay resolves keys against the live focus. */
 export type FocusAction = { kind: "click"; node_id: string; x: number; y: number } | { kind: "focus"; node_id: string } | { kind: "blur"; node_id: string }
 export type HeldAction = TypingAction | FocusAction
+export type VideoAction = Exclude<TypingAction, { kind: "selection" }> | ({ kind: "click" } & PagePoint)
 /** Node ids restart with every kernel snapshot: where a node sits in the replica, so the same node can be found in the replacement mirror. */
 export type NodeLocator = {
   path: number[]; type: number; name: string; id?: string
@@ -28,6 +29,8 @@ export type NodeLocator = {
   /** The path starts in a shadow root or child document: where that root's host element sits in the outer tree. */
   scope?: 'shadow' | 'frame'; root?: NodeLocator
 }
+/** Where a click fell on the visible page, as shares of its width and height: the video has no nodes to find it by. */
+export type PagePoint = { x: number; y: number }
 /** Re-addresses a held action to the live mirror's ids; null when its nodes are gone. */
 export type Pin = (resolve: (locator: NodeLocator) => string | null, frame?: HTMLIFrameElement) => HeldAction | null | undefined
 const kindOf = (action: unknown) => (action as { kind?: unknown } | null)?.kind
@@ -47,7 +50,7 @@ export type TypingSend<T=unknown> = (()=>Promise<T>) & {written?():boolean}
 const PLACE_MS = 3000
 
 export class MirrorTypingHold {
-  private held: { action: HeldAction; at: number; ticket: number; page?: string; retry?: TypingSend; pin?: Pin; unplacedAt?: number }[] = []
+  private held: { action: HeldAction; at: number; ticket: number; page?: string; retry?: TypingSend; pin?: Pin; spot?: PagePoint; unplacedAt?: number }[] = []
   /** Typing is ordered by when it was typed, never by when it failed: tickets are taken in send order. */
   private ticket = 0
   private readonly inflight = new Set<number>()
@@ -78,9 +81,11 @@ export class MirrorTypingHold {
     resolve?(locator: NodeLocator): string | null
     /** Painted replacement for clicks made on the native window pixels. */
     frame?(): HTMLIFrameElement | undefined
-    /** Where typing goes while live video is the view and no mirror is live (a page over the copy's size may get none for
+    /** Where a click falls on the page the person sees, taken before it is sent (its node dies with that mirror). */
+    point?(action: HeldAction): PagePoint | undefined
+    /** Where input goes while live video is the view and no mirror is live (a page over the copy's size may get none for
      * minutes): undefined while there is no such video. */
-    video?(): ((action: { kind: "text"; text: string } | { kind: "key"; key: string; modifiers?: number }, page: string | undefined) => void) | undefined
+    video?(): ((action: VideoAction, page: string | undefined) => void) | undefined
     /** Called when typing starts or stops waiting (the view shows it is reconnecting). */
     changed?(waiting: boolean): void
     refused?(error: BrowserKernelRequestError): void
@@ -114,7 +119,7 @@ export class MirrorTypingHold {
     if (!isHeldAction(action) || this.closed) return send()
     // Focus changes queue behind waiting input. Sent alone they go out at once; one the link failed to deliver is kept too.
     if (isFocusChange(action) && !this.held.length) {
-      const pin = issuedPin ?? this.options.pin?.(action), ticket = ++this.ticket
+      const pin = issuedPin ?? this.options.pin?.(action), point = this.options.point?.(action), ticket = ++this.ticket
       this.inflight.add(ticket)
       let queued = false
       try { return await send() } catch (error) {
@@ -124,15 +129,15 @@ export class MirrorTypingHold {
         }
         // One the link may have taken keeps its request: the replay reconciles that command's receipt and never clicks twice.
         queued = true
-        this.add(action, ticket, page, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin)
+        this.add(action, ticket, page, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin, point)
         return held
       } finally {
         this.inflight.delete(ticket)
         if (!queued && !this.closed) this.poke()
       }
     }
-    const ticket = ++this.ticket, pin = issuedPin ?? this.options.pin?.(action)
-    if (this.held.length) { this.add(action, ticket, page, undefined, pin); return held }
+    const ticket = ++this.ticket, pin = issuedPin ?? this.options.pin?.(action), point = this.options.point?.(action)
+    if (this.held.length) { this.add(action, ticket, page, undefined, pin, point); return held }
     this.inflight.add(ticket)
     let queued = false
     let countedSlow = false
@@ -151,7 +156,7 @@ export class MirrorTypingHold {
         throw error
       }
       queued = true
-      this.add(action, ticket, page, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin)
+      this.add(action, ticket, page, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin, point)
       return held
     } finally {
       this.inflight.delete(ticket)
@@ -162,10 +167,10 @@ export class MirrorTypingHold {
   }
 
   /** Typing taken where no mirror was live to send it (the frame between two mirrors): it waits like the rest, in typed order. */
-  hold(action: HeldAction, page: string | undefined, pin?: Pin): void {
+  hold(action: HeldAction, page: string | undefined, pin?: Pin, point?: PagePoint): void {
     if (this.closed) return
     this.options.trace?.('captured', this.held.length + 1)
-    this.add(action, ++this.ticket, page, undefined, pin)
+    this.add(action, ++this.ticket, page, undefined, pin, point)
   }
 
   /** A click, focus change or range the retiring mirror wrote whose outcome has not come back. The typing handed over after it
@@ -199,11 +204,11 @@ export class MirrorTypingHold {
     this.timer = null
   }
 
-  private add(action: HeldAction, ticket: number, page: string | undefined, retry?: TypingSend, pin?: Pin): void {
+  private add(action: HeldAction, ticket: number, page: string | undefined, retry?: TypingSend, pin?: Pin, spot?: PagePoint): void {
     if(this.closed)return
     let at = this.held.length
     while (at > 0 && this.held[at - 1]!.ticket > ticket) at--
-    this.held.splice(at, 0, { action, at: this.options.now(), ticket, page, retry, pin })
+    this.held.splice(at, 0, { action, at: this.options.now(), ticket, page, retry, pin, spot })
     this.options.trace?.('held', this.held.length)
     if (this.held.length > this.options.max) this.evict(this.held.length - this.options.max)
     this.report()
@@ -287,10 +292,14 @@ export class MirrorTypingHold {
           // A request the retired mirror may have taken is settled by its own receipt below; everything else goes on here.
           if (!next.retry) {
             const action = next.action
-            if (action.kind === 'text' || action.kind === 'key') {
+            if (action.kind === 'key' || action.kind === 'text' && !(action as { node_id?: string }).node_id) {
               this.held.shift(); this.report()
               this.options.trace?.('to_video', next.ticket)
               video(action, next.page)
+            } else if (action.kind === 'click' && next.spot) {
+              this.held.shift(); this.report()
+              this.options.trace?.('to_video', next.ticket)
+              video({ kind: 'click', ...next.spot }, next.page)
             } else if (action.kind === 'blur' || action.kind === 'focus' && !this.held.slice(1).some(entry => isTyping(entry.action))) {
               // It moved the focus of a copy that is gone, and nothing was typed for it.
               this.held.shift(); this.report()
