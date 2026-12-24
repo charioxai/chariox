@@ -249,15 +249,6 @@ async fn a_request_of_opencodes_window_goes_to_the_worker_that_runs_the_agent() 
 async fn a_worker_without_the_run_or_the_lease_lets_the_window_start_it_again() {
     use crate::local::{NativeProviderServerRequest, NativeServerOperation};
 
-    let mut home = leased_home("leased-route-window-restart").await;
-    let owner = home
-        .state
-        .owned
-        .agent_store
-        .get_agent(&home.agent_id)
-        .unwrap()
-        .owner_user_id()
-        .to_string();
     for refusal in [
         DaemonError::MachineRequest {
             code: "native_provider_not_running".into(),
@@ -267,6 +258,16 @@ async fn a_worker_without_the_run_or_the_lease_lets_the_window_start_it_again() 
             leased_agent_id: LEASED_AGENT.into(),
         },
     ] {
+        // A refusal makes the home forget the worker's key, so each case has its own worker.
+        let mut home = leased_home("leased-route-window-restart").await;
+        let owner = home
+            .state
+            .owned
+            .agent_store
+            .get_agent(&home.agent_id)
+            .unwrap()
+            .owner_user_id()
+            .to_string();
         let ask = NativeProviderServerRequest {
             session_id: home.session_id.clone(),
             agent_id: home.agent_id.clone(),
