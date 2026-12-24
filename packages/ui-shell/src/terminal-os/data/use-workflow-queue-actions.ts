@@ -5,6 +5,7 @@ import type { RuntimeSessionSummary, RuntimeWorkflowPromptQueueDefinition } from
 import { clearWorkflowPromptQueueRequest, createWorkflowPromptQueueRequest, removeWorkflowPromptQueueRequest, updateWorkflowPromptQueueRequest } from "@chariox/terminal-domain"
 import type { WorkflowSession } from "../workflows/workflow-session.js"
 import { useOptimisticAction } from "./use-action.js"
+import { workflowRefusal } from "./workflow-refusals.js"
 
 type Queue = RuntimeWorkflowPromptQueueDefinition
 type Prompt = NonNullable<RuntimeSessionSummary["workflow_queued_prompts"]>[number]
@@ -34,7 +35,7 @@ export function useWorkflowQueueActions(controller: WorkflowSession, sessionId: 
   const { run } = useOptimisticAction<[key: string, change: QueueChange | null, request: Record<string, unknown>]>("workflow.queue", {
     key: key => key,
     apply: (key, change) => { if (change) setChanges(before => { const next = new Map(before); next.delete(key); return next.set(key, change) }); return () => end(key) },
-    send: async (_key, _change, request) => { await controller.request(request) },
+    send: async (_key, _change, request) => { await controller.request(request).catch((error: unknown) => { throw workflowRefusal(error) }) },
     onConfirmed: (_result, key) => end(key),
     failureMessage: "Couldn’t change this queue",
   })

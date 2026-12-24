@@ -8,6 +8,9 @@ import { createRoot } from "react-dom/client"
 import { ActionNoticeProvider } from "../data/data-context.js"
 import { WorkflowQueues } from "./workflow-queues.js"
 
+/** A refusal in the kernel's own words (`InvalidWorkflowGraphReference`), as its client passes it on. */
+const refused = (why: string) => `kernel transport \`UpdateWorkflowPromptQueue\` failed: workflow node reference \`01a2a5271c510001\` is invalid in workflow \`01a2a5271c060001\` for session \`18f3a8e3b40bd4eb\`: ${why} (code=request_failed retryable=false)`
+
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 /** The queue list over a machine that answers when the test says so. */
@@ -33,9 +36,9 @@ test("an emptied queue goes with the press on Delete and comes back when the mac
   assert.deepEqual(at.names(), ["default"])
   assert.equal(at.host.querySelectorAll("button:disabled").length, 1, "only Add, which has no name yet: nothing else waits for the machine")
   await at.answer(() => at.sent[0]!.yes())
-  await at.answer(() => at.sent[1]!.no("The queue is in use."))
+  await at.answer(() => at.sent[1]!.no(refused("workflow prompt queue has queued prompts")))
   assert.deepEqual(at.names(), ["default", "q-1"])
-  assert.match(at.said[0]!, /in use/)
+  assert.equal(at.said[0], "Couldn’t change this queue: Prompts are waiting in it. Clear them first.")
 })
 
 test("a queue with waiting prompts stays until the machine answers, because the machine keeps it", async t => {
@@ -43,9 +46,9 @@ test("a queue with waiting prompts stays until the machine answers, because the 
   await at.press("Delete night queue")
   assert.deepEqual(at.names(), ["default", "q-1"])
   assert.match(at.host.textContent!, /Water the plants/)
-  await at.answer(() => at.sent[0]!.no("The workflow prompt queue has queued prompts."))
+  await at.answer(() => at.sent[0]!.no(refused("workflow prompt queue has queued prompts")))
   assert.deepEqual(at.names(), ["default", "q-1"])
-  assert.match(at.said[0]!, /queued prompts/)
+  assert.equal(at.said[0], "Couldn’t change this queue: Prompts are waiting in it. Clear them first.")
 })
 
 test("a refused change is told although another control of the same queue was pressed after it", async t => {
@@ -54,9 +57,9 @@ test("a refused change is told although another control of the same queue was pr
   await at.press("Save", '[data-workflow-queue="q-1"]')
   await act(async () => { at.host.querySelector<HTMLInputElement>('[data-workflow-queue="q-1"] input[type=checkbox]')!.click() })
   assert.deepEqual([field().value, on()], ["default", false])
-  await at.answer(() => at.sent[0]!.no("A queue with this name exists."))
+  await at.answer(() => at.sent[0]!.no(refused("workflow prompt queue alias already exists")))
   assert.deepEqual([field().value, on()], ["night", false], "only the refused name goes back")
-  assert.match(at.said[0]!, /this name exists/)
+  assert.equal(at.said[0], "Couldn’t change this queue: Another queue has this name.")
   await at.answer(() => at.sent[1]!.yes())
   assert.equal(at.said.length, 1)
 })

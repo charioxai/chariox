@@ -89,9 +89,9 @@ test("workflow.code download starts the browser download the Code surface's Down
 
 test("a refused Stop says why: the run was shown as stopped for a moment", async t => {
   const said: string[] = [], state = createStore({ phase: "ready", error: null, providerRuns: new Map(), session: { ...session, workflow_runs: [{ id: "run-1", workflow_id: "w", status: "Running", created_at_ms: 1 }] } })
-  const { host } = await workbench(t, { state, request: async () => { throw new Error("The run is finishing its last step.") } } as unknown as Partial<WorkflowSession>, message => { said.push(message) })
+  const { host } = await workbench(t, { state, request: async () => { throw new Error("workflow run `ae0d0bcdb7ac92e441d2fee807d495ae` cannot perform `cancel workflow run` while Completed") } } as unknown as Partial<WorkflowSession>, message => { said.push(message) })
   const stop = host.querySelector<HTMLButtonElement>('[aria-label="Stop workflow"]')!
   assert.equal(stop.disabled, false)
   await act(async () => { stop.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
-  assert.deepEqual(said, ["Couldn’t change this workflow: The run is finishing its last step."])
+  assert.deepEqual(said, ["Couldn’t change this workflow: The run is already completed."])
 })

@@ -7,6 +7,7 @@ import { useMenuKeys } from "../use-choice-menu.js"
 import { reportUiError } from "../ui-error.js"
 import { useActionFailureNotice } from "../data/data-context.js"
 import { formatRollbackReason } from "../data/use-action.js"
+import { workflowRefusal } from "../data/workflow-refusals.js"
 import { ChunkLoadFailed } from "../chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "../deferred-chunk.js"
 import { Overlay } from "../overlay.js"
@@ -130,7 +131,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
   const selectedId = typeof tab.selectedNodeId === "string" ? tab.selectedNodeId : null
   const select = useCallback((id: string | null) => actions.node(id), [actions.node])
   const notify = useActionFailureNotice()
-  const run = (action: () => Promise<unknown>) => { void Promise.resolve().then(action).catch(error => { reportUiError("workflow.edit", error); notify?.(formatRollbackReason("Couldn’t change this workflow", error)) }) }
+  const run = (action: () => Promise<unknown>) => { void Promise.resolve().then(action).catch(error => { reportUiError("workflow.edit", error); notify?.(formatRollbackReason("Couldn’t change this workflow", workflowRefusal(error))) }) }
   useEffect(() => { if (deskActive && workflow && workflow.id !== tab.workflowId) actions.workflow(workflow.id) }, [deskActive, workflow?.id, tab.workflowId, actions.workflow])
   useEffect(() => {
     let current = true
