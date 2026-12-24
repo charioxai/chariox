@@ -685,8 +685,11 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             if e.state == "accepted" {
                 super::unread_steers::revert_late_receipt(tx, &mut e, target_ended)?;
             }
-            // A steer its turn has not read yet can still go back to pending.
-            if e.state == "accepted" && super::unread_steers::shown(tx, e.sequence)? {
+            // The turn a wake started keeps it, also when its text did not fit into the wake. A steer
+            // its turn has not read yet can still go back to pending.
+            if e.state == "accepted"
+                && (e.target_prompt_id.is_none() || super::unread_steers::shown(tx, e.sequence)?)
+            {
                 super::wait_takeovers::end_got(tx, &e, None)?;
             }
             // A definite rejection may put a message back in the queue after the deadline's

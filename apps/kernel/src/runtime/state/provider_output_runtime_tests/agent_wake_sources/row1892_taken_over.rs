@@ -47,11 +47,15 @@ fn end_turn_waiting(f: &Fixture, task: &AgentTaskExecution, registration: &str) 
 /// The command ends, and its end is not delivered yet. Without an exit code the kernel lost it, as
 /// after a restart.
 fn exit_undelivered(f: &Fixture, id: &str, exit_code: Option<i32>) {
+    exit_with_output(f, id, exit_code, String::new());
+}
+
+fn exit_with_output(f: &Fixture, id: &str, exit_code: Option<i32>, tail: String) {
     f.store()
         .agent_lifecycle(Operation::ProcessExited {
             id: id.into(),
             exit_code,
-            tail: String::new(),
+            tail,
             now: crate::session::unix_epoch_ms(),
         })
         .unwrap();
@@ -457,6 +461,140 @@ async fn row1892_a_turn_that_refused_the_wake_does_not_tell_the_end() {
         serde_json::json!([first.task_id]),
         "{told}"
     );
+    publisher.abort();
+}
+
+/// `woken` is the turn of `third` that got the long command's end without its text. It waits for one
+/// more command before it looks at its inbox, and ends in the turn after that: it tells the end.
+async fn told_after_one_more_wait(
+    f: &Fixture,
+    first: &AgentTaskExecution,
+    third: &AgentTaskExecution,
+    woken: &AgentTaskExecution,
+) {
+    assert_eq!(woken.task_id, third.task_id);
+    let end = end_of_long(f);
+    assert_eq!(
+        (end.state.as_str(), &end.prompt_id, &end.target_prompt_id),
+        ("accepted", &Some(woken.prompt_id.clone()), &None),
+        "the turn got the end and has not read it"
+    );
+    let more = start_command(f, woken, "more", "one more check");
+    end_turn_waiting(f, woken, &more);
+    let last = end_command(f, "more", woken).await;
+    assert_ne!(last.prompt_id, woken.prompt_id);
+    f.end_turn(&last.prompt_id).await;
+    let told = told_about(f, third).await;
+    assert_eq!(
+        told["ends_earlier_tasks"],
+        serde_json::json!([first.task_id]),
+        "{told}"
+    );
+}
+
+/// Several commands printed more than one wake quotes, the long one last: the turn gets its end
+/// without the text, together with the end of its task's own command.
+#[tokio::test]
+async fn row1892_an_end_too_long_for_its_wake_is_told_after_another_wait() {
+    let f = child_fixture("row1892-long-output").await;
+    let publisher = publisher(&f);
+    let first = long_command_outlives_both(&f).await;
+    let printers = ["printer-1", "printer-2", "printer-3"];
+    let other = f.begin("turn-other");
+    for id in printers {
+        start_command(&f, &other, id, "a command that prints much");
+    }
+    f.end_turn(&other.prompt_id).await;
+    let third = f.begin("turn-third");
+    let own = start_command(&f, &third, "own", "own check");
+    end_turn_waiting(&f, &third, &own);
+    exit_undelivered(&f, "own", Some(0));
+    for id in printers.into_iter().chain(["long"]) {
+        exit_with_output(&f, id, Some(0), "a line of the output\n".repeat(320));
+    }
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+    let woken = f.next_turn_of(&third).await;
+    told_after_one_more_wait(&f, &first, &third, &woken).await;
+    publisher.abort();
+}
+
+/// A queued notification takes the waiting ends along when its prompt starts. Such a batch shows
+/// the agent no event's text either.
+#[tokio::test]
+async fn row1892_an_end_in_a_promoted_batch_is_told_after_another_wait() {
+    let f = child_fixture("row1892-promoted-batch").await;
+    let publisher = publisher(&f);
+    let first = long_command_outlives_both(&f).await;
+    let third = f.begin("turn-third");
+    let own = start_command(&f, &third, "own", "own check");
+    end_turn_waiting(&f, &third, &own);
+    exit_undelivered(&f, "own", Some(0));
+    exit_undelivered(&f, "long", Some(0));
+    let ends: Vec<u64> = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.state == "pending")
+        .map(|event| event.sequence)
+        .collect();
+    assert_eq!(ends.len(), 2);
+    let mut session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    let notification = crate::session::PromptQueueItem::new(
+        "turn-notification",
+        "client-watch-open",
+        &f.agent,
+        "a notification",
+        crate::session::PromptStatus::Running,
+    )
+    .with_agent_trigger("a-watch")
+    .with_inbox_wakes(ends.clone());
+    session.mirror_agent_prompt_state(&f.agent, Some(notification), Default::default());
+    let promoted = crate::durable_prompt_state::DurablePromptStateEventPayload::capture(
+        &session,
+        &f.agent,
+        &crate::runtime::prompt_state::PromptStateOwner::default(),
+    );
+    f.store()
+        .append_event(
+            crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND,
+            Some(f.room.clone()),
+            serde_json::to_value(promoted).unwrap(),
+        )
+        .unwrap();
+    let woken = f.begin("turn-notification");
+    let end = end_of_long(&f);
+    assert_eq!(
+        (end.state.as_str(), end.prompt_id.as_deref()),
+        ("submitting", Some("turn-notification")),
+        "the batch took the end along"
+    );
+    f.store()
+        .agent_lifecycle(Operation::BindSubmission {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: ends[0],
+            prompt: woken.prompt_id.clone(),
+            target: None,
+            run: f.run.clone(),
+            submit_epoch: 1,
+            now: crate::session::unix_epoch_ms(),
+            before_send: true,
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::Receipt {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: ends[0],
+            state: "accepted".into(),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    told_after_one_more_wait(&f, &first, &third, &woken).await;
     publisher.abort();
 }
 
