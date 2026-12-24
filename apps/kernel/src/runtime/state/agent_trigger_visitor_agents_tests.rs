@@ -287,6 +287,24 @@ async fn a_visitors_agent_has_no_tool_of_this_computer() {
         .runtime
         .authorize_room_agent_request(&id, &request)
         .is_err());
+    // An assistant may use every Room; a visitor's agent stays a stranger in an assistant's Room.
+    {
+        let mut sessions = owned.session_store.write();
+        let mut room = sessions.get_session(&desk.session).unwrap();
+        room.set_assistant(Some(crate::session::SessionAssistant::new(
+            "Assistant".into(),
+        )));
+        sessions.restore_session(room);
+    }
+    assert!(owned.is_assistant_agent(&agent(&desk, &id)));
+    let refused = desk
+        .runtime
+        .authorize_room_agent_request(&id, &request)
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("a visitor's agent"),
+        "{refused}"
+    );
 }
 
 /// Every way that would take a visitor's request or conversation out of its place.

@@ -4,7 +4,7 @@ import {agentTriggerPage} from "@chariox/agent-trigger-gateway/page"
 import {invokeAgentTrigger, type TriggerIngressConnection} from "./hosted-agent-trigger-invoke.js"
 import type {TriggerAdmission, TriggerDeployment} from "./agent-trigger-admission.js"
 
-type Admission = {deployment: TriggerDeployment; bootstrap?: AgentTriggerRelayBootstrap}
+type Admission = {deployment: TriggerDeployment; caller?: unknown; bootstrap?: AgentTriggerRelayBootstrap}
 type Options = {
   publicOrigin: string
   admission: TriggerAdmission
@@ -29,7 +29,7 @@ export function buildHostedAgentTriggerServer(options: Options) {
   const app = Fastify({logger: false, bodyLimit: 65_536})
   app.removeAllContentTypeParsers()
   app.addContentTypeParser("*", {parseAs: "buffer"}, (_request, body, done) => done(null, body))
-  const admitted = new WeakMap<FastifyRequest, {row: TriggerDeployment; headers: Record<string, string>; setCookies: string[]}>()
+  const admitted = new WeakMap<FastifyRequest, {row: TriggerDeployment; program: boolean; headers: Record<string, string>; setCookies: string[]}>()
   const limits = new Map<string, {tokens: number; at: number}>()
   // Reading the page at the base is "read"; any other request may fire the trigger.
   const access = (request: FastifyRequest) => {
@@ -70,7 +70,9 @@ export function buildHostedAgentTriggerServer(options: Options) {
     const value = response.value
     if (!value?.deployment || value.deployment.id !== id || ![value.deployment.kernelId, value.deployment.sessionId, value.deployment.triggerId].every(item => typeof item === "string" && item.length > 0 && item.length < 256)) throw Error("admission returned an invalid agent binding")
     if (saved && JSON.stringify(saved.row) !== JSON.stringify(value.deployment)) throw Error("Agent deployment changed; reopen its address")
-    admitted.set(request, {row: value.deployment, headers, setCookies: saved ? saved.setCookies : [...response.cookies]})
+    // Every check of the request has to say it: one that does not makes the caller a visitor.
+    const program = value.caller === "program" && (saved?.program ?? true)
+    admitted.set(request, {row: value.deployment, program, headers, setCookies: saved ? saved.setCookies : [...response.cookies]})
     return value as Admission
   }
   app.addHook("onClose", async () => {limits.clear()})
@@ -106,7 +108,7 @@ export function buildHostedAgentTriggerServer(options: Options) {
         }, publicOrigin.origin)
         try { await metadata(request, reply); return client }
         catch (error) { await client.close(); throw error }
-      })
+      }, () => admitted.get(request)?.program === true)
     },
   })
   app.setErrorHandler((error, request, reply) => {

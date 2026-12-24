@@ -124,6 +124,7 @@ test("invokeAgentTrigger tolerates kernel.close() failure after reply and reject
       },
       close: async () => { throw new Error("relay close race") },
     }),
+    () => true,
   )
   assert.equal(sent.code, 202)
 
@@ -137,6 +138,7 @@ test("invokeAgentTrigger tolerates kernel.close() failure after reply and reject
     "/agent-triggers/dep-1/",
     "",
     async () => { throw Object.assign(new Error("bogus status"), { statusCode: 200 }) },
+    () => true,
   )
   assert.equal(sent.code, 503)
 })

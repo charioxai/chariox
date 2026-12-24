@@ -20,8 +20,9 @@ function ingressKernel(kernel: TriggerIngressConnection, binding: AgentTriggerBi
 
 // MP-08 / MP-09 / MP-10 / MP-11: ingress accepts work and reads only its own firing's reply; it never attaches to output.
 // `path` is the request path below the trigger's base; "send" is the trigger page's own message box.
+// `program` is asked after the last admission check, which `connect` makes.
 export async function invokeAgentTrigger(request: FastifyRequest, reply: FastifyReply, binding: AgentTriggerBinding,
-  base: string, path: string, connect: () => Promise<TriggerIngressConnection>): Promise<unknown> {
+  base: string, path: string, connect: () => Promise<TriggerIngressConnection>, program: () => boolean): Promise<unknown> {
   const raw = request.body instanceof Buffer ? request.body : Buffer.alloc(0)
   const contentType = String(request.headers["content-type"] ?? "text/plain")
   const decoded = decodeBody(request.method, raw, contentType)
@@ -40,7 +41,7 @@ export async function invokeAgentTrigger(request: FastifyRequest, reply: Fastify
       const queryIdx = request.url.indexOf("?")
       const search = queryIdx === -1 ? "" : request.url.slice(queryIdx)
       result = await invokeHttpTrigger({method: request.method, path: `/${path}`, search, query: request.query as Record<string, unknown>,
-        headers: request.headers, body: decoded.body, raw, contentType}, operations, base)
+        headers: request.headers, body: decoded.body, raw, contentType, stranger: !program()}, operations, base)
     }
     if (result.status !== 503) {
       reply.code(result.status)

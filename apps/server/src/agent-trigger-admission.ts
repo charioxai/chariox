@@ -7,8 +7,11 @@ import type {AgentTriggerBinding} from "./hosted-agent-trigger-invoke.js"
 export type TriggerDeployment = AgentTriggerBinding & {id: string}
 export type AdmissionAccess = "read" | "operate"
 export type AdmissionCall = {deploymentId: string; access: AdmissionAccess; method: string; headers: Record<string, string>; thumbprint?: string}
-/** What the ingress needs back: a status, headers and cookies to relay to the caller, and on success the binding. */
-export type AdmissionReply = {status: number; headers: Record<string, string>; cookies: string[]; value?: {deployment?: TriggerDeployment; bootstrap?: AgentTriggerRelayBootstrap}}
+/**
+ * What the ingress needs back: a status, headers and cookies to relay to the caller, and on success the binding.
+ * `caller` is "program" only for whoever showed the address's own key. Everybody else is a visitor with an agent of their own.
+ */
+export type AdmissionReply = {status: number; headers: Record<string, string>; cookies: string[]; value?: {deployment?: TriggerDeployment; caller?: unknown; bootstrap?: AgentTriggerRelayBootstrap}}
 /**
  * Decides who may open or fire a trigger deployment and where its kernel is. Only authentication and binding
  * metadata cross this seam, never request bodies or query values.
@@ -105,7 +108,7 @@ export function selfHostedAdmission(config: SelfHostedAdmissionConfig): TriggerA
       const presented = /^Bearer (\S+)$/.exec(call.headers.authorization ?? "")?.[1]
       if (!presented || !timingSafeEqual(digest(presented), digest(found.accessToken))) return {status: 401, headers: {}, cookies: []}
       const {accessToken: _token, ...deployment} = found
-      return {status: 200, headers: {}, cookies: [], value: {deployment, ...(call.thumbprint ? {bootstrap: {relayUrl: config.relay.url, relayToken: config.relay.token, relayTokenExpiresAt: new Date(Date.now() + 60_000).toISOString(), target: {daemonId: found.kernelId, kernelRef: found.kernelId}}} : {})}}
+      return {status: 200, headers: {}, cookies: [], value: {deployment, caller: "program", ...(call.thumbprint ? {bootstrap: {relayUrl: config.relay.url, relayToken: config.relay.token, relayTokenExpiresAt: new Date(Date.now() + 60_000).toISOString(), target: {daemonId: found.kernelId, kernelRef: found.kernelId}}} : {})}}
     },
   }
 }

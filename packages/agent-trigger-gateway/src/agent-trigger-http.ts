@@ -37,8 +37,10 @@ export type HttpTriggerRequest = {
   contentType: string
   /** The visitor a browser is known as, if it is. */
   visitor?: string
+  /** The gateway cannot say that the owner's program sent this: whatever it looks like, it is a visitor's request. */
+  stranger?: boolean
 }
-/** `visitor` is for the browser that sent the request; it never stands in the body. */
+/** `visitor` is for the browser or stranger that sent the request; it never stands in the body. */
 export type HttpTriggerResponse = { status: number; headers: Record<string, string>; body: unknown; visitor?: string }
 
 /** The answer, or what is left of it, belongs to somebody else's conversation. */
@@ -85,11 +87,11 @@ export async function invokeHttpTrigger(request: HttpTriggerRequest, kernel: Htt
   if (!limit.admit()) return json(429, { error: "too many requests; retry shortly" }, { "retry-after": "10" })
   const http = request.method === "POST" ? { body_base64: request.raw.toString("base64"), content_type: request.contentType } : null
   // A browser that opens the address reads the answer on the page, so its request belongs to the page's visitor.
-  const browser = acceptsHtml(request.headers.accept)
-  const result = await kernel.invoke(input, http, browser ? request.visitor ?? "" : undefined)
+  const visits = request.stranger === true || acceptsHtml(request.headers.accept)
+  const result = await kernel.invoke(input, http, visits ? request.visitor ?? "" : undefined)
   if (givesBack(result.status)) limit.refund()
   const response = await answer(result, options, kernel, request, base, sleep)
-  return browser && result.status === "accepted" ? { ...response, visitor: result.visitor } : response
+  return visits && result.status === "accepted" ? { ...response, visitor: result.visitor } : response
 }
 
 /** The body of a request as the parsers read it: JSON, form or plain text; GET has none. */

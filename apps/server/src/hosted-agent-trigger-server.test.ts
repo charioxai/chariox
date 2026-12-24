@@ -8,7 +8,7 @@ import type {AgentHttpOptions, TriggerReply} from "@chariox/agent-trigger-gatewa
 // MP-08 / MP-09 / MP-10 / MP-11: runtime bytes never enter the control-plane request.
 async function fixture(options: AgentHttpOptions = {route: "/", methods: ["GET", "POST"], parser: {kind: "json"}, mode: "async"}) {
   const control = Fastify(), metadata: Array<{url: string; body: unknown; cookie: string | undefined}> = [], requests: unknown[] = [], reads: unknown[] = [], replies: TriggerReply[] = []
-  let denied = 0, closed = 0
+  let denied = 0, closed = 0, caller: unknown, visitorsRefused = false
   control.post("/admission-service/deployments/:id/admission", async (request, reply) => {
     metadata.push({url: request.url, body: request.body, cookie: request.headers.cookie})
     if (denied) return reply.code(denied).send({error: "refused"})
@@ -16,7 +16,7 @@ async function fixture(options: AgentHttpOptions = {route: "/", methods: ["GET",
     reply.header("x-content-type-options", "nosniff")
     reply.header("x-internal-admission", "not-public")
     reply.header("set-cookie", "cloud=session; HttpOnly; Secure; Path=/")
-    return {deployment: {id: (request.params as {id: string}).id, kernelId: "kernel", sessionId: "session", triggerId: "trigger"}, ...((request.body as {publicKeyThumbprint?: string}).publicKeyThumbprint ? {bootstrap: {relayUrl: "wss://relay.example", relayToken: "test-grant", relayTokenExpiresAt: new Date(Date.now() + 60_000).toISOString(), target: {daemonId: "kernel", kernelRef: "kernel"}}} : {})}
+    return {deployment: {id: (request.params as {id: string}).id, kernelId: "kernel", sessionId: "session", triggerId: "trigger"}, ...(caller === undefined ? {} : {caller: typeof caller === "function" ? caller() : caller}), ...((request.body as {publicKeyThumbprint?: string}).publicKeyThumbprint ? {bootstrap: {relayUrl: "wss://relay.example", relayToken: "test-grant", relayTokenExpiresAt: new Date(Date.now() + 60_000).toISOString(), target: {daemonId: "kernel", kernelRef: "kernel"}}} : {})}
   })
   await control.listen({host: "127.0.0.1", port: 0})
   const address = control.server.address();assert(address && typeof address === "object")
@@ -25,10 +25,12 @@ async function fixture(options: AgentHttpOptions = {route: "/", methods: ["GET",
     return {send: async (value: unknown) => {
       if (Object.hasOwn(value as object, "ReadAgentTriggerHttpOptions")) {reads.push(value);return {AgentTriggerHttpOptionsRead: {enabled: true, options}}}
       if (Object.hasOwn(value as object, "ReadAgentTriggerReply")) {reads.push(value);return {AgentTriggerReplyRead: {reply: replies.shift() ?? {status: "pending"}}}}
-      requests.push(value);return {AgentTriggerInvoked: {invocation: {status: "accepted", prompt_id: `prompt-${requests.length}`, outcome: "queued", visitor: `visitor-${requests.length}`}}}
+      requests.push(value)
+      if (visitorsRefused && (value as {InvokeAgentTrigger: {visitor?: string}}).InvokeAgentTrigger.visitor !== undefined) return {AgentTriggerInvoked: {invocation: {status: "visitors_refused"}}}
+      return {AgentTriggerInvoked: {invocation: {status: "accepted", prompt_id: `prompt-${requests.length}`, outcome: "queued", visitor: `visitor-${requests.length}`}}}
     }, close: async () => {closed++}}
   }) as never})
-  return {app, metadata, requests, reads, replies, closed: () => closed, deny: (status: number) => {denied = status}, close: async () => {await app.close();await control.close()}}
+  return {app, metadata, requests, reads, replies, closed: () => closed, deny: (status: number) => {denied = status}, admitAs: (value: unknown) => {caller = value}, refuseVisitors: () => {visitorsRefused = true}, close: async () => {await app.close();await control.close()}}
 }
 
 test("hosted runtime ingress preserves JSON, form, text and large bodies without sending them to Cloud", async () => {
@@ -127,6 +129,58 @@ test("AT-30: the hosted ingress honours the trigger's route, methods, parser and
     const sent = await paths.app.inject({method: "POST", url: "/agent-triggers/deployment/send", headers: {"x-chariox-browser-session": "owner", "content-type": "application/json"}, payload: JSON.stringify({prompt: "from the page"})})
     assert.equal(sent.statusCode, 202)
     assert.deepEqual((paths.requests[1] as {InvokeAgentTrigger: {input: unknown}}).InvokeAgentTrigger.input, {prompt: "from the page"})
-    assert.deepEqual(paths.requests.map(request => (request as {InvokeAgentTrigger: {visitor?: string}}).InvokeAgentTrigger.visitor), [undefined, ""], "a program, then a visitor of a page")
+    assert.deepEqual(paths.requests.map(request => (request as {InvokeAgentTrigger: {visitor?: string}}).InvokeAgentTrigger.visitor), ["", ""], "both are visitors: the admission service names no program")
   } finally {await paths.close()}
+})
+
+// Row 1999: an admission service may let everybody in, so what it admits is a stranger until it says otherwise.
+const visitorsOf = (requests: unknown[]) => requests.map(request => (request as {InvokeAgentTrigger: {visitor?: string}}).InvokeAgentTrigger.visitor)
+const post = (url = "/agent-triggers/deployment/", headers: Record<string, string> = {}) => ({method: "POST" as const, url, headers: {"content-type": "text/plain", ...headers}, payload: "hello"})
+
+test("whoever an admission service lets in is a visitor, also without a browser and by every way in", async () => {
+  const f = await fixture()
+  try {
+    assert.equal((await f.app.inject(post())).statusCode, 202)
+    assert.equal((await f.app.inject({url: "/agent-triggers/deployment/?prompt=hello", headers: {accept: "application/json"}})).statusCode, 202)
+    assert.equal((await f.app.inject(post("/agent-triggers/deployment/", {authorization: "Bearer made-up", "x-chariox-browser-session": "owner"}))).statusCode, 202)
+    assert.deepEqual(visitorsOf(f.requests), ["", "", ""], "none of them reaches the owner's own agent")
+  } finally {await f.close()}
+  const sync = await fixture({route: "/", methods: ["POST"], parser: {kind: "json"}, mode: "sync", sync_timeout_ms: 2_000, poll_ms: 50})
+  try {
+    sync.replies.push({status: "completed", text: "Hello."})
+    const answered = await sync.app.inject(post())
+    assert.equal(answered.json().reply, "Hello.");assert(!answered.body.includes("visitor-1"), "the value stays in the ingress")
+    assert.deepEqual(visitorsOf(sync.requests), [""])
+  } finally {await sync.close()}
+})
+
+test("only the exact word of the admission service makes a caller the owner's program, and only when every check says it", async () => {
+  for (const [caller, visitor] of [["program", undefined], ["visitor", ""], ["Program", ""], ["", ""], [true, ""], [null, ""], [["program"], ""]] as const) {
+    const f = await fixture()
+    try {
+      f.admitAs(caller)
+      assert.equal((await f.app.inject(post())).statusCode, 202)
+      assert.deepEqual(visitorsOf(f.requests), [visitor], JSON.stringify(caller))
+    } finally {await f.close()}
+  }
+  for (const turn of [1, 2, 3]) {
+    const f = await fixture(); let checks = 0
+    try {
+      f.admitAs(() => ++checks === turn ? "visitor" : "program")
+      assert.equal((await f.app.inject(post())).statusCode, 202)
+      assert.equal(checks, 3);assert.deepEqual(visitorsOf(f.requests), [""], `check ${turn} did not say it`)
+    } finally {await f.close()}
+  }
+})
+
+test("where visitors' agents cannot be kept apart, a stranger is refused and the owner's program is served", async () => {
+  const f = await fixture()
+  try {
+    f.refuseVisitors()
+    const refused = await f.app.inject(post())
+    assert.deepEqual([refused.statusCode, refused.json()], [403, {error: "this page takes no messages"}])
+    f.admitAs("program")
+    assert.equal((await f.app.inject(post())).statusCode, 202)
+    assert.deepEqual(visitorsOf(f.requests), ["", undefined])
+  } finally {await f.close()}
 })
