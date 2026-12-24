@@ -80,7 +80,7 @@ export const buttonStyles = `
 .terminal-os .room-history-card small, .terminal-os .room-history-card time { color: var(--muted); }
 .terminal-os .room-history-card time { flex: none; font-variant-numeric: tabular-nums; }
 .terminal-os .room-history-card p { margin: calc(var(--px) * 4) 0 0; }
-.terminal-os .pane-operation-status { display: flex; flex: none; max-height: 40%; overflow-y: auto; overflow-wrap: anywhere; flex-wrap: wrap; align-items: center; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) + var(--density-pad-block)); border-top: var(--rule); background: var(--pane-surface); }
+.terminal-os .pane-operation-status { display: flex; flex: none; max-height: 60%; overflow-y: auto; overflow-wrap: anywhere; flex-wrap: wrap; align-items: center; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) + var(--density-pad-block)); border-top: var(--rule); background: var(--pane-surface); }
 .terminal-os .pane-operation-status form { display: flex; align-items: center; gap: calc(var(--px) * 6); flex: 1 1 calc(var(--px) * 180); min-width: 0; }
 .terminal-os .apply-to-all-machines-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); justify-content: flex-end; padding: var(--density-pad-block) 0; }
 .terminal-os .machine-settings-rows > .nav-row { padding-inline-start: calc(3 * var(--px)); }
