@@ -25,11 +25,12 @@ function withHome(run: (home: string) => void) {
 }
 
 /** A kernel home as Setup leaves it: the kernel's Cloud state and, while it runs, its heartbeat. */
-function kernelHome(home: string, id: string, options: { api?: string; running?: boolean; unlinked?: boolean; savedAt?: number }) {
+function kernelHome(home: string, id: string, options: { api?: string; running?: boolean; unlinked?: boolean; savedAt?: number; stateDir?: string }) {
   const kernels = join(home, "kernels")
-  mkdirSync(join(kernels, id), { recursive: true })
+  const stateDir = join(home, options.stateDir ?? "state")
+  mkdirSync(stateDir, { recursive: true })
   mkdirSync(join(kernels, "active"), { recursive: true })
-  const state = join(kernels, id, "cloud-relay.json")
+  const state = join(stateDir, "cloud-relay.json")
   writeFileSync(state, JSON.stringify({
     kernel_id: id, relay_url: "wss://relay.example/", relay_token: secret,
     profile: options.api ? { api_url: options.api, kernel_credential: secret, kernel_unlinked: options.unlinked ?? false } : null,
@@ -84,6 +85,17 @@ test("kernels running for two Clouds are both named, one Cloud only once", () =>
   assert.equal(sentence(home), `Chariox is ready on ${hostname()}. Open https://one.example/terminal in your browser.`)
   kernelHome(setupHome(home, "c"), "kernel-c", { api: "https://two.example", running: true })
   assert.equal(sentence(home), `Chariox is ready on ${hostname()}. Open https://one.example/terminal or https://two.example/terminal in your browser.`)
+}))
+
+test("a kernel whose [state] table names no path keeps its address beside its id", () => withHome(home => {
+  kernelHome(setupHome(home), "kernel-setup", { api: "https://cloud.example", running: true, stateDir: "kernels/kernel-setup" })
+  assert.equal(sentence(home), `Chariox is ready on ${hostname()}. Open https://cloud.example/terminal in your browser.`)
+}))
+
+test("another kernel's saved sign-in is not called ready", () => withHome(home => {
+  kernelHome(setupHome(home), "kernel-former", { api: "https://former.example" })
+  kernelHome(setupHome(home), "kernel-setup", { running: true, stateDir: "kernels/kernel-setup" })
+  assert.equal(sentence(home), "Open https://former.example/terminal in your browser.")
 }))
 
 test("without a sign-in there is one clear sentence and the help", () => withHome(home => {

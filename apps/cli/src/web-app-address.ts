@@ -14,28 +14,31 @@ function webOrigin(value: unknown): string | undefined {
 }
 
 /** The Cloud a kernel is signed in to, from the state the kernel saves at enrollment. That file also holds its credentials: only the address leaves this function. */
-function signedInKernel(home: string, kernelId: string): SignedInKernel | undefined {
+function signedInKernel(home: string, stateDir: string): SignedInKernel | undefined {
   let fd: number
-  try { fd = openSync(join(home, "kernels", kernelId, "cloud-relay.json"), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK) }
+  try { fd = openSync(join(stateDir, "cloud-relay.json"), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK) }
   catch { return undefined }
   try {
     const file = fstatSync(fd)
     if (!file.isFile() || file.size > maxCloudStateBytes) return undefined
-    const state = JSON.parse(readFileSync(fd, "utf8")) as { profile?: { api_url?: unknown; kernel_unlinked?: unknown } | null } | null
+    const state = JSON.parse(readFileSync(fd, "utf8")) as { kernel_id?: unknown; profile?: { api_url?: unknown; kernel_unlinked?: unknown } | null } | null
     const origin = state?.profile?.kernel_unlinked === true ? undefined : webOrigin(state?.profile?.api_url)
-    return origin ? { home, kernelId, origin, savedAtMs: file.mtimeMs } : undefined
+    return origin && typeof state?.kernel_id === "string" ? { home, kernelId: state.kernel_id, origin, savedAtMs: file.mtimeMs } : undefined
   } catch { return undefined }
   finally { closeSync(fd) }
 }
 
+/** Where a kernel keeps its state in its home: `state`, or `kernels/<kernel id>` when its config.toml has a `[state]` table without a path. */
+function stateDirs(home: string): string[] {
+  const kernels = join(home, "kernels")
+  let own: string[] = []
+  try { own = readdirSync(kernels, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => join(kernels, entry.name)) }
+  catch { /* no kernel ran in this home yet */ }
+  return [join(home, "state"), ...own]
+}
+
 function signedInKernels(): SignedInKernel[] {
-  return kernelHomes().flatMap(home => {
-    try {
-      return readdirSync(join(home, "kernels"), { withFileTypes: true })
-        .filter(entry => entry.isDirectory())
-        .flatMap(entry => signedInKernel(home, entry.name) ?? [])
-    } catch { return [] }
-  })
+  return kernelHomes().flatMap(home => stateDirs(home).flatMap(dir => signedInKernel(home, dir) ?? []))
 }
 
 /** Where a person uses Chariox. Setup ends with the same words for the machine it has just connected. */
