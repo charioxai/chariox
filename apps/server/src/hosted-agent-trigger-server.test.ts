@@ -2,13 +2,13 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import Fastify from "fastify"
 import {buildHostedAgentTriggerServer} from "./hosted-agent-trigger-server.js"
-import {remoteAdmission} from "./agent-trigger-admission.js"
+import {remoteAdmission, selfHostedAdmission} from "./agent-trigger-admission.js"
 import type {AgentHttpOptions, TriggerReply} from "@chariox/agent-trigger-gateway/http-trigger"
 
 // MP-08 / MP-09 / MP-10 / MP-11: runtime bytes never enter the control-plane request.
 async function fixture(options: AgentHttpOptions = {route: "/", methods: ["GET", "POST"], parser: {kind: "json"}, mode: "async"}) {
   const control = Fastify(), metadata: Array<{url: string; body: unknown; cookie: string | undefined}> = [], requests: unknown[] = [], reads: unknown[] = [], replies: TriggerReply[] = []
-  let denied = 0, closed = 0, caller: unknown, visitorsRefused = false
+  let denied = 0, closed = 0, caller: unknown, visitorsRefused = false, relayToken = "test-grant", daemonId = "kernel"
   control.post("/admission-service/deployments/:id/admission", async (request, reply) => {
     metadata.push({url: request.url, body: request.body, cookie: request.headers.cookie})
     if (denied) return reply.code(denied).send({error: "refused"})
@@ -16,7 +16,7 @@ async function fixture(options: AgentHttpOptions = {route: "/", methods: ["GET",
     reply.header("x-content-type-options", "nosniff")
     reply.header("x-internal-admission", "not-public")
     reply.header("set-cookie", "cloud=session; HttpOnly; Secure; Path=/")
-    return {deployment: {id: (request.params as {id: string}).id, kernelId: "kernel", sessionId: "session", triggerId: "trigger"}, ...(caller === undefined ? {} : {caller: typeof caller === "function" ? caller() : caller}), ...((request.body as {publicKeyThumbprint?: string}).publicKeyThumbprint ? {bootstrap: {relayUrl: "wss://relay.example", relayToken: "test-grant", relayTokenExpiresAt: new Date(Date.now() + 60_000).toISOString(), target: {daemonId: "kernel", kernelRef: "kernel"}}} : {})}
+    return {deployment: {id: (request.params as {id: string}).id, kernelId: "kernel", sessionId: "session", triggerId: "trigger"}, ...(caller === undefined ? {} : {caller: typeof caller === "function" ? caller() : caller}), ...((request.body as {publicKeyThumbprint?: string}).publicKeyThumbprint ? {bootstrap: {relayUrl: "wss://relay.example", relayToken, relayTokenExpiresAt: new Date(Date.now() + 60_000).toISOString(), target: {daemonId, kernelRef: daemonId}}} : {})}
   })
   await control.listen({host: "127.0.0.1", port: 0})
   const address = control.server.address();assert(address && typeof address === "object")
@@ -30,7 +30,7 @@ async function fixture(options: AgentHttpOptions = {route: "/", methods: ["GET",
       return {AgentTriggerInvoked: {invocation: {status: "accepted", prompt_id: `prompt-${requests.length}`, outcome: "queued", visitor: `visitor-${requests.length}`}}}
     }, close: async () => {closed++}}
   }) as never})
-  return {app, metadata, requests, reads, replies, closed: () => closed, deny: (status: number) => {denied = status}, admitAs: (value: unknown) => {caller = value}, refuseVisitors: () => {visitorsRefused = true}, close: async () => {await app.close();await control.close()}}
+  return {app, metadata, requests, reads, replies, closed: () => closed, deny: (status: number) => {denied = status}, admitAs: (value: unknown) => {caller = value}, refuseVisitors: () => {visitorsRefused = true}, ticketIs: (token: string, daemon = "kernel") => {relayToken = token;daemonId = daemon}, close: async () => {await app.close();await control.close()}}
 }
 
 test("hosted runtime ingress preserves JSON, form, text and large bodies without sending them to Cloud", async () => {
@@ -59,7 +59,12 @@ test("hosted viewer keeps history browser-to-kernel; GET, HEAD, prefetch and sig
       assert(f.metadata.at(-1)?.url.includes("access=read"))
     }
     const page = await f.app.inject({url: "/agent-triggers/deployment/"})
-    assert.match(page.body, /data-cloud-deployment="deployment"/);assert.match(page.body, /\/assets\/agent-trigger-viewer.js/)
+    assert.match(page.body, /src="\/agent-triggers\/assets\/public-viewer\.js"/)
+    assert.match(page.body, /<textarea[^>]* disabled>/, "closed until the machine answered")
+    assert.match(page.body, /The owner of this page pays for the answers\./)
+    assert(!page.body.includes("kernel") && !page.body.includes("session"), "the page itself names nothing of the machine")
+    const script = await f.app.inject({url: "/agent-triggers/assets/public-viewer.js"})
+    assert.equal(script.statusCode, 200);assert.match(String(script.headers["content-type"]), /javascript/)
     assert.equal(page.headers["cache-control"], "private, no-cache")
     assert.equal(page.headers["content-security-policy"], "default-src 'self'; frame-ancestors 'none'")
     assert.equal(page.headers["x-content-type-options"], "nosniff")
@@ -84,7 +89,7 @@ test("hosted HTML invocation redirects to its firing without replay on refresh",
     assert.equal(f.requests.length, 1)
     const conversation = await f.app.inject({url: fired.headers.location!.split("#")[0]!, headers: {accept: "text/html"}})
     assert.equal(conversation.statusCode, 200)
-    assert.match(conversation.body, /data-cloud-deployment="deployment"/)
+    assert.match(conversation.body, /public-viewer\.js/)
     assert.equal(f.requests.length, 1)
   } finally {await f.close()}
 })
@@ -183,4 +188,50 @@ test("where visitors' agents cannot be kept apart, a stranger is refused and the
     assert.equal((await f.app.inject(post())).statusCode, 202)
     assert.deepEqual(visitorsOf(f.requests), ["", undefined])
   } finally {await f.close()}
+})
+
+// Row 2091: the ticket by which a stranger's browser reaches the machine itself.
+const browserKey = "b".repeat(64)
+const signed = (claims: object) => `header.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`
+const askTicket = (publicKeyThumbprint: unknown = browserKey) => ({method: "POST" as const, url: "/agent-triggers/deployment/ticket", headers: {"content-type": "application/json"}, payload: JSON.stringify({publicKeyThumbprint})})
+
+test("row 2091: a browser gets a visitor's ticket for its own key, and nothing goes to the machine", async () => {
+  const f = await fixture()
+  try {
+    f.ticketIs(signed({subject_kind: "visitor", public_key_thumbprint: browserKey}))
+    const ticket = await f.app.inject(askTicket())
+    assert.equal(ticket.statusCode, 200);assert.equal(ticket.headers["cache-control"], "no-store")
+    const {relayTokenExpiresAt, relayToken, ...rest} = ticket.json()
+    assert(Date.parse(relayTokenExpiresAt) > Date.now());assert.equal(relayToken, signed({subject_kind: "visitor", public_key_thumbprint: browserKey}))
+    assert.deepEqual(rest, {relayUrl: "wss://relay.example", kernelId: "kernel", sessionId: "session", triggerId: "trigger"})
+    assert(f.metadata.every(item => item.url.includes("access=visit")), "the service is told that a visitor's ticket is asked for")
+    assert.deepEqual(f.metadata.at(-1)!.body, {publicKeyThumbprint: browserKey});assert.deepEqual(f.requests, [])
+  } finally {await f.close()}
+})
+
+test("row 2091: a ticket that is not a visitor's, or not for this browser or machine, never leaves the ingress", async () => {
+  const f = await fixture()
+  try {
+    const visitor = {subject_kind: "visitor", public_key_thumbprint: browserKey}
+    for (const [token, daemon] of [["test-grant"], [signed({...visitor, subject_kind: "client"})], [signed({public_key_thumbprint: browserKey})], [signed({...visitor, user_id: "owner"})],
+      [signed({...visitor, public_key_thumbprint: "c".repeat(64)})], [signed(visitor), "another-kernel"]] as const) {
+      f.ticketIs(token, daemon)
+      const refused = await f.app.inject(askTicket())
+      assert.equal(refused.statusCode, 503, token);assert(!refused.body.includes(token))
+    }
+    f.ticketIs(signed(visitor))
+    for (const key of ["", "B".repeat(64), "b".repeat(63), 7, null]) assert.equal((await f.app.inject(askTicket(key))).statusCode, 400, String(key))
+    assert.equal((await f.app.inject({url: "/agent-triggers/deployment/ticket"})).statusCode, 405)
+    for (const status of [401, 403, 404, 429]) {f.deny(status);assert.equal((await f.app.inject(askTicket())).statusCode, status)}
+  } finally {await f.close()}
+})
+
+test("row 2091: a self-hosted ingress gives no ticket, also not to who shows its access token", async () => {
+  const accessToken = "t".repeat(32)
+  const admission = selfHostedAdmission({relay: {url: "wss://relay.example", token: "operator"}, deployments: [{id: "deployment", kernelId: "kernel", sessionId: "session", triggerId: "trigger", accessToken}]})
+  const app = buildHostedAgentTriggerServer({publicOrigin: "https://ingress.example", admission, connect: (async () => {throw Error("no connection is made")}) as never})
+  try {
+    const refused = await app.inject({...askTicket(), headers: {"content-type": "application/json", authorization: `Bearer ${accessToken}`}})
+    assert.equal(refused.statusCode, 403);assert(!refused.body.includes("operator"))
+  } finally {await app.close()}
 })

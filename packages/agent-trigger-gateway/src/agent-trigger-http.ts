@@ -1,4 +1,5 @@
 import { parseAndValidateRequest } from "./publication-parser.js"
+import { answeredElsewhere, refusals } from "./agent-trigger-words.js"
 
 /** MP-08 / MP-09 / MP-10 / MP-11: the Workflows panel's HTTP trigger options, as the kernel keeps them. */
 export type AgentHttpOptions = {
@@ -43,11 +44,6 @@ export type HttpTriggerRequest = {
 /** `visitor` is for the browser or stranger that sent the request; it never stands in the body. */
 export type HttpTriggerResponse = { status: number; headers: Record<string, string>; body: unknown; visitor?: string }
 
-/** The answer, or what is left of it, belongs to somebody else's conversation. */
-export function answeredElsewhere(text: string): string {
-  return [text.trimEnd(), "Answered in another conversation."].filter(Boolean).join("\n\n")
-}
-
 /** The path under the base that takes requests: the route, or its path prompt template. */
 export function invocationPath(options: AgentHttpOptions): string {
   return options.parser.kind === "path_template" ? options.parser.template : options.route
@@ -61,9 +57,6 @@ export function matchesInvocationPath(path: string, options: AgentHttpOptions): 
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpTriggerResponse =>
   ({ status, headers: { "cache-control": "no-store", ...headers }, body })
-
-const refusals = { offline: [503, "agent offline"], disabled: [403, "trigger disabled"], busy: [429, "agent busy; retry shortly"], payload_too_large: [413, "payload too large"],
-  visitors_refused: [403, "this page takes no messages"], limit_reached: [429, "this page takes no more messages today"] } as const
 
 /** A gateway's rate limit. It counts requests an agent gets: one that is offline, takes no visitors or has had its day's requests gives the request back,
  * so nobody uses up the owner's program's share at a closed page. */

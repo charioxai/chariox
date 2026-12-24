@@ -1,6 +1,8 @@
 import Fastify, {type FastifyRequest, type FastifyReply} from "fastify"
 import {AgentTriggerIngressClient, type AgentTriggerRelayBootstrap} from "@chariox/kernel-client/agent-trigger-ingress-client"
 import {agentTriggerPage} from "@chariox/agent-trigger-gateway/page"
+import {servePageAssets} from "@chariox/agent-trigger-gateway/page-assets"
+import {visitorTicket} from "./hosted-visitor-ticket.js"
 import {invokeAgentTrigger, type TriggerIngressConnection} from "./hosted-agent-trigger-invoke.js"
 import type {TriggerAdmission, TriggerDeployment} from "./agent-trigger-admission.js"
 
@@ -31,10 +33,11 @@ export function buildHostedAgentTriggerServer(options: Options) {
   app.addContentTypeParser("*", {parseAs: "buffer"}, (_request, body, done) => done(null, body))
   const admitted = new WeakMap<FastifyRequest, {row: TriggerDeployment; program: boolean; headers: Record<string, string>; setCookies: string[]}>()
   const limits = new Map<string, {tokens: number; at: number}>()
-  // Reading the page at the base is "read"; any other request may fire the trigger.
+  // Reading the page at the base is "read", asking for a browser's relay ticket is "visit"; any other request may fire the trigger.
   const access = (request: FastifyRequest) => {
     const path = (request.params as {"*"?: string})["*"] ?? ""
     const prefetch = String(request.headers["sec-purpose"] ?? request.headers.purpose ?? "").toLowerCase().includes("prefetch")
+    if (path === "ticket") return "visit"
     return !path && (request.method === "HEAD" || (request.method === "GET" && (prefetch || !request.url.includes("?")))) ? "read" : "operate"
   }
   const metadata = async (request: FastifyRequest, reply: FastifyReply, thumbprint?: string): Promise<Admission | undefined> => {
@@ -77,13 +80,19 @@ export function buildHostedAgentTriggerServer(options: Options) {
   }
   app.addHook("onClose", async () => {limits.clear()})
   app.get("/ready", async () => ({status: "ready"}))
+  // The script is the same for every address. "assets" is no address's name: names are made by the admission service.
+  void app.register(async scripts => servePageAssets(scripts, "/agent-triggers/assets/"))
   for (const url of ["/agent-triggers/:id", "/agent-triggers/:id/", "/agent-triggers/:id/*"]) app.route({method: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], url, logLevel: "silent", exposeHeadRoute: false,
     onRequest: async (request, reply) => {await metadata(request, reply)},
     handler: async (request, reply) => {
       const row = admitted.get(request)!.row, base = `/agent-triggers/${encodeURIComponent(row.id)}/`
       const path = (request.params as {"*"?: string})["*"] ?? ""
       if (["events", "history", "resend"].includes(path)) return reply.code(410).send({error: "Runtime history uses the browser's encrypted kernel connection"})
-      if (access(request) === "read") return reply.header("Cache-Control", "private, no-cache").type("text/html; charset=utf-8").send(agentTriggerPage({alias: "Chariox", online: false, enabled: true, takesVisitors: true, activity: "idle", entries: [], turns: [], nextBefore: null, unconfirmed: [], pictures: []}, base, undefined, {scriptUrl: "/assets/agent-trigger-viewer.js", deploymentId: row.id}))
+      if (path === "ticket") {
+        if (request.method !== "POST") return reply.code(405).header("Allow", "POST").send({error: "use POST"})
+        return reply.header("Cache-Control", "no-store").send(await visitorTicket(request.body, row, async thumbprint => (await metadata(request, reply, thumbprint))?.bootstrap))
+      }
+      if (access(request) === "read") return reply.header("Cache-Control", "private, no-cache").type("text/html; charset=utf-8").send(agentTriggerPage({alias: "Chariox", online: false, enabled: true, takesVisitors: true, activity: "idle", entries: [], turns: [], nextBefore: null, unconfirmed: [], pictures: []}, base, undefined, "/agent-triggers/assets/public-viewer.js"))
       const now = performance.now(), limit = limits.get(row.id) ?? {tokens: 3, at: now}
       limit.tokens = Math.min(3, limit.tokens + Math.max(0, now - limit.at) / 10_000); limit.at = now
       if (!limits.has(row.id) && limits.size >= MAX_LIMIT_BUCKETS) {

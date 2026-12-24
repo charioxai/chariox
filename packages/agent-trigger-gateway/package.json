@@ -8,6 +8,8 @@
     ".": "./dist/agent-trigger-client.js",
     "./server": "./dist/agent-trigger-server.js",
     "./page": "./dist/agent-trigger-page.js",
+    "./page-assets": "./dist/agent-trigger-assets.js",
+    "./visitor-pages": "./dist/agent-trigger-visitor-pages.js",
     "./raw-body-parsers": "./dist/publication-raw-body-parsers.js",
     "./publication-parser": "./dist/publication-parser.js",
     "./http-trigger": "./dist/agent-trigger-http.js",
@@ -22,6 +24,7 @@
     "lint": "pnpm --filter @chariox/transcript-view run build && tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@chariox/kernel-client": "workspace:*",
     "@chariox/transcript-view": "workspace:*",
     "fastify": "^5.1.0"
   },
