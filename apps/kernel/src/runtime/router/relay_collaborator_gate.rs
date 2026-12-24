@@ -49,6 +49,15 @@ impl CommandRouter {
         })
     }
 
+    /// Whether visitors' tickets of this realm are for this kernel: only the Cloud account it is
+    /// linked to gives them out. A kernel without Cloud has no public address.
+    pub(crate) fn takes_visitors_of_realm(&self, realm_id: &str) -> bool {
+        crate::runtime::cloud_relay_control::active_cloud_profile(
+            &self.config_projection.snapshot(),
+        )
+        .is_some_and(|profile| profile.realm_id == realm_id)
+    }
+
     /// Whether a relay client acts for this kernel's owner rather than as a Room collaborator.
     pub(crate) fn relay_caller_acts_for_owner(&self, caller: &KernelCaller) -> bool {
         let config = self.config_projection.snapshot();

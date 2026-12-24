@@ -6,6 +6,11 @@ pub(in crate::transport::relay_client) struct PreparedDaemonRequest {
     pub(super) client_public_key: String,
     pub(super) daemon_private_key: String,
     pub(super) caller_identity: Option<RelayCallerIdentity>,
+    /// Somebody at an agent's public address: the address and their browser's key.
+    pub(super) visitor: Option<(
+        crate::runtime::state::agent_trigger_public::PublicAddress,
+        String,
+    )>,
     pub(super) encrypted_request: EncryptedRelayPayload,
     pub(super) request_memory: request_limits::RequestMemoryGuard,
     /// The request came with its bytes as bytes (`framed_plaintext`): the answer goes out that way.
@@ -163,6 +168,22 @@ pub(in crate::transport::relay_client) fn prepare_daemon_request(
             false,
         ))
     })?;
+    // Before anything is reserved, ordered or looked up for it.
+    let visitor = match caller_identity.as_ref() {
+        Some(identity) if super::super::trigger_visitor::is_visitor(Some(identity)) => {
+            let request = match &message {
+                ParsedRelayClientMessage::Request(request) if request.on_behalf_of.is_none() => {
+                    Some(&request.request)
+                }
+                _ => None,
+            };
+            Some(
+                super::super::trigger_visitor::admit(identity, &encrypted_request, request)
+                    .map_err(refusal)?,
+            )
+        }
+        _ => None,
+    };
     request_limits::validate_kind(&message, json.len()).map_err(refusal)?;
     drop(json);
     Ok(PreparedDaemonRequest {
@@ -170,6 +191,7 @@ pub(in crate::transport::relay_client) fn prepare_daemon_request(
         client_public_key: decrypted.sender_public_key,
         daemon_private_key,
         caller_identity,
+        visitor,
         encrypted_request,
         request_memory,
         framed,
@@ -240,6 +262,7 @@ mod tests {
                 user_id: Some("owner".into()),
                 public_key_thumbprint: None,
             }),
+            visitor: None,
         }
     }
     #[test]

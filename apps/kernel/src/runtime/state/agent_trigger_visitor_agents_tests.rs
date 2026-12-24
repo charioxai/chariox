@@ -307,6 +307,43 @@ async fn a_visitors_agent_has_no_tool_of_this_computer() {
     );
 }
 
+/// An assistant's Room has no second agent. The visitor is told that the page takes no messages, not
+/// that the agent is offline, and the owner's program is still served.
+#[tokio::test]
+async fn an_assistants_address_refuses_visitors_and_serves_programs() {
+    let desk = Desk::open(AgentTriggerBusyPolicy::Queue).await;
+    {
+        let mut sessions = desk.runtime.owned.session_store.write();
+        let mut room = sessions.get_session(&desk.session).unwrap();
+        room.set_assistant(Some(crate::session::SessionAssistant::new(
+            "Assistant".into(),
+        )));
+        sessions.restore_session(room);
+    }
+    let LocalDaemonResponse::AgentTriggerInvoked { invocation } = desk
+        .runtime
+        .invoke_agent_trigger(
+            InvokeAgentTriggerRequest {
+                session_id: desk.session.clone(),
+                trigger_id: desk.trigger.clone(),
+                input: serde_json::json!({ "prompt": "a stranger's words" }),
+                http: None,
+                visitor: Some(String::new()),
+            },
+            "local",
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the request is answered")
+    };
+    assert_eq!(invocation, AgentTriggerInvocation::VisitorsRefused);
+    assert!(!desk.page(None, None).await.takes_visitors);
+    desk.send(None, "the owner's program").await;
+    let agents = &desk.runtime.owned.agent_store;
+    assert_eq!(agents.get_session_agents(&desk.session).len(), 1);
+}
+
 /// Every way that would take a visitor's request or conversation out of its place.
 #[tokio::test]
 async fn a_visitors_agent_is_not_copied_or_moved() {

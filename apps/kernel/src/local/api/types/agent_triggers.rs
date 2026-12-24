@@ -116,6 +116,10 @@ pub struct UpdateAgentTriggerRequest {
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// Protocol 1095: strangers may open this HTTP trigger's public address. Only a person at
+    /// their own client opens it; anyone who may change the trigger can shut it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_to_everybody: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +178,8 @@ pub enum AgentTriggerInvocation {
     /// Protocol 1079: this agent cannot be kept apart from its owner's files, so it answers no
     /// visitor. A program is never refused this way.
     VisitorsRefused,
+    /// Protocol 1095: strangers have sent this address all the requests it takes in one day.
+    LimitReached,
     /// The input does not match the trigger's input schema; nothing was delivered.
     InvalidInput {
         message: String,

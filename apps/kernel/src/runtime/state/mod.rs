@@ -434,6 +434,7 @@ struct KernelRuntimeOwnedState {
     >,
     pending_provider_launch_focus_generations: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     trigger_resend_claims: agent_trigger_runtime_state::TriggerResendClaims,
+    public_visits: Arc<std::sync::Mutex<agent_trigger_public::PublicVisits>>,
     workflow_provider_launch_lock: Arc<std::sync::Mutex<()>>,
     workflow_instance_provision_lock: Arc<std::sync::Mutex<()>>,
     workflow_entry_claims: workflow_queue_durable::WorkflowEntryClaims,
@@ -718,6 +719,7 @@ mod agent_trigger_gateway;
 mod agent_trigger_http;
 mod agent_trigger_notification;
 mod agent_trigger_notification_availability;
+pub(crate) mod agent_trigger_public;
 mod agent_trigger_runtime_state;
 mod agent_trigger_visitor_agents;
 mod agent_trigger_visitors;
@@ -1528,6 +1530,7 @@ impl KernelRuntimeState {
                     BTreeMap::new(),
                 )),
                 trigger_resend_claims: Default::default(),
+                public_visits: Default::default(),
                 workflow_provider_launch_lock: Arc::new(std::sync::Mutex::new(())),
                 workflow_instance_provision_lock: Arc::new(std::sync::Mutex::new(())),
                 workflow_entry_claims: workflow_queue_durable::WorkflowEntryClaims::default(),

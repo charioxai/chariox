@@ -548,6 +548,11 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                         )
                 })
                 | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
+                // Strangers on the internet would then write to the owner's agent, on their account.
+                | LocalDaemonRequest::UpdateAgentTrigger(crate::local::UpdateAgentTriggerRequest {
+                    open_to_everybody: Some(true),
+                    ..
+                })
                 // Single-entry credential fetches can carry literal injection headers; listing
                 // returns metadata only (and external_response redacts literal headers/keys).
                 | LocalDaemonRequest::GetCredential(_)
@@ -585,6 +590,23 @@ fn owner_vault_is_not_a_kernel_access_operation() {
     assert!(restricted_request(&LocalDaemonRequest::OwnerVault(
         crate::local::OwnerVaultRequest::Reveal { id: "entry".into() }
     )));
+}
+
+#[cfg(test)]
+#[test]
+fn opening_an_address_to_everybody_is_kept_from_agents_and_closing_it_is_not() {
+    for (open, restricted) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let request =
+            LocalDaemonRequest::UpdateAgentTrigger(crate::local::UpdateAgentTriggerRequest {
+                session_id: "room".into(),
+                trigger_id: "trigger".into(),
+                busy_policy: None,
+                prompt: None,
+                enabled: None,
+                open_to_everybody: open,
+            });
+        assert_eq!(restricted_request(&request), restricted, "{open:?}");
+    }
 }
 
 #[cfg(test)]

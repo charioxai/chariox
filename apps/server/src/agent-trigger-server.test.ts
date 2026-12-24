@@ -89,6 +89,17 @@ test("row 1860: where an agent answers no visitor the page says so and takes not
   } finally { await f.app.close() }
 })
 
+test("row 2091: an address that had its day's requests says so and does not use up the program's share", async () => {
+  const f = await fixture()
+  try {
+    f.refuse({ status: "limit_reached" })
+    for (let i = 0; i < 8; i++) {
+      const sent = await f.browser().request({ method: "POST", url: "/local-test/send", payload: { prompt: "HELLO" }, headers: { accept: "application/json" } })
+      assert.deepEqual([sent.statusCode, sent.json()], [429, { error: "this page takes no more messages today" }])
+    }
+  } finally { await f.app.close() }
+})
+
 test("row 1855: two visitors each get their own requests and answers, on the first load, after a reload and with a late answer", async () => {
   const f = await fixture()
   try {

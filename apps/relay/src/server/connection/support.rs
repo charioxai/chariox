@@ -67,6 +67,41 @@ pub(super) struct ClientPacketPeer<'a> {
     pub expected_daemon_public_key: Option<&'a str>,
 }
 
+/// Whether the kernel said that it knows visitors; see [`crate::auth::VISITOR_CAPABILITY`].
+pub(super) fn takes_visitors(registry: &RelayRegistry, daemon_key: &DaemonKey) -> bool {
+    registry
+        .daemons
+        .get(daemon_key)
+        .is_some_and(|registration| {
+            registration
+                .capabilities
+                .iter()
+                .any(|capability| capability == crate::auth::VISITOR_CAPABILITY)
+        })
+}
+
+/// A visitor's page asks and is answered: it never listens to a kernel, and its requests stop when
+/// the kernel behind the address is replaced by one that does not know visitors.
+async fn visitor_refusal(
+    envelope: &RelayEnvelope,
+    registry: &Arc<RwLock<RelayRegistry>>,
+    peer_addr: SocketAddr,
+) -> Option<&'static str> {
+    let registry = registry.read().await;
+    let peer = registry.peers.get(&peer_addr)?;
+    if peer.identity.as_ref()?.subject_kind != RelaySubjectKind::Visitor {
+        return None;
+    }
+    if !matches!(envelope, RelayEnvelope::ClientRequest { .. }) {
+        return Some("a visitor may only send requests");
+    }
+    let known = peer
+        .client_daemon_key
+        .as_ref()
+        .is_none_or(|key| !registry.daemons.contains_key(key) || takes_visitors(&registry, key));
+    (!known).then_some(crate::protocol::VISITORS_NOT_SUPPORTED_REASON)
+}
+
 /// MP-11: initial535 may bind only the previously admitted home key. Keep
 /// that check in the same transaction that selects the subscription sender.
 pub(super) async fn handle_client_packet_route_envelope_with_target_pin(
@@ -82,6 +117,10 @@ pub(super) async fn handle_client_packet_route_envelope_with_target_pin(
         peer_addr,
         expected_daemon_public_key,
     } = peer;
+    if let Some(reason) = visitor_refusal(&envelope, registry, peer_addr).await {
+        send_close(outgoing_tx, reason.to_string());
+        return Ok(ConnectionAction::Break);
+    }
     match envelope {
         RelayEnvelope::ClientRequest {
             request_id,
@@ -1604,7 +1643,7 @@ pub(super) fn validate_registration_identity(
         // Hosted kernels and slice workers register with their KERNEL token.
         RelaySubjectKind::Machine => false,
         RelaySubjectKind::Service => true,
-        RelaySubjectKind::Client => false,
+        RelaySubjectKind::Client | RelaySubjectKind::Visitor => false,
     };
     if !subject_matches {
         return Err("relay token subject does not match daemon registration");

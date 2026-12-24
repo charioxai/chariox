@@ -187,13 +187,28 @@ impl KernelRuntimeState {
             caller_user_id,
             "update agent trigger",
         )?;
-        let trigger = self.owned.session_store.write().update_agent_trigger(
-            &request.session_id,
-            &request.trigger_id,
-            request.busy_policy,
-            request.prompt,
-            request.enabled,
-        )?;
+        let trigger = {
+            let mut store = self.owned.session_store.write();
+            // The change is taken or refused as a whole, so what cannot be opened is said first.
+            if request.open_to_everybody == Some(true) {
+                store.require_trigger_address(&request.session_id, &request.trigger_id)?;
+            }
+            let updated = store.update_agent_trigger(
+                &request.session_id,
+                &request.trigger_id,
+                request.busy_policy,
+                request.prompt,
+                request.enabled,
+            )?;
+            match request.open_to_everybody {
+                Some(open) => store.open_agent_trigger_to_everybody(
+                    &request.session_id,
+                    &request.trigger_id,
+                    open,
+                )?,
+                None => updated,
+            }
+        };
         let session = self
             .owned
             .persist_agent_trigger_session(&request.session_id, "agent_trigger_updated")?;
@@ -3628,6 +3643,7 @@ pub(super) mod tests {
                             busy_policy: None,
                             prompt: None,
                             enabled: Some(enabled),
+                            open_to_everybody: None,
                         },
                         owner.owner_user_id(),
                     )
@@ -3673,6 +3689,7 @@ pub(super) mod tests {
                         busy_policy: Some(AgentTriggerBusyPolicy::Queue),
                         prompt: None,
                         enabled: None,
+                        open_to_everybody: None,
                     },
                     owner.owner_user_id(),
                 )
@@ -3696,6 +3713,7 @@ pub(super) mod tests {
                             busy_policy: None,
                             prompt: None,
                             enabled: Some(enabled),
+                            open_to_everybody: None,
                         },
                         owner.owner_user_id(),
                     )

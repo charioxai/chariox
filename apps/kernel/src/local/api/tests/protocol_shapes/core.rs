@@ -365,6 +365,7 @@ fn local_daemon_protocol_agent_trigger_shape_is_versioned() {
         busy_policy: Some(crate::session::AgentTriggerBusyPolicy::Queue),
         prompt: None,
         enabled: Some(false),
+        open_to_everybody: None,
     });
     let delete = LocalDaemonRequest::DeleteAgentTrigger(crate::local::DeleteAgentTriggerRequest {
         session_id: "session-1".into(),
@@ -1466,6 +1467,27 @@ fn local_daemon_protocol_http_agent_trigger_shape_is_versioned() {
         })
         .unwrap(),
         serde_json::json!({"AgentTriggerInvoked":{"invocation":{"status":"visitors_refused"}}})
+    );
+    assert_eq!(
+        serde_json::to_value(LocalDaemonResponse::AgentTriggerInvoked {
+            invocation: crate::local::AgentTriggerInvocation::LimitReached,
+        })
+        .unwrap(),
+        serde_json::json!({"AgentTriggerInvoked":{"invocation":{"status":"limit_reached"}}})
+    );
+    assert_eq!(
+        serde_json::to_value(LocalDaemonRequest::UpdateAgentTrigger(
+            crate::local::UpdateAgentTriggerRequest {
+                session_id: "s1".into(),
+                trigger_id: "t1".into(),
+                busy_policy: None,
+                prompt: None,
+                enabled: None,
+                open_to_everybody: Some(true),
+            }
+        ))
+        .unwrap(),
+        serde_json::json!({"UpdateAgentTrigger":{"session_id":"s1","trigger_id":"t1","open_to_everybody":true}})
     );
     for refused in [
         None,

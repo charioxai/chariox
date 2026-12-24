@@ -193,6 +193,8 @@ export type AgentTrigger = {
   last_fired_at_ms?: number | null
   last_outcome?: "started" | "queued" | "steered" | "coalesced" | null
   last_error?: string | null
+  /** Protocol 1095: strangers may open this HTTP trigger's public address. Left out while it is off. */
+  open_to_everybody?: boolean
 }
 
 /** Protocol 901: a trigger firing the provider did not confirm; the person can resend it once. */

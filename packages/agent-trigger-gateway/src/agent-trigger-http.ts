@@ -12,7 +12,7 @@ export type AgentHttpOptions = {
 }
 /** `visitor` names whoever sent the request: the kernel answers a read about it only to them. */
 export type Invocation = { status: "accepted"; prompt_id: string; outcome: "started" | "queued" | "steered"; visitor: string }
-  | { status: "offline" | "disabled" | "busy" | "payload_too_large" | "visitors_refused" }
+  | { status: "offline" | "disabled" | "busy" | "payload_too_large" | "visitors_refused" | "limit_reached" }
   | { status: "invalid_input"; message: string }
 export type TriggerReply = { status: "pending" } | { status: "completed"; text: string } | { status: "answered_elsewhere"; text: string } | { status: "failed"; message: string }
 export type HttpBody = { body_base64: string; content_type: string }
@@ -63,13 +63,13 @@ const json = (status: number, body: unknown, headers: Record<string, string> = {
   ({ status, headers: { "cache-control": "no-store", ...headers }, body })
 
 const refusals = { offline: [503, "agent offline"], disabled: [403, "trigger disabled"], busy: [429, "agent busy; retry shortly"], payload_too_large: [413, "payload too large"],
-  visitors_refused: [403, "this page takes no messages"] } as const
+  visitors_refused: [403, "this page takes no messages"], limit_reached: [429, "this page takes no more messages today"] } as const
 
-/** A gateway's rate limit. It counts requests an agent gets: one that is offline or takes no visitors gives the request back,
+/** A gateway's rate limit. It counts requests an agent gets: one that is offline, takes no visitors or has had its day's requests gives the request back,
  * so nobody uses up the owner's program's share at a closed page. */
 export type RateLimit = { admit(): boolean; refund(): void }
 const unlimited: RateLimit = { admit: () => true, refund: () => {} }
-export const givesBack = (status: Invocation["status"]): boolean => status === "offline" || status === "visitors_refused"
+export const givesBack = (status: Invocation["status"]): boolean => status === "offline" || status === "visitors_refused" || status === "limit_reached"
 
 /** One HTTP firing: method, route and parser as configured, then an async or sync response. */
 export async function invokeHttpTrigger(request: HttpTriggerRequest, kernel: HttpTriggerKernel, base: string, limit: RateLimit = unlimited,

@@ -28,6 +28,10 @@ impl KernelRuntimeOwnedState {
         &self,
         agent: &AgentInstance,
     ) -> Result<Option<String>, DaemonError> {
+        // Its Room holds no second agent, so the page says so before anybody writes.
+        if self.is_assistant_agent(agent) {
+            return Ok(Some("an assistant answers only its owner".into()));
+        }
         #[cfg(test)]
         if tests::OWN_AGENT_ROOMS
             .lock()

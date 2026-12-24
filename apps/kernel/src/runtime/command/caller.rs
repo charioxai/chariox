@@ -8,6 +8,9 @@ use crate::session::DEFAULT_LOCAL_USER_ID;
 
 use super::KernelCommand;
 
+/// Nobody's user id: whoever opened an agent's public address owns nothing on this kernel.
+const PUBLIC_VISITOR_USER_ID: &str = "public-visitor";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelCommandSource {
@@ -127,11 +130,18 @@ impl KernelCaller {
                 Some(identity.subject.clone()),
             ),
             RelaySubjectKind::Service => (KernelCallerKind::HostedService, None, None),
+            // Answered in `relay_client::trigger_visitor` alone. Should such an identity ever get
+            // here, it is a client that owns nothing: without a user it would count as "local".
+            RelaySubjectKind::Visitor => (KernelCallerKind::RemoteClient, None, None),
+        };
+        let user_id = match identity.subject_kind {
+            RelaySubjectKind::Visitor => Some(PUBLIC_VISITOR_USER_ID.to_string()),
+            _ => identity.user_id,
         };
         Self {
             caller_id: identity.subject,
             caller_kind,
-            user_id: identity.user_id,
+            user_id,
             client_id,
             machine_id,
             realm_id: Some(identity.realm_id),
@@ -151,7 +161,9 @@ pub(crate) fn relay_connection_class(
 ) -> KernelConnectionClass {
     match identity.map(|identity| (identity.subject_kind, identity.user_id.is_some())) {
         Some((RelaySubjectKind::Client, true)) => KernelConnectionClass::Terminal,
-        Some((RelaySubjectKind::Client, false)) | None => KernelConnectionClass::Unauthenticated,
+        Some((RelaySubjectKind::Client, false) | (RelaySubjectKind::Visitor, _)) | None => {
+            KernelConnectionClass::Unauthenticated
+        }
         Some((
             RelaySubjectKind::Kernel | RelaySubjectKind::Machine | RelaySubjectKind::Service,
             _,
