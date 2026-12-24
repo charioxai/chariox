@@ -511,6 +511,28 @@ fn row1053_gemini_live_codec_encodes_and_parses_audio_guidance_barge_in_and_tool
         .unwrap()
         .contains("Say Monday works."));
 
+    // Gemini writes a marker for a sound that is no word: the caller did not say it (row 1845).
+    for (text, words) in [
+        ("<noise>", None),
+        ("<noise> Two, <noise>please.", Some(" Two, please.")),
+        ("3 < 5 and 5 > 3", Some("3 < 5 and 5 > 3")),
+        ("<", Some("<")),
+    ] {
+        let frame = serde_json::json!({"serverContent": {"inputTranscription": {"text": text}}});
+        let expected: Vec<_> = words
+            .map(|words: &str| DuplexEvent::TranscriptDelta {
+                role: "user".into(),
+                text: words.into(),
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(
+            GeminiLiveCodec::parse_server_frame(&frame.to_string()),
+            expected,
+            "{text}"
+        );
+    }
+
     let audio_b64 = base64::engine::general_purpose::STANDARD.encode([1_u8, 2, 3, 4]);
     let combined = serde_json::json!({
         "serverContent": {

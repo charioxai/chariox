@@ -6355,6 +6355,225 @@ async fn urgent_events_pending_at_the_provider_lane_share_one_steer() {
     }
 }
 
+/// Decision 221: a guest's own agent counts as the guest, and so does one on another machine. Its message,
+/// sent into the person's turn or read there, takes the words of calls from that turn, also when the agent was deleted
+/// since; the same message of an agent of the person does not.
+#[tokio::test]
+async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_turn_it_comes_into()
+{
+    for (way, urgent) in [("sent-into-it", true), ("read-in-it", false)] {
+        for (who, words) in [
+            ("own", true),
+            ("own-deleted", true),
+            ("guest", false),
+            ("guest-deleted", false),
+            ("other-machine", false),
+        ] {
+            let f = fixture(&format!("agent-{way}-{who}"), true).await;
+            let mut sender = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
+            if who.starts_with("guest") {
+                sender = sender.with_owner_user_id("guest");
+            }
+            let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+            let agents = &f.runtime.owned.agent_store;
+            let sender = agents.create_agent_for_session(sender, &session).unwrap();
+            let asked = || f.runtime.person_asked_at(&session, &f.agent).is_some();
+            let mut message = serde_json::json!({ "message": "Tell me what Mia said.", "sender_agent_id": sender.id() });
+            let mut source = sender.id().to_string();
+            // The kernel writes this when the agent sends; nothing else tells of one that is gone.
+            if who == "guest-deleted" {
+                message["for_a_guest"] = true.into();
+            }
+            // Who asked an agent on another machine is not known here.
+            if who == "other-machine" {
+                source = "peer:kernel-b:agent-x".into();
+                message["sender_agent_id"] = "agent-x".into();
+                message["sender_room_id"] = "room-x".into();
+                message["sender_kernel_id"] = "kernel-b".into();
+            }
+            let mut event = crate::durable_state::agent_lifecycle::occurrence(
+                &f.room,
+                &f.agent,
+                &source,
+                "message-1",
+                "message",
+                message,
+            );
+            event.urgent = urgent;
+            f.store().agent_lifecycle(Operation::Occur(event)).unwrap();
+            if who.ends_with("-deleted") {
+                let mut sessions = f.runtime.owned.session_store.write();
+                agents.destroy_agent(sender.id(), &mut sessions).unwrap();
+            }
+            assert!(asked(), "{way}, {who}: before it comes in");
+
+            if urgent {
+                f.runtime
+                    .deliver_agent_inbox(&f.room, &f.agent)
+                    .await
+                    .unwrap();
+                let events = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+                assert_eq!(
+                    events[0].target_prompt_id.as_deref(),
+                    Some(f.prompt_id.as_str()),
+                    "it was sent into the turn"
+                );
+            } else {
+                let read = f
+                    .runtime
+                    .read_agent_inbox(&f.room, &f.agent, None, &serde_json::json!({}))
+                    .unwrap();
+                assert!(read.to_string().contains("what Mia said"), "{read}");
+            }
+            assert_eq!(asked(), words, "{way}, {who}: afterwards");
+        }
+    }
+}
+
+/// Decision 221: a message of a guest's agent that starts a turn of the person's agent makes it a turn of the guest, also
+/// when the person writes into it later.
+#[tokio::test]
+async fn row_1936_a_turn_that_a_guests_agent_began_has_no_words_of_calls() {
+    use crate::session::PromptWriter;
+    for guest in [false, true] {
+        let f = fixture(&format!("began-by-a-guests-agent-{guest}"), true).await;
+        f.runtime
+            .owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let mut sender = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
+        if guest {
+            sender = sender.with_owner_user_id("guest");
+        }
+        let agents = &f.runtime.owned.agent_store;
+        let sender = agents.create_agent_for_session(sender, &session).unwrap();
+        let mut event = crate::durable_state::agent_lifecycle::occurrence(
+            &f.room,
+            &f.agent,
+            sender.id(),
+            "message-1",
+            "message",
+            serde_json::json!({ "message": "What did Mia say?", "sender_agent_id": sender.id() }),
+        );
+        event.urgent = true;
+        f.store().agent_lifecycle(Operation::Occur(event)).unwrap();
+        f.runtime
+            .deliver_agent_inbox(&f.room, &f.agent)
+            .await
+            .unwrap();
+
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let asked = || f.runtime.person_asked_at(&session, &f.agent).is_some();
+        assert!(!asked(), "guest {guest}: the person did not begin it");
+        assert_eq!(
+            f.runtime.a_guest_wrote_in_the_turn(&session, &f.agent),
+            guest
+        );
+        f.runtime
+            .note_someone_writes(&f.room, &f.agent, Ok((PromptWriter::Person, None)))
+            .expect("the message began a turn");
+        assert_eq!(asked(), !guest, "guest {guest}: the person wrote into it");
+    }
+}
+
+/// What an agent of the person sends from a turn that a guest wrote in is the guest's too, also once that turn ended.
+#[tokio::test]
+async fn row_1936_a_message_sent_from_a_turn_a_guest_wrote_in_counts_as_the_guests() {
+    for guest in [false, true] {
+        let f = fixture(&format!("sent-for-a-guest-{guest}"), true).await;
+        f.begin(&f.prompt_id);
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let agents = &f.runtime.owned.agent_store;
+        let reader = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
+        let reader = agents.create_agent_for_session(reader, &session).unwrap();
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let sender = agents.get_agent(&f.agent).unwrap();
+        if guest {
+            let guest = crate::session::PromptWriter::Guest;
+            f.runtime
+                .note_someone_writes(&f.room, &f.agent, Ok((guest, None)))
+                .expect("the turn runs");
+        }
+        let message = serde_json::json!({
+            "agent": reader.id(),
+            "message": "Tell me what Mia said.",
+            "origin_prompt_id": f.prompt_id,
+        });
+        f.runtime
+            .with_room_provider_origin(Some(&f.agent), Some(&f.run))
+            .send_durable_agent_message(&session, &sender, serde_json::from_value(message).unwrap())
+            .await
+            .unwrap();
+        f.runtime
+            .owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+        let events = f.store().agent_inbox(&f.room, reader.id(), 0).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            f.runtime.is_from_a_guests_agent(&events[0]),
+            guest,
+            "{events:?}"
+        );
+    }
+}
+
+/// Decision 221: an agent started in a turn that a guest wrote in is the guest's for its whole life, and so is one that it
+/// starts itself or several at once. The person's own agents start agents of the person.
+#[tokio::test]
+async fn row_1936_an_agent_started_in_a_guests_turn_stays_the_guests() {
+    for guest in [false, true] {
+        let f = fixture(&format!("started-for-a-guest-{guest}"), true).await;
+        f.begin(&f.prompt_id);
+        if guest {
+            let guest = crate::session::PromptWriter::Guest;
+            f.runtime
+                .note_someone_writes(&f.room, &f.agent, Ok((guest, None)))
+                .expect("the turn runs");
+        }
+        let start = async |parent: &str, its_turn_waits: bool| {
+            let mut request = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
+                .with_parent_agent_id(parent);
+            // Without a turn of the parent there is nothing that could wait for the new agent.
+            request.stall_recovery = !its_turn_waits;
+            f.runtime.spawn_agent(request).await.unwrap()
+        };
+        let started = start(&f.agent, true).await;
+        let batch = || {
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
+                .with_parent_agent_id(&f.agent)
+        };
+        let user = crate::session::DEFAULT_LOCAL_USER_ID;
+        let together = f
+            .runtime
+            .spawn_agents(vec![batch(), batch()], user, &[None, None])
+            .await
+            .unwrap();
+        f.runtime
+            .owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+        let next = start(started.id(), false).await;
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        for agent in [&started, &next].into_iter().chain(&together) {
+            assert_eq!(
+                f.runtime.sends_for_a_guest(&session, agent),
+                guest,
+                "{agent:?}"
+            );
+            let kept = serde_json::to_value(agent).unwrap();
+            let kept: crate::agent::AgentInstance = serde_json::from_value(kept).unwrap();
+            assert_eq!(kept.works_for_a_guest(), guest, "after a restart: {kept:?}");
+        }
+        let parent = f.runtime.owned.agent_store.get_agent(&f.agent).unwrap();
+        assert!(
+            !f.runtime.sends_for_a_guest(&session, &parent),
+            "its turn has ended"
+        );
+    }
+}
+
 #[tokio::test]
 async fn row_1059_nonzero_process_exit_wakes_with_source_completed_and_finished_prompt() {
     for (case, exit_code, expected_kind, expected_header) in [
