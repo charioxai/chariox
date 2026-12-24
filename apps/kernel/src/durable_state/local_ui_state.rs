@@ -117,7 +117,7 @@ fn put_together(
             }
         }
         for draft in theirs.drafts {
-            if state.drafts.iter().any(|own| *own == draft) {
+            if state.drafts.contains(&draft) {
                 continue;
             }
             // Two different texts for one place: only one can be shown there.
