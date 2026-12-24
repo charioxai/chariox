@@ -772,6 +772,7 @@ impl VoiceOwner {
                     .unwrap();
                 assert!(request.starts_with("reopen "), "request: {request:?}");
                 seen.push(std::fs::read_to_string(&profile).unwrap().trim().to_owned());
+                std::fs::write(profile.with_file_name("reopens"), seen.len().to_string()).unwrap();
                 match reply {
                     Some(reply) => (&client).write_all(reply).unwrap(),
                     None => held.push(client),
@@ -906,7 +907,13 @@ async fn hangup_goes_through_while_a_route_change_waits_on_the_voice_stream() {
         let id = id.clone();
         tokio::spawn(async move { service.set_audio_route(&id, false, true).await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The route change waits on the voice stream once it has asked for it, however long it took to get there.
+    let asked = phone.dir.path().join("reopens");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !asked.exists() {
+        assert!(std::time::Instant::now() < deadline, "no voice reopen");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     let ended = service.hangup(&id, person()).await.unwrap();
     assert!(matches!(ended.state, crate::local::CallState::Ended { .. }));
     assert!(routing.await.unwrap().is_err());
