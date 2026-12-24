@@ -1,5 +1,6 @@
 """MP-08 / MP-11: Room helpers bind the private bus and reuse native admission."""
 import importlib.util
+import io
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -66,18 +67,20 @@ class RoomProtectionTests(unittest.TestCase):
             def __init__(self, name, uid, stat_text):
                 self.name = name
                 self._uid = uid
-                self._stat_text = stat_text
+                self._stat = stat_text.encode(errors='surrogateescape')
             def stat(self):
                 return SimpleNamespace(st_uid=self._uid)
             def __truediv__(self, child):
                 assert child == 'stat'
-                return SimpleNamespace(read_text=lambda: self._stat_text)
+                return SimpleNamespace(read_text=lambda **options: io.TextIOWrapper(io.BytesIO(self._stat), **options).read())
 
         entries = [
             FakeProcEntry('²', 1001, valid_stat),
             FakeProcEntry('1', 1001, valid_stat),
             FakeProcEntry('41', 1001, '41 (dying'),
             FakeProcEntry('42', 1001, valid_stat),
+            # A name with a byte that is not UTF-8: the process still belongs to the list.
+            FakeProcEntry('43', 1001, valid_stat.replace('app', '\udcff')),
         ]
         with patch.object(module.os, 'getuid', return_value=1001), \
              patch.dict(module.os.environ, {'CHARIOX_SLICE_ID': 'slice'}, clear=True), \
@@ -86,7 +89,7 @@ class RoomProtectionTests(unittest.TestCase):
              patch.object(module.os, 'read', return_value=b'unix:path=/tmp/chariox'), \
              patch.object(module.os, 'close') as close, \
              patch.object(module.Path, 'iterdir', return_value=entries):
-            self.assertEqual(module.binding(), [{'pid': 42, 'started': '987654'}])
+            self.assertEqual(module.binding(), [{'pid': 42, 'started': '987654'}, {'pid': 43, 'started': '987654'}])
             close.assert_called_once_with(88)
 
 

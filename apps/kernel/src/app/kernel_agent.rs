@@ -3,6 +3,9 @@ use crate::session::PromptQueueItem;
 
 mod prompt_commands;
 
+#[cfg(test)]
+pub(crate) use prompt_commands::BEFORE_QUEUE_COMMIT;
+
 pub(crate) struct KernelAgentService<'a> {
     app: &'a mut DaemonApp,
 }

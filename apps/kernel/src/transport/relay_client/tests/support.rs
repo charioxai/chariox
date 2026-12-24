@@ -153,6 +153,32 @@ pub(super) async fn wait_for_daemon_registration(
     panic!("daemon `{daemon_id}` did not register with relay");
 }
 
+/// The id of the home's turn for a prompt submitted after a turn that has just ended. The prompt
+/// is queued when the home is still storing that end, and starts right after it.
+pub(super) async fn next_home_turn(
+    home: &Mutex<DaemonApp>,
+    session_id: &str,
+    agent_id: &str,
+    text: &str,
+) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let active = home
+            .lock()
+            .await
+            .prompt_owner_active_prompt_for_agent(session_id, agent_id)
+            .unwrap();
+        if let Some(prompt) = active.filter(|prompt| prompt.prompt().trim() == text) {
+            return prompt.id().to_string();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prompt `{text}` becomes the agent's turn"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
 pub(super) async fn wait_for_active_interaction(
     app: Arc<Mutex<DaemonApp>>,
     session_id: &str,
