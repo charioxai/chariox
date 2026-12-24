@@ -462,11 +462,12 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 )
                 .map_err(sql)?;
                 super::replies::read_in_turn(tx, &room, &agent, sequence, reader.as_ref())?;
-                // One that is only read while it waits for a turn of its own still gets that turn.
+                // The turn it was delivered to has read it now. One still on its way can be refused,
+                // and one that waits for a turn of its own still gets that turn.
                 if let Some(event) = find_event(tx, &room, &agent, sequence)?
-                    .filter(|e| matches!(e.state.as_str(), "submitting" | "uncertain" | "accepted"))
+                    .filter(|event| event.state == "accepted")
                 {
-                    super::wait_takeovers::end_read(tx, &event, reader.as_ref())?;
+                    super::wait_takeovers::end_got(tx, &event, None)?;
                 }
             }
             Ok(Outcome::Saved)
@@ -684,6 +685,10 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             if e.state == "accepted" {
                 super::unread_steers::revert_late_receipt(tx, &mut e, target_ended)?;
             }
+            // A steer its turn has not read yet can still go back to pending.
+            if e.state == "accepted" && super::unread_steers::shown(tx, e.sequence)? {
+                super::wait_takeovers::end_got(tx, &e, None)?;
+            }
             // A definite rejection may put a message back in the queue after the deadline's
             // first pass. Settle that message before another worker can try to deliver it.
             if e.kind == "message" && e.state == "pending" {
@@ -770,9 +775,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 return Ok(Outcome::Event(e));
             }
             if !already_handled {
-                if e.state != "acknowledged" {
-                    super::wait_takeovers::end_read(tx, &e, reader.as_ref())?;
-                }
+                super::wait_takeovers::end_got(tx, &e, reader.as_ref())?;
                 e.state = if handled { "handled" } else { "acknowledged" }.into();
                 save_event(tx, &e)?;
                 super::wakes::record_delivery(tx, &e)?;

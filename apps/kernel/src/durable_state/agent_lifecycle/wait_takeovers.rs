@@ -40,11 +40,13 @@ pub(super) fn began(tx: &Transaction<'_>, earlier: &str, task: &str) -> Result<b
     .map_err(sql)
 }
 
-/// A turn has read `event`, the end of work that a newer wait took over: the notice of that turn's
-/// task names the earlier task. The turn is the one the event was delivered to, or `reader`, which
-/// took it from the inbox while it did something else. While the task that took the wait over is
-/// still open, its own notice names the earlier one.
-pub(super) fn end_read(
+/// A turn has got `event`, the end of work that a newer wait took over: the notice of that turn's
+/// task names the earlier task. The turn is the one the event was delivered to; `reader` took it
+/// from the inbox only if it was delivered to none. The first task that got the end keeps it: a
+/// later one that reads or acknowledges the event again does not tell it once more. An event
+/// without the mark `after_turn` ended work whose task was still open: that task's own notice
+/// names the earlier one, also if another turn reads the event.
+pub(super) fn end_got(
     tx: &Transaction<'_>,
     event: &InboxEvent,
     reader: Option<&InboxReader>,
@@ -52,22 +54,15 @@ pub(super) fn end_read(
     if !event.is_source_outcome() {
         return Ok(());
     }
-    let task = match reader {
-        Some(reader) => Some(reader.task.clone()),
-        None => {
-            let turn = event.target_prompt_id.as_ref().or(event.prompt_id.as_ref());
-            live_tasks(tx, &event.room_id, &event.agent_id)?
-                .into_iter()
-                .find(|task| {
-                    turn.is_some_and(|turn| {
-                        *turn == task.prompt_id || Some(turn) == task.pending_prompt_id.as_ref()
-                    })
-                })
-                .map(|task| task.task_id)
-        }
+    let task = match event.target_prompt_id.as_ref().or(event.prompt_id.as_ref()) {
+        // The turn a wake is about to start has no task yet; `agent_tasks_ended_in` finds that one
+        // by the event's prompt, which is also the new task's id.
+        Some(turn) => live_tasks(tx, &event.room_id, &event.agent_id)?
+            .into_iter()
+            .find(|task| *turn == task.prompt_id || Some(turn) == task.pending_prompt_id.as_ref())
+            .map(|task| task.task_id),
+        None => reader.map(|reader| reader.task.clone()),
     };
-    // The turn a wake is about to start has no task yet; `agent_tasks_ended_in` finds that one by
-    // the event's prompt, which is also the new task's id.
     let Some(task) = task else {
         return Ok(());
     };
@@ -77,9 +72,9 @@ pub(super) fn end_read(
          WHERE i.sequence=?1 AND json_valid(i.payload)
          AND (json_extract(i.payload,'$.payload.task_id')=r.task_id
              OR EXISTS(SELECT 1 FROM json_each(json_extract(i.payload,'$.payload.task_ids')) WHERE value=r.task_id))
+         AND json_extract(i.payload,'$.payload.after_turn')=1
          AND EXISTS(SELECT 1 FROM agent_wait_takeovers k WHERE k.registration_id=r.id)
-         AND EXISTS(SELECT 1 FROM agent_tasks h WHERE h.task_id=r.task_id AND h.state IN ('done','cancelled'))
-         ON CONFLICT(registration_id) DO UPDATE SET task_id=excluded.task_id",
+         ON CONFLICT(registration_id) DO NOTHING",
         params![sql_integer(event.sequence)?, task],
     )
     .map_err(sql)?;
@@ -140,8 +135,11 @@ impl DurableKernelStateStore {
                      SELECT registration_id FROM agent_wait_takeover_ends WHERE task_id=?1
                      UNION
                      SELECT r.id FROM ends e JOIN agent_registrations r ON r.source_id=e.source_id
-                     WHERE json_extract(e.payload,'$.payload.task_id')=r.task_id
-                     OR EXISTS(SELECT 1 FROM json_each(json_extract(e.payload,'$.payload.task_ids')) WHERE value=r.task_id)
+                     WHERE json_extract(e.payload,'$.payload.after_turn')=1
+                     AND json_extract(e.payload,'$.kind') IN ('source_completed','source_lost')
+                     AND (json_extract(e.payload,'$.payload.task_id')=r.task_id
+                         OR EXISTS(SELECT 1 FROM json_each(json_extract(e.payload,'$.payload.task_ids')) WHERE value=r.task_id))
+                     AND NOT EXISTS(SELECT 1 FROM agent_wait_takeover_ends x WHERE x.registration_id=r.id AND x.task_id<>?1)
                  )
                  SELECT DISTINCT k.task_id FROM own
                  JOIN agent_wait_takeovers k ON k.registration_id=own.id

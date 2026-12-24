@@ -3,6 +3,7 @@
 //! and the end of that task tells it that the earlier one is over too.
 use super::watch_open::child_fixture;
 use super::*;
+use crate::durable_state::agent_lifecycle::InboxEvent;
 
 /// A watched command of `task`, which its agent called `label`.
 fn start_command(f: &Fixture, task: &AgentTaskExecution, id: &str, label: &str) -> String {
@@ -43,15 +44,21 @@ fn end_turn_waiting(f: &Fixture, task: &AgentTaskExecution, registration: &str) 
     }
 }
 
-async fn exit_command(f: &Fixture, id: &str) {
+/// The command ends, and its end is not delivered yet. Without an exit code the kernel lost it, as
+/// after a restart.
+fn exit_undelivered(f: &Fixture, id: &str, exit_code: Option<i32>) {
     f.store()
         .agent_lifecycle(Operation::ProcessExited {
             id: id.into(),
-            exit_code: Some(0),
+            exit_code,
             tail: String::new(),
             now: crate::session::unix_epoch_ms(),
         })
         .unwrap();
+}
+
+async fn exit_command(f: &Fixture, id: &str) {
+    exit_undelivered(f, id, Some(0));
     f.runtime
         .deliver_agent_inbox(&f.room, &f.agent)
         .await
@@ -283,6 +290,174 @@ async fn row1892_the_real_end_is_told_by_the_turn_that_handles_it() {
         );
         publisher.abort();
     }
+}
+
+/// The first task's long command goes on in a second task, which ends before it: the state in which
+/// a turn that gets the long command's end tells the first task's end.
+async fn long_command_outlives_both(f: &Fixture) -> AgentTaskExecution {
+    let first = f.begin(&f.prompt_id);
+    let long = start_command(f, &first, "long", "build of 40 s");
+    end_turn_waiting(f, &first, &long);
+    let second = f.begin("turn-second");
+    let short = start_command(f, &second, "short", "check of 6 s");
+    end_turn_waiting(f, &second, &short);
+    told_about(f, &first).await;
+    let next = end_command(f, "short", &second).await;
+    f.end_turn(&next.prompt_id).await;
+    let told = told_about(f, &second).await;
+    assert!(told.get("ends_earlier_tasks").is_none(), "{told}");
+    first
+}
+
+fn end_of_long(f: &Fixture) -> InboxEvent {
+    f.store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.occurrence_id.contains("long"))
+        .expect("the long command's end is in the inbox")
+}
+
+/// The turn the long command's end starts has begun.
+async fn turn_of_the_end(f: &Fixture) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let end = end_of_long(f);
+            if let ("accepted" | "handled", Some(turn)) = (end.state.as_str(), end.prompt_id) {
+                return turn;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the long command's end starts a turn")
+}
+
+fn publisher(f: &Fixture) -> tokio::task::JoinHandle<()> {
+    let runtime = f.runtime.clone();
+    tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+}
+
+/// The kernel loses the long command, so its end stays open in the inbox after the turn that got it
+/// ended and told of the first task. Later turns that look at it or handle it do not tell it again.
+#[tokio::test]
+async fn row1892_an_end_left_open_is_told_only_by_the_turn_that_got_it() {
+    let f = child_fixture("row1892-left-open").await;
+    let publisher = publisher(&f);
+    let first = long_command_outlives_both(&f).await;
+    exit_undelivered(&f, "long", None);
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+    let turn = turn_of_the_end(&f).await;
+    let got_it = f.end_turn(&turn).await;
+    let told = told_about(&f, &got_it).await;
+    assert_eq!(
+        told["ends_earlier_tasks"],
+        serde_json::json!([first.task_id]),
+        "{told}"
+    );
+
+    for (turn, handles) in [("turn-looks", false), ("turn-handles", true)] {
+        let end = end_of_long(&f);
+        assert_eq!(end.state, "accepted", "a lost command waits to be handled");
+        let later = f.begin(turn);
+        let reader = Some(InboxReader {
+            task: later.task_id.clone(),
+            prompt: later.prompt_id.clone(),
+        });
+        let (room, agent) = (f.room.clone(), f.agent.clone());
+        f.store()
+            .agent_lifecycle(if handles {
+                Operation::Ack {
+                    room,
+                    agent,
+                    sequence: end.sequence,
+                    handled: true,
+                    now: crate::session::unix_epoch_ms(),
+                    reader,
+                }
+            } else {
+                Operation::MarkShown {
+                    room,
+                    agent,
+                    sequences: vec![end.sequence],
+                    reader,
+                }
+            })
+            .unwrap();
+        f.end_turn(&later.prompt_id).await;
+        let told = told_about(&f, &later).await;
+        assert!(
+            told.get("ends_earlier_tasks").is_none(),
+            "{turn} tells the end a second time: {told}"
+        );
+    }
+    publisher.abort();
+}
+
+/// The wake with the long command's end goes to a running turn that refuses it. That turn never got
+/// the end and does not tell it; the turn that gets it afterwards does.
+#[tokio::test]
+async fn row1892_a_turn_that_refused_the_wake_does_not_tell_the_end() {
+    let f = child_fixture("row1892-refused-wake").await;
+    let publisher = publisher(&f);
+    let first = long_command_outlives_both(&f).await;
+    let busy = f.begin("turn-busy");
+    exit_undelivered(&f, "long", Some(0));
+    let end = end_of_long(&f);
+    let (room, agent) = (f.room.clone(), f.agent.clone());
+    for step in [
+        Operation::Attempt {
+            room: room.clone(),
+            agent: agent.clone(),
+            sequence: end.sequence,
+            prompt: "wake-refused".into(),
+            target: Some(busy.prompt_id.clone()),
+            run: Some(f.run.clone()),
+            now: crate::session::unix_epoch_ms(),
+            work: None,
+            through: end.sequence,
+        },
+        Operation::MarkShown {
+            room: room.clone(),
+            agent: agent.clone(),
+            sequences: vec![end.sequence],
+            reader: None,
+        },
+        Operation::Receipt {
+            room,
+            agent,
+            sequence: end.sequence,
+            state: "rejected".into(),
+            now: crate::session::unix_epoch_ms(),
+        },
+    ] {
+        f.store().agent_lifecycle(step).unwrap();
+    }
+    assert_eq!(end_of_long(&f).state, "pending");
+    f.end_turn(&busy.prompt_id).await;
+    let told = told_about(&f, &busy).await;
+    assert!(
+        told.get("ends_earlier_tasks").is_none(),
+        "the refusing turn tells an end it never got: {told}"
+    );
+
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+    let turn = turn_of_the_end(&f).await;
+    f.handle_inbox();
+    let got_it = f.end_turn(&turn).await;
+    let told = told_about(&f, &got_it).await;
+    assert_eq!(
+        told["ends_earlier_tasks"],
+        serde_json::json!([first.task_id]),
+        "{told}"
+    );
+    publisher.abort();
 }
 
 /// The first task ended by itself with two commands left running, and its parent heard so. A later
