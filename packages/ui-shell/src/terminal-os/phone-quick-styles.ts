@@ -8,8 +8,11 @@ export const phoneQuickStyles = `
   .terminal-os > .phone-status-bar + .shell[data-phone-window="true"] > .prompt-bar:not([data-phone-typing="true"]) {
     transform: translate3d(0, calc(-1 * (calc(18 * var(--px)) + env(safe-area-inset-bottom))), 0);
   }
-  .terminal-os[data-phone-window="true"] > .phone-home-edge:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
+  .terminal-os:is([data-phone-window="true"], [data-phone-overlay="true"]) > .phone-home-edge:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
     display: grid; place-items: center; position: fixed; inset: auto 0 0; height: calc(calc(16 * var(--px)) + env(safe-area-inset-bottom)); z-index: var(--z-raised);
+  }
+  .terminal-os[data-phone-overlay="true"] > .phone-home-edge:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
+    z-index: calc(var(--z-toast) * 7 + var(--z-sidebar) + 20);
   }
   .terminal-os :is(.phone-status-bar, .phone-home-edge, .quick-grip) { touch-action: none; user-select: none; }
   .terminal-os .phone-home-edge::after, .terminal-os .quick-grip::after {

@@ -13,6 +13,7 @@ import { QuickSettings } from "./phone-quick-settings.js"
 import type { QuickSettingsSection } from "./settings-window.js"
 import { PhoneBattery } from "./phone-battery.js"
 import { useEdgeSwipe } from "./use-edge-swipe.js"
+import { isPhoneKeyboardActive, isPhoneKeyboardVisible, subscribePhoneKeyboardActive, subscribePhoneKeyboardVisible } from "../kernel-browser/phone-keyboard-sink.js"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { registeredMobile, usePhoneStatus } from "./data/use-phone-status.js"
 import { carrierDisplayName } from "./data/use-device-settings.js"
@@ -70,10 +71,15 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
   const bar = useRef<HTMLDivElement>(null)
   const bottom = useRef<HTMLDivElement>(null)
   const wokeOnPointerRef = useRef(false)
+  const onDeskRef = useRef(onDesk)
+  onDeskRef.current = onDesk
+  const lockedRef = useRef(locked)
+  lockedRef.current = locked
   useEdgeSwipe(bar, "top", () => { if (!locked) setOpened(kernel) })
   useEdgeSwipe(bottom, "bottom", () => { if (!locked) onDesk() }, () => {
     if (locked) return null
     const host = bar.current?.parentElement
+    if (host?.dataset.phoneOverlay === "true") return null
     const shell = host?.querySelector<HTMLElement>(":scope > .shell[data-phone-window='true']") ?? null
     if (!shell) return null
     const activeDesktop = shell.querySelector<HTMLElement>(":scope > .desktop[data-desk-active='true']")
@@ -163,10 +169,22 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
       observer = null
       tracked = null
     }
+    const view = doc.defaultView
     const sync = () => {
       const active = doc.activeElement
       const focused = active && active.isConnected && "matches" in active && active.matches("input, textarea, [contenteditable='true']") ? active : null
-      if (focused) {
+      // Hide the home bar only while an on-screen keyboard is actually open:
+      // when the in-app keyboard owns input, follow its visibility so a Terminal keeping focus
+      // after the keyboard closes still shows the home bar (row 2249).
+      const terminalWithoutOsKeyboard = Boolean(
+        focused
+        && !isPhoneKeyboardActive()
+        && focused.closest("[data-room-terminal-screen]")
+        && view?.visualViewport
+        && view.innerHeight - view.visualViewport.height <= 80,
+      )
+      const hideEdge = Boolean(focused) && (!isPhoneKeyboardActive() || isPhoneKeyboardVisible()) && !terminalWithoutOsKeyboard
+      if (hideEdge && focused) {
         if (edge.dataset.fieldFocused !== "true") edge.dataset.fieldFocused = "true"
         if (focused !== tracked) {
           stopTracking()
@@ -187,11 +205,20 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
         if (edge.dataset.fieldFocused !== undefined) delete edge.dataset.fieldFocused
       }
     }
+    const onPhoneHome = () => { if (!lockedRef.current) onDeskRef.current() }
     sync()
+    const stopActive = subscribePhoneKeyboardActive(sync)
+    const stopVisible = subscribePhoneKeyboardVisible(sync)
+    view?.visualViewport?.addEventListener("resize", sync)
+    doc.addEventListener("chariox:phone-home", onPhoneHome)
     doc.addEventListener("focusin", sync, true)
     doc.addEventListener("focusout", sync, true)
     return () => {
       stopTracking()
+      stopActive()
+      stopVisible()
+      view?.visualViewport?.removeEventListener("resize", sync)
+      doc.removeEventListener("chariox:phone-home", onPhoneHome)
       doc.removeEventListener("focusin", sync, true)
       doc.removeEventListener("focusout", sync, true)
       delete edge.dataset.fieldFocused

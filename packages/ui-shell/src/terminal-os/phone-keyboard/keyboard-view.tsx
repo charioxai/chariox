@@ -12,6 +12,7 @@ import {
   getBrowserKeyboardTarget,
   getCurrentMirrorKeyboardTarget,
   setPhoneKeyboardActive,
+  setPhoneKeyboardVisible,
   subscribeBrowserHardwareKey,
   subscribeBrowserKeyboardFocus,
   subscribeBrowserKeyboardTap,
@@ -51,6 +52,12 @@ warmHeadStyle("phone-inapp-keyboard", phoneKeyboardStyles)
 const LANG_STORAGE_KEY = "chariox.phone.keyboard.lang"
 const KIOSK_SESSION_KEY = "chariox.kiosk"
 const START_TALK_EVENT = "chariox:start-talk"
+/** Dispatched on document when a deliberate upward swipe from the bottom of the keyboard requests Home (row 2249). */
+export const PHONE_HOME_EVENT = "chariox:phone-home"
+const SWIPE_UP_CANCEL_PX = 24
+const HOME_SWIPE_COMMIT_PX = 48
+const HOME_SWIPE_RATIO = 1.5
+const BOTTOM_HOME_EDGE_PX = 56
 // Invisible U+2060 WORD JOINER marker observed by OnePlus 6 kiosk-osk-gate via Wayland toplevel title
 // so squeekboard stops only on Chariox pages where the in-app keyboard owns input (never on external sign-in hosts).
 export const INAPP_KEYBOARD_TITLE_SENTINEL = "\u2060"
@@ -244,12 +251,15 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     spaceDragOriginX: number | null
     didSpaceDrag: boolean
     didRepeatBackspace: boolean
+    didSwipeUp: boolean
+    startedAtBottom: boolean
     committedOnDown: boolean
     accentShown: boolean
     longPressTimer: number | null
     repeatTimer: number | null
     repeatCount: number
   } | null>(null)
+  const rootSwipeRef = useRef<{ readonly pointerId: number; readonly startX: number; readonly startY: number } | null>(null)
   const dismissedOnDownRef = useRef<boolean>(false)
   const lastShiftTapRef = useRef<number>(0)
   const hardwareHiddenRef = useRef<boolean>(false)
@@ -388,22 +398,30 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
 
   // Keep prompt bar (for prompt focus) or .shell (for window/browser/terminal inputs) synchronized without mutating .shell on prompt typing.
   useLayoutEffect(() => {
-    if (visible && activeTarget) {
+    const shown = Boolean(visible && activeTarget)
+    setPhoneKeyboardVisible(shown)
+    if (shown && activeTarget) {
       const promptBar = activeTarget.kind === "field" ? activeTarget.field.closest<HTMLElement>(".prompt-bar") : null
       if (promptBar) {
         applyShellInset(promptBar, "prompt")
-        return () => applyShellInset(promptBar, null)
+        return () => {
+          setPhoneKeyboardVisible(false)
+          applyShellInset(promptBar, null)
+        }
       }
       const container = insetContainer()
-      if (!container) return
+      if (!container) return () => setPhoneKeyboardVisible(false)
       const scope = activeTarget.kind === "browser"
         ? activeTarget.target.element.closest("[data-room-terminal-screen]") ? "terminal" : "browser"
         : "window"
       applyShellInset(container, scope)
-      return () => applyShellInset(container, null)
+      return () => {
+        setPhoneKeyboardVisible(false)
+        applyShellInset(container, null)
+      }
     }
     applyShellInset(insetTargetRef.current, null)
-    return undefined
+    return () => setPhoneKeyboardVisible(false)
   }, [visible, activeTarget, applyShellInset, insetContainer])
 
   // Cache key elements per layout mode/lang so pointerdown avoids querySelector on every tap.
@@ -950,6 +968,47 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     }
   }, [executeKeyAction])
 
+  const dispatchPhoneHome = useCallback(() => {
+    const doc = rootRef.current?.ownerDocument
+    const EventCtor = doc?.defaultView?.Event ?? Event
+    closeKeyboard(true)
+    if (doc) doc.dispatchEvent(new EventCtor(PHONE_HOME_EVENT))
+  }, [closeKeyboard])
+
+  const onRootPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    if (gridRef.current?.contains(event.target as Node | null)) return
+    const kbdRect = rootRef.current?.getBoundingClientRect()
+    if (kbdRect && kbdRect.bottom > 0 && kbdRect.bottom - event.clientY <= BOTTOM_HOME_EDGE_PX) {
+      rootSwipeRef.current = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY }
+    } else {
+      rootSwipeRef.current = null
+    }
+  }
+
+  const onRootPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const s = rootSwipeRef.current
+    if (!s || s.pointerId !== event.pointerId) return
+    const upward = s.startY - event.clientY
+    const dx = Math.abs(event.clientX - s.startX)
+    if (dx > 12 && dx > upward) { rootSwipeRef.current = null; return }
+    if (upward >= HOME_SWIPE_COMMIT_PX && upward > dx * HOME_SWIPE_RATIO) {
+      rootSwipeRef.current = null
+      dispatchPhoneHome()
+    }
+  }
+
+  const onRootPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const s = rootSwipeRef.current
+    if (!s || s.pointerId !== event.pointerId) return
+    rootSwipeRef.current = null
+    const upward = s.startY - event.clientY
+    const dx = Math.abs(event.clientX - s.startX)
+    if (upward >= HOME_SWIPE_COMMIT_PX && upward > dx * HOME_SWIPE_RATIO) {
+      dispatchPhoneHome()
+    }
+  }
+
   const onGridPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault()
     // Two-thumb key rollover: if another finger is still down on a normal key, commit it immediately instead of dropping the new tap.
@@ -958,7 +1017,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
       cancelPointerTimers()
       activePointerRef.current = null
       clearPressedVisual()
-      if (!prev.accentShown && !prev.didSpaceDrag && !prev.didRepeatBackspace && !prev.committedOnDown) {
+      if (!prev.accentShown && !prev.didSpaceDrag && !prev.didRepeatBackspace && !prev.didSwipeUp && !prev.committedOnDown) {
         executeTappedKey(prev.key, prev.alternatives)
       } else {
         setAccentPopup(null)
@@ -973,6 +1032,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     setPressedVisual(key.id)
 
     const view = event.currentTarget.ownerDocument.defaultView
+    const kbdBottom = rootRef.current?.getBoundingClientRect().bottom || (gridRect ? gridRect.top + gridRect.height : 0)
     const state = {
       pointerId: event.pointerId,
       key,
@@ -982,6 +1042,8 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
       spaceDragOriginX: key.action === "space" ? event.clientX : null,
       didSpaceDrag: false,
       didRepeatBackspace: false,
+      didSwipeUp: false,
+      startedAtBottom: kbdBottom > 0 && kbdBottom - event.clientY <= BOTTOM_HOME_EDGE_PX,
       committedOnDown: false,
       accentShown: false,
       longPressTimer: null as number | null,
@@ -1033,6 +1095,22 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     const p = activePointerRef.current
     if (!p || p.pointerId !== event.pointerId) return
     event.preventDefault()
+
+    // Steep upward swipe over the keyboard cancels typing; from the bottom edge it closes the keyboard and returns home (row 2249).
+    if (!p.didSpaceDrag && !p.accentShown && !p.didRepeatBackspace) {
+      const upward = p.startY - event.clientY
+      const dx = Math.abs(event.clientX - p.startX)
+      if (upward >= SWIPE_UP_CANCEL_PX && upward > dx * HOME_SWIPE_RATIO) {
+        p.didSwipeUp = true
+        cancelPointerTimers()
+        clearPressedVisual()
+        if (p.startedAtBottom && upward >= HOME_SWIPE_COMMIT_PX) {
+          activePointerRef.current = null
+          dispatchPhoneHome()
+        }
+        return
+      }
+    }
 
     // Horizontal Spacebar drag moves caret smoothly.
     if (p.key.action === "space" && p.spaceDragOriginX !== null && activeTargetRef.current) {
@@ -1086,6 +1164,15 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
 
     if (p.didSpaceDrag || p.didRepeatBackspace || p.committedOnDown) return
 
+    const upward = p.startY - event.clientY
+    const dx = Math.abs(event.clientX - p.startX)
+    if (p.didSwipeUp || (upward >= HOME_SWIPE_COMMIT_PX && upward > dx * HOME_SWIPE_RATIO)) {
+      if (p.startedAtBottom && upward >= HOME_SWIPE_COMMIT_PX && upward > dx * HOME_SWIPE_RATIO) {
+        dispatchPhoneHome()
+      }
+      return
+    }
+
     // Resolve at release coordinates (matches where the thumb settled, with offset + probability hit zones).
     if (releasedHit) executeTappedKey(releasedHit.key, releasedHit.alternatives)
     else executeTappedKey(p.key, p.alternatives)
@@ -1113,7 +1200,10 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
       hidden={!visible || !activeTarget}
       role="group"
       aria-label="On-screen keyboard"
-      onPointerDown={event => event.preventDefault()}
+      onPointerDown={onRootPointerDown}
+      onPointerMove={onRootPointerMove}
+      onPointerUp={onRootPointerUp}
+      onPointerCancel={() => { rootSwipeRef.current = null }}
     >
       <div className="phone-inapp-kbd-strip">
         <div className="phone-inapp-kbd-suggestions" role="list" aria-label="Suggestions">

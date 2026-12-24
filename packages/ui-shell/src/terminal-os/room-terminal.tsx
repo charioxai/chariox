@@ -291,6 +291,7 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRe
             else if (key === "Tab") input(Uint8Array.of(0x09))
           },
           isConnected: () => textarea.isConnected,
+          dismiss: () => { textarea.blur() },
         }
         const unregisterTarget = registerBrowserKeyboardTarget(textarea, target)
         const onPointerDown = () => { if (isPhoneKeyboardActive()) notifyBrowserKeyboardTap(target) }

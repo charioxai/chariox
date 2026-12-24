@@ -4,7 +4,9 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
+import { phoneQuickStyles } from "./phone-quick-styles.js"
 import { codexConfigured, id, mount } from "./shell-test-support.js"
+import { setPhoneKeyboardActive, setPhoneKeyboardVisible } from "../kernel-browser/phone-keyboard-sink.js"
 
 const kiosk = {
   compact: true, url: "https://app.test/terminal?kiosk=1&top_inset=32&machine=k1",
@@ -641,4 +643,60 @@ test("Location Quick Settings offers the keep-off retry only for a failed save, 
   }
   await publish({ op: "location", location: { ...idle, issue: "Location settings were not saved. Check storage and retry before restarting." } }, true)
   assert.equal(retry()?.textContent, "Keep agent access off", "a failed save still offers its retry")
+})
+
+test("row 2249: home bar stays visible when Terminal keeps focus with keyboard closed, and chariox:phone-home returns to Desk", async t => {
+  const { doc, openRoom, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await openRoom()
+  const edge = doc.querySelector<HTMLElement>(".phone-home-edge")!
+  assert.ok(edge, "phone home edge renders")
+  const term = doc.createElement("div")
+  term.setAttribute("data-room-terminal-screen", "term-2249")
+  const textarea = doc.createElement("textarea")
+  term.append(textarea)
+  doc.querySelector(".shell")!.append(term)
+  t.after(() => {
+    setPhoneKeyboardActive(false)
+    term.remove()
+  })
+
+  await act(async () => {
+    setPhoneKeyboardActive(true)
+    setPhoneKeyboardVisible(true)
+    textarea.focus()
+  })
+  assert.equal(edge.dataset.fieldFocused, "true", "home bar hides while in-app keyboard is open")
+  await act(async () => {
+    setPhoneKeyboardVisible(false)
+  })
+  assert.equal(doc.activeElement, textarea, "Terminal still holds typing focus")
+  assert.equal(edge.dataset.fieldFocused, undefined, "home bar stays available when keyboard is closed")
+
+  assert.equal(doc.querySelector(".shell")!.getAttribute("data-phone-window"), "true")
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.Event("chariox:phone-home"))
+  })
+  assert.equal(doc.querySelector(".shell")!.getAttribute("data-phone-window"), null, "chariox:phone-home returns to Desk")
+})
+
+test("row 2249: Rooms overview shows the home bar above the sheet and closes on home swipe without Back", async t => {
+  const { doc, openRoom, kernel, click } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await openRoom()
+  const edge = doc.querySelector<HTMLElement>(".phone-home-edge")!
+  const host = doc.querySelector<HTMLElement>(".terminal-os")!
+
+  // Return to Desk so no window is focused, then open Rooms overview from the Desk dock.
+  await act(async () => { doc.dispatchEvent(new doc.defaultView!.Event("chariox:phone-home")) })
+  assert.equal(host.dataset.phoneWindow, undefined, "back on Desk with no focused window")
+  await click('[data-dock-item="room"]')
+  assert.equal(Boolean(doc.querySelector('.service-window-overview [aria-label="Rooms"]')), true, "Rooms overview opens")
+
+  assert.equal(host.dataset.phoneOverlay, "true", "host marks active phone overlay so home bar renders")
+  assert.match(phoneQuickStyles, /\[data-phone-overlay="true"\][^}]*\.phone-home-edge/, "phoneQuickStyles shows .phone-home-edge over phone overlays")
+  edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} })
+  await act(async () => { swipe(edge, 908, 720) })
+  assert.equal(Boolean(doc.querySelector('.service-window-overview [aria-label="Rooms"]')), false, "home swipe closes Rooms overview without pressing Back")
+  assert.equal(host.dataset.phoneOverlay, undefined, "overlay marker clears after home swipe")
 })

@@ -624,7 +624,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
       return bringTabForward(switchDesk(current, deskId), windowId, tabId)
     })
   }, [popouts.focus, change])
-  const returnToDesk = useCallback(() => change?.(clearActiveDeskFocus), [change])
+  const returnToDesk = useCallback(() => {
+    setOverlay(null)
+    setOverlayQuery(undefined)
+    change?.(clearActiveDeskFocus)
+  }, [change])
   const onPhoneCloseTab = useCallback((id: string, tab: string) => change?.(state => closeWindowTab(state, id, tab)), [change])
   const onOpenDesks = useCallback(() => setOverlay("desks"), [])
   const onOpenShortcuts = useCallback(() => setOverlay("shortcuts"), [])
@@ -1282,11 +1286,17 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   const onSelectPhoneAssistant = useCallback((key: string) => setPhoneAssistant(current => current && { ...current, key, focused: true }), [])
   const onClosePhoneAssistant = useCallback(() => setPhoneAssistant(null), [])
   const machineNameOf = useCallback((id: string) => assistantMachines.find(kernel => kernel.id === id)?.name, [assistantMachines])
+  const hasPhoneOverlay = compact && overlay !== null
   useLayoutEffect(() => {
     if (!hasPhoneWindow) return
     host.dataset.phoneWindow = "true"
     return () => { delete host.dataset.phoneWindow }
   }, [host, hasPhoneWindow])
+  useLayoutEffect(() => {
+    if (!hasPhoneOverlay) return
+    host.dataset.phoneOverlay = "true"
+    return () => { delete host.dataset.phoneOverlay }
+  }, [host, hasPhoneOverlay])
 
   return (
     <KioskWifiContext.Provider value={phone?.localWifi && phone.machine === localKernelId ? localKernelId : null}>
