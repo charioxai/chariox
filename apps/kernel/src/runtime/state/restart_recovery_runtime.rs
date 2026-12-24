@@ -3023,6 +3023,8 @@ mod tests {
                 .prompt_state_owner
                 .active_prompt_for_agent(&current, agent.id())
                 .expect("turn should remain active");
+            // Every case starts a kernel of its own, and each one calls its first turn the same.
+            SENT_CONTINUATIONS.lock().unwrap().clear();
             let outcome = runtime
                 .reconcile_uncertain_local_prompt(
                     session.id(),
