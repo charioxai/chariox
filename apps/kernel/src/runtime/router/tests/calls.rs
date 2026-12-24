@@ -97,8 +97,10 @@ fn row_1876_a_modem_that_did_not_answer_in_time_is_looked_for_again() {
     modem.simulate_incoming_call("0", "").unwrap();
     modem.simulate_unanswered_lists(2);
     let watcher = state.clone();
-    let _repeats = harness.block_on_test_task(async move {
-        tokio::spawn(async move { watcher.repeat_failed_modem_searches().await })
+    harness.block_on_test_task(async move {
+        drop(tokio::spawn(async move {
+            watcher.repeat_failed_modem_searches().await
+        }));
     });
     signal(&harness, ModemSignal::Modems);
     assert_eq!(state.calls().modem_state(), CallModemState::NoModem);
