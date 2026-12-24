@@ -23,7 +23,7 @@ export const FilesList = memo(function FilesList({ current, context }: { readonl
   const { listing, refusal } = current
   const [sort, setSort] = useState<SortState>(null)
   const ordered = useMemo(() => listing ? sortRows(listing.entries, sort, fileColumns, { pinGroup: folderFirst }) : noEntries, [listing, sort])
-  const drawn = useDrawnEntries(ordered, entry => context.selected.has(entry.path))
+  const drawn = useDrawnEntries(listing?.path ?? null, ordered, entry => context.selected.has(entry.path))
   const order = useMemo(() => ordered.map(entry => entry.path), [ordered])
   return <div className="inventory-table-scroll files-list" role="region" aria-label="Files">
     {listing ? <DataTable
@@ -44,7 +44,7 @@ export const FilesList = memo(function FilesList({ current, context }: { readonl
 export const FilesIcons = memo(function FilesIcons({ current, context }: { readonly current: FolderRead; readonly context: EntryContext }) {
   const { listing, refusal } = current
   const order = listing?.entries.map(entry => entry.path) ?? []
-  const drawn = useDrawnEntries(listing?.entries ?? noEntries, entry => context.selected.has(entry.path))
+  const drawn = useDrawnEntries(listing?.path ?? null, listing?.entries ?? noEntries, entry => context.selected.has(entry.path))
   return <div className="files-icons" role="listbox" aria-multiselectable="true" aria-label="Files">
     {drawn.map(entry => <div key={entry.path} role="option" className="files-tile" {...entryProps(entry, context, order)}><EntryGlyph entry={entry} /><span className="files-name">{entry.name}</span></div>)}
     {folderLoading(current) ? <LoadingMark /> : null}

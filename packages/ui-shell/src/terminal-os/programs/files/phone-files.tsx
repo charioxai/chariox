@@ -42,7 +42,7 @@ export const PhoneFiles = memo(function PhoneFiles({ folder, active, read, conte
   const focusOnReturn = useRef<string | null>(null)
   const list = useRef<HTMLDivElement>(null)
   // Coming back to a place further down needs every row; a folder opened from its top shows its first screen at once.
-  const drawn = useDrawnEntries(read.listing?.entries ?? noEntries, entry => (positions.current.get(folder) ?? 0) > 0 || entry.path === focusOnReturn.current)
+  const drawn = useDrawnEntries(read.listing?.path ?? null, read.listing?.entries ?? noEntries, entry => (positions.current.get(folder) ?? 0) > 0 || entry.path === focusOnReturn.current)
   // Only fast-tap entry open buttons; row menu buttons read pointer clientX/clientY to position their menu.
   useFastTouchTap(list, !active, "button[data-files-entry]", ".phone-files-list")
   const { back, forward } = useServiceHistory({ folder, active }, (a, b) => a.folder === b.folder && a.active === b.active, place => {

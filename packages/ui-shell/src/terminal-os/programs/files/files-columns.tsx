@@ -27,7 +27,7 @@ const Column = memo(function Column({ path, trail, read, slow, contextRef }: { r
   const { listing, refusal } = read
   const context = contextRef.current
   const order = useMemo(() => listing?.entries.map(entry => entry.path) ?? [], [listing])
-  const drawn = useDrawnEntries(listing?.entries ?? noEntries, entry => entry.path === trail || context.selected.has(entry.path))
+  const drawn = useDrawnEntries(listing?.path ?? null, listing?.entries ?? noEntries, entry => entry.path === trail || context.selected.has(entry.path))
   const delegating = useMemo<EntryContext>(() => ({
     selected: context.selected,
     cut: context.cut,
