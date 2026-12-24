@@ -36,6 +36,7 @@ export function x86Level(name, operands) {
  * Unlike x86, code for a newer processor can hide in ordinary atomics, so each extension of the build computer counts.
  */
 export function armLevel(name, operands, apple) {
+  name = name.replace(/\.\d+[a-z]$/, '') // macOS writes the arrangement behind the name: bfcvtn.4h
   if (/\bza\d*\b|\bzt0\b/.test(operands) || /^(smstart|smstop|rdsvl)$/.test(name)) return 'sme'
   if (/\bz\d+(\.[bhsdq])?\b|\bp\d+(\/[mz]|\.[bhsd])/.test(operands) || /^(ptrue|whilel|rdvl|cnt[bhwd]$|inc[bhwd]$|dec[bhwd]$)/.test(name)) return 'sve'
   if (/^(smmla|ummla|usmmla|usdot|sudot)$/.test(name)) return 'i8mm'

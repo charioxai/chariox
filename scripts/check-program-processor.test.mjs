@@ -29,6 +29,8 @@ test('instructions belong to the lowest processor level that has them', () => {
     assert.equal(armLevel(name, operands, false), level, name)
     assert.equal(armLevel(name, operands, true), null, `${name} on Apple`)
   }
+  // The spelling of macOS.
+  for (const [name, level] of [['bfcvtn.4h', 'bf16'], ['bfcvtn2.8h', 'bf16'], ['smmla.4s', 'i8mm']]) assert.equal(armLevel(name, 'v0, v1.4s', true), level, name)
   assert.equal(armLevel('fmopa', 'za0.s, p0/m, p1/m, z0.s, z1.s', true), 'sme')
   for (const [name, operands] of [['add', 'x0, x1, x2'], ['fcvt', 'h0, s1'], ['fcvtn', 'v0.4h, v1.4s'], ['scvtf', 'd0, w1'], ['pmull', 'v0.8h, v1.8b, v2.8b'], ['fadd', 'v0.4s, v1.4s, v2.4s'], ['ldar', 'x0, [x1]'], ['paciasp', ''], ['bl', '1234 <f>'], ['br', 'x16'], ['ldr', 'q0, [x1]']]) assert.equal(armLevel(name, operands, false), null, name)
 })
