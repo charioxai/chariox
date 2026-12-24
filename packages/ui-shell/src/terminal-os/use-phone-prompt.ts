@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useLayoutEffect, useRef, useState } from "react"
 import { clientStorageChoiceKey, type ClientStorage } from "@chariox/terminal-domain"
-import { isPhoneKeyboardActive, isPhoneKeyboardVisible, subscribePhoneKeyboardVisible } from "../kernel-browser/phone-keyboard-sink.js"
+import { isPhoneKeyboardActive, isPhoneKeyboardVisible, subscribePhoneKeyboardActive, subscribePhoneKeyboardVisible } from "../kernel-browser/phone-keyboard-sink.js"
 import { useCompact } from "./use-compact.js"
 import { reportUiError } from "./ui-error.js"
 
@@ -18,6 +18,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
   const bar = useRef<HTMLDivElement>(null)
   const phone = useCompact()
   const [focused, setFocused] = useState(false)
+  const [keyboardOpen, setKeyboardOpen] = useState(() => !isPhoneKeyboardActive() || isPhoneKeyboardVisible())
   const focusedRef = useRef(false)
   focusedRef.current = focused
   const visibility = clientStorageChoiceKey(`chariox.os.v1.phone-prompt.${principal}`, ["shown", "folded"])
@@ -94,18 +95,21 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     // so prompt focus/blur never triggers a full-DOM style recalculation.
     const dock = shell.querySelector<HTMLElement>(":scope > .dock")
     const homeEdge = shell.parentElement?.querySelector<HTMLElement>(":scope > .phone-home-edge") ?? null
-    // Hide the dock and home bar on prompt focus only while the keyboard is open; once the in-app keyboard closes, keep both reachable (row 2249).
+    // Hide the dock and home bar on prompt focus only while the keyboard is open; once the in-app keyboard closes, keep prompt, dock, and home bar in sync (row 2249).
     const syncTypingChrome = () => {
-      const keyboardOpen = !isPhoneKeyboardActive() || isPhoneKeyboardVisible()
+      const open = !isPhoneKeyboardActive() || isPhoneKeyboardVisible()
+      setKeyboardOpen(open)
       for (const node of [dock, homeEdge]) {
         if (!node) continue
-        if (keyboardOpen) node.dataset.phoneTyping = "true"
+        if (open) node.dataset.phoneTyping = "true"
         else delete node.dataset.phoneTyping
       }
     }
     syncTypingChrome()
+    const stopKeyboardActive = subscribePhoneKeyboardActive(syncTypingChrome)
     const stopKeyboardVisible = subscribePhoneKeyboardVisible(syncTypingChrome)
     if (!viewport) return () => {
+      stopKeyboardActive()
       stopKeyboardVisible()
       if (dock) delete dock.dataset.phoneTyping
       if (homeEdge) delete homeEdge.dataset.phoneTyping
@@ -129,6 +133,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     viewport.addEventListener("scroll", onViewport, { passive: true })
     view.addEventListener("resize", onViewResize)
     return () => {
+      stopKeyboardActive()
       stopKeyboardVisible()
       if (dock) delete dock.dataset.phoneTyping
       if (homeEdge) delete homeEdge.dataset.phoneTyping
@@ -172,7 +177,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     }
   }, [phone, focused])
 
-  return { bar, active: phone, focused, setFocused, folded,
+  return { bar, active: phone, focused, typing: phone && focused && keyboardOpen, setFocused, folded,
     fold(value: boolean) {
       setFolded(value)
       const saved = storage.write(visibility, value ? "folded" : "shown")

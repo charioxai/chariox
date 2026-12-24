@@ -691,23 +691,38 @@ test("row 2249: home bar stays visible when Terminal keeps focus with keyboard c
   assert.equal(doc.activeElement, search, "search input still holds focus after keyboard closes")
   assert.equal(edge.dataset.fieldFocused, undefined, "home bar returns when keyboard closes even while search input stays focused")
 
-  // Prompt bar textarea: dismissing the in-app keyboard while the prompt keeps focus must clear data-phone-typing on .phone-home-edge too.
+  // Prompt bar textarea: dismissing the in-app keyboard while the prompt keeps focus must clear data-phone-typing on .prompt-bar, .dock, and .phone-home-edge together.
+  const promptBar = doc.querySelector<HTMLElement>("[data-prompt-bar]")!
   const promptField = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  const dock = doc.querySelector<HTMLElement>(".shell > .dock")!
   await act(async () => { promptField.focus() })
   assert.equal(edge.dataset.phoneTyping, "true", "home bar hides while in-app keyboard is open for prompt")
+  assert.equal(promptBar.dataset.phoneTyping, "true", "prompt bar enters typing state while in-app keyboard is open")
+  assert.equal(dock.dataset.phoneTyping, "true", "dock hides while in-app keyboard is open for prompt")
   await act(async () => {
     doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
   })
   assert.equal(doc.activeElement, promptField, "prompt textarea still holds focus after Escape")
   assert.equal(edge.dataset.fieldFocused, undefined, "home bar clears fieldFocused after prompt keyboard closes")
   assert.equal(edge.dataset.phoneTyping, undefined, "home bar clears phoneTyping after prompt keyboard closes")
-  assert.equal(doc.querySelector<HTMLElement>(".shell > .dock")?.dataset.phoneTyping, undefined, "dock clears phoneTyping after prompt keyboard closes")
+  assert.equal(dock.dataset.phoneTyping, undefined, "dock clears phoneTyping after prompt keyboard closes")
+  assert.equal(promptBar.dataset.phoneTyping, "false", "prompt bar clears phoneTyping after keyboard closes so it stays above home bar and Desk dock")
 
   assert.equal(doc.querySelector(".shell")!.getAttribute("data-phone-window"), "true")
   await act(async () => {
     doc.dispatchEvent(new doc.defaultView!.Event("chariox:phone-home"))
   })
   assert.equal(doc.querySelector(".shell")!.getAttribute("data-phone-window"), null, "chariox:phone-home returns to Desk")
+  // On Desk with prompt focused and Escape closing the keyboard, prompt bar and dock stay in sync (dock never covers prompt bar).
+  await act(async () => { promptField.blur() })
+  await act(async () => { promptField.focus() })
+  assert.equal(promptBar.dataset.phoneTyping, "true", "Desk prompt enters typing state when keyboard opens")
+  assert.equal(dock.dataset.phoneTyping, "true", "Desk dock hides when keyboard opens")
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+  })
+  assert.equal(promptBar.dataset.phoneTyping, "false", "Desk prompt returns above dock when keyboard closes")
+  assert.equal(dock.dataset.phoneTyping, undefined, "Desk dock reappears when keyboard closes")
 })
 
 test("row 2249: Rooms overview shows the home bar above the sheet and closes on home swipe without Back", async t => {
