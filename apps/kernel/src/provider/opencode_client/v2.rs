@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::DaemonError;
+use crate::provider::opencode::MODEL_LIST_END;
 
 use super::defaults::{OpenCodeAgentInfo, OpenCodeConfig, OpenCodeConfigAgent};
 use super::{
@@ -110,7 +111,11 @@ impl OpenCodeClient {
         ))
     }
 
-    pub(super) fn v2_provider_catalog(&self) -> Result<OpenCodeProviderCatalog, DaemonError> {
+    /// Every model of the server, or with `wanted` (`provider/model`) at least that one, if it has it.
+    pub(super) fn v2_provider_catalog(
+        &self,
+        wanted: Option<&str>,
+    ) -> Result<OpenCodeProviderCatalog, DaemonError> {
         let started = Instant::now();
         let mut seen = (started, 0);
         let (providers, models) = loop {
@@ -120,10 +125,19 @@ impl OpenCodeClient {
             if models.len() != seen.1 {
                 seen = (Instant::now(), models.len());
             }
-            let whole = providers
+            let found = wanted.is_some_and(|wanted| {
+                models.iter().any(|model| {
+                    model.enabled
+                        && wanted.split_once('/')
+                            == Some((model.provider_id.as_str(), model.id.as_str()))
+                })
+            });
+            let ended = providers
                 .iter()
-                .any(|provider| provider.id == crate::provider::opencode::MODEL_LIST_END)
-                || seen.0.elapsed() >= MODEL_LIST_SETTLED;
+                .any(|provider| provider.id == MODEL_LIST_END);
+            let whole = found
+                || seen.0.elapsed() >= MODEL_LIST_SETTLED
+                || ended && !self.may_ask_a_gateway(&providers, &models);
             let late = started.elapsed() >= MODEL_LIST_WAIT;
             if !models.is_empty() && (whole || late) {
                 break (providers, models);
@@ -138,6 +152,19 @@ impl OpenCodeClient {
         };
         let default: Option<ModelRef> = self.v2_data("/api/model/default")?;
         Ok(catalog(models, &providers, default))
+    }
+
+    /// OpenCode asks a gateway for its models in the background, also after the end mark: one the
+    /// person named in the settings, or a provider that is listed and has no model yet.
+    fn may_ask_a_gateway(&self, providers: &[Named], models: &[Model]) -> bool {
+        let empty = providers.iter().any(|provider| {
+            provider.id != MODEL_LIST_END
+                && !models.iter().any(|model| model.provider_id == provider.id)
+        });
+        empty
+            || self
+                .send_json_request::<Value>("GET", "/api/config", None)
+                .map_or(true, |config| names_a_provider(&config))
     }
 
     pub(super) fn v2_defaults_sources(
@@ -266,6 +293,17 @@ fn catalog(
             .into_iter()
             .collect(),
     }
+}
+
+/// Whether the settings name a provider besides the end mark.
+fn names_a_provider(config: &Value) -> bool {
+    config
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["info"]["providers"].as_object())
+        .flat_map(|providers| providers.keys())
+        .any(|name| name != MODEL_LIST_END)
 }
 
 /// `provider/model#variant`, or an object with the same three values.

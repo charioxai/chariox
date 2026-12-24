@@ -42,6 +42,9 @@ pub(crate) fn models(request_line: &str, providers: &[(&str, &[&str])]) -> Optio
                 "status": "active", "enabled": true, "variants": []})
         })
     });
+    if path == "/api/config" {
+        return Some("[]".into());
+    }
     let data = match path {
         "/api/model" => models.collect(),
         "/api/model/default" => models.next().unwrap_or_default(),

@@ -66,6 +66,6 @@ pub struct OpenCodeProviderModelLimit {
 
 impl OpenCodeClient {
     pub fn provider_catalog(&self) -> Result<OpenCodeProviderCatalog, DaemonError> {
-        self.v2_provider_catalog()
+        self.v2_provider_catalog(None)
     }
 }
