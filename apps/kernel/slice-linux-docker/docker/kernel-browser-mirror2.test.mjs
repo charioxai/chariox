@@ -4402,6 +4402,36 @@ test('row 1106: mirror2 detects subtree non-passive wheel listeners, emits chari
   }
 });
 
+test('row 2271: the wheel question asks for no listener functions (an object in a group brings each with its source) and lets its objects go', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const source = 'x'.repeat(4000), grouped = new Map(), released = [], bytes = [];
+  // As Chrome answers: a listener carries its function only when the object asked about belongs to an object group.
+  const listener = (objectId, extra) => ({ type: 'click', passive: false, backendNodeId: 7, ...extra, ...(grouped.get(objectId) ? { handler: { type: 'function', description: source } } : {}) });
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Runtime.evaluate' && ['globalThis', 'document'].includes(params.expression)) { const objectId = `obj-${params.expression}`; grouped.set(objectId, params.objectGroup); return { result: { objectId } }; }
+      if (method === 'DOMDebugger.getEventListeners') {
+        const reply = { listeners: params.depth === -1 ? [...Array.from({ length: 300 }, () => listener(params.objectId)), listener(params.objectId, { type: 'wheel', backendNodeId: 128 })] : [listener(params.objectId)] };
+        bytes.push(JSON.stringify(reply).length); return reply;
+      }
+      if (method === 'DOM.resolveNode') return { object: { objectId: 'node' } };
+      if (method === 'Runtime.callFunctionOn') return { result: { value: 'n5' } };
+      if (method === 'Runtime.releaseObject') released.push(params.objectId);
+      return {};
+    },
+  };
+  const service = new MirrorService({ generation: 1, protection: { unknown: false, targets: [], values: [] }, pageSize, scales: new Map(), viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) } });
+  const stream = service.v2.stream({ id: 'm-wheel-size', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: { unknown: false, targets: [], values: [] }, releaseRender: async () => {}, initialDocument: 'D' });
+  try {
+    await service.v2.askWheel(stream, { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } }, true);
+    assert.deepEqual([...stream.wheelNodes], ['n5']);
+    assert(Math.max(...bytes) < 100 * 1024, `the answer carries no function source (${bytes} bytes)`);
+    assert.deepEqual(released.sort(), ['obj-document', 'obj-globalThis'], 'both objects are let go');
+  } finally { service.clear(); clearInterval(service.expiry); }
+});
+
 test('row 1449: pageWheelTargets short-circuits before document depth:-1 walk when globalThis has active wheel listener, and defers mid-scroll/input polls', async () => {
   const { MirrorService } = await import('./kernel-browser-mirror.mjs');
   let globalListeners = [{ type: 'wheel', passive: false }];

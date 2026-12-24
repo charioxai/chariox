@@ -1220,6 +1220,25 @@ test("Y3-C1a: a wheel listener added or removed without any DOM change still rea
     assert.equal(await after("removeEventListener('wheel', take, { passive: false })", false), false, "removing it with no mutation gives the wheel back");
   }));
 
+// Row 2271 (YouTube on the phone): the wheel question goes over the pipe that also carries the page's video, every one to two
+// seconds. Chrome must not add the source text of every listener function to the answer.
+test("row 2271: the wheel question over a page with many large listener functions gets a small answer and still finds its element", () => mirrored(
+  `<div id="map" style="height:300px">map</div><script>const text = "x".repeat(4000); for (let i = 0; i < 300; i++) { const b = document.body.appendChild(document.createElement("i")); b.addEventListener("click", new Function("/*" + i + text + "*/")); }
+  document.getElementById("map").addEventListener("wheel", e => e.preventDefault(), { passive: false });</script>`, async ({ next, host, subscription_id }) => {
+    const connection = await host.browser.ensureConnection(), send = connection.send, answers = [];
+    connection.send = async function (method, ...rest) { const reply = await send.call(this, method, ...rest); if (method === "DOMDebugger.getEventListeners") answers.push({ listeners: reply.listeners.length, bytes: JSON.stringify(reply).length }); return reply; };
+    try {
+      await next(0, true);
+      for (const end = Date.now() + 5000; Date.now() < end && !answers.some(a => a.listeners > 300);) await next(300);
+      const whole = answers.filter(a => a.listeners > 300);
+      assert(whole.length, `the whole page was asked (${JSON.stringify(answers)})`);
+      assert(Math.max(...whole.map(a => a.bytes)) < 200 * 1024, `301 listeners with 4 KB of source each answer without their source (${JSON.stringify(whole)})`);
+      const stream = host.mirror.streams.get(subscription_id);
+      for (const end = Date.now() + 5000; Date.now() < end && stream.wheelNodes?.size !== 1;) await next(300);
+      assert.equal(stream.wheelNodes?.size, 1, "the one element that takes the wheel is still found"); assert.equal(stream.pageWheel, false);
+    } finally { connection.send = send; }
+  }));
+
 // browserfidelity r19 W0-T1 (tldraw): icons drawn as CSS masks into an "SVG stack" by fragment (only the :target element
 // shows). The viewer has the bytes without the fragment, so each fragment's resource pins its own element.
 test("W0-T1: an SVG stack named by fragment arrives with its own element shown, per fragment", () => mirrored(

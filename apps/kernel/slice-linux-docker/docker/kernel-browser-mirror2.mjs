@@ -61,6 +61,14 @@ const WHEEL_RECHECK_MS = 2000;
 const MAX_WHEEL_TARGETS = 64;
 const isActiveWheelListener = listener => (listener.type === 'wheel' || listener.type === 'mousewheel') && !listener.passive;
 const sameIdSet = (a, b) => a.size === b.size && [...a].every(id => b.has(id));
+// Row 2271: the listeners of one main-world object. The object belongs to no object group: for one in a group Chrome adds to
+// every listener its function with the whole source text. That made 2.3 MB instead of 0.4 MB on a YouTube page, every one to
+// two seconds, through the one pipe that also carries the page's video. Only type, passive and node are read here.
+const mainListeners = async (send, expression, params = {}) => {
+  const { result: { objectId } } = await send('Runtime.evaluate', { expression, silent: true });
+  try { return (await send('DOMDebugger.getEventListeners', { objectId, ...params })).listeners; }
+  finally { send('Runtime.releaseObject', { objectId }).catch(() => {}); }
+};
 // Y3-C1a + Row 1106: detect non-passive wheel/mousewheel listeners across the main world's global and document tree.
 // Listeners on window, document, html or body set `page: true` (full-page smooth-scroll / wheel hijack). Listeners on
 // deeper elements (e.g. embedded maps, editors, custom scrollbars) are resolved to observer node ids in `nodes` so the
@@ -71,15 +79,12 @@ async function pageWheelTargets(world) {
   try {
     // Check globalThis first so pages with window-level wheel listeners (e.g. Lenis/smooth-scroll
     // on dropbox.com) short-circuit before running the expensive depth:-1 full-DOM walk.
-    const global = await send('Runtime.evaluate', { expression: 'globalThis', objectGroup, silent: true });
-    const globalList = await send('DOMDebugger.getEventListeners', { objectId: global.result.objectId });
-    if (globalList.listeners.some(isActiveWheelListener)) return { page: true, nodes: new Set() };
-    const doc = await send('Runtime.evaluate', { expression: 'document', objectGroup, silent: true });
-    const docList = await send('DOMDebugger.getEventListeners', { objectId: doc.result.objectId, depth: -1 });
+    if ((await mainListeners(send, 'globalThis')).some(isActiveWheelListener)) return { page: true, nodes: new Set() };
+    const listeners = await mainListeners(send, 'document', { depth: -1 });
     let page = false;
     const backendIds = [];
     const seen = new Set();
-    for (const listener of docList.listeners) {
+    for (const listener of listeners) {
       if (!isActiveWheelListener(listener)) continue;
       if (!Number.isSafeInteger(listener.backendNodeId) || listener.backendNodeId <= 0) { page = true; break; }
       if (seen.has(listener.backendNodeId)) continue;
