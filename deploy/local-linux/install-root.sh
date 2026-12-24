@@ -332,6 +332,8 @@ uninstall_all() {
   remove "$BROWSER_LAUNCHER"
   if [[ -d "$BROWSERS" ]]; then act "remove pinned Chromium" rm -rf -- "$BROWSERS"; fi
   remove "$SETUP_BROWSER"
+  # Only when empty.
+  (( dry_run )) || rmdir -- "$R/usr/lib/chariox/browser" "$R/usr/lib/chariox" 2>/dev/null || true
 }
 
 case "$command" in

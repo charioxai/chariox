@@ -272,4 +272,7 @@ test("an uninstall takes the Browser out only where Setup brought it", async t =
   assert.equal(elevated.length, 1)
   assert.deepEqual(notices, ["Setup needs administrator rights once, to remove the Browser's Chrome."])
   assert.deepEqual(await s.calls(), ["root uninstall-browser"])
+  own["install-root.sh"] = "echo no such thing; exit 1"
+  await withdrawHost(home, host)
+  assert.match(notices.at(-1), /Chrome is still there\. An administrator can remove it:\nsudo rm -r \/usr\/lib\/chariox\/browser$/)
 })

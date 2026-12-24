@@ -98,7 +98,7 @@ if [ "$file" != - ] && [ "$(cat "$file")" = "$text" ]; then
   rm -f "$file" || result=1
 fi
 if [ "\${3:--}" != - ]; then
-  kit=$(mktemp) && printf '%s' "$3" >"$kit" && bash "$kit" uninstall-browser >&2 || result=1
+  kit=$(mktemp) && printf '%s' "$3" >"$kit" && said=$(bash "$kit" uninstall-browser 2>&1) || { printf '%s\\n' "$said" >&2; result=1; }
   rm -f "$kit"
 fi
 exit $result
