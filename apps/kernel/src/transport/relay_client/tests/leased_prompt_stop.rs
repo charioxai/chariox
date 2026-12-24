@@ -76,6 +76,9 @@ struct Worker {
     overlapped: bool,
     /// The worker keeps this one run for every prompt.
     one_run: Option<crate::provider::RuntimeProviderRun>,
+    /// The run that took the first prompt, once a relaunch went on with its turn in `one_run`. The
+    /// receipt keeps naming it.
+    admitted_run: Option<String>,
     /// The first turn ended just before the stop arrives.
     ends_before_stop: bool,
     /// What the one run has said, one projection each.
@@ -179,6 +182,12 @@ impl Worker {
         );
         run.mark_running();
         self.one_run = Some(run);
+    }
+
+    /// The provider is started again during the first turn, which goes on in the run `name`.
+    fn relaunch(&mut self, name: &str) {
+        self.admitted_run = Some(self.run_name(&self.submitted[0]));
+        self.keep_one_run(name);
     }
 
     fn run_name(&self, home_prompt_id: &str) -> String {
@@ -355,7 +364,11 @@ impl Worker {
                 }
                 Ok(RelayPeerResponse::LeasedPromptReceiptQueried {
                     receipt: Some(LeasedPromptReceipt {
-                        worker_provider_run_id: self.run_name(&home_prompt_id),
+                        worker_provider_run_id: self
+                            .admitted_run
+                            .clone()
+                            .filter(|_| first)
+                            .unwrap_or_else(|| self.run_name(&home_prompt_id)),
                         home_prompt_id,
                         phase: if first
                             && self.first_run_over
@@ -406,8 +419,12 @@ impl Worker {
                     self.end_first_turn_of_one_run();
                 }
                 if self.ends_at_stop && !self.first_run_over {
-                    self.first_run_over = true;
-                    self.rest = true;
+                    if self.one_run.is_some() {
+                        self.end_first_turn_of_one_run();
+                    } else {
+                        self.first_run_over = true;
+                        self.rest = true;
+                    }
                 } else if self.first_run_over {
                     return Some(Err(chariox_relay::protocol::RelayError {
                         code: "no_active_prompt".to_string(),
@@ -615,6 +632,7 @@ impl StopWorld {
             home: Default::default(),
             overlapped: false,
             one_run: None,
+            admitted_run: None,
             ends_before_stop: false,
             said: Vec::new(),
             acknowledged: 0,
@@ -907,6 +925,33 @@ impl StopWorld {
         let start = Instant::now();
         while !done(&self.worker.lock().unwrap()) {
             assert!(start.elapsed() < limit, "timed out waiting: {what}");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The worker starts the provider again during the first turn, and the home learns of it.
+    async fn home_follows_a_relaunch(&self, run: &str) {
+        self.worker.lock().unwrap().relaunch(run);
+        let start = Instant::now();
+        loop {
+            let delivered_on = self
+                .app
+                .lock()
+                .await
+                .prompt_owner_active_prompt_for_agent_snapshot(&self.session_id, &self.agent_id)
+                .expect("home active prompt should be readable")
+                .and_then(|prompt| {
+                    prompt
+                        .durable_delivery_provider_run_id()
+                        .map(str::to_string)
+                });
+            if delivered_on.as_deref() == Some(run) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the home still names the run {delivered_on:?}"
+            );
             sleep(Duration::from_millis(20)).await;
         }
     }
@@ -1330,7 +1375,7 @@ fn a_home_that_restarts_after_stop_takes_the_ending_its_worker_kept() {
             let mut worker = world.worker.lock().unwrap();
             worker.away = false;
             worker.end_first_turn_of_one_run();
-            worker.connects_at = Some(Instant::now() + Duration::from_secs(1));
+            worker.connects_at = Some(Instant::now() + Duration::from_secs(2));
         }
         let state = world.router.runtime_state();
         world
@@ -1377,6 +1422,92 @@ fn a_stop_that_finds_the_turn_over_takes_the_ending_its_worker_kept() {
             "the answer the agent wrote before the turn ended is lost"
         );
         assert_eq!(world.worker.lock().unwrap().submitted, [first, waiting]);
+        assert_eq!(world.owed_stops(), 0, "the worker ended the turn itself");
+        world.end().await;
+    });
+}
+
+/// The same after a relaunch that the home had followed: it names the newer run, the worker's
+/// receipt the one that took the prompt.
+#[test]
+fn a_stop_after_a_relaunch_takes_the_ending_its_worker_kept() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-relaunch-kept-ending", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        world.worker.lock().unwrap().keep_one_run("first-run");
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message(WAITING).await;
+        world.home_follows_a_relaunch("later-run").await;
+        world.worker.lock().unwrap().ends_before_stop = true;
+
+        world.stop_turn(&first).await;
+        world.waiting_message_runs(&waiting).await;
+        assert!(
+            world.home_shows("late answer of the stopped turn").await,
+            "the answer the agent wrote before the turn ended is lost"
+        );
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first.clone(), waiting]);
+            assert_eq!(worker.cancelled, [(first, "later-run".to_string())]);
+        }
+        assert_eq!(world.owed_stops(), 0, "the worker ended the turn itself");
+        world.end().await;
+    });
+}
+
+/// Stop after a relaunch that the home had followed, then the home restarts while the turn still
+/// runs over there: the stop reaches the newer run before the home ends the turn, and what the
+/// agent wrote until then is not lost.
+#[test]
+fn a_home_that_restarts_after_stop_stops_the_run_a_relaunch_started() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-relaunch-restart", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        world.worker.lock().unwrap().keep_one_run("first-run");
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message(WAITING).await;
+        world.home_follows_a_relaunch("later-run").await;
+        world.worker.lock().unwrap().away = true;
+        tokio::select! {
+            stopped = world.press_stop(&first) => stopped.expect("Stop should be taken"),
+            () = world.until("the worker is asked", Duration::from_secs(10), |worker| worker.stop_asked) => {}
+        }
+
+        let world = world.restart_home().await;
+        assert_eq!(world.active().await.as_ref(), Some(&first));
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.away = false;
+            worker.ends_at_stop = true;
+            assert!(worker.cancelled.is_empty());
+        }
+        let state = world.router.runtime_state();
+        world
+            .home
+            .run(async {
+                tokio::spawn(async move { state.recover_durable_runtime_after_restart().await });
+            })
+            .await;
+        world.waiting_message_runs(&waiting).await;
+        assert!(
+            world.home_shows("late answer of the stopped turn").await,
+            "what the agent wrote until the stop is lost"
+        );
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first.clone(), waiting]);
+            assert_eq!(worker.cancelled, [(first, "later-run".to_string())]);
+            assert!(!worker.overlapped);
+        }
         assert_eq!(world.owed_stops(), 0, "the worker ended the turn itself");
         world.end().await;
     });

@@ -1,6 +1,7 @@
 //! Exact worker-receipt validation, reconciliation, and durable settlement decisions.
 
 use super::remote_prompt_projection_drain_runtime::same_remote_prompt_worker_binding;
+use super::remote_prompt_stop_runtime::STOP_AFTER_RESTART_GRACE;
 use super::remote_prompt_worker_submission_runtime::{
     persist_remote_prompt_reconciliation_pending, query_remote_prompt_worker_receipt,
     remote_prompt_reconciliation_pending_error, remote_prompt_transport_retry_delay,
@@ -248,10 +249,9 @@ impl KernelRuntimeState {
             self.stopped_remote_prompt_receipt(dispatch).await?;
         let expected_provider_run_id = expected_provider_run_id.as_str();
         match action {
-            RemotePromptReceiptAction::AssociateActiveRun(provider_run_id)
-                if provider_run_id.as_str() == expected_provider_run_id
-                    && binding_after.active_worker_provider_run_id.as_deref()
-                        == Some(expected_provider_run_id) =>
+            RemotePromptReceiptAction::AssociateActiveRun(_)
+                if binding_after.active_worker_provider_run_id.as_deref()
+                    == Some(expected_provider_run_id) =>
             {
                 self.continue_remote_agent_prompt_cancellation(
                     &dispatch.session_id,
@@ -262,9 +262,7 @@ impl KernelRuntimeState {
                 .await?;
                 Ok(())
             }
-            RemotePromptReceiptAction::DrainCompletedProjection(provider_run_id)
-                if provider_run_id.as_str() == expected_provider_run_id =>
-            {
+            RemotePromptReceiptAction::DrainCompletedProjection(_) => {
                 self.settle_stopped_prompt_from_completed_receipt(
                     dispatch,
                     expected_provider_run_id,
@@ -274,14 +272,17 @@ impl KernelRuntimeState {
             }
             _ => Err(DaemonError::LocalTransport {
                 operation: "resume remote prompt cancellation",
-                message: "worker receipt did not prove the exact delivered provider run"
+                message: "worker receipt did not prove the delivered turn on its provider run"
                     .to_string(),
             }),
         }
     }
 
     /// What the worker's receipt says about the stopped prompt, with the run its delivery names
-    /// and the binding both were checked against.
+    /// and the binding both were checked against. The receipt is one of this prompt and its lease,
+    /// but it keeps the run that took the prompt. The delivery names a later one once the home
+    /// followed a relaunch there, so the two runs may differ: whoever goes on names the run of the
+    /// delivery, and the worker checks that one against the prompt.
     async fn stopped_remote_prompt_receipt(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
@@ -464,18 +465,14 @@ impl KernelRuntimeState {
     ) -> Result<(), DaemonError> {
         for _ in 0..KEPT_ENDING_QUESTIONS {
             match self.stopped_remote_prompt_receipt(dispatch).await {
-                Ok((RemotePromptReceiptAction::DrainCompletedProjection(ended), run, binding))
-                    if ended == run =>
-                {
+                Ok((RemotePromptReceiptAction::DrainCompletedProjection(_), run, binding)) => {
                     return self
                         .settle_stopped_prompt_from_completed_receipt(dispatch, &run, &binding)
                         .await;
                 }
                 // The worker puts the ending together only when it is asked for the turn's output.
                 // Until then its receipt has the turn as active, although it no longer has it.
-                Ok((RemotePromptReceiptAction::AssociateActiveRun(active), run, _))
-                    if active == run =>
-                {
+                Ok((RemotePromptReceiptAction::AssociateActiveRun(_), _, _)) => {
                     self.drain_remote_prompt_projection_once(
                         &dispatch.session_id,
                         &dispatch.agent_id,
@@ -500,10 +497,18 @@ impl KernelRuntimeState {
     ) {
         let state = self.clone();
         tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let mut attempt = 0_u32;
             loop {
                 attempt = attempt.saturating_add(1);
-                tokio::time::sleep(remote_prompt_transport_retry_delay(attempt)).await;
+                // As long as the worker may still end the turn itself, the pauses stay short: they
+                // must not outlast the time that is left when the connection comes back.
+                let pause = if started.elapsed() < STOP_AFTER_RESTART_GRACE {
+                    remote_prompt_transport_retry_delay(1)
+                } else {
+                    remote_prompt_transport_retry_delay(attempt)
+                };
+                tokio::time::sleep(pause).await;
                 if let Err(error) = state
                     .drain_remote_prompt_projection_once(&dispatch.session_id, &dispatch.agent_id)
                     .await

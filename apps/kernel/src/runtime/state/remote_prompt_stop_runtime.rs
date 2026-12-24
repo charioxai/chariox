@@ -19,7 +19,7 @@ pub(super) const STOP_WORKER_ANSWER_GRACE: std::time::Duration =
 
 /// The same for a stop pressed before this program started. Its connection to the worker takes a
 /// second or two, and the turn may have ended over there meanwhile, with its last output kept.
-const STOP_AFTER_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+pub(super) const STOP_AFTER_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How long the next message waits for a worker that is away, or that still ends the run stopped
 /// before it, as long as a message is retried for a worker that is not connected.
