@@ -44,10 +44,11 @@ fn enrolled_owner_room_owned_by(
         .attachment_store
         .attach(
             &mut state.owned.session_store.write(),
-            crate::attachment::AttachRequest::new(
+            crate::attachment::AttachRequest::for_user(
                 session.id(),
                 "owner-terminal",
                 crate::attachment::ClientCapabilityLevel::FullTerminal,
+                owner,
             ),
         )
         .unwrap();
