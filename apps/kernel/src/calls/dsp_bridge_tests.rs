@@ -990,6 +990,8 @@ async fn row_2238_the_loudspeaker_comes_on_and_goes_off_without_the_sound_server
     let before = phone.mixer();
     let (service, backend) = phone.service();
     let id = answer_person(&service, &backend).await;
+    // The start of the call's sound still asks the sound server; a press waits for that start.
+    service.audio_settled().await;
     let served = VoiceOwner::serve(
         listener,
         phone.dir.path().join("controls.tsv"),
