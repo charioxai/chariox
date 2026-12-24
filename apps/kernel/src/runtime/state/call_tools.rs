@@ -180,10 +180,15 @@ fn heard_payload(heard: Heard, spoken_chars: usize, voice: Vec<String>) -> serde
     };
     let mut payload =
         serde_json::json!({ "event": event, "heard": text, "spoken_chars": spoken_chars });
+    add_voice(&mut payload, voice);
+    payload
+}
+
+/// What the live voice has said by itself since the agent last asked, so that the agent does not say it again.
+fn add_voice(payload: &mut serde_json::Value, voice: Vec<String>) {
     if !voice.is_empty() {
         payload["voice"] = serde_json::json!(voice.join(" "));
     }
-    payload
 }
 
 /// What the agent asks for on its call and what it gets back, one line each with no words of the call: without them
@@ -639,11 +644,13 @@ impl KernelRuntimeState {
             .agent_says_goodbye(&call_id, farewell.as_deref())
             .await
         {
-            return Ok(serde_json::json!({
+            let mut payload = serde_json::json!({
                 "event": "caller_still_talking",
                 "heard": heard,
                 "next": "The call goes on, and what you had not said yet is not said. Go on with the other side. When it is really over, call chariox.call.hang_up again: that ends it.",
-            }));
+            });
+            add_voice(&mut payload, conversation.take_voice_lines());
+            return Ok(payload);
         }
         let requester = self.owned.calls.requester_of(&call_id);
         let ended = self

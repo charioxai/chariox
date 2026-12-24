@@ -888,9 +888,10 @@ impl AgentConversation {
         }
     }
 
-    /// What the caller is saying, or said last without an answer. Words the agent has already heard are answered by its
-    /// goodbye when it talks itself; a live voice answers them on its own. During the goodbye only what the caller says
-    /// from then on counts, and their words call it off. Without any the goodbye begins, or goes on after a noise.
+    /// What the caller is saying, said last without an answer, or said to a live voice while the agent did not listen.
+    /// Words the agent has already heard are answered by its goodbye when it talks itself; a live voice answers them on
+    /// its own. During the goodbye only what the caller says from then on counts, and their words call it off. Without
+    /// any the goodbye begins, or goes on after a noise.
     async fn caller_goes_on(&self, answers: bool) -> Option<String> {
         let started = tokio::time::Instant::now();
         let mut quiet_since = started;
@@ -910,19 +911,29 @@ impl AgentConversation {
                 }
                 let waited = now - quiet_since >= WORDS_AFTER_SPEECH;
                 if !talking || too_long {
-                    let unheard = state
+                    let unheard: Vec<String> = state
                         .heard
                         .iter()
-                        .any(|heard| matches!(heard, Heard::Reply(_) | Heard::Interrupted(_)));
+                        .filter_map(|heard| match heard {
+                            Heard::Reply(words) | Heard::Interrupted(words) => Some(words.clone()),
+                            _ => None,
+                        })
+                        .collect();
                     let open = match &state.goodbye {
                         Some(goodbye) => !goodbye.words.is_empty(),
                         None => {
-                            !state.open_words.is_empty()
-                                && (state.live || talked || unheard || !answers)
+                            // What a live voice has answered may still be news to the agent: it decided without it.
+                            (state.live && !unheard.is_empty())
+                                || !state.open_words.is_empty()
+                                    && (state.live || talked || !unheard.is_empty() || !answers)
                         }
                     };
                     if open || (talking && too_long) {
                         let mut words = std::mem::take(&mut state.open_words);
+                        // Both end with the caller's last words, so the longer one holds the other.
+                        if state.live && unheard.len() > words.len() {
+                            words = unheard;
+                        }
                         if let Some(goodbye) = state.goodbye.take() {
                             words = goodbye.words;
                             state.call_goodbye_off();

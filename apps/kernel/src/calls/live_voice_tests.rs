@@ -994,6 +994,41 @@ async fn row_2269_a_goodbye_of_the_voice_alone_ends_the_call_with_a_silent_calle
     assert!(took < Duration::from_secs(8), "{took:?}");
 }
 
+/// The caller asks something and the voice has answered it before the agent, still on the goodbye it heard, hangs up: the
+/// agent gets the question and what else it missed, and the call goes on. Once it knows them, the next one ends the call.
+#[tokio::test]
+async fn row_2269_words_the_voice_answered_before_the_hang_up_keep_the_call() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-before").await;
+    caller_starts(&voice);
+    caller_ends(&voice, "Thank you. Goodbye.");
+    say(&voice, reply_lasting("Goodbye.", 200));
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Reply("Thank you. Goodbye.".into())
+    );
+    conversation.take_voice_lines();
+    for (question, answer) in [
+        ("Wait, are you a machine?", "Yes, I am an assistant."),
+        ("What is your address?", "I can't share an address."),
+    ] {
+        caller_starts(&voice);
+        caller_ends(&voice, question);
+        say(&voice, reply_lasting(answer, 200));
+        until_line(&phone, &call_id, answer).await;
+        until("the answer is over", || !conversation.is_agent_speaking()).await;
+    }
+    assert_eq!(
+        hang_up(&phone, &call_id, None).await.unwrap().as_deref(),
+        Some("Wait, are you a machine? What is your address?")
+    );
+    assert_eq!(conversation.ended(), None);
+    assert_eq!(
+        conversation.take_voice_lines(),
+        ["Yes, I am an assistant.", "I can't share an address."]
+    );
+    assert_eq!(hang_up(&phone, &call_id, None).await.unwrap(), None);
+}
+
 /// The caller asks something while the agent hangs up, and the voice answers in the same moment: the call still goes on.
 #[tokio::test]
 async fn row_2269_words_during_a_hang_up_count_although_the_voice_answers_them() {
@@ -1358,6 +1393,7 @@ async fn row_2269_a_caller_whom_the_service_does_not_announce_calls_the_goodbye_
         lines.iter().any(|line| line.text == "Two it is.") && !conversation.is_agent_speaking()
     };
     until("the first answer is over", answered).await;
+    assert!(matches!(heard(&conversation).await, Heard::Reply(_)));
     tokio::time::sleep(Duration::from_millis(600)).await;
     let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
     until("the goodbye waits", || conversation.is_agent_speaking()).await;
