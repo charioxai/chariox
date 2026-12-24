@@ -494,6 +494,37 @@ impl KernelRuntimeState {
         remote_prompt_reconciliation_pending_error(dispatch, &detail)
     }
 
+    /// Shows `sentence` in the prompt's turn, once however often it is reported. The provider error
+    /// reported beside it stays folded away while the turn is open.
+    pub(super) fn show_unconfirmed_remote_prompt(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+        sentence: &'static str,
+    ) {
+        let shown = (dispatch.prompt_id.clone(), sentence);
+        let before = self
+            .owned
+            .unconfirmed_prompts_shown
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(dispatch.agent_id.clone(), shown.clone());
+        if before.as_ref() == Some(&shown) {
+            return;
+        }
+        self.owned.record_notice_entry_in_turn(
+            SessionHistoryEntry::notice(
+                &dispatch.session_id,
+                None,
+                Some(&dispatch.agent_id),
+                format!("{}: {sentence}", self.agent_notice_name(&dispatch.agent_id)),
+            ),
+            self.owned
+                .attachment_store
+                .list_session_attachment_ids(&dispatch.session_id),
+            Some(&dispatch.prompt_id),
+        );
+    }
+
     pub(super) fn report_remote_prompt_reconciliation_pending(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
@@ -525,6 +556,7 @@ impl KernelRuntimeState {
             merge_key.clone(),
             REMOTE_PROMPT_UNCONFIRMED,
         );
+        self.show_unconfirmed_remote_prompt(dispatch, REMOTE_PROMPT_UNCONFIRMED);
         let workflow_run_id = self
             .owned
             .session_store

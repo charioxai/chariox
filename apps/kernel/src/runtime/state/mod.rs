@@ -464,6 +464,8 @@ struct KernelRuntimeOwnedState {
     browser_import_admission: crate::runtime::browser_import_admission::BrowserImportAdmission,
     human_control_task_waits: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     uncertain_leased_tasks: UncertainLeasedTasks,
+    /// The prompt and sentence an agent's room last read about a message without confirmation.
+    unconfirmed_prompts_shown: Arc<std::sync::Mutex<BTreeMap<String, (String, &'static str)>>>,
     /// Running provider runs whose working directory the sweep has seen as a git worktree.
     git_workspaces_seen: Arc<std::sync::Mutex<BTreeSet<String>>>,
     /// Recently forgotten remote machine registrations kept in memory for undo-forget parity.
@@ -1585,6 +1587,7 @@ impl KernelRuntimeState {
                 environment_execution_gates: Default::default(),
                 human_control_task_waits: Default::default(),
                 uncertain_leased_tasks: Default::default(),
+                unconfirmed_prompts_shown: Default::default(),
                 git_workspaces_seen: Default::default(),
                 room_secret_observations,
                 room_display_leases: Default::default(),

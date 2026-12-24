@@ -241,6 +241,7 @@ impl KernelRuntimeState {
             merge_key.clone(),
             notice,
         );
+        self.show_unconfirmed_remote_prompt(dispatch, notice);
         self.owned.append_operational_history_entry_with_context(
             &SessionHistoryEntry::provider_output(
                 &dispatch.session_id,

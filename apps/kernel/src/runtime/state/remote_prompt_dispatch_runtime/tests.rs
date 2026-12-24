@@ -3646,6 +3646,27 @@ mod receipt_reconciliation {
                 notice.text,
                 crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED
             );
+            // A page folds a provider error away while the turn is open: the person reads the
+            // sentence as a note in that turn, once however often the kernel asks again.
+            let notes = || {
+                fixture
+                    .runtime
+                    .owned
+                    .operational_history_store
+                    .load_session_history_entries(&fixture.session_id, Some(&fixture.agent_id))
+                    .expect("home history should load")
+                    .into_iter()
+                    .filter(|entry| {
+                        entry.kind == crate::history::SessionHistoryEntryKind::Notice
+                            && entry.text.ends_with(crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED)
+                    })
+                    .count()
+            };
+            assert_eq!(notes(), 1, "the person reads what is going on");
+            fixture
+                .runtime
+                .report_remote_prompt_reconciliation_pending(&fixture.dispatch, "still no answer");
+            assert_eq!(notes(), 1, "asking again adds no second note");
         }
         // The append that would drop the original prompt from durable state fails, once.
         let fault = fail_settlement_once.then(|| {

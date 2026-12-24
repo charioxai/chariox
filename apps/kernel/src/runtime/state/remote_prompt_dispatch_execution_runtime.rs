@@ -224,6 +224,10 @@ impl KernelRuntimeState {
                         )),
                         super::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_CONFIRMATION_UNSAVED,
                     );
+                    self.show_unconfirmed_remote_prompt(
+                        &dispatch,
+                        super::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_CONFIRMATION_UNSAVED,
+                    );
                     return Some(dispatch);
                 }
             }
