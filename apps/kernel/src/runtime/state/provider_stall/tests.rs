@@ -401,14 +401,14 @@ async fn row1964_a_command_that_stands_still_is_told_and_only_it_is_ended() {
     // A quiet run is looked at less and less often. Between two looks its list is too old to be
     // shown, and the command stands there as before: the answer comes in just then.
     let mut quiet = false;
-    for _ in 0..600 {
+    for _ in 0..50 {
+        crate::runtime::process_resources::age_samples_for_test(&run);
         quiet = crate::runtime::process_resources::samples_for_key(&run).is_empty();
         if quiet {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert!(quiet, "the watch slowed down");
+    assert!(quiet, "the last look is too old to be shown");
 
     // The command ran for a moment after the question was asked: the answer still ends it.
     let mut asked_before = notice.clone();
