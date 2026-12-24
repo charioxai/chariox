@@ -22,21 +22,23 @@ const conversationKinds = new Set(["user_prompt", "prompt_input", "provider_outp
 const parsed = (value: string): unknown => { try { return JSON.parse(value) } catch { return null } }
 /** What a routed answer names its next steps by. */
 const routes = new Set(["edge_id", "to_node_id"])
-/** The texts of a message. A message with fields reaches the next step as JSON in a text. */
+/** The texts and numbers of a message. A message with fields reaches the next step as JSON in a text. */
 const wordsIn = (value: unknown): readonly string[] => {
   if (typeof value === "string") {
     const fields = /^\s*[[{]/.test(value) ? parsed(value) : null
     return fields !== null && typeof fields === "object" ? wordsIn(fields) : [value]
   }
+  if (typeof value === "number") return [String(value)]
   if (Array.isArray(value)) return value.flatMap(wordsIn)
   return isRecord(value) ? Object.entries(value).flatMap(([name, each]) => routes.has(name) ? [] : wordsIn(each)) : []
 }
-/** What an agent answered at the end of a workflow step: its summary and the message it hands on, or one for each next step. */
+/** What an agent answered at the end of a workflow step: its summary and the message it hands on, or one for each next step. Other data with a summary is not an answer, to the kernel neither. */
 const stepAnswer = (value: unknown): readonly string[] | null => {
   if (!isRecord(value)) return null
   const routed = Array.isArray(value.workflow_handoffs) && value.workflow_handoffs.length > 0 ? value.workflow_handoffs : null, summary = typeof value.summary === "string" ? [value.summary] : []
-  if (!routed && (summary.length === 0 || !("output" in value))) return null
-  return [...summary, ...wordsIn(routed ?? (isRecord(value.output) ? value.output.message : value.output))]
+  const output = value.output, message = isRecord(output) && "message" in output ? output.message : output
+  if (!routed && (summary.length === 0 || message === undefined || message === output && output !== null && typeof output !== "string")) return null
+  return [...summary, ...wordsIn(routed ?? message)]
 }
 
 /** Where the JSON object or list that starts at `from` ends, or -1. */

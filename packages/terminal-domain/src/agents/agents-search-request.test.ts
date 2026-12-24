@@ -83,10 +83,11 @@ test("search: a code block in a step's answer does not end it, and its closing f
 })
 
 test("search: a message with fields reads the same in the answer and in the hand-over", () => {
-  const message = { verdict: "sunny in the harbour", files: ["a.ts"] }
+  const message = { verdict: "sunny in the harbour", files: ["a.ts"], pull_request: 4064 }
   const passedOn = JSON.stringify([{ id: "01a2", handoff_payload: JSON.stringify({ invocation_prompt: "Look.", completion: { summary: "Looked.", output: { message: JSON.stringify(message), artifacts: [{ id: "image:map.png", kind: "image", path: "/tmp/map.png", display_name: "map.png" }] } } }) }])
   for (const [kind, content] of [["provider_output", JSON.stringify({ summary: "Looked.", output: { message } })], ["user_prompt", passedOn]] as const) {
     assert.deepEqual(linesFor(kind, content, "harbour"), ["sunny in the harbour"])
+    assert.deepEqual(linesFor(kind, content, "4064"), ["4064"], "a number is found too")
     for (const data of ["verdict", "map.png", "image"]) assert.deepEqual(linesFor(kind, content, data), [], `${data} is nobody's word`)
   }
 })
@@ -102,4 +103,7 @@ test("search: an answer that goes to several next steps shows its words, not whe
 test("search: data a person or an agent wrote themselves is shown as written", () => {
   assert.deepEqual(linesFor("user_prompt", '{"port":8080,"name":"harbour"}', "harbour"), ['{"port":8080,"name":"harbour"}'])
   assert.deepEqual(linesFor("user_prompt", "[harbour] is not data", "harbour"), ["[harbour] is not data"])
+  const own = '{"summary":"Looked.","output":{"result":"sunny in the harbour"}}'
+  for (const content of [own, "```json\n" + own + "\n```"]) assert.deepEqual(linesFor("provider_output", content, "harbour"), [own], "a summary alone does not make it a step's answer")
+  assert.deepEqual(linesFor("provider_output", '{"summary":"Looked at the harbour.","output":null}', "harbour"), ["Looked at the harbour."])
 })
