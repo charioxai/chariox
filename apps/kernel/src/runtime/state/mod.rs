@@ -972,6 +972,8 @@ mod leased_worker_route_tests;
 mod notes_runtime;
 mod provider_turn_adoption;
 mod skills_catalog_runtime;
+#[cfg(test)]
+mod standing_queue_tests;
 mod voice_runtime;
 pub(crate) use skills_catalog_runtime::control_capabilities;
 pub(crate) use voice_runtime::PromptAnswer;
