@@ -4,7 +4,7 @@ import type { KernelId } from "@chariox/terminal-domain"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import type { holdRoomBrowserLink } from "./room-browser-link.js"
 
-type Held = Pick<ReturnType<typeof holdRoomBrowserLink>, "close" | "setOnChange">
+type Held = Pick<ReturnType<typeof holdRoomBrowserLink>, "close" | "setOnChange" | "retryNow">
 
 /** A closed Terminal keeps its machine's link this long, as a closed Browser view does: opened again, it draws at once instead of connecting anew. */
 export const keptTerminalLinkMs = 120_000
@@ -33,10 +33,12 @@ export function keepTerminalLink(host: RoomBrowserHost, kernelId: KernelId, held
   kept.set(kernelId, { held, timer })
 }
 
+/** A kept link whose last attempt failed tries again at once, as a new one would, instead of waiting out its pause. */
 export function takeTerminalLink(host: RoomBrowserHost, kernelId: KernelId): Held | null {
   const kept = keptByHost.get(host), entry = kept?.get(kernelId)
   if (!kept || !entry) return null
   clearTimeout(entry.timer)
   kept.delete(kernelId)
+  entry.held.retryNow()
   return entry.held
 }
