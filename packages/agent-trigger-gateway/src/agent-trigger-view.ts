@@ -3,6 +3,7 @@ import type { Conversation } from "./agent-trigger-conversation.js"
 import { unconfirmedHtml } from "./agent-trigger-unconfirmed.js"
 import { orderedEntries, reconcileSnapshot } from "./agent-trigger-live.js"
 import { setMarkdownWorkspaceImageLoader } from "@chariox/transcript-view/markdown/markdown-images"
+import { mathRenderedEvent } from "@chariox/transcript-view/markdown/math-render"
 import { AgentTriggerImages } from "./agent-trigger-images.js"
 import { pageHint, takesMessages } from "./agent-trigger-state.js"
 
@@ -32,20 +33,28 @@ export function showTriggerPage(source: TriggerPageSource): TriggerPageView {
   const { turns } = live
   const pictures = new Map<string, Conversation["pictures"][number]>()
   const expanded = new Set<string>()
-  let nextBefore: number | null = null, earlierShown = false
+  let nextBefore: number | null = null, earlierShown = false, drawn = "", activity = ""
+  /** What the last button did, shown until its answer is there; or why it did nothing. */
+  let answerDue = false
+  const tell = (words: string, taken = false) => { notice.textContent = words; answerDue = taken }
+  const tellWhy = (error: unknown) => tell(error instanceof Error ? error.message : String(error))
   const escapeHtml = (value: string) => value.replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!)
+  const conversation = () => renderTerminalEntriesByTurn(orderedEntries(live), {
+    turns, expandedEntryKeys: expanded, turnActions: false, escapeHtml, renderEntry: entry => renderFreeformTranscriptEntry(entry, { expandedEntryKeys: expanded }),
+    renderTranscriptHtml,
+  })
   function render() {
     const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 60
     const scrollTop = output.scrollTop
-    output.innerHTML = renderTerminalEntriesByTurn(orderedEntries(live), {
-      turns, expandedEntryKeys: expanded, turnActions: false, escapeHtml, renderEntry: entry => renderFreeformTranscriptEntry(entry, { expandedEntryKeys: expanded }),
-      renderTranscriptHtml,
-    })
+    const html = conversation()
+    // The page reads again every second: what looks the same stays, with the words somebody has selected in it.
+    if (html === drawn) return
+    output.innerHTML = drawn = html
     output.scrollTop = atBottom ? output.scrollHeight : scrollTop
   }
   function apply(value: Conversation, older = false) {
     reconcileSnapshot(live, value)
-    workspaceImages.refresh(turns.values())
+    if (workspaceImages.refresh(turns.values())) drawn = ""
     for (const picture of value.pictures) pictures.set(picture.reference, picture)
     earlierShown ||= older
     if (older || !earlierShown) nextBefore = value.nextBefore
@@ -54,6 +63,8 @@ export function showTriggerPage(source: TriggerPageSource): TriggerPageView {
       document.querySelector("h1")!.textContent = value.alias
       document.title = `${value.alias} — Chariox`
       unconfirmed.innerHTML = unconfirmedHtml(value.unconfirmed)
+      if (answerDue && activity !== "idle" && value.activity === "idle") tell("")
+      activity = value.activity
       status.textContent = !value.enabled ? "trigger disabled" : !value.online ? "agent offline" : value.activity
     }
     offlineHint.textContent = pageHint(value, source.stranger)
@@ -64,12 +75,15 @@ export function showTriggerPage(source: TriggerPageSource): TriggerPageView {
   const workspaceImages = new AgentTriggerImages(async reference => {
     const picture = pictures.get(reference)
     if (!picture) return { kind: "unavailable", message: "image unavailable" }
-    const blob = await source.picture(picture.prompt_id, picture.image)
-    if (!blob) return { kind: "unavailable", message: "image unavailable" }
+    const blob = await source.picture(picture.prompt_id, picture.image).catch(() => null)
+    // The next read draws again and so asks for it once more.
+    if (!blob) { drawn = ""; return { kind: "unavailable", message: "image unavailable" } }
     return { kind: "loaded", src: URL.createObjectURL(blob), sizeBytes: blob.size }
   })
   setMarkdownWorkspaceImageLoader(workspaceImages.load)
   window.addEventListener("pagehide", event => { if (!event.persisted) workspaceImages.clear() })
+  // A formula put itself in the place of its source; that is no reason to draw everything again.
+  output.addEventListener(mathRenderedEvent, () => { drawn = conversation() })
   output.addEventListener("click", event => {
     const target = (event.target as Element).closest<HTMLElement>("[data-freeform-turn-toggle], [data-freeform-blob-toggle]")
     if (!target) return
@@ -88,14 +102,14 @@ export function showTriggerPage(source: TriggerPageSource): TriggerPageView {
     button.disabled = true
     try {
       await source.resend(button.dataset.resend!)
-      notice.textContent = "Message sent again."
-    } catch (error) { notice.textContent = error instanceof Error ? error.message : String(error); button.disabled = false }
+      tell("Message sent again.", true)
+    } catch (error) { tellWhy(error); button.disabled = false }
   })
   more.addEventListener("click", async () => {
     if (nextBefore === null) return
     more.disabled = true
     try { apply(await source.earlier(nextBefore), true) }
-    catch (error) { notice.textContent = error instanceof Error ? error.message : String(error) }
+    catch (error) { tellWhy(error) }
     finally { more.disabled = false }
   })
   form.addEventListener("submit", async event => {
@@ -104,8 +118,8 @@ export function showTriggerPage(source: TriggerPageSource): TriggerPageView {
     send.disabled = true
     try {
       const outcome = await source.send(input.value)
-      input.value = ""; notice.textContent = `Message ${outcome}.`
-    } catch (error) { notice.textContent = error instanceof Error ? error.message : String(error) }
+      input.value = ""; tell(`Message ${outcome}.`, true)
+    } catch (error) { tellWhy(error) }
     finally { send.disabled = input.disabled }
   })
   let shown = false

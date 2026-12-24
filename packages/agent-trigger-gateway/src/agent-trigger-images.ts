@@ -9,12 +9,15 @@ export class AgentTriggerImages {
   private completed = ""
   constructor(private readonly read: (reference: string) => Promise<MarkdownWorkspaceImage>) {}
 
-  refresh(turns: Iterable<TerminalTurnState>): void {
+  /** True when the pictures on the screen have to be read again. */
+  refresh(turns: Iterable<TerminalTurnState>): boolean {
     const completed = [...turns].filter(turn => turn.kernelSettled || turn.completedAtMs != null)
       .map(turn => JSON.stringify([turn.id, turn.completedAtMs, turn.lastEntryAtMs, turn.kernelSettlementStatus])).sort().join("\n")
-    if (completed === this.completed) return
+    if (completed === this.completed) return false
     this.completed = completed
+    const shown = this.pictures.size > 0
     this.clear()
+    return shown
   }
 
   readonly load: MarkdownWorkspaceImageLoader = (_element, reference) => {

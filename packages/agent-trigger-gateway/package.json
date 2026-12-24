@@ -9,6 +9,7 @@
     "./server": "./dist/agent-trigger-server.js",
     "./page": "./dist/agent-trigger-page.js",
     "./page-assets": "./dist/agent-trigger-assets.js",
+    "./view": "./dist/agent-trigger-view.js",
     "./visitor-pages": "./dist/agent-trigger-visitor-pages.js",
     "./raw-body-parsers": "./dist/publication-raw-body-parsers.js",
     "./publication-parser": "./dist/publication-parser.js",
