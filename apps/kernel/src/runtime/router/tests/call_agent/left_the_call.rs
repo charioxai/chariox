@@ -12,7 +12,9 @@ fn end_the_agents_turn(rig: &Rig) {
 }
 
 fn wait(rig: &Rig, time: Duration) {
-    rig.harness.block_on_test_task(tokio::time::sleep(time));
+    // The timer needs the runtime, so it is made inside the task.
+    rig.harness
+        .block_on_test_task(async move { tokio::time::sleep(time).await });
 }
 
 fn one_moment_said(rig: &Rig) -> bool {
