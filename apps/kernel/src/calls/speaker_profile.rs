@@ -23,6 +23,8 @@ const VERIFY_ATTEMPTS: usize = 20;
 const SOURCE_MUTE_RESTORE_ATTEMPTS: usize = 10;
 const VERIFY_STEP: Duration = Duration::from_millis(50);
 const SINK_ATTEMPTS: usize = 10;
+/// As many looks as fit into [`ROUTE_TIMEOUT`], should every answer come at once.
+const CLOSED_ATTEMPTS: u128 = ROUTE_TIMEOUT.as_millis() / VERIFY_STEP.as_millis();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioCard {
@@ -184,7 +186,7 @@ impl SpeakerProfileSwitcher {
     /// The server answers for its streams while the sound driver still holds one of them, so an answer that says "open" is
     /// asked again until `until`.
     fn wait_until_closed(&self, sink: &str, until: Instant) -> Result<(), DaemonError> {
-        loop {
+        for _ in 0..CLOSED_ATTEMPTS {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;

@@ -513,10 +513,13 @@ impl DspCallBridge {
             )
         };
         let set = |wanted: &[(&String, &str)]| {
-            // Every switch is tried: a way back that stops half-way helps nobody.
-            wanted.iter().fold(Ok(()), |tried, (control, value)| {
-                tried.and(self.mixer.set(control, value))
-            })
+            // Every switch is tried, also after one failed: a way back that stops half-way helps nobody.
+            let mut tried = Ok(());
+            for (control, value) in wanted {
+                let done = self.mixer.set(control, value);
+                tried = tried.and(done);
+            }
+            tried
         };
         let holds = |wanted: &[(&String, &str)]| {
             let now = self.mixer.read()?;
