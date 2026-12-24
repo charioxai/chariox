@@ -56,6 +56,85 @@ class FakeSystem:
         self.clock += seconds
 
 
+class FakeGLib:
+    """GLib's main loop: each iteration delivers the next change of the watched value, or else lets the timer expire."""
+
+    def __init__(self, watch, changes):
+        self.watch, self.changes, self.timers, self.removed = watch, list(changes), [], []
+        self.MainContext = self
+
+    def default(self):
+        return self
+
+    def timeout_add(self, milliseconds, callback):
+        self.timers.append((milliseconds, callback))
+        return len(self.timers)
+
+    def source_remove(self, timer):
+        self.removed.append(timer)
+
+    def iteration(self, may_block):
+        assert may_block, "a loop that does not block would spin"
+        if self.changes:
+            self.watch.value = self.changes.pop(0)
+        elif self.timers:
+            self.timers[-1][1]()
+        else:
+            raise AssertionError("waits for ever: no change and no timer")
+
+
+class FakeWatch(mod.ConnectivityWatch):
+    def __init__(self, value, changes=()):
+        self.value, self._glib = value, FakeGLib(self, changes)
+
+    def current(self):
+        return self.value
+
+
+class ConnectivityWatchTest(unittest.TestCase):
+    def test_full_waits_for_a_change_without_a_timer(self):
+        watch = FakeWatch("full", ["full", "limited"])
+        watch.wait("full")
+        self.assertEqual((watch.value, watch._glib.timers), ("limited", []))
+
+    def test_networkmanager_leaving_the_bus_ends_the_wait(self):
+        watch = FakeWatch("full", ["unknown"])
+        watch.wait("full")
+        self.assertEqual(watch.value, "unknown")
+
+    def test_an_outage_is_timed_and_other_changes_do_not_end_the_wait(self):
+        watch = FakeWatch("limited", ["none", "unknown"])
+        watch.wait("limited")
+        self.assertEqual([timer[0] for timer in watch._glib.timers], [mod.POLL_SECS * 1000])
+        self.assertEqual((watch._glib.changes, watch._glib.removed), ([], []))
+
+    def test_the_return_of_the_internet_ends_the_wait_and_its_timer(self):
+        watch = FakeWatch("none", ["full"])
+        watch.wait("none")
+        self.assertEqual(watch._glib.removed, [1])
+
+    def test_a_change_during_the_look_is_not_missed(self):
+        watch = FakeWatch("limited")
+        watch.wait("full")  # the look saw full, the value changed while it ran
+        self.assertEqual(watch._glib.timers, [])
+
+    def test_the_watched_value_needs_no_program(self):
+        system = mod.NmFailsafeSystem(watch=FakeWatch("full"))
+        system._run = lambda *argv, **_: self.fail(f"started {argv}")
+        self.assertTrue(system.observe().healthy)
+
+    def test_without_the_bus_library_the_timer_alone_is_used(self):
+        saved = sys.modules.get("gi")
+        self.addCleanup(lambda: sys.modules.pop("gi") if saved is None else sys.modules.__setitem__("gi", saved))
+        sys.modules["gi"] = None
+        with self.assertLogs(level=logging.WARNING):
+            self.assertIsNone(mod.watch_connectivity())
+        system, slept = mod.NmFailsafeSystem(), []
+        system.sleep = slept.append
+        system.wait(Snap(True, "full", "unknown", "unknown"))
+        self.assertEqual(slept, [mod.POLL_SECS])
+
+
 class CellularFailsafeTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

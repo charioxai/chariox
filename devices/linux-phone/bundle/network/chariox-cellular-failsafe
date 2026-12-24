@@ -1,5 +1,8 @@
 #!/usr/bin/python3
-"""Auto-restore cellular (WWAN + modem + Mobile data) and Wi-Fi after a sustained outage."""
+"""Auto-restore cellular (WWAN + modem + Mobile data) and Wi-Fi after a sustained outage.
+
+While NetworkManager reports full connectivity the program only listens for a change on the system bus. The timer runs
+from the first report of anything else until connectivity is full again, also while NetworkManager is away."""
 from __future__ import annotations
 
 import json
@@ -23,6 +26,9 @@ MODEM_READY_POLL_SECS = 1.0
 STATE_FILE = os.environ.get("CHARIOX_FAILSAFE_STATE_FILE", "/run/chariox/cellular-failsafe.json")
 COMMAND_TIMEOUT_SECS = 15
 MODEM_UNAVAILABLE_TOKENS = ("not available", "no suitable device", "wwan is disabled", "wwan", "disabled")
+NM = "org.freedesktop.NetworkManager"
+NM_PATH = "/org/freedesktop/NetworkManager"
+NM_CONNECTIVITY = {1: "none", 2: "portal", 3: "limited", 4: "full"}  # NMConnectivityState
 
 _LAST_STATE: Optional[tuple[str, str]] = None
 
@@ -195,10 +201,53 @@ class Failsafe:
         return seen
 
 
+class ConnectivityWatch:
+    """NetworkManager's Connectivity property, kept up to date by its signals.
+
+    The proxy forgets the value when NetworkManager leaves the bus and reads it again when it returns."""
+
+    def __init__(self) -> None:
+        from gi.repository import Gio, GLib
+
+        self._glib = GLib
+        self._proxy = Gio.DBusProxy.new_for_bus_sync(
+            Gio.BusType.SYSTEM, Gio.DBusProxyFlags.DO_NOT_AUTO_START, None, NM, NM_PATH, NM, None
+        )
+
+    def current(self) -> str:
+        value = self._proxy.get_cached_property("Connectivity")
+        return NM_CONNECTIVITY.get(value.unpack(), "unknown") if value else "unknown"
+
+    def wait(self, seen: str) -> None:
+        """Return when connectivity becomes full or stops being full, and after POLL_SECS unless `seen` was full."""
+        expired: list[bool] = []
+        timer = None if seen == "full" else self._glib.timeout_add(POLL_SECS * 1000, lambda: expired.append(True))
+        context = self._glib.MainContext.default()
+        while not expired and (self.current() == "full") == (seen == "full"):
+            context.iteration(True)
+        if timer is not None and not expired:
+            self._glib.source_remove(timer)
+
+
+def watch_connectivity() -> Optional[ConnectivityWatch]:
+    try:
+        return ConnectivityWatch()
+    except Exception as exc:  # no PyGObject or no system bus: the timer alone still restores the radios
+        logging.warning("cellular-failsafe: cannot listen to NetworkManager (%s); asking every %ds", exc, POLL_SECS)
+        return None
+
+
 class NmFailsafeSystem:
-    def __init__(self, *, site_url: str = SITE_URL, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        site_url: str = SITE_URL,
+        clock: Callable[[], float] = time.monotonic,
+        watch: Optional[ConnectivityWatch] = None,
+    ) -> None:
         self.site_url = site_url
         self.clock = clock
+        self.watch = watch
 
     def _run(self, *argv: str, timeout: int = COMMAND_TIMEOUT_SECS) -> subprocess.CompletedProcess:
         try:
@@ -208,8 +257,19 @@ class NmFailsafeSystem:
         except Exception as exc:
             return subprocess.CompletedProcess(argv, 1, "", str(exc))
 
+    def connectivity(self) -> str:
+        if self.watch is not None:
+            return self.watch.current()
+        return self._run("nmcli", "networking", "connectivity").stdout.strip().lower() or "unknown"
+
+    def wait(self, seen: Snapshot) -> None:
+        if self.watch is not None:
+            self.watch.wait(seen.connectivity)
+        else:
+            self.sleep(POLL_SECS)
+
     def observe(self) -> Snapshot:
-        conn_word = (self._run("nmcli", "networking", "connectivity").stdout.strip().lower() or "unknown")
+        conn_word = self.connectivity()
         if conn_word == "full":
             return Snapshot(healthy=True, connectivity="full", wifi_radio="unknown", wwan_radio="unknown")
         http = self._run("curl", "-fsS", "--max-time", "8", "-o", "/dev/null", "-w", "%{http_code}", self.site_url, timeout=12)
@@ -271,11 +331,10 @@ class NmFailsafeSystem:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.info("cellular-failsafe: watching (auto-restore wwan+modem+wifi after %ds outage)", FAILSAFE_SECS)
-    system = NmFailsafeSystem()
+    system = NmFailsafeSystem(watch=watch_connectivity())
     failsafe = Failsafe(system)
     while True:
-        failsafe.tick()
-        system.sleep(POLL_SECS)
+        system.wait(failsafe.tick())
 
 
 if __name__ == "__main__":
