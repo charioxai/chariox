@@ -443,7 +443,7 @@ async fn leased_requested_reply(answer: &str) -> String {
     let _tools = with_room_tools();
     let mut fixture = LiveWorker::start().await;
     let room = fixture.rooms[0].clone();
-    let (child, _) = spawn_leased(&mut fixture, &room, "terminal-echo-a").await;
+    let (child, _) = spawn_leased(&mut fixture, &room, SILENT_MODEL).await;
     let parent = local_agent(&fixture, &room, &child).await;
     let store = store(&fixture).await;
     let task = delegator_waiting_on(&store, &room, &parent, "unused-source");
@@ -732,10 +732,14 @@ async fn inline_parent_brief_steered_into_a_busy_leased_turn_counts_as_read() {
     );
 }
 
+/// A stand-in that prints nothing. A terminal program's turn ends 50 ms after its last output, so a
+/// turn that has to stay open needs one that stays silent.
+const SILENT_MODEL: &str = "native-tui-idle";
+
 /// Starts a leased turn that stays running; returns its room, agent and home prompt.
 async fn start_busy_leased_turn(fixture: &mut LiveWorker) -> (String, String, String) {
     let room = fixture.rooms[0].clone();
-    let (leased, attachment) = spawn_leased(fixture, &room, "terminal-echo-a").await;
+    let (leased, attachment) = spawn_leased(fixture, &room, SILENT_MODEL).await;
     run_turn(fixture, &room, &attachment, &leased, "MP-10 A10 busy turn").await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while binding(fixture, &leased)
