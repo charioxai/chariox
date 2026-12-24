@@ -9940,6 +9940,10 @@ closes or sends `cancel` (its window or field lost the focus), the page or the T
 control goes to someone else. A button is then let go away from its place; Space, whose way up presses a button that has the
 focus, goes up without that press. A repeat, a `hold` or an `up` for something that is not held does nothing.
 
+A `kernel_browser_frame` event whose `frame` is `{"ended":true}`, sealed like every frame, says that this display stream is
+over: its source failed and no picture follows. The viewer closes it and opens the next one, without waiting for the reply to
+its next acknowledgement.
+
 A `down` refused as a stale reference had no effect; the viewer sends the whole `click`, `drag`, `key` or `text` instead.
 Older kernels refuse both kinds, so the web sends them only to kernels at 1093 or later and whole inputs to all others.
 The shapes are pinned by `held_input_1093_shapes`.
