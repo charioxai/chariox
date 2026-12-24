@@ -642,6 +642,32 @@ async fn a_query_finds_a_contact_by_its_nickname_and_by_what_its_note_calls_it()
         assert_eq!(phone.found(said).await, ["Carlos Silva"], "{said}");
     }
     assert!(phone.found("birthday").await.is_empty());
+
+    let mut called = phone.services.contacts_with_other_names().await.unwrap();
+    called.sort_by(|(one, _), (other, _)| one.name.cmp(&other.name));
+    let called: Vec<(&str, Vec<&str>)> = called
+        .iter()
+        .map(|(contact, names)| {
+            let names = names.iter().map(String::as_str).collect();
+            (contact.name.as_str(), names)
+        })
+        .collect();
+    assert_eq!(
+        called,
+        [
+            ("Ben Okafor", vec!["brother of ana"]),
+            (
+                "Carlos Silva",
+                vec![
+                    "charly",
+                    "chuck",
+                    "birthday 3 may",
+                    "brother",
+                    "plays chess"
+                ]
+            ),
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

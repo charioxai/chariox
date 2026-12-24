@@ -390,7 +390,7 @@ pub(super) struct Card {
 }
 
 /// How the person's own word for somebody is compared: "My brother" is "brother".
-pub(super) fn other_name(text: &str) -> String {
+pub(crate) fn other_name(text: &str) -> String {
     let text = text.trim().to_lowercase();
     text.strip_prefix("my ").unwrap_or(&text).trim().to_owned()
 }

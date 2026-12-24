@@ -101,6 +101,7 @@ pub(crate) use pairing::{
 pub(crate) use panel::{Followed, PanelWatch};
 use panel::{Panels, Tell};
 pub(crate) use shell::{Shell, ShellAlert};
+pub(crate) use vcard::other_name;
 
 /// Where this machine's buses and device files are, and how long its services may take. Tests
 /// point it at private buses and shorten the waits.
@@ -451,6 +452,30 @@ impl DeviceServices {
         self.hold_test_contacts().send_replace(Some(list));
     }
 
+    /// The contacts a test gave the address book, once it answers; `None` when the test gave it none.
+    #[cfg(test)]
+    async fn answered_test_contacts(
+        &self,
+    ) -> Result<Option<Vec<crate::local::ContactSummary>>, DaemonError> {
+        let book = self
+            .test_contacts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(mut book) = book else {
+            return Ok(None);
+        };
+        let contacts = book
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| DaemonError::LocalTransport {
+                operation: "read test contacts",
+                message: "the address book did not answer".into(),
+            })?
+            .clone();
+        Ok(contacts)
+    }
+
     /// The address book answers once the returned sender gives it its contacts.
     #[cfg(test)]
     pub(crate) fn hold_test_contacts(
@@ -791,6 +816,34 @@ impl DeviceServices {
         tokio::join!(watch, forward);
     }
 
+    /// Every contact with what else the person calls it: its nicknames and each part of its note, as [`other_name`]
+    /// writes them. One reading of the address book, so the names and the other names belong together.
+    pub(crate) async fn contacts_with_other_names(
+        &self,
+    ) -> Result<Vec<(crate::local::ContactSummary, Vec<String>)>, DaemonError> {
+        #[cfg(test)]
+        if let Some(contacts) = self.answered_test_contacts().await? {
+            let notes = self
+                .test_contact_notes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            return Ok(contacts
+                .into_iter()
+                .map(|contact| {
+                    let note = notes.get(&contact.id).map_or("", String::as_str);
+                    let other_names = vcard::other_names_in(note).collect();
+                    (contact, other_names)
+                })
+                .collect());
+        }
+        let session = self
+            .request_bus(Bus::Session, self.environment.waits.call)
+            .await?;
+        contacts::Contacts::new(&session, None)
+            .with_other_names()
+            .await
+    }
+
     pub async fn handle(&self, command: DeviceCommand) -> Result<DeviceResult, DaemonError> {
         self.handle_with_wifi(command, |_, _| async { Ok(None) })
             .await
@@ -975,32 +1028,8 @@ impl DeviceServices {
             }
             DeviceCommand::Contacts(command) => {
                 #[cfg(test)]
-                if let crate::local::ContactsCommand::List { query, .. } = &command {
-                    let book = self
-                        .test_contacts
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone();
-                    if let Some(mut book) = book {
-                        let mut contacts = book
-                            .wait_for(Option::is_some)
-                            .await
-                            .map_err(|_| DaemonError::LocalTransport {
-                                operation: "read test contacts",
-                                message: "the address book did not answer".into(),
-                            })?
-                            .clone()
-                            .unwrap_or_default();
-                        if let Some(query) = query {
-                            let notes = self
-                                .test_contact_notes
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            contacts.retain(|contact| {
-                                let note = notes.get(&contact.id).map_or("", String::as_str);
-                                contacts::test_finds(query, contact, note)
-                            });
-                        }
+                if let crate::local::ContactsCommand::List { .. } = &command {
+                    if let Some(contacts) = self.answered_test_contacts().await? {
                         let total = contacts.len() as u32;
                         return Ok(DeviceResult::Contacts {
                             contacts: crate::local::ContactsResult::List {

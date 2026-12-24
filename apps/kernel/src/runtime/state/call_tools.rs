@@ -440,12 +440,8 @@ impl KernelRuntimeState {
     /// The numbers saved under a name, else under a nickname or what a note calls the person, such as "my brother".
     /// `None` when the address book did not answer.
     async fn saved_numbers_for(&self, said: &str) -> Option<Vec<crate::calls::NamedNumber>> {
-        let named = crate::calls::numbers_named(&self.search_call_contacts(None).await?, said);
-        if !named.is_empty() {
-            return Some(named);
-        }
-        let found = self.search_call_contacts(Some(said.to_owned())).await?;
-        Some(crate::calls::numbers_nicknamed(&found, said))
+        let contacts = self.owned.device.contacts_with_other_names().await.ok()?;
+        Some(crate::calls::numbers_called(&contacts, said))
     }
 
     /// The number an agent's call goes to: the one it gave, or the one saved in the contacts at this moment for the

@@ -1159,16 +1159,9 @@ impl KernelRuntimeState {
 
     /// The person's contacts, or `None` when the address book did not answer.
     async fn read_call_contacts(&self) -> Option<Vec<crate::local::ContactSummary>> {
-        self.search_call_contacts(None).await
-    }
-
-    pub(super) async fn search_call_contacts(
-        &self,
-        query: Option<String>,
-    ) -> Option<Vec<crate::local::ContactSummary>> {
         let request = self.device_request(crate::local::DeviceCommand::Contacts(
             crate::local::ContactsCommand::List {
-                query,
+                query: None,
                 limit: Some(crate::local::CONTACTS_LIST_LIMIT_MAX),
                 offset: None,
             },

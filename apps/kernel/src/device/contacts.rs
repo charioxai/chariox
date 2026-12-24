@@ -242,14 +242,24 @@ impl<'a> Contacts<'a> {
         let step = Step::checked(command, self.undo).await?;
         let book = self.open().await?;
         let result = step.run(&book, self.undo).await;
-        // EDS keeps an address book loaded for as long as a client holds it.
-        if let Err(error) = book.close().await {
-            log_debug(
-                "the address book was not closed",
-                serde_json::json!({"error": error_name(&error)}),
-            );
-        }
+        close(&book).await;
         result
+    }
+
+    /// Every contact with its nicknames and each part of its note.
+    pub(super) async fn with_other_names(
+        &self,
+    ) -> Result<Vec<(ContactSummary, Vec<String>)>, DaemonError> {
+        let book = self.open().await?;
+        let cards = book.get_contact_list(EVERY_CONTACT).await.map_err(refused);
+        close(&book).await;
+        Ok(cards?
+            .iter()
+            .filter_map(|card| {
+                let card = Card::parse(card);
+                Some((summary(&card)?, card.other_names()))
+            })
+            .collect())
     }
 
     /// A started view of every contact: its signals, and the address book's leaving the bus.
@@ -322,6 +332,16 @@ impl<'a> Contacts<'a> {
         let book = uncached(book).await.map_err(refused)?;
         book.open().await.map_err(opening)?;
         Ok(book)
+    }
+}
+
+/// EDS keeps an address book loaded for as long as a client holds it.
+async fn close(book: &BookProxy<'_>) {
+    if let Err(error) = book.close().await {
+        log_debug(
+            "the address book was not closed",
+            serde_json::json!({"error": error_name(&error)}),
+        );
     }
 }
 
@@ -1236,12 +1256,6 @@ fn saved(id: String, card: &Card) -> ContactsResult {
             photo_data_url: card.photo_data_url(),
         },
     }
-}
-
-#[cfg(test)]
-pub(super) fn test_finds(query: &str, contact: &ContactSummary, note: &str) -> bool {
-    let other_names: Vec<String> = vcard::other_names_in(note).collect();
-    Query::new(query).is_none_or(|query| query.finds(contact, &other_names))
 }
 
 /// What a list is narrowed by.

@@ -4170,6 +4170,40 @@ fn the_agent_calls_somebody_by_what_the_note_calls_them() {
     );
 }
 
+/// "Alex" is written into the contact of Alexander Smith, and somebody called just "Ana" is saved without a number.
+#[test]
+fn the_agent_calls_a_short_name_and_past_a_contact_without_a_number() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-by-short-name");
+    let phone = rig.harness.runtime_state().device_services_arc();
+    let mut without_number = saved("Ana", "");
+    without_number.phones.clear();
+    phone.set_test_contacts(vec![
+        saved("Alexander Smith", "+12025550106"),
+        without_number,
+        saved("Ana Costa", "+351915550102"),
+    ]);
+    phone
+        .test_contact_notes
+        .lock()
+        .unwrap()
+        .insert("Alexander Smith +12025550106".into(), "Alex".into());
+    for (said, number) in [("Alex", "+12025550106"), ("Ana", "+351915550102")] {
+        let dialled = rig
+            .finish(rig.tool(
+                "chariox.call.place",
+                serde_json::json!({"number": said, "goal": "Say hello."}),
+            ))
+            .unwrap();
+        assert_eq!(dialled["call"]["number"], number, "{said}");
+        let call = rig.open_calls().remove(0);
+        rig.call(CallCommand::Hangup {
+            call_id: call.call_id,
+        });
+        rig.until("the call is over", || rig.open_calls().is_empty());
+    }
+}
+
 /// Another agent that passes the person's wish on gives the name too.
 #[test]
 fn a_call_request_of_another_agent_takes_the_name_too() {
