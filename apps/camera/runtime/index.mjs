@@ -95,7 +95,8 @@ function cleanObject(obj) {
 
 export default {
   tools: {
-    view_actions: async () => ({ actions: uiActions }),
+    // The list itself: the kernel compares it with the signed declarations before an agent's action runs.
+    view_actions: async () => uiActions,
     view_state: async () => {
       const res = await camera({ action: 'status' });
       return {
@@ -108,10 +109,12 @@ export default {
       // Keep worker RPC non-blocking: return immediately if already changed, or wait briefly.
       const waitMs = Math.max(0, Math.min(Number(input?.waitMs ?? 0), 250));
       const res = await deviceCamera.waitChange(since, waitMs);
+      const latest = res?.revision ?? since;
       return {
-        latest: res?.revision ?? since,
-        dropped: false,
-        changes: res?.changed ? [{ kind: 'camera_state', revision: res.revision }] : [],
+        latest,
+        // Revisions start again with the kernel: a reader from before that has to read the state again.
+        dropped: latest < since,
+        changes: res?.changed ? [{ seq: latest, delta: { kind: 'camera_state' } }] : [],
       };
     },
     camera_status: async () => camera({ action: 'status' }),

@@ -587,7 +587,9 @@ async function startChangeFeedLoop() {
     try {
       const feed = await window.chariox.changes(state.revision, 25000);
       if (feed?.latest) {
-        state.revision = Math.max(state.revision, Number(feed.latest));
+        const latest = Number(feed.latest);
+        // `dropped`: the revisions started again, so the page follows them from the new head.
+        state.revision = feed.dropped ? latest : Math.max(state.revision, latest);
       }
       if (feed?.dropped || (Array.isArray(feed?.changes) && feed.changes.length > 0)) {
         const res = await call('camera_status', {});
