@@ -353,3 +353,67 @@ async fn row1788_send_now_after_claudes_end_starts_the_next_turn() {
     window.assert_runs_as_its_own_turn("LATE_SEND_NOW").await;
     window.stop();
 }
+
+/// What an agent's `prompt <agent>` command and an agent event hand to the running turn: nobody
+/// waits for the answer to it.
+fn instruct(window: &Window, id: &str, text: &str) -> WorkflowPromptDispatches {
+    let prompt = PromptQueueItem::new(
+        id,
+        &window.attachment,
+        &window.agent,
+        text,
+        PromptStatus::Queued,
+    );
+    window
+        .runtime
+        .owned
+        .steer_active_metaagent_prompt(&window.room, &prompt)
+        .unwrap()
+        .expect("the kernel still shows the turn as running")
+}
+
+/// Shown once, as the turn it became.
+fn assert_shown_once(window: &Window, text: &str) {
+    let told = window.told();
+    let shown = told.iter().filter(|entry| entry.contains(text)).count();
+    assert_eq!(shown, 1, "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row1788_an_agents_instruction_after_claudes_end_is_the_next_turn() {
+    let mut window = window().await;
+    let dispatches = instruct(&window, "late-command", "LATE_COMMAND");
+    window.runtime.spawn_workflow_prompt_dispatches(dispatches);
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let owned = &window.runtime.owned;
+            let session = owned.session_store.get_session(&window.room).unwrap();
+            let (_, queued) = owned
+                .prompt_state_owner
+                .state_parts(&session, &window.agent);
+            if queued.iter().any(|prompt| prompt.id() == "late-command") {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the refused instruction waits for the next turn");
+    window.assert_not_in_the_ended_turn("LATE_COMMAND");
+
+    window.close_turn().await;
+    window.assert_runs_as_its_own_turn("LATE_COMMAND").await;
+    assert_shown_once(&window, "LATE_COMMAND");
+    window.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row1788_an_agents_instruction_sent_as_the_turn_closes_starts_a_turn() {
+    let mut window = window().await;
+    let dispatches = instruct(&window, "closing-command", "LATE_CLOSING");
+    window.close_turn().await;
+    window.runtime.spawn_workflow_prompt_dispatches(dispatches);
+    window.assert_runs_as_its_own_turn("LATE_CLOSING").await;
+    assert_shown_once(&window, "LATE_CLOSING");
+    window.stop();
+}

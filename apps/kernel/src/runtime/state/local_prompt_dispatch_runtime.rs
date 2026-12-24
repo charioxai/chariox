@@ -2313,13 +2313,89 @@ impl KernelRuntimeState {
     ) {
         let state = self.clone();
         tokio::spawn(async move {
-            let _permit = provider_runtime_lanes
+            let permit = provider_runtime_lanes
                 .acquire(&dispatch.provider_run_id)
                 .await;
-            if let Err(error) = state.enqueue_prompt_dispatch(&dispatch).await {
+            let sent = state
+                .enqueue_prompt_dispatch_with_acceptance(&dispatch)
+                .await;
+            if dispatch.steering {
+                if matches!(
+                    sent,
+                    Ok(false) | Err(DaemonError::ProviderPromptSteerRejected { .. })
+                ) {
+                    drop(permit);
+                    state.submit_refused_steer(dispatch).await;
+                    return;
+                }
+                if let Err(error) = state.owned.record_spawned_steer(&dispatch) {
+                    tracing::warn!(%error, steer_id = dispatch.prompt_id, "steer sent but not shown in the history");
+                }
+            }
+            if let Err(error) = sent {
                 let _ = state.fail_prompt_dispatch(dispatch, error).await;
             }
         });
+    }
+
+    /// Row 1788: the turn this instruction was to join is over, and nobody waits for the answer
+    /// to it. It runs as the agent's next turn, as a person's refused steer does.
+    fn submit_refused_steer(
+        &self,
+        dispatch: crate::app::KernelPromptDispatch,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let prompt = crate::session::PromptQueueItem::new(
+                &dispatch.prompt_id,
+                &dispatch.source_attachment_id,
+                &dispatch.agent_id,
+                &dispatch.prompt,
+                crate::session::PromptStatus::Queued,
+            )
+            .with_hidden_system_context(&dispatch.hidden_system_context)
+            .with_attachments(dispatch.attachments.clone())
+            .with_prompt_origin(dispatch.prompt_origin);
+            let submitted = self
+                .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+                    session_id: dispatch.session_id.clone(),
+                    prompt,
+                    force_queue: false,
+                    refresh_projection: true,
+                })
+                .await;
+            let mut submission = match submitted {
+                Ok(submission) => submission,
+                Err(error) => {
+                    let error = crate::terminal::user_facing_dispatch_failure(&error);
+                    self.owned.record_notice(
+                        &dispatch.session_id,
+                        Some(&dispatch.provider_run_id),
+                        self.owned
+                            .attachment_store
+                            .list_session_attachment_ids(&dispatch.session_id),
+                        format!("An instruction for this agent was not delivered: {error}"),
+                    );
+                    return;
+                }
+            };
+            if let (crate::session::PromptSubmissionOutcome::Started { prompt }, Some(started)) =
+                (&submission.outcome, submission.dispatch.as_ref())
+            {
+                self.start_active_turn_with_trace_id(
+                    &started.session_id,
+                    &started.agent_id,
+                    prompt.id(),
+                    &started.provider_run_id,
+                    "refused-steer",
+                );
+            }
+            if let Some(dispatch) = submission.dispatch.take() {
+                self.spawn_prompt_dispatch(dispatch, self.provider_runtime_lanes.clone());
+            }
+            if let Some(dispatch) = submission.remote_dispatch.take() {
+                self.spawn_remote_prompt_dispatch(dispatch);
+            }
+        })
     }
 
     fn spawn_prompt_dispatch_after_retiring(
