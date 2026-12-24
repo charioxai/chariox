@@ -4580,6 +4580,72 @@ test('row 1106: mirror2 detects subtree non-passive wheel listeners, emits chari
   }
 });
 
+test('row 2271: the wheel question asks for no listener functions (an object in a group brings each with its source) and lets its objects go', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const source = 'x'.repeat(4000), grouped = new Map(), released = [], bytes = [];
+  // As Chrome answers: a listener carries its function only when the object asked about belongs to an object group.
+  const listener = (objectId, extra) => ({ type: 'click', passive: false, backendNodeId: 7, ...extra, ...(grouped.get(objectId) ? { handler: { type: 'function', description: source } } : {}) });
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Runtime.evaluate' && ['globalThis', 'document'].includes(params.expression)) { const objectId = `obj-${params.expression}`; grouped.set(objectId, params.objectGroup); return { result: { objectId } }; }
+      if (method === 'DOMDebugger.getEventListeners') {
+        const reply = { listeners: params.depth === -1 ? [...Array.from({ length: 300 }, () => listener(params.objectId)), listener(params.objectId, { type: 'wheel', backendNodeId: 128 })] : [listener(params.objectId)] };
+        bytes.push(JSON.stringify(reply).length); return reply;
+      }
+      if (method === 'DOM.resolveNode') return { object: { objectId: 'node' } };
+      if (method === 'Runtime.callFunctionOn') return { result: { value: 'n5' } };
+      if (method === 'Runtime.releaseObject') released.push(params.objectId);
+      return {};
+    },
+  };
+  const service = new MirrorService({ generation: 1, protection: { unknown: false, targets: [], values: [] }, pageSize, scales: new Map(), viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) } });
+  const stream = service.v2.stream({ id: 'm-wheel-size', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: { unknown: false, targets: [], values: [] }, releaseRender: async () => {}, initialDocument: 'D' });
+  try {
+    await service.v2.askWheel(stream, { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } }, true);
+    assert.deepEqual([...stream.wheelNodes], ['n5']);
+    assert(Math.max(...bytes) < 100 * 1024, `the answer carries no function source (${bytes} bytes)`);
+    assert.deepEqual(released.sort(), ['obj-document', 'obj-globalThis'], 'both objects are let go');
+  } finally { service.clear(); clearInterval(service.expiry); }
+});
+
+test('row 2271: only a mouse makes the page be asked again whether it takes the wheel; the clock, a changing page and a finger do not', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  let asked = 0;
+  const connection = { isOpen: () => true, send: async (method, params) => {
+    if (method === 'Runtime.evaluate') return { result: { objectId: 'o', value: true } };
+    if (method === 'DOMDebugger.getEventListeners') { if (params.depth === -1) asked++; return { listeners: [] }; }
+    return {};
+  } };
+  const service = new MirrorService({ generation: 1, protection: { unknown: false, targets: [], values: [] }, pageSize, scales: new Map(), viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) } });
+  const v2 = service.v2, stream = v2.stream({ id: 'm-wheel-want', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: { unknown: false, targets: [], values: [] }, releaseRender: async () => {}, initialDocument: 'D' });
+  const world = stream.world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+  const later = () => { stream.wheelAt = Date.now() - 60_000; if (stream.wheelWantedAt > 0) stream.wheelWantedAt -= 60_001; stream.wheelDirty = true; asked = 0; };
+  try {
+    await v2.askWheel(stream, world, true);
+    assert.equal(asked, 1, 'the first copy asks');
+    later(); v2.askWheelBackground(stream, world); await v2.askWheel(stream, world, false); await settle();
+    assert.equal(asked, 0, 'a page that changes for a minute with nobody at the mouse is not asked');
+    v2.wantWheel(stream, 'scroll_to'); v2.wantWheel(stream, 'click'); await settle();
+    assert.equal(asked, 0, 'a finger scrolls the copy itself: no question');
+    v2.wantWheel(stream, 'move'); await settle();
+    assert.equal(asked, 1, 'a mouse over the page asks at once');
+    v2.wantWheel(stream, 'move'); await settle();
+    assert.equal(asked, 1, 'and not again with every move');
+    stream.wheelAt = stream.wheelWantedAt = Date.now() - 60_000; stream.wheelDirty = true; v2.askWheelBackground(stream, world); await settle();
+    assert.equal(asked, 1, 'a question in the same millisecond as the move has answered it');
+    later(); v2.wantWheel(stream, 'scroll_to'); stream.scrollInputAt = Date.now(); await settle();
+    assert.equal(asked, 1, 'the first step of a scroll asks');
+    stream.wheelAt = Date.now() - 60_000; v2.wantWheel(stream, 'scroll_to'); await settle();
+    assert.equal(asked, 1, 'the steps that follow do not');
+    later(); v2.wantWheel(stream, 'move'); await settle(); later(); v2.wantWheel(stream, 'leave'); v2.askWheelBackground(stream, world); await settle();
+    assert.equal(asked, 0, 'a mouse that left asks nothing');
+  } finally { service.clear(); clearInterval(service.expiry); }
+});
+
 test('row 1449: pageWheelTargets short-circuits before document depth:-1 walk when globalThis has active wheel listener, and defers mid-scroll/input polls', async () => {
   const { MirrorService } = await import('./kernel-browser-mirror.mjs');
   let globalListeners = [{ type: 'wheel', passive: false }];
@@ -4625,6 +4691,7 @@ test('row 1449: pageWheelTargets short-circuits before document depth:-1 walk wh
     globalCalls = 0;
     stream.wheelAt = Date.now() - 5000;
     stream.wheelDirty = true;
+    stream.wheelWantedAt = Date.now(); // the mouse moved over the page since the last question
     stream.scrollInputAt = Date.now();
     await service.v2.askWheel(stream, world);
     assert.equal(globalCalls, 0, 'askWheel must defer during active scroll input');
