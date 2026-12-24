@@ -4,7 +4,22 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
+import { prepareTerminalOs } from "./index.js"
 import { mount } from "./shell-test-support.js"
+
+// First in this file: the phone's rules enter the page with their code, which a process loads once.
+test("a phone's own rules come after the shell's, also when they load before the shell starts", async t => {
+  const real = window.matchMedia
+  Object.assign(window, { matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }) })
+  t.after(() => { Object.assign(window, { matchMedia: real }); for (const sheet of document.head.querySelectorAll("style")) sheet.remove() })
+  await prepareTerminalOs(document)
+  const sheets = [...document.head.querySelectorAll("style")], phone = sheets.findIndex(sheet => sheet.dataset.charioxSheet === "phone-shell"), shell = sheets.findIndex(sheet => sheet.textContent?.includes(".settings-view"))
+  assert.ok(phone >= 0 && shell >= 0, `phone ${phone}, shell ${shell}`)
+  assert.ok(shell < phone, `shell ${shell}, phone ${phone}`)
+  const count = sheets.length
+  await prepareTerminalOs(document)
+  assert.equal(document.head.querySelectorAll("style").length, count, "asked again, nothing comes twice")
+})
 
 /** What stood on the page at the moment it was shown for the first time. */
 async function firstPicture(t: { after(run: () => Promise<void>): void }, compact: boolean) {
@@ -28,4 +43,11 @@ test("the phone's first picture has its bar and its own rules", async t => {
 
 test("a desktop waits for nothing of the phone", async t => {
   assert.deepEqual(await firstPicture(t, false), { bar: false, rules: false, prompt: false })
+})
+
+test("the shell takes over the rules a prepared page has, and takes them out when it ends", async t => {
+  const own = (doc: Document) => doc.head.querySelectorAll("style:not([data-chariox-sheet])").length
+  const unprepared = await mount(t, { compact: true }), prepared = await mount(t, { compact: true, beforeStart: ({ doc }) => { void prepareTerminalOs(doc) } })
+  assert.ok(own(unprepared.doc) > 0)
+  assert.equal(own(prepared.doc), own(unprepared.doc))
 })

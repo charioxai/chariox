@@ -89,7 +89,7 @@ test("the standalone directory contains the hosts, styles, fonts and lazy render
 })
 
 // Asked for one after the other, the phone's parts came after the first picture, which then changed its shape.
-test("the page names its first files, the phone's own only for a phone", async () => {
+test("the page names its first files, the phone's own only for a phone", { timeout: 60_000 }, async t => {
   const { readFile } = await import("node:fs/promises")
   const dist = join(import.meta.dirname, "dist"), page = await readFile(join(dist, "index.html"), "utf8")
   const named = [...page.matchAll(/<link rel="modulepreload" href="\.\/([^"]+)"(?: media="([^"]+)")?>/g)].map(([, file, media]) => ({ file, media }))
@@ -97,7 +97,24 @@ test("the page names its first files, the phone's own only for a phone", async (
   const holding = async text => { for (const { file, media } of named) if ((await readFile(join(dist, file), "utf8")).includes(text)) return media ?? "every page" }
   assert.equal(await holding("phone-shell"), "(max-width: 700px)")
   assert.ok(named.some(({ media }) => media === undefined))
-  assert.ok(named.length < 40, `${named.length} files`)
+  assert.equal(new Set(named.map(({ file }) => file)).size, named.length)
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  // Only what the start itself asks for: a page without the names loads each of these files before it is ready.
+  for (const width of [1280, 360]) {
+    const origin = "http://127.0.0.1:4173", asked = new Set(), view = await browser.newPage({ viewport: { width, height: 760 } })
+    await view.route("**/*", route => {
+      const file = new URL(route.request().url()).pathname.slice(1)
+      if (file === "terminal") return route.fulfill({ contentType: "text/html", body: page.replace(/<link rel="modulepreload"[^>]*>/g, "") })
+      asked.add(file)
+      return existsSync(join(dist, file)) ? route.fulfill({ path: join(dist, file) }) : route.abort()
+    })
+    await view.goto(origin + "/terminal")
+    await view.locator('[data-terminal-boot="ready"]').waitFor({ state: "attached", timeout: 15_000 })
+    assert.deepEqual(named.filter(({ file, media }) => (width === 360 || media === undefined) && !asked.has(file)).map(({ file }) => file), [], `${width} px`)
+    await view.close()
+  }
 })
 
 // The list a menu row opens stands beside the menu, where it was placed on the screen, whole and on top.
