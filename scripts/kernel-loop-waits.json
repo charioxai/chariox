@@ -48,6 +48,12 @@
     "reason": "runs on its own single-flight task (JoinSet of run_agent_wake_scheduler); a slow scan or pending launch interaction waits only that task"
   },
   {
+    "path": "apps/kernel/src/runtime/state/disk_pressure.rs",
+    "fn": "run_disk_maintenance",
+    "call": "remove_left_words",
+    "reason": "same single-flight maintenance task as tend_disk, one after the other on purpose: rewriting the state file after deleted texts must not overlap a storage pass; a slow rewrite waits only that task"
+  },
+  {
     "path": "apps/kernel/src/runtime/state/provider_output_pump_runtime.rs",
     "fn": "run_provider_output_pump_until",
     "call": "next",
