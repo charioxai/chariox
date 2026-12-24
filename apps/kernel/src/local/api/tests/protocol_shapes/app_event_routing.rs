@@ -42,7 +42,7 @@ fn app_event_routing_contract_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "032336fabb9d8ca5be71a63d79d20748cbcca54e9993732a17704ea57ad57988"
+        "189883e8de01af05971cc132b89d8bbec3fd60d2bac8057878e2a5bd6248ca0d"
     );
     // Neither request names a connection, owner or agent: the kernel decides those.
     for forged in [

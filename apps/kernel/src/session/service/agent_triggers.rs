@@ -259,31 +259,35 @@ impl SessionService {
         Ok(trigger.clone())
     }
 
-    /// Only an HTTP trigger has an address that strangers could open.
+    /// Only an HTTP trigger has an address that strangers could open. Its agent answers there.
     pub(crate) fn require_trigger_address(
         &mut self,
         session_id: &str,
         trigger_id: &str,
-    ) -> Result<(), DaemonError> {
-        self.agent_trigger_session_mut(session_id)?
+    ) -> Result<String, DaemonError> {
+        let trigger = self
+            .agent_trigger_session_mut(session_id)?
             .agent_triggers()
             .iter()
             .find(|trigger| trigger.id() == trigger_id)
-            .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?
+            .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?;
+        trigger
             .http_options()
-            .map(|_| ())
+            .map(|_| trigger.agent_id().to_string())
             .ok_or_else(|| DaemonError::LocalTransport {
                 operation: "agent trigger update",
                 message: "only an HTTP trigger has an address to open to everybody".to_string(),
             })
     }
 
-    /// Lets strangers open an HTTP trigger's public address, or shuts it again.
+    /// Lets strangers open an HTTP trigger's public address, or shuts it again. `url` is the
+    /// address Cloud gave for it; a shut one keeps the address it had.
     pub(crate) fn open_agent_trigger_to_everybody(
         &mut self,
         session_id: &str,
         trigger_id: &str,
         open: bool,
+        url: Option<String>,
     ) -> Result<AgentTrigger, DaemonError> {
         let trigger = self
             .agent_trigger_session_mut(session_id)?
@@ -292,6 +296,9 @@ impl SessionService {
             .find(|trigger| trigger.id() == trigger_id)
             .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?;
         trigger.set_open_to_everybody(open);
+        if open {
+            trigger.set_public_url(url);
+        }
         Ok(trigger.clone())
     }
 

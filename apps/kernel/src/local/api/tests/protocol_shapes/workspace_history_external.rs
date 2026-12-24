@@ -1255,6 +1255,6 @@ fn local_daemon_protocol_session_process_memory_outcomes_are_versioned() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "c37f8239049ee9cf32d4613cb734d022492c07e4ffe54e4fe4dda44c7a741ecf"
+        "9aba7b92b5cdb001eceb56e5343db818c1dd789363073b1518d5541f5e88d903"
     );
 }

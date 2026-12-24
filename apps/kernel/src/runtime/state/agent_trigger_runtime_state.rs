@@ -187,28 +187,67 @@ impl KernelRuntimeState {
             caller_user_id,
             "update agent trigger",
         )?;
-        let trigger = {
-            let mut store = self.owned.session_store.write();
-            // The change is taken or refused as a whole, so what cannot be opened is said first.
-            if request.open_to_everybody == Some(true) {
-                store.require_trigger_address(&request.session_id, &request.trigger_id)?;
-            }
-            let updated = store.update_agent_trigger(
-                &request.session_id,
-                &request.trigger_id,
-                request.busy_policy,
-                request.prompt,
-                request.enabled,
-            )?;
-            match request.open_to_everybody {
-                Some(open) => store.open_agent_trigger_to_everybody(
+        if request.open_to_everybody == Some(false) {
+            // Nobody comes in from here on, also while Cloud is slow to answer an earlier change.
+            self.owned
+                .session_store
+                .write()
+                .open_agent_trigger_to_everybody(
                     &request.session_id,
                     &request.trigger_id,
-                    open,
-                )?,
-                None => updated,
-            }
+                    false,
+                    None,
+                )?;
+        }
+        // One address changes at a time, so that Cloud ends with what this machine holds.
+        let _changing = match request.open_to_everybody {
+            Some(_) => Some(self.owned.public_address_changes.lock().await),
+            None => None,
         };
+        // The change is taken or refused as a whole, so what cannot be opened is said first.
+        let opened = if request.open_to_everybody == Some(true) {
+            let agent_id = self
+                .owned
+                .session_store
+                .write()
+                .require_trigger_address(&request.session_id, &request.trigger_id)?;
+            self.open_cloud_address(&request.session_id, &agent_id, &request.trigger_id)
+                .await?
+                .map(|url| (agent_id, url))
+        } else {
+            None
+        };
+        let changed = {
+            let mut store = self.owned.session_store.write();
+            store
+                .update_agent_trigger(
+                    &request.session_id,
+                    &request.trigger_id,
+                    request.busy_policy,
+                    request.prompt,
+                    request.enabled,
+                )
+                .and_then(|updated| match request.open_to_everybody {
+                    Some(open) => store.open_agent_trigger_to_everybody(
+                        &request.session_id,
+                        &request.trigger_id,
+                        open,
+                        opened.as_ref().map(|(_, url)| url.clone()),
+                    ),
+                    None => Ok(updated),
+                })
+        };
+        let trigger = match (changed, opened) {
+            (Err(error), Some((agent_id, _))) => {
+                // Cloud had opened it already.
+                self.close_cloud_address(&request.session_id, &agent_id, &request.trigger_id);
+                return Err(error);
+            }
+            (changed, _) => changed?,
+        };
+        if request.open_to_everybody == Some(false) && trigger.public_url().is_some() {
+            self.close_cloud_address(&request.session_id, trigger.agent_id(), trigger.id());
+        }
         let session = self
             .owned
             .persist_agent_trigger_session(&request.session_id, "agent_trigger_updated")?;
@@ -400,6 +439,9 @@ impl KernelRuntimeState {
         let session = self
             .owned
             .persist_agent_trigger_session(session_id, "agent_trigger_deleted")?;
+        if trigger.public_url().is_some() {
+            self.close_cloud_address(session_id, trigger.agent_id(), trigger_id);
+        }
         // Its visitors' agents go with it.
         self.schedule_agent_lifecycle_sweep();
         Ok((trigger, session))
