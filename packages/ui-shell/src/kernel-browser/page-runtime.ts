@@ -919,7 +919,7 @@ export function startBrowserPage(options: {
     whole:(value,refusedBy)=>{
       if(!active)return
       const area=refusedBy as typeof display
-      if(area&&area===display)keepRefused(area,{value,page:shownPage.document_id,spot:spotOf(value,area.viewport)});else inputTo(value)
+      if(area&&area===display)keepRefused(area,{value,page:shownPage.document_id,spot:spotOf(value,area.viewport),view:area.viewport});else inputTo(value)
     },
     elsewhere:()=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused("user_domain_stale_reference"))},
     failed:error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))},
