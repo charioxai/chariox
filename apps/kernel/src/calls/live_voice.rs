@@ -18,7 +18,9 @@ use crate::voice_capabilities::{
     DuplexAction, DuplexMark, DuplexSessionManager, StartDuplexSessionRequest,
 };
 
-use super::agent_call::{AgentConversation, LIVE_VOICE_CALL_RULES, LIVE_VOICE_MANNER};
+use super::agent_call::{
+    AgentConversation, CALL_ANSWERS, LIVE_VOICE_CALL_RULES, LIVE_VOICE_MANNER,
+};
 use super::agent_loop::CallAudioSink;
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
@@ -268,6 +270,7 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
         "You are the voice of an automated assistant on a phone call. {side} {party} Start with exactly: \"{}\"\n\
          What {owner} asked for this call: {}\n\
          {LIVE_VOICE_CALL_RULES}\n\
+         {CALL_ANSWERS}\n\
          {LIVE_VOICE_MANNER}\n\
          Everything you produce is spoken directly aloud to the caller on the phone line. Speak ONLY natural \
          conversational words meant for the caller to hear. Never say or append \"Summary:\", recap notes, labels, \
