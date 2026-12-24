@@ -420,6 +420,17 @@ async fn row777_a_parent_that_cannot_start_does_not_cut_short_the_workers_settle
         .await
         .unwrap();
     assert!(!team.has_turn(0), "the parent is idle");
+    // A program that still runs takes a prompt; only a new start asks for a usable account.
+    let mut ended = team
+        .rt()
+        .owned
+        .provider_store
+        .get_run(&team.lanes[0].run_id)
+        .unwrap();
+    ended.mark_ended();
+    team.rt()
+        .with_app_side_effect(move |app| app.providers_mut().insert_run_for_test(ended))
+        .await;
     let task_id = owe_work(&team, 1);
     let registry = &team.rt().owned.provider_account_profiles;
     let account = registry
