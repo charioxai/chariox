@@ -220,11 +220,18 @@ test("Row 2033: in the dark the kernel is told of no pause, so the sound of a pa
   const answer = await request({ KernelBrowser: { command: pause } })
   assert.deepEqual(sent, [pause, plain], "only the pause of the page kept in the dark changes")
   assert.equal(answer.KernelBrowser.result.push, "running", "the answer reaches the presenter as before")
+  // A picture that was being drawn as the screen went dark is acknowledged after the pause. That is nobody watching again: the
+  // pause said now would stop the sound for the whole dark.
+  sent.length = 0
+  await request({ KernelBrowser: { command: plain } })
+  assert.deepEqual(sent, [plain], "a late acknowledgement in the dark does not say the pause")
   // The kernel holds bursts nobody took. The pause it hears of now makes it forget them, so the picture comes at once.
   sent.length = 0; dark = false
   const wake = { ...plain, lost: true }
-  await request({ KernelBrowser: { command: wake } })
-  assert.deepEqual(sent, [pause, wake], "the screen is on again: the pause is said once, before the picture is asked for")
+  await Promise.all([request({ KernelBrowser: { command: wake } }), request({ KernelBrowser: { command: plain } })])
+  assert.deepEqual(sent.filter(command => command.paused), [pause], "the screen is on again: the pause is said once")
+  assert.ok(sent.indexOf(pause) < sent.indexOf(wake), "before the picture is asked for, also with another acknowledgement beside it")
+  sent.splice(0, sent.length, pause, wake)
   await request({ KernelBrowser: { command: plain } })
   assert.deepEqual(sent.slice(2), [plain], "and only once")
   sent.length = 0; dark = true

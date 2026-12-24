@@ -213,7 +213,8 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
    if(command?.op==="display_ack"){
     if(command.paused&&callbacks?.keptInDark?.()){const {paused:_paused,...listening}=command;unsaidPause=command;request={KernelBrowser:{command:listening}}}
     else if(command.paused)unsaidPause=undefined
-    else unsaid=unsaidPause
+    // Still dark: the late acknowledgement of a picture that was being drawn as the screen went dark.
+    else if(!callbacks?.keptInDark?.()){unsaid=unsaidPause;unsaidPause=undefined}
    }
    // legacy credits pause while hidden. The shared presenter
    // bounds ACK requests and keeps the pushed relay lease alive.
@@ -226,7 +227,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
    try {
     // Watched again: said now, the pause makes the kernel forget the bursts nobody took. Otherwise it waits for them, up to four
     // seconds, before it sends the picture this acknowledgement asks for.
-    if(unsaid){await client.send({KernelBrowser:{command:unsaid}},{timeoutMs:30_000,retryOnTimeout:false});unsaidPause=undefined}
+    if(unsaid)await client.send({KernelBrowser:{command:unsaid}},{timeoutMs:30_000,retryOnTimeout:false})
     response=await client.send(request,{timeoutMs:30_000,retryOnTimeout:false,...(lifecycle?{expectedFailure:isRetiredBrowserLifecycleFailure}:{})})
    } catch (error) {
     if ((op==="display_next"||op==="display_ack"||op==="display_park"||op==="display_focus"||op==="display_input")&&isRetiredDisplayReference(error)) {
