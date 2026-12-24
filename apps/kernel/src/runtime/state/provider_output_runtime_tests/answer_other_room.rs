@@ -32,15 +32,19 @@ async fn rooms(label: &str) -> Rooms {
     let (other, lane) = service
         .create_session(worktrees[1].session_request())
         .unwrap();
-    let helper = service
-        .spawn_agent(
-            crate::agent::CreateAgentRequest::new(other.id(), "dev-stub")
-                .with_alias("helper")
-                .with_parent(&lead),
-        )
-        .unwrap();
+    // An agent starts a helper from a turn; these tests need only the bond between the two.
+    let mut request = crate::agent::CreateAgentRequest::new(other.id(), "dev-stub")
+        .with_alias("helper")
+        .with_parent(&lead);
+    let bond = request.parent_agent_id.take();
+    let helper = service.spawn_agent(request).unwrap();
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
+    runtime
+        .owned
+        .agent_store
+        .set_parent_agent(helper.id(), bond)
+        .unwrap();
     let rooms = Rooms {
         runtime,
         home: home.id().into(),
