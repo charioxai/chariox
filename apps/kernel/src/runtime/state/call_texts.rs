@@ -220,6 +220,22 @@ impl KernelRuntimeState {
             })
     }
 
+    /// Whether an elevated request of an agent that sends for a guest is carried out now: what it starts is the guest's.
+    /// Such a request names no agent as the parent of the new one, so the usual check does not see it.
+    pub(super) fn is_carried_out_elevated_for_a_guest(&self) -> bool {
+        let Some(entry) = self
+            .external_command_authority
+            .as_ref()
+            .map(|authority| authority.grant_id.as_str())
+            .filter(|entry| entry.starts_with("sudo:"))
+        else {
+            return false;
+        };
+        let agent = (self.owned.sudo_turns.lock().ok())
+            .and_then(|turns| Some(turns.get(entry)?.agent_id.clone()));
+        agent.is_none_or(|agent| self.agent_sends_for_a_guest(&agent))
+    }
+
     /// The agent of this kernel whose turn sent the command, with its usual rights or with elevated ones.
     fn agent_behind(&self, command: &KernelCommand) -> Option<String> {
         if command.is_sudo_command() {
