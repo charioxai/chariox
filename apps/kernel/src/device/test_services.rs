@@ -5,6 +5,7 @@ use super::test_bus::PrivateBus;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::Connection;
 
@@ -262,6 +263,8 @@ pub(crate) struct ObjectsWorld {
     pub(crate) reads: Arc<AtomicU32>,
     /// Busy: a question gets no answer.
     pub(crate) silent: Arc<AtomicBool>,
+    /// Stuck: a question stays open until this ends.
+    pub(crate) stuck: Arc<AtomicBool>,
 }
 
 impl ObjectsWorld {
@@ -315,8 +318,11 @@ pub(crate) struct ObjectManager(ObjectsWorld);
 
 #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
 impl ObjectManager {
-    fn get_managed_objects(&self) -> zbus::fdo::Result<Managed> {
+    async fn get_managed_objects(&self) -> zbus::fdo::Result<Managed> {
         self.0.reads.fetch_add(1, Ordering::SeqCst);
+        while self.0.stuck.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         if self.0.silent.load(Ordering::SeqCst) {
             return Err(zbus::fdo::Error::NoReply("busy starting".into()));
         }

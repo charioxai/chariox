@@ -86,6 +86,14 @@ mod vcard;
 #[cfg(test)]
 mod vcard_tests;
 
+pub(crate) fn modem_silence() -> DaemonError {
+    mobile::modem_silence()
+}
+
+pub(crate) fn modem_was_silent(error: &DaemonError) -> bool {
+    mobile::modem_was_silent(error)
+}
+
 pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
 pub(crate) use pairing::{
     PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,

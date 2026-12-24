@@ -218,11 +218,7 @@ impl SmsBackend for MockSmsBackend {
                             })
                         }
                         Some(silence) if asked.elapsed() >= silence => {
-                            return Err(super::refuse(
-                                "messages_modem_timeout",
-                                "The phone's modem did not answer. Try again in a moment.",
-                                true,
-                            ))
+                            return Err(super::modem_silence())
                         }
                         Some(_) => {}
                     }
@@ -439,13 +435,7 @@ pub mod linux_dbus {
                     Ok(Ok(objects)) => objects,
                     Ok(Err(error)) if !unanswered(&error) => return Ok(None),
                     // A modem service that is busy starting has not said that there is no modem.
-                    _ => {
-                        return Err(super::super::refuse(
-                            "messages_modem_timeout",
-                            "The phone's modem did not answer. Try again in a moment.",
-                            true,
-                        ))
-                    }
+                    _ => return Err(super::super::modem_silence()),
                 };
             for (path, ifaces) in objects {
                 if !ifaces.contains_key(MESSAGING_IFACE) {

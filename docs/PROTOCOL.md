@@ -6107,9 +6107,10 @@ contact, and a client lists again with its own query when the revision moves. Th
 kept across kernel starts and moves whenever nobody watched for a while, so a client that was
 away always lists again. A status the machine cannot give (`power_no_battery`, `mobile_absent`,
 `device_bus_unavailable`, ...) refuses the watch with the request's own code; `device_areas`
-tells when to watch again. Two refusals of a phone's modem that is late keep the watch, and its
+tells when to watch again. The refusals of a phone's modem that is late keep the watch, and its
 snapshot follows once the modem is there, without a new request: `mobile_absent` for `modem`, and
-the `local_transport_error` of the resource `messages` while the modem's program does not answer.
+while the modem's program does not answer, `mobile_unavailable` for `modem` and the
+`local_transport_error` of the resource `messages`.
 Unlike the other resources, these are never read to find a change:
 the device services follow each watched area and the feed reads it when they say it changed,
 at most once per 500 ms per area, and sends a snapshot only if its revision moved. A follower

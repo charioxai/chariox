@@ -306,6 +306,8 @@ struct Watched {
     /// The code and message of a late modem's refusal, for a page that sends its watches again
     /// meanwhile: asking the modem once more would only make the page wait.
     waits: Option<(String, String)>,
+    /// The newest reading met a modem that did not answer; `messages_changes` tells its answer.
+    unanswered: bool,
 }
 
 #[derive(Default)]
@@ -343,6 +345,14 @@ impl Feed {
             self.router
                 .is_device_screen_locked(caller, self.same_computer)
         })
+    }
+
+    fn mobile_unanswered(&self) -> bool {
+        self.watched
+            .get(&FeedResource::DeviceArea {
+                area: DeviceArea::Modem,
+            })
+            .is_some_and(|watched| watched.unanswered)
     }
 
     fn is_watching_lock(&self) -> bool {
@@ -446,11 +456,13 @@ impl Feed {
                             vault_unlocked: vault_unlocked(&data),
                             retry: false,
                             waits: None,
+                            unanswered: false,
                         },
                     );
                 }
                 Err(error) => {
                     let kept = kept_when_refused(&resource, &error);
+                    let unanswered = modem_was_silent(&error);
                     let error = crate::runtime::kernel_access::Refusal::exact(&error)
                         .map(crate::runtime::kernel_access::Refusal::transport_error)
                         .unwrap_or_else(|| map_kernel_error(&error));
@@ -467,6 +479,7 @@ impl Feed {
                                 vault_unlocked: false,
                                 retry: false,
                                 waits: Some((error.code.clone(), error.message.clone())),
+                                unanswered,
                             },
                         );
                     } else {
@@ -574,6 +587,7 @@ impl Feed {
                     let kept = kept_when_refused(&resource, &error);
                     if let Some(watched) = self.watched.get_mut(&resource) {
                         watched.retry = !kept;
+                        watched.unanswered = modem_was_silent(&error);
                     }
                     if kept {
                         continue;
@@ -596,6 +610,7 @@ impl Feed {
             }
             watched.retry = false;
             watched.waits = None;
+            watched.unanswered = false;
             watched.vault_unlocked = vault_unlocked(&data);
             if watched.revision == revision {
                 continue;
@@ -652,12 +667,50 @@ impl Feed {
     ) -> Result<(Value, String), DaemonError> {
         let mark = matches!(resource, FeedResource::PersonInbox)
             .then(|| self.router.person_inbox_change_sequence());
-        let data = self.read(resource, events).await?;
+        let data = self.read_unless_silent(resource, events).await?;
         let revision = match mark {
             Some(mark) => revision_of(&serde_json::json!([data, mark])),
             None => revision_of(&data),
         };
         Ok((data, revision))
+    }
+
+    /// A modem's program that does not answer holds a question open for 20 seconds and more, and
+    /// everything else on the page waits for this loop. So once anybody met that silence nothing
+    /// here asks again: the messages watcher does, outside the loop, and says when it is over.
+    async fn read_unless_silent(
+        &mut self,
+        resource: &FeedResource,
+        events: &mut Vec<KernelEvent>,
+    ) -> Result<Value, DaemonError> {
+        let (request, silence) = match resource {
+            FeedResource::Messages => (
+                LocalDaemonRequest::Messages(MessagesRequest {
+                    command: MessagesCommand::Status,
+                }),
+                crate::messages::modem_silence(),
+            ),
+            FeedResource::DeviceArea {
+                area: DeviceArea::Modem,
+            } => match DeviceCommand::status_of(DeviceArea::Modem) {
+                Some(command) => (
+                    LocalDaemonRequest::Device(DeviceRequest { command }),
+                    crate::device::modem_silence(),
+                ),
+                None => return self.read(resource, events).await,
+            },
+            _ => return self.read(resource, events).await,
+        };
+        let service = self.router.runtime_state().messages_service();
+        if service.modem_is_asked_again() {
+            self.authorize_locked_feed_read(&request)?;
+            return Err(silence);
+        }
+        let read = self.read(resource, events).await;
+        if read.as_ref().is_err_and(modem_was_silent) {
+            service.modem_did_not_answer();
+        }
+        read
     }
 
     async fn read(
@@ -1049,14 +1102,22 @@ fn kept_when_refused(resource: &FeedResource, error: &DaemonError) -> bool {
         // ModemManager answers and has no modem now.
         FeedResource::DeviceArea {
             area: DeviceArea::Modem,
-        } => matches!(
-            error,
-            DaemonError::MachineRequest { code, .. } | DaemonError::RelayTransport { code, .. }
-                if code == "mobile_absent"
-        ),
-        FeedResource::Messages => crate::messages::modem_was_silent(error),
+        } => {
+            modem_was_silent(error)
+                || matches!(
+                    error,
+                    DaemonError::MachineRequest { code, .. }
+                    | DaemonError::RelayTransport { code, .. }
+                        if code == "mobile_absent"
+                )
+        }
+        FeedResource::Messages => modem_was_silent(error),
         _ => false,
     }
+}
+
+fn modem_was_silent(error: &DaemonError) -> bool {
+    crate::messages::modem_was_silent(error) || crate::device::modem_was_silent(error)
 }
 
 fn refusal(watch: KernelResourceWatch, code: String, message: String) -> KernelResourceRefusal {
@@ -1367,9 +1428,12 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 owner_view_seen = owner_view.sequence();
                 feed.refresh_resources(vec![FeedResource::OwnerView]).await
             }
-            () = messages_changes.wait_for_change_after(messages_seen), if feed.watched.contains_key(&FeedResource::Messages) || (feed.is_locked_screen() && feed.is_watching_lock()) => {
+            () = messages_changes.wait_for_change_after(messages_seen), if feed.watched.contains_key(&FeedResource::Messages) || feed.mobile_unanswered() || (feed.is_locked_screen() && feed.is_watching_lock()) => {
                 messages_seen = messages_changes.sequence();
                 let mut to_refresh = Vec::new();
+                if feed.mobile_unanswered() {
+                    to_refresh.push(FeedResource::DeviceArea { area: DeviceArea::Modem });
+                }
                 if feed.watched.contains_key(&FeedResource::Messages) {
                     to_refresh.push(FeedResource::Messages);
                 }

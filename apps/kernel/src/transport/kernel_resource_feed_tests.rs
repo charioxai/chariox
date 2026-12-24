@@ -907,6 +907,7 @@ async fn expired_lease_refreshes_only_the_expired_resource_and_never_spins() {
             vault_unlocked: false,
             retry: false,
             waits: None,
+            unanswered: false,
         },
     );
     feed.watched.insert(
@@ -920,6 +921,7 @@ async fn expired_lease_refreshes_only_the_expired_resource_and_never_spins() {
             vault_unlocked: false,
             retry: false,
             waits: None,
+            unanswered: false,
         },
     );
 
@@ -1994,6 +1996,78 @@ mod device {
         modem_gains(&modems, &manager, MODEM_3GPP_INTERFACE).await;
         let (_, body) = next_change(&mut events).await;
         assert_ne!(body["snapshot"]["data"]["result"]["mobile"], early);
+    }
+
+    /// The phone's status bar and Messages both ask ModemManager.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mobile_area_and_messages_wait_for_a_stuck_modem_together_and_once() {
+        let mut bus = None;
+        let kernel = Kernel::with(|app, root| {
+            let system = PrivateBus::start(root, "system");
+            let mut environment = system.environment(root);
+            environment.waits.call = Duration::from_secs(3);
+            app.device = Arc::new(DeviceServices::new(environment));
+            bus = Some(system);
+        });
+        let bus = bus.unwrap();
+        let _network = network_without_modem(&bus).await;
+        let modems = ObjectsWorld::default();
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        modem(&modems, LOCK_NONE, Some(REGISTERED_HOME));
+        modem_gains(&modems, &manager, MESSAGING_INTERFACE).await;
+        let state = kernel.router.runtime_state();
+        state.set_messages_backend(Arc::new(
+            crate::messages::sms_backend::linux_dbus::ZbusModemSmsBackend::for_address(
+                bus.address.clone(),
+            ),
+        ));
+        tokio::spawn(async move { state.run_messages_watcher().await });
+        let (_first, mut first) = watching(&kernel, watch("messages", None)).await;
+        let (_, body) = next_change(&mut first).await;
+        assert_eq!(sms_status(&body)["sms_capable"], true);
+
+        // A page opens while ModemManager is stuck: one question, for both.
+        modems.stuck.store(true, Ordering::SeqCst);
+        let (inbox, mut events) = kernel.feed();
+        let both = || vec![area("modem", None), watch("messages", None)];
+        let sent = submit_watch_set(&inbox, both(), owner());
+        let refused = tokio::time::timeout(Duration::from_secs(8), sent)
+            .await
+            .expect("Messages does not ask what the mobile area just asked")
+            .unwrap();
+        let codes: Vec<_> = refused.iter().map(|refusal| &refusal.code).collect();
+        assert_eq!(codes, ["mobile_unavailable", "local_transport_error"]);
+
+        // More of the page, and a change elsewhere, do not wait at all.
+        let mut more = both();
+        more.push(area("notifications", None));
+        let sent = submit_watch_set(&inbox, more, owner());
+        let again = tokio::time::timeout(Duration::from_secs(2), sent)
+            .await
+            .expect("the page's next watches do not wait for the modem")
+            .unwrap();
+        assert_eq!(again, refused);
+        next_change(&mut events).await;
+        for enabled in [true, false] {
+            let command = serde_json::from_value(
+                json!({"op":"notifications","action":"set_do_not_disturb","enabled":enabled}),
+            )
+            .unwrap();
+            let state = kernel.router.runtime_state();
+            state.device_request(command).await.unwrap();
+            let (_, body) = next_change_within(&mut events, Duration::from_secs(2)).await;
+            let shown = &body["snapshot"]["data"]["result"]["notifications"];
+            assert_eq!(shown["do_not_disturb"], enabled);
+        }
+
+        // It answers what it answered before the page opened: both hear of it.
+        modems.stuck.store(false, Ordering::SeqCst);
+        let (mut mobile, mut texts) = (false, false);
+        while !(mobile && texts) {
+            let (_, body) = next_change_within(&mut events, Duration::from_secs(30)).await;
+            mobile |= body["snapshot"]["data"]["result"]["mobile"].is_object();
+            texts |= sms_status(&body)["sms_capable"] == true;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -51,6 +51,14 @@ pub(crate) struct ApprovedSend {
 
 const APPROVED_SENDS_KEPT: usize = 256;
 
+pub(crate) fn modem_silence() -> DaemonError {
+    refuse(
+        "messages_modem_timeout",
+        "The phone's modem did not answer. Try again in a moment.",
+        true,
+    )
+}
+
 /// The modem's program runs and did not answer in time, so nothing is known.
 pub(crate) fn modem_was_silent(error: &DaemonError) -> bool {
     matches!(
@@ -201,6 +209,17 @@ impl MessagesService {
         self.modem_answer.subscribe()
     }
 
+    /// Also after a newer answer: whoever asked this one did not hear that.
+    pub(crate) fn modem_did_not_answer(&self) {
+        self.modem_answer
+            .send_if_modified(|answer| !std::mem::replace(&mut answer.silent, true));
+    }
+
+    /// Whether the modem is silent and its follower runs, which asks it again after a pause.
+    pub(crate) fn modem_is_asked_again(&self) -> bool {
+        self.modem_answer.receiver_count() > 0 && self.modem_answer.borrow().silent
+    }
+
     /// Asks the modem. Whoever asks, a changed answer is a change for every client and agent.
     pub(crate) async fn read_modem(&self) -> Result<ModemSmsStatus, DaemonError> {
         let read = self.modem_reads.fetch_add(1, Ordering::Relaxed) + 1;
@@ -208,9 +227,7 @@ impl MessagesService {
             Ok(modem) => modem,
             Err(error) => {
                 if modem_was_silent(&error) {
-                    // Also after a newer answer: whoever asked this one did not hear that.
-                    self.modem_answer
-                        .send_if_modified(|answer| !std::mem::replace(&mut answer.silent, true));
+                    self.modem_did_not_answer();
                 }
                 return Err(error);
             }
