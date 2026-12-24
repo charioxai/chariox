@@ -1029,13 +1029,14 @@ impl StopWorld {
     }
 
     /// The person has the agent open and sees that its turn was stopped. That line is a new one
-    /// for them, and it is written some time after the turn's end.
+    /// for them. It is written some time after the turn's end, and it counts as new only a moment
+    /// after it can be read.
     async fn person_sees_the_stopped_turn(&self) {
         let start = Instant::now();
-        while !self.home_shows("Stopped. Its provider turn ended").await {
+        while !self.the_line_stopped_counts_as_new().await {
             assert!(
                 start.elapsed() < Duration::from_secs(10),
-                "no line says that the turn was stopped: {:?}",
+                "no line says that the turn was stopped, or it does not count as new: {:?}",
                 self.rows().await
             );
             sleep(Duration::from_millis(20)).await;
@@ -1052,6 +1053,37 @@ impl StopWorld {
             .expect("the output should be marked as seen");
         self.nothing_is_new("the person has seen the stopped turn")
             .await;
+    }
+
+    async fn the_line_stopped_counts_as_new(&self) -> bool {
+        let store = self.app.lock().await.operational_history_store();
+        let (events, _) = store
+            .load_newest_agent_events(&self.session_id, &self.agent_id, 1024 * 1024)
+            .expect("the home's history should be readable");
+        let line = events.iter().rev().find(|event| {
+            serde_json::to_string(event)
+                .unwrap()
+                .contains("Stopped. Its provider turn ended")
+        });
+        let newest = self.session().await.newest_output_for_test(&self.agent_id);
+        line.is_some_and(|line| newest >= line.sequence)
+    }
+
+    /// The parent's time limit has ended, so no turn of it can start.
+    async fn the_parent_cannot_start(&self, parent: &str) {
+        let owner = self.session().await.owner_user_id().to_string();
+        let state = self.router.runtime_state();
+        self.home
+            .run(state.set_agent_deadline(
+                &owner,
+                crate::local::SetAgentDeadlineRequest {
+                    session_id: self.session_id.clone(),
+                    agent_id: parent.to_string(),
+                    deadline_ms: Some(crate::session::unix_epoch_ms() - 1),
+                },
+            ))
+            .await
+            .expect("the parent's limit should be set");
     }
 
     async fn session(&self) -> crate::session::RuntimeSession {
@@ -1706,6 +1738,8 @@ fn a_restarted_home_ends_the_turn_of_an_away_worker(name: &'static str, leftover
 enum Meanwhile {
     Nothing,
     SendsTheNextMessage,
+    /// The same, and the parent agent cannot start a turn when it is to hear of the answer.
+    SendsTheNextMessageWithAParentThatCannotStart,
     RestartsTheHomeAgain,
     /// The same, and the worker that is back confirms the stop once more before it says that the
     /// turn is over.
@@ -1725,6 +1759,17 @@ fn a_worker_back_after_the_stopped_turn_ended_adds_its_answer_to_that_turn() {
 fn a_late_answer_of_a_stopped_turn_stands_above_the_next_message() {
     crate::test_support::isolated_env_test!();
     a_worker_is_back_after_the_turn_ended("stop-late-above", Meanwhile::SendsTheNextMessage);
+}
+
+/// The parent agent cannot start when it is to hear that more came. That is the parent's trouble:
+/// the child's next message goes out all the same, and the answer is there.
+#[test]
+fn a_late_answer_reaches_its_turn_although_the_parent_cannot_start() {
+    crate::test_support::isolated_env_test!();
+    a_worker_is_back_after_the_turn_ended(
+        "stop-late-parent",
+        Meanwhile::SendsTheNextMessageWithAParentThatCannotStart,
+    );
 }
 
 /// The home was started again after it had ended the turn: it still knows where the answer goes.
@@ -1777,6 +1822,10 @@ fn a_worker_is_back_after_the_turn_ended(name: &'static str, meanwhile: Meanwhil
         match meanwhile {
             Meanwhile::Nothing => {}
             Meanwhile::SendsTheNextMessage => next = Some(world.message(WAITING).await),
+            Meanwhile::SendsTheNextMessageWithAParentThatCannotStart => {
+                world.the_parent_cannot_start(&parent).await;
+                next = Some(world.message(WAITING).await);
+            }
             Meanwhile::RestartsTheHomeAgain
             | Meanwhile::RestartsTheHomeAgainAndTheStopIsConfirmed => {
                 world = world.restart_home().await;

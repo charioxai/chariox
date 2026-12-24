@@ -122,7 +122,23 @@ impl KernelRuntimeState {
                     "needs_answer": false,
                 }),
             )))?;
-        Box::pin(self.deliver_agent_inbox(parent.session_id(), parent.id())).await
+        // The note is stored. A parent that cannot take it now says nothing about the child, whose
+        // next message may wait for this; the sweep delivers what is still pending.
+        if let Err(error) =
+            Box::pin(self.deliver_agent_inbox(parent.session_id(), parent.id())).await
+        {
+            crate::logging::warn_with_fields(
+                "daemon.agent_lifecycle",
+                "a parent was not told of a stopped child's late output yet",
+                serde_json::json!({
+                    "session_id": parent.session_id(),
+                    "agent_id": parent.id(),
+                    "child_agent_id": child.id(),
+                    "error": crate::secret_redaction::redact_secrets(&error.to_string()),
+                }),
+            );
+        }
+        Ok(())
     }
 }
 
