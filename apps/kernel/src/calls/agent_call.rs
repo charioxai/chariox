@@ -1024,10 +1024,6 @@ impl ConversationState {
         self.speech_queued_at = None;
         self.farewell = false;
         self.goodbye_called_off = true;
-        // Words that never began to play have no end the next ones could wait for.
-        if !self.agent_speaking && matches!(self.reply, ReplyWindow::Playing) {
-            self.reply = ReplyWindow::Ready;
-        }
     }
 
     /// The goodbye waits for the caller. The kernel's own words, once the agent cannot go on, do not.
@@ -1051,18 +1047,15 @@ impl Drop for GoodbyeEnds<'_> {
         let mut state = self.conversation.lock();
         state.goodbye = None;
         // The kernel's own last words, once the agent cannot go on, stay.
-        if !state.farewell
-            || state.goodbye_over
-            || state.ended.is_some()
-            || state.agent_failed.is_some()
-        {
+        if state.goodbye_over || state.ended.is_some() || state.agent_failed.is_some() {
             return;
         }
-        if self.has_words {
+        if state.farewell && self.has_words {
             state.call_goodbye_off();
-        } else {
-            state.farewell = false;
         }
+        state.farewell = false;
+        // The agent was about to go and goes on instead: its next words do not wait for an answer to its last ones.
+        state.reply = ReplyWindow::Ready;
         self.conversation.speech_ready.notify_one();
     }
 }

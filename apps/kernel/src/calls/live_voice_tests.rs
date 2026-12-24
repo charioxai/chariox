@@ -109,9 +109,17 @@ struct LoopbackVoice {
     url: String,
     frames: Arc<Mutex<Vec<Value>>>,
     send: mpsc::UnboundedSender<Value>,
+    /// What the service answers to the next `response.create`, instead of its short words.
+    answer: Arc<Mutex<Option<Vec<Value>>>>,
 }
 
 impl LoopbackVoice {
+    /// The service says this when it is next asked to speak. Sent later by the test it would be a second reply, and on
+    /// a busy machine it comes after the first one has ended.
+    fn answers_next(&self, text: &str, ms: usize) {
+        *self.answer.lock().unwrap() = Some(reply_lasting(text, ms));
+    }
+
     async fn start(service: Service) -> Self {
         Self::start_each(&[(service, Duration::ZERO)]).await
     }
@@ -128,6 +136,8 @@ impl LoopbackVoice {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let (send, mut outgoing) = mpsc::unbounded_channel::<Value>();
         let recorded = Arc::clone(&frames);
+        let answer = Arc::new(Mutex::new(None));
+        let next_answer = Arc::clone(&answer);
         tokio::spawn(async move {
             for (service, connects_in) in connections {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -184,7 +194,10 @@ impl LoopbackVoice {
                                     turn.extend(reply("Two it is."));
                                     turn
                                 }
-                                "response.create" if service != Service::Silent => reply(opening.as_deref().unwrap_or("Okay.")),
+                                "response.create" if service != Service::Silent => {
+                                    let given = next_answer.lock().unwrap().take();
+                                    given.unwrap_or_else(|| reply(opening.as_deref().unwrap_or("Okay.")))
+                                }
                                 _ if gemini_turn => gemini_reply_lasting("Okay.", 200),
                                 _ => Vec::new(),
                             };
@@ -203,6 +216,7 @@ impl LoopbackVoice {
             url,
             frames,
             send,
+            answer,
         }
     }
 
@@ -1088,18 +1102,9 @@ async fn row_2269_a_hang_up_right_after_a_question_comes_back_with_it() {
 #[tokio::test]
 async fn row_2269_a_goodbye_the_caller_talks_over_does_not_end_the_call() {
     let (voice, phone, call_id, conversation) = after_the_opening("row2269-goodbye").await;
-    let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
-    voice
-        .until_received("conversation.item.create", |frame| {
-            frame["item"]["content"][0]["text"]
-                .as_str()
-                .is_some_and(|text| text.contains("Goodbye for now."))
-        })
-        .await;
-    for frame in reply_lasting("Goodbye for now, and thank you for calling.", 3_000) {
-        voice.send.send(frame).unwrap();
-    }
+    voice.answers_next("Goodbye for now, and thank you for calling.", 3_000);
     let before = phone.voice.sink.pcm_bytes().len();
+    let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
     until("the goodbye begins", || {
         phone.voice.sink.pcm_bytes().len() > before + 9_600
     })
@@ -1120,17 +1125,8 @@ async fn row_2269_a_goodbye_the_caller_talks_over_does_not_end_the_call() {
 async fn row_2269_with_a_silent_caller_the_goodbye_is_heard_whole_and_the_call_ends() {
     let (voice, phone, call_id, _) = after_the_opening("row2269-silent").await;
     let before = phone.voice.sink.pcm_bytes().len();
+    voice.answers_next("Goodbye for now, and thank you for calling.", 1_500);
     let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
-    voice
-        .until_received("conversation.item.create", |frame| {
-            frame["item"]["content"][0]["text"]
-                .as_str()
-                .is_some_and(|text| text.contains("Goodbye for now."))
-        })
-        .await;
-    for frame in reply_lasting("Goodbye for now, and thank you for calling.", 1_500) {
-        voice.send.send(frame).unwrap();
-    }
     assert_eq!(first.await.unwrap(), None);
     let said = phone.voice.sink.pcm_bytes().len() - before;
     assert!(said >= 48_000, "1.5 s of goodbye, heard {said} bytes");

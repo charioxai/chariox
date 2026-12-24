@@ -652,10 +652,50 @@ async fn row_2269_the_phones_own_voice_drops_a_goodbye_the_caller_comes_before()
     assert_eq!(conversation.ended(), None);
 }
 
-/// The agent's hang-up is stopped while its goodbye waits behind its sentence: the goodbye is not said, the next words are.
+/// The agent's hang-up is stopped while its goodbye waits behind its sentence, and the caller says nothing: the goodbye is
+/// not said, and the agent's next words are, without waiting for the caller.
 #[tokio::test]
 async fn row_2269_the_phones_own_voice_never_says_the_goodbye_of_a_stopped_hang_up() {
     let phone = Phone::new("calls-agent-goodbye-stopped").await;
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    conversation
+        .speak("They are back tomorrow. Please call again then.", false)
+        .await;
+    let first = {
+        let (service, call_id) = (Arc::clone(&phone.service), call_id.clone());
+        tokio::spawn(async move {
+            service
+                .agent_says_goodbye(&call_id, Some("Thank you, goodbye."))
+                .await
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !conversation.farewell_queued() {
+        assert!(Instant::now() < deadline, "the goodbye never began");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    conversation
+        .speak("The address is Lindenstrasse 5.", false)
+        .await;
+    phone.until_spoken("Lindenstrasse").await;
+    let spoken = phone.voice.spoken();
+    assert!(
+        !spoken.iter().any(|said| said.contains("goodbye")),
+        "{spoken:?}"
+    );
+    assert!(!conversation.farewell_queued());
+    assert_eq!(conversation.ended(), None);
+}
+
+/// The same when the caller says something first: the agent hears it, and answers.
+#[tokio::test]
+async fn row_2269_after_a_stopped_hang_up_the_agent_still_hears_the_caller_first() {
+    let phone = Phone::new("calls-agent-goodbye-answered").await;
     let (call_id, _, conversation) = phone
         .agent_answers("+491701234567", "Take a message.", None)
         .await;
