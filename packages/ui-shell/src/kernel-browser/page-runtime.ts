@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { pressSender } from "./held-press.js"
 import { browserCanvasInputState } from './canvas-text-input.js'
 import { BrowserNavigationTransition, browserChromeFocus, mirrorViewportSettled } from './page-navigation.js'
 import { HeldClickKeeper } from './held-click.js'
@@ -903,6 +904,19 @@ export function startBrowserPage(options: {
       options.onError(browserInputRefused(browserFailureReason(error)))
     }).finally(()=>displayInputs.delete(pending))
   }
+  // Row 1448: a held button belongs to the video it went down on; a refused one goes out whole, by the way of every click.
+  const presses=pressSender<{input(value:KernelBrowserInput):Promise<unknown>}>({
+    target:()=>transition?.showing?transition:display,
+    send:(target,value)=>{
+      const pending=target.input(value)
+      if(value.phase!=='down'&&value.phase!=='up')return pending
+      displayInputs.add(pending)
+      return pending.then(()=>{if(active&&sizeRecovery==='waiting'&&target===display&&value.phase==='up'){sizeRecovery='clicked';advanceProbe?.()}cadence.wake()}).finally(()=>displayInputs.delete(pending))
+    },
+    refusedUnsent:isRetiredDisplayReference,
+    whole:value=>{if(active)sendDisplayInput(value)},
+    failed:error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))},
+  })
   // The kernel no longer takes input on this video; it says so before the input has any effect. A picture of the next page
   // may be on its way, and then the refusal is right. A video that still shows the page the person pressed on a moment
   // later is replaced at once and its inputs go out once more, in order: such a video refused every later press.
@@ -1067,6 +1081,7 @@ export function startBrowserPage(options: {
       this.input({ kind: "key", key: "a", modifiers: 2 })
     },
     input(value: KernelBrowserInput) {
+      if(value.kind==="press"&&value.phase!=="down"){presses.input(value);return}
       if(!active||options.inputAllowed?.()===false)return
       const typed=value.kind==="text"||value.kind==="key"
       // The button came down on the video and up when the copy was the view again: a click on the page the video showed.
@@ -1088,8 +1103,9 @@ export function startBrowserPage(options: {
         if(heldTyping.length||refusedInputs.length||(typed?!videoShowsDocument():!videoTakesInput())){holdForVideo({value,page,spot});return}
       }
       if(!videoTakesInput()){options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
-      sendDisplayInput(value)
+      if(value.kind==="press")presses.input(value)
+      else sendDisplayInput(value)
     },
-    async close() {active=false;options.canvas.removeEventListener?.("pointerdown",notePress,true);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
+    async close() {presses.cancel();active=false;options.canvas.removeEventListener?.("pointerdown",notePress,true);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
   }
 }

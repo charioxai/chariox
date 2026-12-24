@@ -372,6 +372,16 @@ pub enum KernelBrowserButton {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelBrowserPressPhase {
+    Down,
+    Move,
+    Hold,
+    Up,
+    Cancel,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum KernelBrowserInput {
@@ -388,6 +398,14 @@ pub enum KernelBrowserInput {
         y: u32,
         to_x: u32,
         to_y: u32,
+    },
+    /// Protocol 1089: a person's primary button on the live video, at the finger's own times. `press`
+    /// names one press; `hold` says that the finger still rests.
+    Press {
+        phase: KernelBrowserPressPhase,
+        press: u32,
+        x: u32,
+        y: u32,
     },
     Text {
         text: String,

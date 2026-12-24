@@ -6,6 +6,8 @@ export type KernelBrowserInput =
   // Protocol 530: middle/right buttons and the drag reach only the browser_chrome band.
   | { kind: "click"; x: number; y: number; button?: "middle" | "right" }
   | { kind: "drag"; x: number; y: number; to_x: number; to_y: number }
+  // Protocol 1089: a person's primary button on the live video, at the finger's own times. `press` names one press; `hold` says it still rests.
+  | { kind: "press"; phase: "down" | "move" | "hold" | "up" | "cancel"; press: number; x: number; y: number }
   | { kind: "text"; text: string }
   | { kind: "key"; key: string; modifiers?: number }
   | { kind: "scroll"; x: number; y: number; delta_x: number; delta_y: number }
