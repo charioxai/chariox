@@ -1388,8 +1388,6 @@ async fn row_1371_owner_self_live_call_greets_owner_by_name_and_never_leaks_numb
         owner_name: Some("Miguel".into()),
         owner_numbers: vec!["+358401112222".into()],
         party: super::context::CallParty::Owner,
-        contacts: Vec::new(),
-        total_contacts: 0,
     };
     let (call_id, _, _) = phone.agent_answers_with_context(context).await.unwrap();
     let open = phone.service.open_call(&call_id).unwrap();
@@ -1451,8 +1449,6 @@ async fn row_1371_known_contact_live_call_names_contact_and_allows_appointment_r
             organization: Some("Dental Clinic".into()),
             phone_label: Some("work".into()),
         },
-        contacts: Vec::new(),
-        total_contacts: 0,
     };
     let (call_id, _, _) = phone.agent_answers_with_context(context).await.unwrap();
     let open = phone.service.open_call(&call_id).unwrap();
@@ -1695,8 +1691,6 @@ fn live_voice_instructions_strips_agent_preamble_phone_numbers_and_forbids_spoke
         owner_name: Some("Miguel".into()),
         owner_numbers: vec!["+15550100".into()],
         party: super::context::CallParty::Unknown,
-        contacts: Vec::new(),
-        total_contacts: 0,
     };
     let raw_instruction =
         "Agent agent-795369cf1a41f30bb546c64d8a7e90e9 asks you to call +15550199: \
@@ -1811,8 +1805,6 @@ async fn live_voice_session_update_never_sends_agent_preamble_or_phone_number() 
             owner_name: Some("Miguel".into()),
             owner_numbers: vec!["+15550100".into()],
             party: super::context::CallParty::Unknown,
-            contacts: Vec::new(),
-            total_contacts: 0,
         },
     };
     let person = CallActor::Person {
@@ -1860,8 +1852,6 @@ fn live_voice_instructions_introduces_owner_by_name_and_falls_back_when_unset_or
         owner_name: Some("Miguel".into()),
         owner_numbers: vec!["+15550100".into()],
         party: super::context::CallParty::Unknown,
-        contacts: Vec::new(),
-        total_contacts: 0,
     };
     let named_brief = super::live_voice::LiveVoiceBrief {
         greeting: super::agent_call::DISCLOSURE_OUTGOING,
