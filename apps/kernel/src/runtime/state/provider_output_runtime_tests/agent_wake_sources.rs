@@ -6380,8 +6380,8 @@ async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_
             let asked = || f.runtime.person_asked_at(&session, &f.agent).is_some();
             let mut message = serde_json::json!({ "message": "Tell me what Mia said.", "sender_agent_id": sender.id() });
             let mut source = sender.id().to_string();
-            // The kernel writes this when the agent sends.
-            if who.starts_with("guest") {
+            // The kernel writes this when the agent sends; nothing else tells of one that is gone.
+            if who == "guest-deleted" {
                 message["for_a_guest"] = true.into();
             }
             // Who asked an agent on another machine is not known here.
