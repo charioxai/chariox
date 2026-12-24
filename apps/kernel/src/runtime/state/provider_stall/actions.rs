@@ -105,6 +105,8 @@ impl KernelRuntimeState {
     /// Ends the command the decision named, as long as it is there. A moment in which it ran since
     /// the question changes nothing: the person or the agent above meant this command. The tool
     /// call returns with the command's end and the turn goes on.
+    /// A command the last look no longer found has ended by itself; one that ended since that look
+    /// is reported by the stop, which looks again.
     async fn end_still_command(
         &self,
         notice: &StallNotice,
@@ -112,9 +114,7 @@ impl KernelRuntimeState {
         action: RecoveryAction,
     ) -> Result<(), DaemonError> {
         let there = notice.run.as_deref().is_some_and(|run| {
-            crate::runtime::process_resources::samples_for_key(run)
-                .iter()
-                .any(|sample| sample.process_id == still.process_id)
+            crate::runtime::process_resources::lists_process(run, &still.process_id)
         });
         if action != RecoveryAction::EndCommand || !there {
             return Ok(());

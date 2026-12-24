@@ -95,9 +95,7 @@ impl KernelRuntimeState {
                     }
                 }
                 ProcessControlTarget::Process { process_id }
-                    if crate::runtime::process_resources::samples_for_key(&key)
-                        .iter()
-                        .any(|row| row.process_id == *process_id) =>
+                    if crate::runtime::process_resources::lists_process(&key, process_id) =>
                 {
                     jobs.push((key, Some(process_id.clone()), owner))
                 }
