@@ -2579,26 +2579,32 @@ impl Phone {
 /// first words whole, and no apology (row 1845).
 #[tokio::test]
 async fn row_1845_a_service_that_refuses_after_it_connected_never_cuts_the_first_words() {
-    let voice = LoopbackVoice::start_each(&[
-        (Service::Talks, Duration::ZERO),
-        (Service::NoCreditAtSetup, Duration::ZERO),
-    ])
-    .await;
-    let phone = Phone::new(
-        "row1845-refused",
-        Keys {
-            saved: vec!["openai"],
-            locked: false,
-        },
-        &voice.url,
-        LiveVoiceSettings::default(),
-    )
-    .await;
-    let call_id = phone.person_talks_with_words_ready().await;
-    let conversation = phone.hand_over(&call_id).await;
-    phone
-        .first_words_then_the_phones_voice(&call_id, &conversation, "credit")
+    // It connects while the first words play, or only after them.
+    for (name, connects_in) in [
+        ("row1845-refused", Duration::ZERO),
+        ("row1845-refused-late", Duration::from_millis(1_500)),
+    ] {
+        let voice = LoopbackVoice::start_each(&[
+            (Service::Talks, Duration::ZERO),
+            (Service::NoCreditAtSetup, connects_in),
+        ])
         .await;
+        let phone = Phone::new(
+            name,
+            Keys {
+                saved: vec!["openai"],
+                locked: false,
+            },
+            &voice.url,
+            LiveVoiceSettings::default(),
+        )
+        .await;
+        let call_id = phone.person_talks_with_words_ready().await;
+        let conversation = phone.hand_over(&call_id).await;
+        phone
+            .first_words_then_the_phones_voice(&call_id, &conversation, "credit")
+            .await;
+    }
 }
 
 /// The service takes the connection and never answers it: seconds after the first words the phone's own voice goes on,
@@ -3034,44 +3040,58 @@ async fn row_1845_recognised_words_take_the_waiting_answer_away() {
 }
 
 /// Gemini gives the caller's whole line only once it answers, but the recognised pieces before: the first of them takes
-/// the waiting answer away, also when the new one takes longer than the time in doubt (row 1845).
+/// the waiting answer away, after a short "No" too, and also when the new one takes longer than the time in doubt
+/// (row 1845).
 #[tokio::test]
 async fn row_1845_words_that_gemini_recognised_take_the_waiting_answer_away_before_the_new_one() {
-    let voice = LoopbackVoice::start(Service::Gemini).await;
-    let (phone, call_id, conversation, ear) =
-        talking_with_an_ear("row1845-live-gemini-words", &voice).await;
-    let line = Arc::clone(&phone.voice.sink);
-    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
-    let pause = || tokio::time::sleep(Duration::from_millis(300));
+    // Frames of 20 ms, and the pieces of the words.
+    let cases = [(40, vec!["With ", "cheese?"]), (8, vec!["No."])];
+    for (idx, (frames, pieces)) in cases.into_iter().enumerate() {
+        let voice = LoopbackVoice::start(Service::Gemini).await;
+        let (phone, call_id, conversation, ear) =
+            talking_with_an_ear(&format!("row1845-live-gemini-words-{idx}"), &voice).await;
+        let line = Arc::clone(&phone.voice.sink);
+        let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+        let pause = || tokio::time::sleep(Duration::from_millis(300));
 
-    phone.mute(&call_id, true).await;
-    voice.says("Yes, it is hot.", 300);
-    pause().await;
-    phone.caller_speaks();
-    pause().await;
-    for piece in ["With ", "cheese?"] {
-        let frame = json!({"serverContent": {"inputTranscription": {"text": piece}}});
-        voice.send.send(frame).unwrap();
+        phone.mute(&call_id, true).await;
+        voice.says("Yes, it is hot.", 300);
+        pause().await;
+        phone.voice.speech(frames);
+        phone.voice.silence(10);
+        pause().await;
+        for piece in &pieces {
+            let frame = json!({"serverContent": {"inputTranscription": {"text": piece}}});
+            voice.send.send(frame).unwrap();
+        }
+        pause().await;
+        phone.mute(&call_id, false).await;
+        tokio::time::sleep(super::live_voice::DOUBT + Duration::from_millis(300)).await;
+        assert_eq!(
+            line.total_bytes_written(),
+            sent,
+            "{pieces:?}: nothing for the caller"
+        );
+        assert_eq!(
+            ear.total_bytes_written(),
+            heard,
+            "{pieces:?}: nothing for the person"
+        );
+
+        voice.says("All right.", 300);
+        until("the caller hears the new answer", || {
+            line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+        })
+        .await;
+        assert!(
+            about(line.total_bytes_written() - sent, 300),
+            "{pieces:?}: only the new answer: {}",
+            line.total_bytes_written() - sent
+        );
+        let lines = phone.agent_lines(&call_id);
+        assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
+        assert_eq!(lines.last().unwrap(), "All right.");
     }
-    pause().await;
-    phone.mute(&call_id, false).await;
-    tokio::time::sleep(super::live_voice::DOUBT + Duration::from_millis(300)).await;
-    assert_eq!(line.total_bytes_written(), sent, "nothing for the caller");
-    assert_eq!(ear.total_bytes_written(), heard, "nothing for the person");
-
-    voice.says("Yes, with cheese.", 300);
-    until("the caller hears the new answer", || {
-        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
-    })
-    .await;
-    assert!(
-        about(line.total_bytes_written() - sent, 300),
-        "only the new answer: {}",
-        line.total_bytes_written() - sent
-    );
-    let lines = phone.agent_lines(&call_id);
-    assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
-    assert_eq!(lines.last().unwrap(), "Yes, with cheese.");
 }
 
 /// A noise that never ends, as in a car, is no reason to keep the answer back for ever: it plays a little after the

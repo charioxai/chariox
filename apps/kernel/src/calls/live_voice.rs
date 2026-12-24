@@ -11,8 +11,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::config::UserCredentialVaultConfig;
 use crate::dictation::streaming::{
-    pcm16_rms_dbfs, BargeInDetector, CALL_MIN_UTTERANCE_SPEECH_FRAMES,
-    DEFAULT_SPEECH_THRESHOLD_DBFS, VAD_FRAME_BYTES,
+    pcm16_rms_dbfs, BargeInDetector, DEFAULT_SPEECH_THRESHOLD_DBFS, VAD_FRAME_BYTES,
 };
 use crate::error::DaemonError;
 use crate::local::CallVoiceStage;
@@ -619,6 +618,9 @@ pub async fn run_live_voice(
     let mut tick = tokio::time::interval(FRAME_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut early = EarlyWords::default();
+    // The caller heard the first words and said nothing yet, nor did the voice after them: an apology would answer
+    // nobody.
+    let mut only_first_words = false;
     let mut live = match start {
         LiveStart::Talking(live) => {
             schedule_warm_sink(&mut warm_task, &sink);
@@ -700,6 +702,7 @@ pub async fn run_live_voice(
             match connected {
                 Some(Ok(live)) if !call_over => {
                     super::log_step(&conversation.call_id, "voice_connected");
+                    only_first_words = !early.voiced;
                     live
                 }
                 Some(Err(reason)) if !call_over => {
@@ -790,6 +793,7 @@ pub async fn run_live_voice(
                 conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
                 // Not every service says that the caller speaks again after a finished reply.
                 caller_voice.feed_pcm(&frame);
+                only_first_words &= !voiced;
                 reply.caller_frame(
                     caller_voice.voiced_frame(),
                     response_active,
@@ -871,6 +875,7 @@ pub async fn run_live_voice(
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
+                    only_first_words = false;
                     if reply.replaced_by_the_new_one() {
                         outbound.truncate(reply.earlier);
                     }
@@ -1060,10 +1065,12 @@ pub async fn run_live_voice(
             LiveEnd::Failed {
                 reason,
                 capture,
-                say: if spoke {
-                    FallbackLine::Apology
-                } else {
+                say: if !spoke {
                     FallbackLine::Greeting
+                } else if only_first_words {
+                    FallbackLine::Nothing
+                } else {
+                    FallbackLine::Apology
                 },
             }
         }
@@ -1108,17 +1115,9 @@ struct ReplyProgress {
     /// The service has started the next reply, and this many of `words` are of the one that waits. It goes with the
     /// first sound of the next: a look at something brings none.
     replacing: Option<usize>,
-    /// The stretch of the caller's voice while it is finished and waits, in 20 ms frames.
-    caller_voiced: usize,
-    /// The pause since the last of them, in 20 ms frames.
-    caller_quiet: usize,
     /// Its words, for the transcript once it begins.
     words: Vec<String>,
 }
-
-/// A longer pause than between two syllables ends a stretch of the caller's voice (100 ms): coughs and street noise far
-/// apart never add up to words.
-const CALLER_PAUSE_FRAMES: usize = 5;
 
 /// How long after the caller's voice an answer in doubt stays back from an unmute, for the words or the new answer that
 /// tell whether it is outdated. After a noise neither comes, and it plays, this long after the unmute at the latest.
@@ -1142,24 +1141,12 @@ impl ReplyProgress {
         self.held(muted) && queued > self.earlier && (!response_active || self.replacing.is_some())
     }
 
-    /// Another frame from the caller, with their voice or without. Their voice puts a finished reply that a mute holds in
-    /// doubt: it may be the answer to old words. A level of sound alone never takes it away; nothing would make up for
-    /// a reply dropped by mistake. A reply that is still coming is the service's to stop. After the unmute no sound
-    /// makes the wait longer: in a noise that lasts, nobody would hear anything until it ends.
+    /// Another frame from the caller, with their voice or without. Their voice, be it one short "No", puts a finished
+    /// reply that a mute holds in doubt: it may be the answer to old words. Sound alone never takes it away; nothing
+    /// would make up for a reply dropped by mistake. A reply that is still coming is the service's to stop. After the
+    /// unmute no sound makes the wait longer: in a noise that lasts, nobody would hear anything until it ends.
     fn caller_frame(&mut self, voiced: bool, response_active: bool, muted: bool) {
-        if response_active || self.begun || self.dropped || !muted {
-            return;
-        }
-        if !voiced {
-            self.caller_quiet += 1;
-            if self.caller_quiet > CALLER_PAUSE_FRAMES {
-                self.caller_voiced = 0;
-            }
-            return;
-        }
-        self.caller_quiet = 0;
-        self.caller_voiced += 1;
-        if self.caller_voiced >= CALL_MIN_UTTERANCE_SPEECH_FRAMES {
+        if voiced && muted && !(response_active || self.begun || self.dropped) {
             self.doubt = Some(Instant::now());
         }
     }
