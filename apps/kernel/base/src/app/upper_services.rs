@@ -16,7 +16,9 @@ use crate::error::DaemonError;
 use crate::extension::RemoteExtensionTool;
 use crate::runtime::projection::DaemonConfigProjectionStore;
 use crate::session::SessionService;
-use crate::transport::relay_ports::{NoopRelayPeerPort, RelayPeerPort};
+#[cfg(any(test, feature = "test-support"))]
+use crate::transport::relay_ports::NoopRelayPeerPort;
+use crate::transport::relay_ports::RelayPeerPort;
 
 /// Narrow port onto upper `AppControlService` for the three lower callers (`enrollment.rs`,
 /// `joined_accounts.rs`, `remote_agent_binding.rs`).
@@ -35,9 +37,11 @@ pub trait AppControlPort: Send + Sync {
 }
 
 /// No-op placeholder used when `chariox-kernel-base` runs standalone unit tests without upper.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct NoopAppControlPort;
 
+#[cfg(any(test, feature = "test-support"))]
 impl AppControlPort for NoopAppControlPort {
     fn enroll_owner(&self, _old: &str, _new: &str) -> Result<(), DaemonError> {
         Ok(())
@@ -155,12 +159,12 @@ mod tests {
 
     #[test]
     fn build_upper_app_bundle_fails_clearly_when_upper_services_are_not_registered() {
+        let dir = crate::test_support::TestTempDir::new("upper-services-unregistered");
         let config = DaemonConfig::for_tests();
-        let durable_state =
-            DurableKernelStateStore::open_in_memory().expect("in-memory durable state");
+        let durable_state = DurableKernelStateStore::open(dir.path().join("kernel-state.sqlite"))
+            .expect("durable state should open");
         let config_projection = DaemonConfigProjectionStore::new(config.clone());
-        let dictation =
-            DictationService::new(config.private_runtime_state_root().join("dictation"));
+        let dictation = DictationService::new(dir.path().join("dictation"));
         let voice_replies = Arc::new(ReplyListeners::default());
         let error = match build_upper_app_bundle_with(
             None,
