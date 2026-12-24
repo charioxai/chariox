@@ -92,6 +92,8 @@ test("row 2089: every reason that stays until someone changes the machine is sai
     ["MP-08: browser confinement could not create a private mount namespace. The root kernel service lacks effective CAP_SYS_ADMIN. Ask the host operator to check the service configuration or use a dedicated lab machine", /CAP_SYS_ADMIN/],
     ["MP-08: browser confinement could not prepare its private account directory. The root kernel service lacks effective CAP_CHOWN. Ask the host operator to check the service configuration or use a dedicated lab machine", /CAP_CHOWN/],
     ["MP-08: Linux denied browser confinement. Ask the host operator to check AppArmor, user namespace policy and the kernel service capabilities, then retry", /Check AppArmor/],
+    ["MP-08: Linux does not permit an ordinary user the private area of the browser on this machine. Run the Chariox Setup on it again, then retry", /Run the Chariox Setup there again/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_policy_mount_denied kernel-browser-process.mjs:382:27)", /Run the Chariox Setup there again/],
     ["MP-08: the browser namespace probe did not complete successfully. Ask the host operator to check the service configuration and the Bubblewrap and util-linux installation, then retry", /check of the browser's closed area failed/],
     ["MP-08: the browser namespace launcher is unavailable. Install util-linux or repair the Chariox host installation, then retry", /program unshare is missing/],
     ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_executable_unavailable kernel-browser-process.mjs:41:9)", /no browser was found on this machine\. Install Chromium or Chrome\.$/],

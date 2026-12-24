@@ -1,9 +1,9 @@
 // MP-08/MP-09/MP-10/MP-11: account provisioning and the privilege boundary.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {ensureBrowserAccount,LinuxBrowserUser,browserUserFailure} from './linux-browser-user.mjs';
-import {rootPolicyLaunch,requireRootPolicyNamespace,requirePivotRoot,launchEnvironment} from './kernel-browser-linux.mjs';
-import {hostErrorLabel,hostFailureMessage} from './kernel-browser-error-label.mjs';
+import {ensureBrowserAccount,LinuxBrowserUser,browserConfinementFailure,browserUserFailure} from './linux-browser-user.mjs';
+import {rootPolicyLaunch,requireRootPolicyNamespace,requirePivotRoot,requireUserPolicyNamespace,launchEnvironment} from './kernel-browser-linux.mjs';
+import {browserUserMessages,hostErrorLabel,hostFailureMessage,machineCannotStart} from './kernel-browser-error-label.mjs';
 
 test('MP-08 root provisions a locked system account and tolerates another kernel winning creation',async()=>{
  const calls=[];let lookups=0;
@@ -245,4 +245,23 @@ test('a missing pivot_root is named before the browser starts',()=>{
   assert.equal(hostFailureMessage(error),error.message);return true;
  });
  for(const file of ['/usr/sbin/pivot_root','/usr/bin/pivot_root'])assert.doesNotThrow(()=>requirePivotRoot(only(file)));
+});
+
+// Row 2089: an ordinary user's Chariox had no check of its own; the desktop ended first and nothing said why.
+test("an ordinary user's Chariox names a refused private area before the desktop starts",async()=>{
+ const refuse=(stderr,extra={})=>()=>({status:1,stderr,...extra});
+ const said=run=>{try{requireUserPolicyNamespace(run,'/usr/bin/unshare');return null}catch(error){assert.equal(error.code,'browser_user_unavailable');assert.equal(hostFailureMessage(error),error.message);assert(machineCannotStart(error));return error.message}};
+ assert.equal(said(()=>({status:0})),null);
+ const inside=browserConfinementFailure().message===browserUserMessages.nested; // these tests may run inside Bubblewrap themselves
+ for(const text of ['unshare: write failed /proc/self/uid_map: Operation not permitted','unshare: unshare failed: No space left on device'])assert.equal(said(refuse(text)),inside?browserUserMessages.nested:browserUserMessages.ordinary);
+ assert.equal(said(refuse('',{status:null,error:{code:'ETIMEDOUT'}})),inside?browserUserMessages.nested:browserUserMessages.probe);
+ assert.equal(said(refuse('',{status:null,error:{code:'ENOENT'}})),browserUserMessages.launcher);
+ const {HostChromium}=await import('./kernel-browser-process.mjs'),{mkdtemp,rm}=await import('node:fs/promises'),{tmpdir}=await import('node:os'),path=(await import('node:path')).default,geteuid=process.geteuid;
+ for(const headless of ['0','1']){
+  const root=await mkdtemp(tmpdir()+'/chariox-ordinary-refused-'),host=new HostChromium(root,{appStorageRoot:path.join(root,'app-wasm-state-test'),environment:{CHARIOX_KERNEL_BROWSER_EXECUTABLE:'/bin/true',CHARIOX_KERNEL_BROWSER_MIRROR:'1',CHARIOX_KERNEL_BROWSER_HEADLESS:headless}});
+  let desktops=0;if(host.desktop)host.desktop.start=async()=>{desktops++;throw Error('MP-08: desktop child exited before readiness')};
+  host.namespaceProbe=refuse('unshare: write failed /proc/self/uid_map: Operation not permitted');process.geteuid=()=>1500;
+  try{await assert.rejects(host.start(),error=>error.message===(inside?browserUserMessages.nested:browserUserMessages.ordinary));assert.equal(desktops,0)}
+  finally{process.geteuid=geteuid;await host.stop();await rm(root,{recursive:true,force:true})}
+ }
 });

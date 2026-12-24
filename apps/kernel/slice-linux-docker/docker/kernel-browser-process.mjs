@@ -191,6 +191,7 @@ export class HostChromium {
     if (!keepDesktop) { await this.display?.close(); this.display = null; }
     this.browserUser ??= this.desktop?.browserUser ?? await rootBrowserUser(this.root);
     if(this.browserUser)linux.requireRootPolicyNamespace(this.browserUser);
+    else if(process.platform==='linux'&&this.appStorageRoot)linux.requireUserPolicyNamespace(this.namespaceProbe);
     const filesRoot = this.browserUser?.root ?? this.root;
     this.filesRoot = filesRoot;
     if (this.browserUser && this.desktop) {

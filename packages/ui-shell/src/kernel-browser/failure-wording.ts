@@ -53,6 +53,8 @@ const causes: ReadonlyMap<string, string> = new Map([
   ["browser_mount_not_permitted", "the Chariox service on this machine lacks the right CAP_SYS_ADMIN. Check the service's configuration"],
   ["browser_ownership_not_permitted", "the Chariox service on this machine lacks the right CAP_CHOWN. Check the service's configuration"],
   ["browser_confinement_denied", "Linux does not permit the browser's closed area on this machine. Check AppArmor, the rule for user namespaces and the rights of the Chariox service"],
+  ["browser_user_namespace_denied", "Linux does not permit its closed area on this machine. Run the Chariox Setup there again"],
+  ["browser_policy_mount_denied", "Linux does not permit the folder with its rules on this machine. Run the Chariox Setup there again"],
   ["browser_confinement_check_failed", "the check of the browser's closed area failed on this machine. Check the configuration of the Chariox service and that Bubblewrap and util-linux are installed"],
   ["browser_launcher_missing", "the program unshare is missing on this machine. Install the package that has it: util-linux"],
   ["browser_executable_permission_denied", "this machine may not run its browser"],
@@ -107,7 +109,7 @@ function knownCause(reason: string): string | null {
 
 // Reasons that stay until someone changes the machine: the first open says them at once instead of waiting for a browser that cannot come.
 export const browserCannotStart = (reason: string): string | null =>
-  /\bbrowser_(?:pivot_root_missing|account_unavailable|confinement_nested|mount_not_permitted|ownership_not_permitted|confinement_denied|confinement_check_failed|launcher_missing|executable_unavailable|executable_missing|executable_permission_denied|sandbox_unavailable|namespace_permission_denied|root_user_unsupported)\b/.test(reason)
+  /\bbrowser_(?:pivot_root_missing|account_unavailable|confinement_nested|mount_not_permitted|ownership_not_permitted|confinement_denied|user_namespace_denied|policy_mount_denied|confinement_check_failed|launcher_missing|executable_unavailable|executable_missing|executable_permission_denied|sandbox_unavailable|namespace_permission_denied|root_user_unsupported)\b/.test(reason)
     ? `The browser cannot start because ${knownCause(reason)}.`
     : null
 

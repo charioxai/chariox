@@ -46,6 +46,7 @@ const startRefusals:readonly (readonly [string,string])[]=[
  ['browser confinement could not create a private mount namespace','browser_mount_not_permitted'],
  ['browser confinement could not prepare its private account directory','browser_ownership_not_permitted'],
  ['Linux denied browser confinement','browser_confinement_denied'],
+ ['Linux does not permit an ordinary user the private area of the browser','browser_user_namespace_denied'],
  ['the browser namespace probe did not complete successfully','browser_confinement_check_failed'],
  ['the browser namespace launcher is unavailable','browser_launcher_missing'],
 ]
