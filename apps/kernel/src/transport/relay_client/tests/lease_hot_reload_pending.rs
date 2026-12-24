@@ -186,14 +186,17 @@ enum Stored {
     Nothing,
 }
 
-/// The ends the home learns for one leased turn, each with its failure, when the worker's program
+/// An end as the home learns it: the turn it belongs to and its failure.
+type End = (Option<String>, Option<TurnOutcome>);
+
+/// The ends the home learns for one leased turn when the worker's program
 /// is replaced after the home fetched the answer and before it fetched the end. The second list
 /// is what the agent's pane is told.
 fn ends_after_the_hot_reload(
     provider: &str,
     answer: Option<&str>,
     stored: Stored,
-) -> (Vec<(Option<String>, Option<TurnOutcome>)>, Vec<String>) {
+) -> (Vec<End>, Vec<String>) {
     let config = worker_config(None);
     let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
     let leased = leased_agent(&mut app, "agent-home-1");
