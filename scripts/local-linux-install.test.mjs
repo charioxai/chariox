@@ -1,7 +1,7 @@
 import { spawnOwned, signalOwnedProcessGroup } from "../apps/kernel/slice-linux-docker/owned-process-signals.mjs"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import { existsSync, readdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -395,6 +395,12 @@ test("install-browser brings only the Browser, --check sees it without root, and
     assert.equal(check().status, 1)
     assert.ok(!existsSync(p(h, "usr/lib/chariox")), "a look changes nothing")
     assert.notEqual(h.run(["install-browser"], { HARNESS_UID: "1001" }).status, 0)
+    await rename(join(h.base, "chrome-linux64.zip"), join(h.base, "away.zip"))
+    const offline = h.run(["install-browser"])
+    assert.equal(offline.status, 1)
+    assert.match(offline.out, /Chrome could not be loaded from /)
+    assert.doesNotMatch(offline.out, /Traceback|File "/)
+    await rename(join(h.base, "away.zip"), join(h.base, "chrome-linux64.zip"))
     const done = h.run(["install-browser"])
     assert.equal(done.status, 0, done.out)
     for (const file of files) assert.ok(existsSync(p(h, file)), file)
