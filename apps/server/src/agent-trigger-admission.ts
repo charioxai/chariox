@@ -12,7 +12,7 @@ export type AdmissionCall = {deploymentId: string; access: AdmissionAccess; meth
  * What the ingress needs back: a status, headers and cookies to relay to the caller, and on success the binding.
  * `caller` is "program" only for whoever showed the address's own key. Everybody else is a visitor with an agent of their own.
  */
-export type AdmissionReply = {status: number; headers: Record<string, string>; cookies: string[]; value?: {deployment?: TriggerDeployment; caller?: unknown; bootstrap?: AgentTriggerRelayBootstrap}}
+export type AdmissionReply = {status: number; headers: Record<string, string>; cookies: string[]; /** Why it was refused and what to do, in the service's own words. */ reason?: string; value?: {deployment?: TriggerDeployment; caller?: unknown; bootstrap?: AgentTriggerRelayBootstrap}}
 /**
  * Decides who may open or fire a trigger deployment and where its kernel is. Only authentication and binding
  * metadata cross this seam, never request bodies or query values.
@@ -51,7 +51,11 @@ export function remoteAdmission(options: {url: string; publicOrigin: URL; forwar
       headers["x-forwarded-host"] = publicOrigin.host
       headers["x-forwarded-proto"] = "https"
       const response = await fetch(target, {method: "POST", headers, body: JSON.stringify(call.thumbprint ? {publicKeyThumbprint: call.thumbprint} : {}), redirect: "manual", signal: AbortSignal.timeout(15_000)})
-      return {status: response.status, headers: Object.fromEntries(response.headers), cookies: response.headers.getSetCookie(), ...(response.ok ? {value: await response.json() as NonNullable<AdmissionReply["value"]>} : {})}
+      const reply = {status: response.status, headers: Object.fromEntries(response.headers), cookies: response.headers.getSetCookie()}
+      if (response.ok) return {...reply, value: await response.json() as NonNullable<AdmissionReply["value"]>}
+      const refusal = await response.json().catch(() => null) as {error?: {message?: unknown}} | null
+      const reason = refusal?.error?.message
+      return {...reply, ...(typeof reason === "string" && reason.length > 0 && reason.length <= 300 ? {reason} : {})}
     },
   }
 }
