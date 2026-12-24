@@ -56,6 +56,29 @@ pub const MAX_CALL_AGENT_TURN_RETRIES: u8 = 2;
 
 /// What the caller hears at once when the agent cannot go on (row 1273).
 pub const AGENT_FAILED_LINE: &str = "One moment, please.";
+/// How the agent behind a call treats the other side, and when it ends the call (row 2269).
+pub const CALL_MANNER: &str = "Manner: be like a person who helps, friendly, calm and in no hurry. Answer what the other \
+     side asks, also when you already know who they are and what they want: knowing that is not the end of the call. \
+     When your task is done, let them be asked whether there is anything else. End the call only after they said \
+     goodbye, or after they answered that question with no or with silence. You may also end it when the other side \
+     only stays silent, or talks on and on without listening, like a recorded advertisement. When the person you work \
+     for tells you to end the call, end it at once.";
+
+/// The same for the live voice, which cannot end the call itself.
+pub const LIVE_VOICE_MANNER: &str = "Manner: be like a person who helps, friendly, calm and in no hurry. Answer every \
+     question the other side asks, also when you already know who they are and what they want. When everything seems \
+     settled, ask whether there is anything else. Say goodbye when they say goodbye, or when they need nothing more, \
+     and not before.";
+
+/// How long a `hang_up` waits for the end of what the caller is saying, to give the agent their words.
+pub const CALLER_WORDS_WAIT: Duration = Duration::from_secs(10);
+/// The words of a caller who has just stopped are recognized within this time; after a noise none come.
+const WORDS_AFTER_SPEECH: Duration = Duration::from_secs(2);
+/// How long the agent's goodbye is waited for.
+const GOODBYE_WAIT: Duration = Duration::from_secs(15);
+/// The same when the call ends whatever the caller does, and they are talking.
+const GOODBYE_WAIT_NO_PAUSE: Duration = Duration::from_secs(3);
+
 /// The rules of every agent call, for the supervising call agent.
 pub const CALL_RULES: &str = "Rules: say you are an assistant when asked and never claim to be the person. Always \
      take messages, callback details, or appointment/meeting requests (who is calling, what they want, any preferred \
@@ -264,6 +287,16 @@ struct ConversationState {
     timer: TurnTimer,
     /// The agent is hanging up: its last words are said without waiting for a pause and are never dropped.
     farewell: bool,
+    /// The caller talked over that goodbye: it was not heard to its end.
+    farewell_stopped: bool,
+    /// What the caller said since anybody answered them.
+    open_words: Vec<String>,
+    /// The live voice's caller has the turn, or their words are still being recognized.
+    turn_open: bool,
+    /// The agent's `hang_up` came back once with the caller's words: the next one ends the call.
+    hang_up_came_back: bool,
+    /// The person told the agent something and it has not said anything since: it may have been to end the call.
+    person_steered: bool,
     /// Why the live voice could not start or stopped, as the person reads it.
     live_failure: Option<String>,
     /// Why the agent cannot go on (its provider turn failed, row 1273); the kernel holds the line for the person.
@@ -511,6 +544,8 @@ impl AgentConversation {
             }
             if !text.is_empty() && state.live {
                 state.unanswered = false;
+                state.open_words.clear();
+                state.person_steered = false;
             }
             if state.live {
                 // The voice takes guidance at any time: it says it next, in its own words.
@@ -545,6 +580,8 @@ impl AgentConversation {
                     state.timer.mark(CallVoiceStage::ModelFirstToken, now);
                     state.speech.push_back(text.to_string());
                     state.unanswered = false;
+                    state.open_words.clear();
+                    state.person_steered = false;
                     state.reply = ReplyWindow::Playing;
                     self.speech_ready.notify_one();
                     text.chars().count()
@@ -725,9 +762,12 @@ impl AgentConversation {
 
     pub fn instruct(&self, text: &str) {
         self.push_line(LineSpeaker::PersonInstruction, text);
-        self.lock()
+        let mut state = self.lock();
+        state.person_steered = true;
+        state
             .heard
             .push_back(Heard::Instruction(text.trim().to_string()));
+        drop(state);
         self.changed.notify_waiters();
     }
 
@@ -771,12 +811,108 @@ impl AgentConversation {
         }
     }
 
+    /// The agent's own `hang_up` (row 2269): its goodbye is said and the call may end, or the caller still talks and
+    /// their words come back. That happens once in a call, and never after the person told the agent something: a
+    /// caller who does not stop cannot hold the line. A caller who is silent is no reason to wait.
+    pub(super) async fn say_goodbye(&self, farewell: Option<&str>) -> Option<String> {
+        let farewell = farewell.map(str::trim).filter(|text| !text.is_empty());
+        let asks = {
+            let state = self.lock();
+            !(state.hang_up_came_back || state.person_steered)
+        };
+        if asks {
+            if let Some(words) = self.caller_goes_on(farewell.is_some(), false).await {
+                return Some(words);
+            }
+        }
+        if let Some(farewell) = farewell {
+            self.queue_farewell(farewell);
+        }
+        self.say_queued_before_hang_up();
+        let within = {
+            let state = self.lock();
+            if !asks && (state.caller_speaking || state.turn_open) {
+                GOODBYE_WAIT_NO_PAUSE
+            } else {
+                GOODBYE_WAIT
+            }
+        };
+        self.finish_speaking(within).await;
+        let stopped = std::mem::take(&mut self.lock().farewell_stopped);
+        if asks && stopped {
+            return self.caller_goes_on(false, true).await;
+        }
+        None
+    }
+
+    /// What the caller is saying, or said last without an answer. `talked`: they have just started. Words the agent
+    /// has already heard are answered by its goodbye when it talks itself; a live voice answers them on its own.
+    async fn caller_goes_on(&self, answers: bool, mut talked: bool) -> Option<String> {
+        let started = tokio::time::Instant::now();
+        let mut quiet_since = started;
+        loop {
+            {
+                let mut state = self.lock();
+                if state.ended.is_some() || state.agent_failed.is_some() {
+                    return None;
+                }
+                let now = tokio::time::Instant::now();
+                let too_long = now - started >= CALLER_WORDS_WAIT;
+                let talking = state.caller_speaking || state.turn_open;
+                if talking {
+                    talked = true;
+                    quiet_since = now;
+                }
+                if !talking || too_long {
+                    let unheard = state
+                        .heard
+                        .iter()
+                        .any(|heard| matches!(heard, Heard::Reply(_) | Heard::Interrupted(_)));
+                    let open = !state.open_words.is_empty()
+                        && (state.live || talked || unheard || !answers);
+                    if open || (talking && too_long) {
+                        let mut words = std::mem::take(&mut state.open_words);
+                        if let Some(partial) = state.partial.as_ref().filter(|_| talking) {
+                            words.push(partial.text.clone());
+                        }
+                        // The agent has them now: the next `speak` does not bring them again, and may say something.
+                        state.heard.retain(|heard| {
+                            !matches!(heard, Heard::Reply(_) | Heard::Interrupted(_))
+                        });
+                        state.reply = ReplyWindow::Ready;
+                        state.farewell = false;
+                        state.hang_up_came_back = true;
+                        return Some(words.join(" "));
+                    }
+                    if !talked || now - quiet_since >= WORDS_AFTER_SPEECH {
+                        return None;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The caller talked over the agent's voice: a goodbye that was being said was not heard to its end.
+    pub(super) fn goodbye_stopped(&self) {
+        let mut state = self.lock();
+        if state.farewell && state.speech.is_empty() {
+            state.farewell_stopped = true;
+        }
+    }
+
+    /// The live voice's view of the caller's turn.
+    pub(super) fn set_turn_open(&self, open: bool) {
+        self.lock().turn_open = open;
+    }
+
     pub(super) fn caller_said(&self, text: String) {
         {
             let mut state = self.lock();
             state.caller_speaking = false;
             let barged = std::mem::take(&mut state.barged_in);
             state.unanswered = true;
+            state.open_words.push(text.clone());
             state.heard.push_back(if barged {
                 Heard::Interrupted(text)
             } else {
@@ -904,6 +1040,7 @@ impl AgentConversation {
         if !text.is_empty() {
             let mut state = self.lock();
             state.unanswered = false;
+            state.open_words.clear();
             state.voice_lines.push(text);
         }
     }
@@ -1077,6 +1214,7 @@ impl DuplexConversation for LoopHook {
         let cleared = match event {
             CallLoopEvent::BargeInInterrupted => {
                 self.0.barged_in();
+                self.0.goodbye_stopped();
                 false
             }
             CallLoopEvent::EmptyTranscript => {

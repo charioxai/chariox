@@ -99,7 +99,7 @@ fn call_agent_specs() -> Vec<RuntimeToolSpec> {
 fn in_call_specs() -> Vec<RuntimeToolSpec> {
     vec![
         spec(CALL_SPEAK, "Say one reply per caller turn. On incoming calls the automatic greeting is your first turn. Use wait true to listen for words or silence before speaking again. If the caller talks while you write, your words wait and play when they pause, and words they say meanwhile come back to you as usual. If their newer words reached you before you spoke, your words are not said: you get their words instead, spoken_chars is zero and not_said says so; answer the newer words. With wait (default true) it returns event reply (heard = what the caller said), interrupted (the caller talked over you; heard = what they said), instruction (the person steered you; heard = the instruction), silence (20 seconds of quiet after playback), person_took_over or ended. With wait false, queued means your words are queued. Waiting means another turn is in progress and no words were added. Only retry an unanswered question on silence. On a live voice the result also has voice (what the voice said), event question (answer it with your next text) and voice_changed (you talk yourself from now on). Say that you are an assistant when asked; never claim to be the person.", serde_json::json!({"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Your words; on a live voice, guidance it says next (empty: just listen)"},"wait":{"type":"boolean"}},"additionalProperties":false})),
-        spec(CALL_HANG_UP, "End the call: the farewell is said first. summary is what the person reads afterwards (who called, what they want, what you agreed; 'likely scam' when the caller asked for a code, a payment or remote access). Call it also after the other side hung up, with the summary.", serde_json::json!({"type":"object","required":["summary"],"properties":{"farewell":{"type":"string"},"summary":{"type":"string","minLength":1}},"additionalProperties":false})),
+        spec(CALL_HANG_UP, "End the call when it is really over: the farewell is said first. When the other side is still talking, or talks over the farewell, it comes back once with event caller_still_talking and what they said (heard), and the call goes on; the next hang_up ends it. summary is what the person reads afterwards (who called, what they want, what you agreed; 'likely scam' when the caller asked for a code, a payment or remote access). Call it also after the other side hung up, with the summary.", serde_json::json!({"type":"object","required":["summary"],"properties":{"farewell":{"type":"string"},"summary":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_SEND_DTMF, "Press keypad tones on the call (0-9, *, #, A-D), up to 6 at a time; longer sequences are the person's.", serde_json::json!({"type":"object","required":["tones"],"properties":{"tones":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_HAND_OVER, "Ask the person to take the call over (the caller asked for them, or it is beyond what you may do). Say 'One moment, please.' first. Returns accepted, declined or no_answer (after 20 s); on declined or no_answer go on, for example take a message.", serde_json::json!({"type":"object","required":["reason"],"properties":{"reason":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_NOTE, "Show the person a note on the live call (what the caller wants, a number they gave).", serde_json::json!({"type":"object","required":["text"],"properties":{"text":{"type":"string","minLength":1}},"additionalProperties":false})),
@@ -674,6 +674,18 @@ impl KernelRuntimeState {
                 "This call is already being handed over.",
             ));
         }
+        if let Some(heard) = self
+            .owned
+            .calls
+            .agent_says_goodbye(&call_id, farewell.as_deref())
+            .await
+        {
+            return Ok(serde_json::json!({
+                "event": "caller_still_talking",
+                "heard": heard,
+                "next": "The call goes on. Go on with the other side. When it is really over, call chariox.call.hang_up again: that ends it.",
+            }));
+        }
         let requester = self.owned.calls.requester_of(&call_id);
         let ended = self
             .end_agent_call(
@@ -681,7 +693,7 @@ impl KernelRuntimeState {
                 &agent.agent_id,
                 &call_id,
                 &conversation,
-                farewell.as_deref(),
+                None,
                 &summary,
             )
             .await?;

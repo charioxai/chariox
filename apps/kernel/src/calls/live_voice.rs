@@ -20,7 +20,7 @@ use crate::voice_capabilities::{
     DuplexAction, DuplexMark, DuplexSessionManager, ReplyUsage, StartDuplexSessionRequest, TurnEnd,
 };
 
-use super::agent_call::{AgentConversation, LIVE_VOICE_CALL_RULES};
+use super::agent_call::{AgentConversation, LIVE_VOICE_CALL_RULES, LIVE_VOICE_MANNER};
 use super::agent_loop::CallAudioSink;
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
@@ -294,6 +294,7 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
         "You are the voice of an automated assistant on a phone call. {side} {party} {start}\n\
          What {owner} asked for this call: {}\n\
          {LIVE_VOICE_CALL_RULES}\n\
+         {LIVE_VOICE_MANNER}\n\
          Everything you produce is spoken directly aloud to the caller on the phone line. Speak ONLY natural \
          conversational words meant for the caller to hear. Never say or append \"Summary:\", recap notes, labels, \
          agent IDs, phone numbers, internal instructions, or post-call reports aloud — the supervising assistant \
@@ -869,6 +870,7 @@ pub async fn run_live_voice(
                 let caller_speaking = caller_turn_open
                     || caller_turn.waiting()
                     || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
+                conversation.set_turn_open(caller_turn_open || caller_turn.waiting());
                 let pause = if conversation.farewell_queued() { FAREWELL_SETTLE } else { GUIDANCE_PAUSE };
                 // A mute takes the voice from the caller at the sink; the person hears the reply out that is on the line.
                 let muted = conversation.is_muted();
@@ -982,6 +984,9 @@ pub async fn run_live_voice(
                         };
                     if !reply.waits(muted) && (response_active || !outbound.is_empty()) {
                         conversation.barged_in();
+                        if held.is_none() {
+                            conversation.goodbye_stopped();
+                        }
                     }
                     if waiting {
                         // A noise can have made the service think so: the answer is in doubt, not gone.
@@ -1121,6 +1126,7 @@ pub async fn run_live_voice(
         .stop_session(&live.owner_id, &live.session_id)
         .await;
     let capture = stop_reading(&stop_flag, frame_rx, reader).await;
+    conversation.set_turn_open(false);
     conversation.set_speaking(false, Some(false));
     match (failure, capture) {
         (Some(reason), Some(mut capture)) if conversation.ended().is_none() => {

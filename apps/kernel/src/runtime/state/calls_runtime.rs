@@ -399,8 +399,8 @@ const AGENT_CHIPS: [(&str, &str, &str); 3] = [
 const PHONE_VOICE_ROLE: &str = "The phone has already told the other side that they are talking to an automated \
      assistant. Talk only through chariox.call.speak (wait returns what the caller says next). Reply to the caller \
      first, in one short chariox.call.speak; only after that, show the person notes with chariox.call.note. Use \
-     chariox.call.hand_over when the caller needs the person, and end with chariox.call.hang_up {farewell, \
-     summary}: the summary is what the person reads afterwards.";
+     chariox.call.hand_over when the caller needs the person, and when the call is really over end it with \
+     chariox.call.hang_up {farewell, summary}: the summary is what the person reads afterwards.";
 
 fn looks_like_raw_agent_id(label: &str) -> bool {
     let trimmed = label.trim();
@@ -443,8 +443,8 @@ fn call_prompt(
          guidance in its own words in its next answer, or in the next pause; it never cuts the voice off. Event question: the voice asks you something it cannot answer; \
          your next chariox.call.speak text is the answer it gives. Event voice_changed: the live voice stopped and \
          from then on you talk yourself, one reply per caller turn. Show the person notes with chariox.call.note, \
-         use chariox.call.hand_over when the caller needs the person, and end with chariox.call.hang_up {farewell, \
-         summary}: the summary is what the person reads afterwards."
+         use chariox.call.hand_over when the caller needs the person, and when the call is really over end it with \
+         chariox.call.hang_up {farewell, summary}: the summary is what the person reads afterwards."
     } else {
         PHONE_VOICE_ROLE
     };
