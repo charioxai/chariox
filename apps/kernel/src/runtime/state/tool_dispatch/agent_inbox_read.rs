@@ -141,6 +141,7 @@ impl KernelRuntimeState {
         let more = shown.len() < open.len() || unread_full;
         let next_after = shown.last().copied().unwrap_or(after);
         if !shown.is_empty() {
+            self.note_events_read(room, actor, open.iter().take(shown.len()));
             let reader_task = turn.as_ref().map(|reader| reader.task.clone());
             let payment_approvals: Vec<String> = if reader_task.is_some() {
                 open.iter()
@@ -199,6 +200,7 @@ impl KernelRuntimeState {
             .ok_or_else(|| ledger::error("event unavailable in this inbox"))?;
         let reader = self.owned.agent_store.get_agent(actor)?;
         let (relation, view) = self.inbox_event_view(room, &reader, &event, offset)?;
+        self.note_events_read(room, actor, std::iter::once(&event));
         if ledger::is_open(&event) {
             let reader_task = turn.as_ref().map(|reader| reader.task.clone());
             store.agent_lifecycle(Operation::MarkRead {

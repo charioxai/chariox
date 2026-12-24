@@ -159,8 +159,9 @@ impl KernelRuntimeState {
 
     /// Whether `user_id` is this kernel's owner: `local`, or the owner it was enrolled for.
     pub(in crate::runtime) fn acts_for_kernel_owner(&self, user_id: &str) -> bool {
-        self.room_member_user_id_in(crate::session::DEFAULT_LOCAL_USER_ID, user_id)
-            == crate::session::DEFAULT_LOCAL_USER_ID
+        self.owned
+            .config_projection
+            .is_the_kernel_owners_login(user_id)
     }
 
     pub(in crate::runtime) fn can_prompt_agent_owned_by(

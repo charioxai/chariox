@@ -11,7 +11,7 @@ pub(crate) use internal_prompts::{
 mod metaagent_task;
 mod owner;
 mod prompt_queue;
-pub(crate) use prompt_queue::KERNEL_PROMPT_CLIENT_PREFIX;
+pub(crate) use prompt_queue::{is_not_a_persons_client, PromptWriter, KERNEL_PROMPT_CLIENT_PREFIX};
 mod prompt_runtime;
 mod queued_agent_message;
 pub use queued_agent_message::QueuedAgentMessage;
