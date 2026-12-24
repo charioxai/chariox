@@ -77,7 +77,7 @@ export const appViewStyles = `
 .terminal-os .provider-menu.app-view-agent-menu .agent-option-choice { position: relative; width: 100%; justify-content: center; padding-inline: calc(var(--density-pad-inline) * 2.5); text-align: center; }
 .terminal-os .provider-menu.app-view-agent-menu .agent-option-choice.selected::after { position: absolute; right: var(--density-pad-inline); }
 @media (max-width: 700px) {
-  .terminal-os .shell .provider-menu.app-view-agent-menu[data-phone-sheet] { inset: auto 0 0 !important; height: auto !important; max-height: 60dvh !important; padding-top: var(--density-pad-block); padding-bottom: max(var(--density-gap), env(safe-area-inset-bottom)); }
+  .terminal-os .shell .provider-menu.app-view-agent-menu[data-phone-sheet] { inset: auto calc(var(--px) * -1) 0 !important; height: auto !important; max-height: 60dvh !important; padding-top: var(--density-pad-block); padding-bottom: max(var(--density-gap), env(safe-area-inset-bottom)); }
 }
 .terminal-os .app-view-agent-transcript { flex: 1; min-height: 0; overflow: auto; padding: var(--density-pad-inline); display: flex; flex-direction: column; gap: var(--density-gap); }
 .terminal-os .app-view-agent-turn { display: flex; flex-direction: column; gap: calc(var(--density-pad-block) / 2); padding: calc(var(--density-pad-block) * 1.5) var(--density-pad-inline); border: var(--rule); border-radius: calc(var(--density-pad-block) * 1.5); background: var(--paper); }

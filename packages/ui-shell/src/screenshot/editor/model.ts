@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ScreenshotRaster, editorRectangle, type Point } from "./raster.js"
+import { afterLeaving } from "../../terminal-os/phone-leave.js"
 import { EditorHistory } from "./history.js"
 import { moveAnnotation, paintAnnotation, paintSelection, type Annotation } from "./shapes.js"
 export class ScreenshotEditorModel {
@@ -119,5 +120,6 @@ export class ScreenshotEditorModel {
     try { return await new ScreenshotRaster(flat).flatten(() => { check(); if (this.disposed) throw new Error("Editor closed") }) }
     finally { flat.width = 0; flat.height = 0 }
   }
-  dispose() { this.disposed = true; this.canvas.width = 0; this.canvas.height = 0 }
+  /** The picture stays on the canvas while the closed editor moves out. */
+  dispose() { this.disposed = true; afterLeaving(this.canvas.ownerDocument, () => { this.canvas.width = 0; this.canvas.height = 0 }) }
 }

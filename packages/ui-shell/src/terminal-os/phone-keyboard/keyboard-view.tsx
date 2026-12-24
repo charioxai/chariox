@@ -44,6 +44,7 @@ import {
 } from "./field-bridge.js"
 import { resolveKeyHit, type HitResolution, type KeyboardGridRect } from "./hit-resolver.js"
 import { phoneKeyboardStyles } from "./keyboard-styles.js"
+import { afterLeaving } from "../phone-leave.js"
 import { getLayoutRows, type KeyboardLang, type KeyboardMode, type KeySpec, type ShiftState } from "./layouts.js"
 
 warmHeadStyle("phone-inapp-keyboard", phoneKeyboardStyles)
@@ -341,7 +342,6 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
   const closeKeyboard = useCallback((blurTarget = false) => {
     const target = activeTargetRef.current
     setVisible(false)
-    setModalHost(null)
     setAccentPopup(null)
     setUndoState(null)
     wordTapsRef.current = []
@@ -360,14 +360,15 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     if (visible && activeTarget) {
       try { el.showPopover?.() } catch { /* already open or unsupported */ }
       modalHost.dataset.phoneKbdOpen = "true"
-    } else {
+      // A dialog on its way out keeps the mark: it was put back as a whole, so its keyboard moves by the animation of that mark.
+      return () => { if (modalHost.dataset.leaving === undefined) delete modalHost.dataset.phoneKbdOpen }
+    }
+    // It goes down where it stands, above the dialog; outside of it, it would be another element that never was in view.
+    return afterLeaving(el.ownerDocument, () => {
       try { el.hidePopover?.() } catch { /* already closed or unsupported */ }
       delete modalHost.dataset.phoneKbdOpen
-    }
-    return () => {
-      try { el.hidePopover?.() } catch { /* ignore */ }
-      delete modalHost.dataset.phoneKbdOpen
-    }
+      setModalHost(null)
+    })
   }, [visible, activeTarget, modalHost])
 
   useEffect(() => {

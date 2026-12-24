@@ -24,7 +24,11 @@ const SheetControls = memo(function SheetControls(props: SheetProps) {
   // Mark parent as data-phone-sheet (and its .shell-overlay as data-has-phone-sheet) immediately even while the controls chunk is still loading so
   // useChoiceMenu never falls back to synchronous desktop anchor layout on first open and phoneFloatingStyles avoids :has() on .shell-overlay.
   useLayoutEffect(() => {
-    if (chunk !== "loading") return
+    if (chunk !== "loading") {
+      // From here on the controls give the sheet its look and take it off.
+      if (chunk !== "failed") pendingSheet.current = null
+      return
+    }
     const sheet = placeholder.current?.parentElement
     if (!sheet) return
     pendingSheet.current = sheet

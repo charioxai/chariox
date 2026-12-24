@@ -145,7 +145,7 @@ export const notificationCenterStyles = `
     height:auto;
   }
   .terminal-os .shell .provider-menu.center-filter-menu[data-phone-sheet] {
-    inset:auto 0 0 !important;
+    inset:auto calc(var(--px) * -1) 0 !important;
     height:auto;
     max-height:75dvh !important;
     padding-bottom:max(var(--density-gap), env(safe-area-inset-bottom));
