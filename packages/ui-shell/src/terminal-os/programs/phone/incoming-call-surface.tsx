@@ -110,7 +110,7 @@ export const incomingCallStyles = `
 .terminal-os [data-agent-call-fullscreen] .phone-transcript { box-sizing: border-box; width: 100%; max-width: calc(var(--px) * 420); flex: 1 1 0; max-height: none; margin-block: calc(var(--density-gap) * 2); }
 .terminal-os .incoming-call-screen-bottom { flex-shrink: 0; width: 100%; max-width: calc(var(--px) * 360); display: flex; flex-direction: column; gap: calc(var(--density-gap) * 2); }
 .terminal-os dialog.call-layer .center-card-actions { gap: calc(var(--density-gap) * 1.5); }
-.terminal-os dialog.call-layer .center-card-actions > button { flex: 1 1 0; height: auto; min-height: calc(var(--px) * 48); border-radius: calc(var(--density-radius) * 1.5); }
+.terminal-os dialog.call-layer .center-card-actions > button.work-choice { flex: 1 1 0; height: auto; min-height: calc(var(--px) * 48); border-radius: calc(var(--density-radius) * 1.5); }
 .terminal-os .incoming-call-screen-audio { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--density-gap) * 1.5); }
 .terminal-os .incoming-call-audio-btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--density-gap); width: 100%; min-height: calc(var(--px) * 48); padding: 0 calc(var(--density-pad-inline) * 1.25); border: var(--rule); border-radius: calc(var(--density-radius) * 1.5); background: var(--panel); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); }
 .terminal-os .incoming-call-audio-btn > .icon { width: calc(var(--px) * 20); height: calc(var(--px) * 20); flex: 0 0 auto; }

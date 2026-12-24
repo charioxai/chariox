@@ -2588,7 +2588,7 @@ test("active Agent Call row-2 Take over and Hang up buttons lock to identical 68
     "Hang up sets matching 68px height + min-height at container-scoped specificity",
   )
   // Row 2279: the two answers of the agent's request to take over are as large as Mute and Speaker below them.
-  assert.match(css, /dialog\.call-layer \.center-card-actions > button \{[^}]*height: auto; min-height: calc\(var\(--px\) \* 48\);/)
+  assert.match(css, /dialog\.call-layer \.center-card-actions > button\.work-choice \{ flex: 1 1 0; height: auto; min-height: calc\(var\(--px\) \* 48\);/)
 })
 
 test("reconnecting call banners render a quiet Reconnecting badge and disable call actions across full-screen, desktop agent, remote audio, and person call banners", async t => {
