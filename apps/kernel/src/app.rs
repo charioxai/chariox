@@ -22,6 +22,8 @@ mod lease_handover;
 mod leased_agent_table;
 #[cfg(unix)]
 pub(crate) use lease_handover::LeaseHandover;
+#[cfg(all(test, unix))]
+pub(crate) use lease_handover::ANSWER_MAY_BE_MISSING;
 mod external_provider_sessions;
 mod history_access;
 mod history_event_context;

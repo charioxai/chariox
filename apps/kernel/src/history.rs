@@ -33,6 +33,8 @@ mod session_log;
 pub(crate) mod usage_rates;
 
 pub use operational_archive::HistoryArchiveOutboxItem;
+#[cfg(unix)]
+pub(crate) use operational_session::PromptEnding;
 pub use operational_session::{
     CharioxOwnedPrompt, ExternalImportHistoryEntry, ExternalImportHistoryIndex,
 };

@@ -285,6 +285,19 @@ impl CompletedGitTurnSnapshotStore {
         }
     }
 
+    /// How the agent's latest turn ended under the previous program.
+    pub(crate) fn restore_settled_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        turn: CompletedGitTurnActionProjection,
+    ) {
+        self.settled_turns
+            .lock()
+            .expect("settled prompt turn mutex poisoned")
+            .insert(completed_turn_agent_key(session_id, agent_id), turn);
+    }
+
     pub(crate) fn latest_for_agent(
         &self,
         session_id: &str,

@@ -38,6 +38,13 @@ pub struct ExternalImportHistoryEntry {
     pub external_observation: Option<super::SessionHistoryExternalObservation>,
 }
 
+/// How a prompt ended, as history stores it.
+pub(crate) struct PromptEnding {
+    pub(crate) ended_at_ms: u64,
+    pub(crate) status: crate::git_observer::CompletedTurnSettlementStatus,
+    pub(crate) outcome: crate::provider::TurnOutcome,
+}
+
 impl OperationalHistoryStore {
     pub(crate) fn lock_legacy_import(&self) -> Result<MutexGuard<'_, ()>, DaemonError> {
         self.legacy_import_lock
@@ -548,6 +555,27 @@ impl OperationalHistoryStore {
         agent_id: &str,
     ) -> Result<Option<HistoryEvent>, DaemonError> {
         self.load_settlement_event(session_id, agent_id, None)
+    }
+
+    /// When and how the prompt ended, if its end is stored.
+    pub(crate) fn prompt_ending(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<PromptEnding>, DaemonError> {
+        let event = self.load_prompt_settlement_event(session_id, agent_id, prompt_id)?;
+        Ok(event.and_then(|event| {
+            let field = |key: &str| event.metadata.get(key).cloned();
+            Some(PromptEnding {
+                ended_at_ms: field(super::PROMPT_SETTLED_AT_MS_METADATA_KEY)?.as_u64()?,
+                status: serde_json::from_value(field(
+                    super::PROMPT_SETTLEMENT_STATUS_METADATA_KEY,
+                )?)
+                .ok()?,
+                outcome: serde_json::from_value(field(super::TURN_OUTCOME_METADATA_KEY)?).ok()?,
+            })
+        }))
     }
 
     fn load_settlement_event(

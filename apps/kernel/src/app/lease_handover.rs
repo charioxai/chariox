@@ -4,9 +4,16 @@
 //! finds the same lease, and the turn the swap handed over continues on the same backing agent.
 use super::*;
 use crate::agent::AgentInstance;
+use crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase;
 use crate::execution_lease::{ExecutionLease, LeasedAgent, LeasedWorkflowTurnBinding};
+use crate::git_observer::{CompletedGitTurnActionProjection, CompletedTurnSettlementStatus};
+use crate::history::PromptEnding;
 use crate::session::{DurablePromptPrivateState, RuntimeSession};
 use serde::{Deserialize, Serialize};
+
+/// In the agent's pane when neither the end of a turn nor an answer is stored.
+pub(crate) const ANSWER_MAY_BE_MISSING: &str =
+    "Chariox was updated on the other machine as this turn ended. Its last answer may be missing.";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct LeaseHandover {
@@ -186,6 +193,16 @@ impl DaemonApp {
             self.leased_projection_deliveries
                 .insert(leased_agent.id.clone(), delivery);
         }
+        if let Some(turn) =
+            self.ended_turn_the_home_waits_for(&leased_agent, &session, run.as_ref(), &held_turns)
+        {
+            self.completed_git_turn_snapshot_store()
+                .restore_settled_turn(
+                    &leased_agent.backing_session_id,
+                    &leased_agent.backing_agent_id,
+                    turn,
+                );
+        }
         // The lease claims its run, and the process that went on for its agent, at once: its end
         // ends them, and the next swap hands them over with it.
         crate::hot_reload::restore_leased_run(
@@ -197,5 +214,89 @@ impl DaemonApp {
         self.leased_agents
             .insert(leased_agent.id.clone(), leased_agent);
         Ok(held_turns)
+    }
+
+    /// How the turn ended that the home still waits for although this worker no longer has it. The
+    /// previous program was replaced before the home fetched the end, which it kept in memory;
+    /// history has it. If history has none either, the program was replaced between removing the
+    /// prompt and storing its end: the turn ends as completed, and the pane says so if no answer
+    /// is stored. Without this the home would wait for the end for ever.
+    fn ended_turn_the_home_waits_for(
+        &mut self,
+        leased_agent: &LeasedAgent,
+        session: &RuntimeSession,
+        run: Option<&crate::provider::RuntimeProviderRun>,
+        held_turns: &[(usize, super::remote_lease::LeasedTurnWaitingForCapacity)],
+    ) -> Option<CompletedGitTurnActionProjection> {
+        let home_prompt_id = leased_agent.active_home_prompt_id.as_deref()?;
+        let prompt_id = self
+            .worker_prompt_receipts
+            .get(&leased_agent.id, home_prompt_id)
+            .filter(|record| record.receipt.phase == WorkerPromptReceiptPhase::Accepted)?
+            .backing_prompt_id
+            .clone()?;
+        if session.has_prompt_work_for_agent(&leased_agent.backing_agent_id)
+            || !held_turns.is_empty()
+        {
+            return None;
+        }
+        let provider_run_id = run?.id().to_string();
+        let (room, agent) = (
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+        );
+        let history = self.operational_history_store();
+        let ending = match history
+            .prompt_ending(room, agent, &prompt_id)
+            .unwrap_or_else(|error| {
+                crate::logging::warn_with_fields(
+                    "hot_reload",
+                    "the stored end of a leased turn could not be read",
+                    serde_json::json!({ "prompt_id": prompt_id, "error": error.to_string() }),
+                );
+                None
+            }) {
+            Some(ending) => ending,
+            None => {
+                if !history
+                    .prompt_output(room, agent, &prompt_id)
+                    .is_ok_and(|answer| !answer.is_empty())
+                {
+                    self.record_notice_for_agent(
+                        room,
+                        Some(&provider_run_id),
+                        Some(agent),
+                        vec![leased_agent.backing_attachment_id.clone()],
+                        ANSWER_MAY_BE_MISSING,
+                    );
+                }
+                PromptEnding {
+                    ended_at_ms: crate::session::unix_epoch_ms(),
+                    status: CompletedTurnSettlementStatus::Completed,
+                    outcome: crate::provider::TurnOutcome::completed(),
+                }
+            }
+        };
+        Some(CompletedGitTurnActionProjection {
+            turn_id: prompt_id.clone(),
+            prompt_id,
+            provider_run_id,
+            agent_id: agent.clone(),
+            source_attachment_id: None,
+            prompt_origin: None,
+            external_provider: None,
+            external_provider_session_id: None,
+            external_provider_turn_id: None,
+            completed_at_ms: ending.ended_at_ms,
+            settlement_status: ending.status,
+            provider_termination: None,
+            outcome: Some(ending.outcome),
+            duration_ms: None,
+            changed_paths: Vec::new(),
+            undo_available: false,
+            undo_unavailable_reason: Some(
+                "workspace change observation is not available for this turn".to_string(),
+            ),
+        })
     }
 }

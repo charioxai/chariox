@@ -178,6 +178,157 @@ fn a_drain_reply_lost_before_the_hot_reload_is_answered_again_after_it() {
     });
 }
 
+/// The ends the home learns for one leased turn when the worker's program is replaced after the
+/// home fetched the answer and before it fetched the end. `recorded`: the previous program had
+/// also recorded how the turn ended. The second list is what the agent's pane is told.
+/// What the previous program had stored of a turn that ended when it was replaced.
+#[derive(Clone, Copy)]
+enum Stored {
+    End,
+    Answer,
+    Nothing,
+}
+
+fn ends_after_the_hot_reload(stored: Stored) -> (Vec<Option<String>>, Vec<String>) {
+    let config = worker_config(None);
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+    let leased = leased_agent(&mut app, "agent-home-1");
+    RemoteLeaseRuntime::new(&mut app)
+        .begin_leased_prompt_receipt(&leased.id, "home-prompt-1")
+        .expect("the turn is admitted");
+    let run = submit(&mut app, &leased, "leased prompt\n", "home-prompt-1", None);
+    RemoteLeaseRuntime::new(&mut app)
+        .update_leased_prompt_receipt(
+            &leased.id,
+            "home-prompt-1",
+            crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted,
+            Some(&run),
+        )
+        .expect("the turn is accepted");
+    app.terminal_mut().fan_out_output(
+        &leased.backing_session_id,
+        &run,
+        Some(&leased.backing_agent_id),
+        TerminalOutputKind::ProviderOutput,
+        Some("answer".into()),
+        vec![leased.backing_attachment_id.clone()],
+        b"THE_ANSWER",
+    );
+    let (answer, sequence) = drain(&mut app, &leased, &run, 0).expect("the answer is drained");
+    assert_eq!(answer, ["THE_ANSWER"]);
+    let prompt = app
+        .prompt_owner_active_prompt_for_agent(&leased.backing_session_id, &leased.backing_agent_id)
+        .unwrap()
+        .expect("the turn runs");
+    app.prompt_owner_complete_active_prompt_only(
+        &leased.backing_session_id,
+        &leased.backing_agent_id,
+    )
+    .unwrap();
+    let history = app.operational_history_store();
+    match stored {
+        Stored::End => history.record_prompt_settlement(
+            app.history_archive_enabled(),
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            prompt.id(),
+            Some(&run),
+            crate::session::unix_epoch_ms(),
+            "completed",
+            None,
+        ),
+        Stored::Answer => {
+            history
+                .append_operational_event(
+                    crate::history::HistoryEventKind::ProviderOutput,
+                    None,
+                    Some("THE_ANSWER".to_string()),
+                    Default::default(),
+                    crate::history::HistoryEventTurnContext {
+                        session_id: Some(leased.backing_session_id.clone()),
+                        agent_id: Some(leased.backing_agent_id.clone()),
+                        prompt_id: Some(prompt.id().to_string()),
+                        ..Default::default()
+                    },
+                )
+                .expect("the answer is stored");
+        }
+        Stored::Nothing => {}
+    }
+
+    let swap = stop_for_hot_reload(&mut app, &[]);
+    drop(app);
+    let mut app = next_program(&config, swap);
+    let mut acknowledged = sequence;
+    let (mut ended, mut told) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        let drained = RemoteLeaseRuntime::new(&mut app)
+            .drain_acknowledged_leased_runtime_projection(
+                &leased.id,
+                &run,
+                false,
+                true,
+                acknowledged,
+            )
+            .expect("the home's drain is answered");
+        let Some(drained) = drained else { continue };
+        acknowledged = drained.sequence;
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            completions,
+            notices,
+            ..
+        } = drained.event;
+        ended.extend(completions.into_iter().map(|end| end.home_prompt_id));
+        told.extend(notices);
+    }
+    // As restart recovery does when it ends: the leased agent's reserved run is let go.
+    crate::hot_reload::end_unclaimed_providers();
+    app.teardown_provider_processes(Some("managed-dev-stub"), true)
+        .expect("clean the fixture's provider processes");
+    (ended, told)
+}
+
+/// The home learns the end from the next program, once.
+#[test]
+fn a_turn_that_ended_before_the_hot_reload_ends_at_the_home_after_it() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("lease-reload-ended-turn", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        assert_eq!(
+            ends_after_the_hot_reload(Stored::End),
+            (vec![Some("home-prompt-1".to_string())], vec![])
+        );
+    });
+}
+
+/// The previous program removed the prompt and was replaced before it stored the end.
+#[test]
+fn a_turn_whose_end_was_not_stored_before_the_hot_reload_still_ends_at_the_home() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("lease-reload-unstored-end", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        assert_eq!(
+            ends_after_the_hot_reload(Stored::Nothing),
+            (
+                vec![Some("home-prompt-1".to_string())],
+                vec![crate::app::ANSWER_MAY_BE_MISSING.to_string()]
+            )
+        );
+    });
+}
+
+#[test]
+fn a_turn_whose_answer_is_stored_ends_after_the_hot_reload_without_a_notice() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("lease-reload-stored-answer", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        assert_eq!(
+            ends_after_the_hot_reload(Stored::Answer),
+            (vec![Some("home-prompt-1".to_string())], vec![])
+        );
+    });
+}
+
 #[test]
 fn a_running_turn_whose_process_does_not_go_over_completes_under_the_homes_run() {
     crate::test_support::isolated_env_test!();
