@@ -17,6 +17,7 @@ use super::{
     HistoryEvent, HistoryEventKind, HistoryEventQuery, HistoryEventRole, HistoryEventTurnContext,
     OperationalHistoryStore, SessionHistoryEntry, SessionHistoryEntryKind,
     SessionHistoryEntrySource, SessionHistoryPromptAttachment, SessionHistoryStore,
+    ENDED_TURN_REST_ROWS,
 };
 
 fn external_observed_entry(session_id: &str) -> SessionHistoryEntry {
@@ -727,6 +728,100 @@ fn operational_history_replaces_transcripts_through_merge_key_index() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+/// Rows that arrive after their turn ended stand in it, before the next message that was written
+/// meanwhile, and a delivery that is repeated is written once, also by the next program.
+#[test]
+fn late_rows_of_an_ended_turn_stay_in_that_turn_and_are_written_once() {
+    let directory = crate::test_support::TestTempDir::new("history-late-rows");
+    let path = directory.join("history.db");
+    let row = |prompt: &str, text: &str| {
+        (
+            SessionHistoryEntry::provider_output(
+                "session-1",
+                "run-1",
+                Some("agent-1"),
+                TerminalOutputKind::ProviderOutput,
+                None,
+                text,
+            ),
+            HistoryEventTurnContext {
+                session_id: Some("session-1".to_string()),
+                agent_id: Some("agent-1".to_string()),
+                prompt_id: Some(prompt.to_string()),
+                turn_id: Some(prompt.to_string()),
+                ..HistoryEventTurnContext::default()
+            },
+        )
+    };
+    let texts = |store: &OperationalHistoryStore| {
+        store
+            .load_session_events_for_agent_sequence_range(
+                "session-1",
+                "agent-1",
+                0,
+                i64::MAX as u64,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|event| (event.prompt_id.unwrap(), event.content.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let all = |parts: &[(&str, &str)]| {
+        parts
+            .iter()
+            .map(|(prompt, text)| (prompt.to_string(), text.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let store = OperationalHistoryStore::open(path.clone()).unwrap();
+    let (entry, context) = row("first", "in time");
+    let turn = store.append_transcript(&entry, context).unwrap();
+    let rest_from = store.reserve_rest_of_ending_turn();
+    let (entry, context) = row("second", "the next message");
+    store.append_transcript(&entry, context).unwrap();
+
+    // What the agent does now does not name the ended turn.
+    let late = |delivery, texts: &[&str], store: &OperationalHistoryStore| {
+        store
+            .append_to_ended_turn(
+                rest_from,
+                &turn,
+                "first",
+                Some(delivery),
+                texts.iter().map(|text| row("second", text)).collect(),
+            )
+            .unwrap()
+            .len()
+    };
+    assert_eq!(late(4, &["late one", "late two"], &store), 2);
+    assert_eq!(late(4, &["late one", "late two"], &store), 0);
+    drop(store);
+    let store = OperationalHistoryStore::open(path).unwrap();
+    assert_eq!(late(4, &["late one", "late two"], &store), 0);
+    assert_eq!(late(5, &["late three"], &store), 1);
+    let kept = [
+        ("first", "in time"),
+        ("first", "late one"),
+        ("first", "late two"),
+        ("first", "late three"),
+        ("second", "the next message"),
+    ];
+    assert_eq!(texts(&store), all(&kept));
+
+    // More than there is room for: the end of it is kept, and nothing leaves the turn.
+    let many: Vec<_> = (0..ENDED_TURN_REST_ROWS)
+        .map(|number| format!("row {number}"))
+        .collect();
+    let many: Vec<_> = many.iter().map(String::as_str).collect();
+    assert_eq!(late(6, &many, &store) as u64, ENDED_TURN_REST_ROWS - 3);
+    let shown = texts(&store);
+    assert_eq!(shown[4], ("first".to_string(), "row 3".to_string()));
+    assert_eq!(
+        shown[shown.len() - 2].1,
+        format!("row {}", ENDED_TURN_REST_ROWS - 1)
+    );
+    assert_eq!(shown.last().unwrap().1, "the next message");
 }
 
 #[test]

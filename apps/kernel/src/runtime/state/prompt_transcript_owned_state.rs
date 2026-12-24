@@ -1200,7 +1200,7 @@ impl KernelRuntimeOwnedState {
         }
     }
 
-    fn operational_history_context(
+    pub(super) fn operational_history_context(
         &self,
         entry: &crate::history::SessionHistoryEntry,
         prompt_id_override: Option<&str>,
@@ -1247,7 +1247,7 @@ impl KernelRuntimeOwnedState {
         )
     }
 
-    fn history_archive_enabled(&self) -> bool {
+    pub(super) fn history_archive_enabled(&self) -> bool {
         self.config_projection
             .snapshot()
             .user_config
@@ -1257,7 +1257,7 @@ impl KernelRuntimeOwnedState {
             == crate::config::HistoryArchiveMode::External
     }
 
-    fn enqueue_history_archive_event(&self, event: &crate::history::HistoryEvent) {
+    pub(super) fn enqueue_history_archive_event(&self, event: &crate::history::HistoryEvent) {
         if let Err(error) = self
             .operational_history_store
             .enqueue_archive_events(std::slice::from_ref(event))
@@ -1655,7 +1655,7 @@ impl KernelRuntimeOwnedState {
         Ok(event.sequence)
     }
 
-    fn transcript_history_append_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(super) fn transcript_history_append_guard(&self) -> std::sync::MutexGuard<'_, ()> {
         self.transcript_history_append_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

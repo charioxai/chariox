@@ -357,6 +357,7 @@ impl KernelRuntimeState {
                             binding,
                             prompt.id(),
                             "",
+                            None,
                         )?;
                     }
                     return Ok(true);

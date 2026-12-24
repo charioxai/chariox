@@ -7,7 +7,8 @@
 //! run (`leased_worker_stop_obligation`). A home that restarted gives it up to
 //! [`STOP_AFTER_RESTART_GRACE`]: it has no connection to the worker yet. The worker's own ending,
 //! or the relay's word that the worker is away, ends the turn before that. The turn is over then: a
-//! late answer, receipt or output of the run finds no turn of that name and opens none.
+//! late answer or receipt of the run finds no turn of that name and opens none, and late output is
+//! kept in the ended turn (`stopped_turn_rest_runtime`).
 use super::leased_worker_stop_obligation::{same_stop, worker_did_not_settle};
 use super::remote_prompt_projection_drain_runtime::COMPLETED_RECEIPT_PROJECTION_DRAIN_LIMIT;
 use super::*;
@@ -21,13 +22,15 @@ pub(super) const STOP_WORKER_ANSWER_GRACE: std::time::Duration =
 /// The longest wait for a stop pressed before this program started. The turn may have ended over
 /// there meanwhile, with its last output kept. Why 3 seconds: live, on a busy computer, the worker's
 /// first answer came 1 to 2 seconds after the start, and the stop, its refusal and the kept output
-/// took up to another second, because every agent asks at once. With less the last answer was
-/// lost; with more a person waits longer for a worker that is connected and says nothing.
+/// took up to another second, because every agent asks at once. An answer that comes within this
+/// time ends the turn itself; a later one is added to the ended turn. With less time that would be
+/// the usual case; with more a person waits longer for a worker that is connected and says nothing.
 pub(super) const STOP_AFTER_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// From then on the relay's word that the worker is not connected ends such a turn. Not from the
 /// start: after an outage both machines connect again, and the relay says it of a worker that is
-/// back half a second later.
+/// back half a second later. A worker pauses up to 15 seconds between two attempts, so one that
+/// comes back can still be later than any wait here: its answer is added to the ended turn.
 const STOP_AWAY_AFTER_RESTART: std::time::Duration = std::time::Duration::from_millis(1_250);
 const STOP_AWAY_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -194,11 +197,6 @@ impl KernelRuntimeState {
                 "provider_run_id": run,
             }),
         );
-        // Stored first: once the turn is over nothing else names the worker's run. A prompt that
-        // was never sent has none.
-        if prompt.durable_delivery_phase() != Some(DurablePromptDeliveryPhase::Accepted) {
-            self.open_worker_stop_obligation(session_id, agent_id, &binding, prompt_id, &run)?;
-        }
         if !run.is_empty() {
             let projected =
                 crate::provider::projected_leased_provider_run_id(&binding.leased_agent_id, &run);
@@ -212,7 +210,24 @@ impl KernelRuntimeState {
             // ended, and an ended run stays ended here.
             self.owned.clear_prompt_activity(&projected);
         }
-        // Output of the stopped run belongs to no turn from here on.
+        // Stored before the end: once the turn is over nothing else names the worker's run. A
+        // prompt that was never sent has none. What the worker still holds of the turn goes into
+        // the numbers kept free here, after the turn's last row and before the one that ends it.
+        if prompt.durable_delivery_phase() != Some(DurablePromptDeliveryPhase::Accepted) {
+            let rest_from = self
+                .owned
+                .operational_history_store
+                .reserve_rest_of_ending_turn();
+            self.open_worker_stop_obligation(
+                session_id,
+                agent_id,
+                &binding,
+                prompt_id,
+                &run,
+                Some(rest_from),
+            )?;
+        }
+        // From here on nothing of the stopped run is written as output of the agent's turn.
         self.owned
             .agent_store
             .set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
@@ -408,8 +423,7 @@ impl KernelRuntimeState {
         }
     }
 
-    /// The worker sends a turn's completion once: whichever request fetched it, it proves that a
-    /// stopped turn is over.
+    /// A completion that came with something else proves that a stopped turn is over.
     pub(super) fn note_completions_of_stopped_runs(
         &self,
         room_id: &str,
@@ -429,8 +443,22 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// Takes and drops what the worker still holds of a stopped turn that no longer runs there:
-    /// it would tie it to the next message. The turn's completion among it settles a turn whose
+    /// Whether the home ended this turn itself and its worker has not settled that yet.
+    pub(super) fn owes_worker_a_stop(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> bool {
+        self.stops_not_over_where(|run| {
+            run.room_id == room_id && run.agent_id == agent_id && run.home_prompt_id == prompt_id
+        })
+        .is_ok_and(|runs| !runs.is_empty())
+    }
+
+    /// Takes what the worker still holds of a stopped turn that no longer runs there: it would tie
+    /// it to the next message. What was said is kept in the ended turn
+    /// (`keep_rest_of_stopped_turn`), and the turn's completion among it settles a turn whose
     /// receipt did not say so. `next_prompt_id` is the one prompt the agent may have at home,
     /// not sent yet.
     pub(super) async fn take_rest_of_stopped_run(
@@ -493,17 +521,26 @@ impl KernelRuntimeState {
                         completions,
                         ..
                     } = event;
+                    let projected_run_id = crate::provider::projected_leased_provider_run_id(
+                        &run.binding.leased_agent_id,
+                        &worker_provider_run_id,
+                    );
                     if provider_run
                         .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
                     {
-                        self.end_lost_leased_provider_run(
-                            &run.room_id,
-                            &crate::provider::projected_leased_provider_run_id(
-                                &run.binding.leased_agent_id,
-                                &worker_provider_run_id,
-                            ),
-                        )?;
+                        self.end_lost_leased_provider_run(&run.room_id, &projected_run_id)?;
                     }
+                    // A worker that keeps the run answers with its state when nothing is left.
+                    let nothing_left =
+                        output_chunks.is_empty() && notices.is_empty() && prompts.is_empty();
+                    self.keep_rest_of_stopped_turn(
+                        run,
+                        &projected_run_id,
+                        projection_sequence,
+                        output_chunks,
+                        notices,
+                    )
+                    .await?;
                     if completions.iter().any(|completion| {
                         completion.home_prompt_id.as_deref() == Some(&run.home_prompt_id)
                     }) {
@@ -514,8 +551,7 @@ impl KernelRuntimeState {
                     if let Some(sequence) = projection_sequence {
                         self.acknowledge_remote_projection(&run.binding, sequence)?;
                     }
-                    // A worker that keeps the run answers with its state when nothing is left.
-                    if output_chunks.is_empty() && notices.is_empty() && prompts.is_empty() {
+                    if nothing_left {
                         return Ok(answer);
                     }
                 }

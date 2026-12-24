@@ -835,6 +835,81 @@ impl OperationalHistoryStore {
             })
     }
 
+    /// Writes rows that arrived after their turn had ended into the numbers kept free for them
+    /// from `rest_from` on (`reserve_rest_of_ending_turn`), with the attribution of `turn`, a row
+    /// of that turn. A turn is a range of numbers, so they stay in it whatever was written since.
+    /// The rows of one `delivery` are written once. Returns what was written now.
+    pub(crate) fn append_to_ended_turn(
+        &self,
+        rest_from: u64,
+        turn: &HistoryEvent,
+        prompt_id: &str,
+        delivery: Option<u64>,
+        mut rows: Vec<(SessionHistoryEntry, HistoryEventTurnContext)>,
+    ) -> Result<Vec<HistoryEvent>, DaemonError> {
+        let failed = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
+            session_id: turn.session_id.clone(),
+            operation: "read the kept place of an ended turn",
+            message: error.to_string(),
+        };
+        let row_id =
+            |delivery: u64, index: usize| format!("evt_rest_{prompt_id}_{delivery}_{index}");
+        let end = rest_from.saturating_add(super::ENDED_TURN_REST_ROWS);
+        let next = {
+            let connection = self.lock_read_connection(turn.session_id.as_deref())?;
+            let written = match delivery {
+                Some(delivery) => connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM history_events WHERE event_id = ?1)",
+                        params![row_id(delivery, 0)],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(failed)?,
+                None => false,
+            };
+            if written {
+                return Ok(Vec::new());
+            }
+            connection
+                .query_row(
+                    "SELECT MAX(sequence) FROM history_events
+                     WHERE session_id = ?1 AND sequence >= ?2 AND sequence < ?3",
+                    params![turn.session_id, rest_from as i64, end as i64],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .map_err(failed)?
+                .map_or(rest_from, |last| last as u64 + 1)
+        };
+        // The end of what was said is what a reader needs most.
+        let left_out = rows.len().saturating_sub((end - next) as usize);
+        if left_out > 0 {
+            rows.drain(..left_out);
+            crate::logging::warn_with_fields(
+                "daemon.history",
+                "an ended turn has no room for all of its late output; its oldest part is left out",
+                serde_json::json!({
+                    "session_id": turn.session_id,
+                    "prompt_id": prompt_id,
+                    "rows_left_out": left_out,
+                }),
+            );
+        }
+        let events: Vec<_> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, (entry, context))| {
+                let mut event = HistoryEvent::transcript(next + index as u64, &entry, context);
+                if let Some(delivery) = delivery {
+                    event.event_id = row_id(delivery, index);
+                }
+                event.keep_attribution_of(turn);
+                event
+            })
+            .collect();
+        self.append_many(&events)?;
+        Ok(events)
+    }
+
     /// The newest transcript row of `agent_id` whose merge key starts with `prefix`.
     pub fn latest_transcript_by_merge_key_prefix(
         &self,

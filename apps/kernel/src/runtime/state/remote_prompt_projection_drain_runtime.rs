@@ -2,6 +2,7 @@
 
 //! Remote worker projection drains and run-binding recovery.
 
+use super::relay_peer_runtime_state::DrainedProjection;
 use super::remote_prompt_claim_runtime::RemotePromptProjectionDrainClaim;
 use super::remote_prompt_worker_submission_runtime::{
     remote_prompt_error_should_refresh_binding, remote_prompt_error_should_retry_transport,
@@ -163,17 +164,26 @@ impl KernelRuntimeState {
                 expected_prompt_id: Some(dispatch.prompt_id.clone()),
                 held_provider_run_id: None,
             };
-            if !self
+            match self
                 .project_drained_remote_runtime_projection(authority, event)
                 .await
                 .map_err(|error| {
                     format!("completed worker projection could not be applied: {error}")
-                })?
-            {
-                return Err(
-                    "the kernel is stopping; the worker keeps the projection for its next program"
-                        .to_string(),
-                );
+                })? {
+                DrainedProjection::Applied => {}
+                // Not acknowledged: the worker sends it again to whoever settles the ended turn.
+                DrainedProjection::Refused => {
+                    return Err(
+                        "home prompt changed while the completed worker projection was applied"
+                            .to_string(),
+                    );
+                }
+                DrainedProjection::KernelStopping => {
+                    return Err(
+                        "the kernel is stopping; the worker keeps the projection for its next program"
+                            .to_string(),
+                    );
+                }
             }
             if let Some(sequence) = projection_sequence {
                 self.acknowledge_remote_projection(&binding, sequence)
@@ -918,13 +928,29 @@ impl KernelRuntimeState {
                         .iter()
                         .filter_map(|completion| completion.home_prompt_id.clone())
                         .collect();
-                    if !self
+                    // Only a numbered projection is kept by the worker until it is acknowledged.
+                    let asked_for = authority
+                        .expected_prompt_id
+                        .clone()
+                        .filter(|_| projection_sequence.is_some());
+                    match self
                         .project_drained_remote_runtime_projection(authority, event)
                         .await?
                     {
-                        return Ok(false);
+                        DrainedProjection::Applied => {}
+                        // Stop ended this turn at home while the answer was on its way. Not
+                        // acknowledged: the worker sends it again to the one who settles that
+                        // stop and keeps it in the ended turn.
+                        DrainedProjection::Refused
+                            if asked_for.as_deref().is_some_and(|prompt| {
+                                self.owes_worker_a_stop(session_id, agent_id, prompt)
+                            }) =>
+                        {
+                            return Ok(true);
+                        }
+                        DrainedProjection::Refused => {}
+                        DrainedProjection::KernelStopping => return Ok(false),
                     }
-                    // Stop ended this turn at home while the answer was on its way.
                     self.note_completions_of_stopped_runs(session_id, agent_id, &completed)?;
                     if let Some(sequence) = projection_sequence {
                         self.acknowledge_remote_projection(&remote_execution, sequence)?;

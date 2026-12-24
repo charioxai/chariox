@@ -43,6 +43,7 @@ impl KernelRuntimeState {
             &binding,
             &task.prompt_id,
             &worker_run,
+            None,
         )
     }
 

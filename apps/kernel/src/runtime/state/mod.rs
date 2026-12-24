@@ -863,6 +863,7 @@ mod remote_prompt_projection_drain_runtime;
 mod remote_prompt_receipt_reconciliation_runtime;
 mod remote_prompt_stop_runtime;
 mod remote_prompt_worker_submission_runtime;
+mod stopped_turn_rest_runtime;
 mod remote_provider_failure_runtime;
 #[cfg(test)]
 mod remote_queue_advance_tests;

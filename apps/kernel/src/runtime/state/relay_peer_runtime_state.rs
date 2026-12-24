@@ -70,6 +70,16 @@ fn failed_admission(error: &DaemonError) -> LeasedPromptRejection {
     }
 }
 
+/// What became of a projection the home fetched from a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DrainedProjection {
+    Applied,
+    /// The turn it belongs to is not the agent's turn any more. Nothing of it was used.
+    Refused,
+    /// This program is ending and leaves it to the next one: not to be acknowledged.
+    KernelStopping,
+}
+
 impl KernelRuntimeState {
     async fn update_relay_leased_prompt_admission_receipt(
         &self,
@@ -1616,13 +1626,12 @@ impl KernelRuntimeState {
 
     /// The worker keeps a drained projection until the home acknowledges it. A kernel that has
     /// begun to stop has interrupted its turns and would refuse the projection, so it leaves it
-    /// with the worker for its next program instead: false when it did, and nothing is to be
-    /// acknowledged.
+    /// with the worker for its next program instead.
     pub(super) async fn project_drained_remote_runtime_projection(
         &self,
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
-    ) -> Result<bool, DaemonError> {
+    ) -> Result<DrainedProjection, DaemonError> {
         let stopping = std::sync::Arc::clone(&self.owned.kernel_stopping);
         self.apply_remote_runtime_projection(authority, event, Some(stopping))
             .await
@@ -1633,7 +1642,7 @@ impl KernelRuntimeState {
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
         kernel_stopping: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<bool, DaemonError> {
+    ) -> Result<DrainedProjection, DaemonError> {
         let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
             home_session_id,
             home_agent_id,
@@ -1682,10 +1691,10 @@ impl KernelRuntimeState {
             })
             .await?;
         let Some(outcome) = outcome else {
-            return Ok(false);
+            return Ok(DrainedProjection::KernelStopping);
         };
         if !outcome.accepted {
-            return Ok(true);
+            return Ok(DrainedProjection::Refused);
         }
         if let Some(leased_agent_id) = self
             .owned
@@ -1774,7 +1783,7 @@ impl KernelRuntimeState {
                 state,
             )?;
         }
-        Ok(true)
+        Ok(DrainedProjection::Applied)
     }
 
     fn apply_remote_slice_provider_auth_observation(

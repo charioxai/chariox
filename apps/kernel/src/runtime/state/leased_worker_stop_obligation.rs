@@ -21,7 +21,8 @@ const MAX_RETRY_DELAY_MS: u64 = 10 * 60 * 1_000;
 
 impl KernelRuntimeState {
     /// Stores the obligation. It must be stored before the home settles the
-    /// turn: once the turn is settled nothing else knows the worker's run.
+    /// turn: once the turn is settled nothing else knows the worker's run. `rest_from`: where what
+    /// the worker still holds of the turn goes in history.
     pub(super) fn open_worker_stop_obligation(
         &self,
         room_id: &str,
@@ -29,6 +30,7 @@ impl KernelRuntimeState {
         binding: &crate::agent::RemoteAgentBinding,
         home_prompt_id: &str,
         worker_provider_run_id: &str,
+        rest_from: Option<u64>,
     ) -> Result<(), DaemonError> {
         self.owned
             .durable_state_store
@@ -42,6 +44,7 @@ impl KernelRuntimeState {
                     attempts: 0,
                     next_attempt_ms: 0,
                     taken: false,
+                    rest_from,
                 },
             )))
             .map(|_| ())
