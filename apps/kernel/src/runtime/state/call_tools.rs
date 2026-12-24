@@ -564,7 +564,7 @@ impl KernelRuntimeState {
             return Ok(serde_json::json!({
                 "event": "caller_still_talking",
                 "heard": heard,
-                "next": "The call goes on. Go on with the other side. When it is really over, call chariox.call.hang_up again: that ends it.",
+                "next": "The call goes on, and what you had not said yet is not said. Go on with the other side. When it is really over, call chariox.call.hang_up again: that ends it.",
             }));
         }
         let requester = self.owned.calls.requester_of(&call_id);
