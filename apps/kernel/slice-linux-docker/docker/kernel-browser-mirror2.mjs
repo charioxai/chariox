@@ -138,6 +138,7 @@ const CREDIT_PATIENCE_MS = 6_500;
 // One credit as a whole ends this long after its long poll and its busy-renderer wait: calls that make their own
 // default waits (resource bytes, frames, sheets) cannot stack past the controller's 20 s.
 const CREDIT_SLACK_MS = 3_000;
+const creditExpired = ms => Object.assign(new Error(`browser CDP method credit timed out after ${ms}ms`), { code: 'browser_cdp_timeout' });
 const QUEUED_CREDIT_MS = 250; // a page that answers has ended every queued wait long before
 // A hung renderer still ends: the one snapshot in flight is abandoned after this.
 const SNAPSHOT_MS = 120_000;
@@ -812,16 +813,19 @@ export class Mirror2 {
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
     if (command.flush) { this.endQueued(stream); this.noteHidden(stream); }
     const hurry = stream.hurry;
+    // Row 2285: the clock of a credit that asks for changes ends its answer, not the delivery it waits for: "nothing new yet", inside the
+    // viewer's own 8 s request timeout (a flush, which must bring the present state, is told that the page is busy, as before). The
+    // delivery has the busy page's time from its own start; what comes of it, a packet or an error, goes to the next credit. It used to be dropped with everything the page had handed over for it, and the whole page was
+    // copied, sent and built again, on a page that was already too busy.
+    const timed = command.after_sequence > 0;
+    const busy = this.busyMs ?? BUSY_RENDERER_MS, whole = busy + (this.creditSlackMs ?? CREDIT_SLACK_MS);
     // The credit's own clock starts here: waiting behind an earlier credit of the subscription spends it too.
-    const hard = arrival + Math.min(wait + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS), KERNEL_CONTROLLER_DEADLINE_MS - 1000);
+    const hard = arrival + Math.min(wait + (timed && !command.flush ? Math.min(busy, CREDIT_PATIENCE_MS) : whole), KERNEL_CONTROLLER_DEADLINE_MS - 1000);
     // Row 426: a region operation (a lease check, once per region video frame) waits on this chain. A plain credit with nothing
     // to send steps aside for it (no packet, no sequence spent) and queues again behind it; the viewer's own urgent credits
     // (reset, resend, flush) are answered as before.
     const plain = command.after_sequence > 0 && !resend && !command.flush;
     const place = { queued: true, givenBack: false, end: null, limit: 0 };
-    // Row 2285: a plain credit's clock ends its answer, not the delivery it waits for. The delivery has the same time from its own
-    // start; a finished one whose credit was answered meanwhile goes to the next credit. It used to be dropped with everything the
-    // page had handed over for it, and the whole page was copied, sent and built again, on a page that was already too busy.
     const build = () => resend && this.lost(stream, command, scope, true) || this.packet(stream, command, scope, signal, Math.min(arrival + 3 * wait, Date.now() + wait), hurry, place.limit);
     // A live resize can land while a packet is observed: that packet describes the old size. The viewer gets the
     // reset at the new size on this same credit instead of an error that retires its mirror mid-drag. A drag can
@@ -836,24 +840,27 @@ export class Mirror2 {
     const step = async () => {
       if (place.givenBack) return null;
       const late = this.takeLate(stream, command, scope);
-      if (late) { place.queued = false; return late; }
+      if (late) { place.queued = false; if (late.error) throw late.error; return late.packet; }
       if (plain && stream.regionWaiting > 0 && Date.now() < arrival + wait) throw MIRROR_YIELD;
       place.queued = false;
-      place.limit = plain ? Math.max(hard, Date.now() + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS)) : hard;
-      const packet = await observe();
-      if (place.givenBack) stream.late = packet;
-      return packet;
+      place.limit = timed ? Date.now() + whole : hard;
+      // A new copy's time ended in the queue: nothing was asked of the page for it, so nothing is lost and the next credit needs no new copy.
+      if (Date.now() >= place.limit) throw creditExpired(0);
+      try {
+        const packet = await observe();
+        if (place.givenBack) stream.late = { packet };
+        return packet;
+      } catch (error) { if (place.givenBack && !signal?.aborted) stream.late = { error }; throw error; }
     };
     const once = () => { const segment = stream.chain.then(step); stream.chain = segment.catch(() => {}); return segment; };
     const answered = (async () => { for (;;) { try { return await once(); } catch (error) { if (error !== MIRROR_YIELD) throw error; } } })();
     let run = answered;
-    if (plain) {
-      const queue = stream.queued ??= new Set(); queue.add(place);
-      const settled = this.noteAsked(stream, place);
+    if (timed) {
+      const queue = stream.queued ??= new Set(); if (plain) queue.add(place);
+      const settled = plain ? this.noteAsked(stream, place) : () => {};
       const own = { wire: 2, sequence: command.after_sequence }; // the packet this viewer already has: nothing new, and no sequence spent
-      run = Promise.race([answered, new Promise(resolve => { place.end = () => { place.givenBack = true; resolve(own); }; })]).finally(() => { clearTimeout(timer); queue.delete(place); settled(); });
-      // A delivery that ends with this credit's clock still says itself that the page is busy.
-      const timer = setTimeout(() => { if (place.queued || place.limit > hard) place.end(); }, Math.max(0, hard - Date.now()));
+      run = Promise.race([answered, new Promise((resolve, reject) => { place.end = () => { place.givenBack = true; if (command.flush) reject(creditExpired(hard - arrival)); else resolve(own); }; })]).finally(() => { clearTimeout(timer); queue.delete(place); settled(); });
+      const timer = setTimeout(() => place.end(), Math.max(0, hard - Date.now()));
     }
     if (replayKey) { const entry = { run, done: false }; run.finally(() => { entry.done = true; }).catch(() => {}); (stream.replies ??= new Map()).set(replayKey, entry); if (stream.replies.size > 8) stream.replies.delete(stream.replies.keys().next().value); }
     return run;
@@ -861,15 +868,15 @@ export class Mirror2 {
   // Row 2285: the delivery that outlasted its credit, for the first credit after it, whichever kind that is. Only while it still
   // describes this viewer's page: another document, protection or layout, or a viewer that starts again, needs a new copy.
   takeLate(stream, command, scope) {
-    const packet = stream.late;
-    // A viewer that asks for an earlier packet it lost gets that one first.
-    if (!packet || command.resend === true && command.after_sequence > 0 && command.after_sequence + 1 !== packet.sequence) return null;
+    const late = stream.late;
+    if (!late || command.resend === true && command.after_sequence > 0 && command.after_sequence + 1 < stream.issued) return null; // a lost earlier packet comes first
     stream.late = null;
     if (command.after_sequence === 0) return null;
     this.service.require(command.subscription_id, scope, command.generation);
-    const tab = this.host.tabs?.get(stream.tab_id), layoutKey = this.layoutKey(stream.tab_id);
+    if (late.error) return late; // what failed has already said that the next copy is a new one
+    const { packet } = late, tab = this.host.tabs?.get(stream.tab_id), layoutKey = this.layoutKey(stream.tab_id);
     if (packet.sequence === stream.issued && command.after_sequence < packet.sequence && this.kept(stream, command.generation) && tab.document_id === stream.document_id
-      && stream.policy === this.host.protection && (stream.layoutKey ?? layoutKey) === layoutKey) return packet;
+      && stream.policy === this.host.protection && (stream.layoutKey ?? layoutKey) === layoutKey) return late;
     stream.resetAt = Math.max(stream.resetAt ?? 0, stream.issued + 1);
     return null;
   }
@@ -975,7 +982,7 @@ export class Mirror2 {
   async withinDeadline(stream, signal, end, run) {
     const limit = new AbortController(), ms = Math.max(0, end - Date.now());
     let timer;
-    const expired = new Promise((_, reject) => { timer = setTimeout(() => { limit.abort(); reject(Object.assign(new Error(`browser CDP method credit timed out after ${ms}ms`), { code: 'browser_cdp_timeout' })); }, ms); });
+    const expired = new Promise((_, reject) => { timer = setTimeout(() => { limit.abort(); reject(creditExpired(ms)); }, ms); });
     const running = run(signal ? AbortSignal.any([signal, limit.signal]) : limit.signal);
     running.catch(() => {});
     try { return await Promise.race([running, expired]); }
@@ -994,7 +1001,6 @@ export class Mirror2 {
     const started = timestamp(); let stage = started;
     const mark = name => { this.host.timing?.(`mirror2_${name}`, stage); stage = timestamp(); };
     const busyMs = this.busyMs ?? BUSY_RENDERER_MS, patience = () => Math.max(Math.min(1000, busyMs), busyMs - (timestamp() - started));
-    const delta = () => Math.max(1000, Math.min(busyMs, CREDIT_PATIENCE_MS) - (timestamp() - started));
     this.service.require(command.subscription_id, scope, command.generation);
     // MP-08/MP-10: between packets the page session's navigation events keep the document current, so an
     // unchanged document reuses its world without renderer round trips (a busy page answers those only after
@@ -1044,9 +1050,9 @@ export class Mirror2 {
     // follows a new page size by an ordinary delta (the size in its header, the page's own reaction as ops), not a reset.
     const resetReason = after === 0 ? 'client' : after > stream.issued ? 'ahead' : base < (command[ARRIVAL_ISSUED] ?? stream.issued) - 8 && base >= stream.resetAt ? 'behind' : stream.document_id !== tab.document_id ? 'document' : stream.policy !== policy ? 'policy' : (stream.layoutKey ?? layoutKey) !== layoutKey && !this.followsLayout(stream) ? 'layout' : stream.resetAt > stream.issued ? 'snapshot' : stream.fallback !== null ? 'fallback' : null;
     let reset = resetReason !== null;
-    // A snapshot waits for a busy renderer in every call it makes (the viewer's reset has 30 s). Any other credit waits
-    // somewhat longer than the default, but answers before the viewer's own 8 s request timeout.
-    world.patience = reset ? patience : delta;
+    // Every call waits for a busy renderer: what the page was asked and did not answer in time is lost to the viewer, and only a new
+    // copy brings it back. The viewer does not wait that long: its credit is answered by its own clock (`next`).
+    world.patience = patience;
     if (reset) this.host.timing?.(`mirror2_reset ${resetReason}`, started);
     // The hold follows the document transition itself: a credit that also resets (a resynchronizing viewer)
     // still keeps the previous page. A new subscription has no previous page to keep.

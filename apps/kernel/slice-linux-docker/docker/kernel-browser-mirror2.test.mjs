@@ -1587,13 +1587,15 @@ test('MP-08/MP-10/MP-11 a snapshot the busy page has not answered is awaited by 
  assert.equal(real.reset, true); assert(!real.fallback);
 });
 
-test('MP-08/MP-10/MP-11 a delta credit waits a little longer than the default for a busy renderer, inside the viewer\'s own request timeout', async () => {
+test('MP-08/MP-10/MP-11 a delta credit is answered inside the viewer\'s own request timeout, and the page it asked has a busy renderer\'s time', async t => {
  const { mirror, stream, world } = busyFixture({ issued: 1, document_id: 'D1', policy: {}, resetAt: 1 });
  stream.policy = mirror.host.protection;
- let patient;
+ let patient; const clocks = [], real = globalThis.setTimeout;
+ t.mock.method(globalThis, 'setTimeout', (run, ms, ...more) => { clocks.push(ms); return real(run, ms, ...more); });
  mirror.evaluate = async (w, expression) => { if (expression.includes('drain')) patient = w.patience?.(); return { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, pressed: 0 }; };
  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 0 }, 'scope');
- assert(patient > 5000 && patient <= 6500, `a delta credit waits past the 5 s default and answers inside the viewer's 8 s: ${patient}`);
+ assert(clocks[0] > 5000 && clocks[0] <= 6500, `the credit's own clock ends it inside the viewer's 8 s: ${clocks[0]}`);
+ assert(patient > 6500 && patient <= BUSY_RENDERER_MS, `the page is not given up with it: ${patient}`);
 });
 
 test('MP-08/MP-10/MP-11 observer calls of a snapshot wait for a busy renderer, any other read keeps the short timeout',async()=>{
@@ -1673,7 +1675,7 @@ test('MP-08/MP-10/MP-11 a credit queued behind a stuck one spends its own deadli
 const lateFixture = () => {
  const { mirror, stream, world } = busyFixture({ issued: 1, acked: 1, document_id: 'D1', resetAt: 1 });
  stream.policy = mirror.host.protection; mirror.busyMs = 700; mirror.creditSlackMs = 200;
- const seen = { snapshots: 0, drains: 0, takes: 650 };
+ const seen = { snapshots: 0, drains: 0, takes: 500 };
  mirror.evaluate = async (_, expression) => {
   if (expression === 'm.snapshot()') { seen.snapshots++; return SNAPSHOT; }
   if (!expression.includes('drain')) return { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0] };
@@ -1688,7 +1690,7 @@ test('row 2285: a delivery that outlasts the credit it was built for goes to the
  const [first, second] = await Promise.all([credit(1), credit(1)]);
  assert.equal(first.ops?.[0]?.text, 'change 1');
  assert.equal(second.code, undefined, 'not an error: nothing is wrong with the page'); assert.equal(second.sequence, 1); assert.equal(second.ops, undefined);
- assert.ok(performance.now() - started < 1250, 'the queued credit is answered at its own deadline');
+ assert.ok(performance.now() - started < 950, 'the queued credit is answered at its own deadline');
  const third = await credit(2);
  assert.equal(third.sequence, 3); assert.equal(third.reset, undefined); assert.equal(third.ops?.[0]?.text, 'change 2');
  assert.equal(seen.snapshots, 0, 'the page is not copied again'); assert.equal(seen.drains, 2, 'and nothing is asked twice');
@@ -1709,9 +1711,26 @@ test('row 2285: a viewer that lost an earlier packet gets that one before the la
  const f = lateFixture(); await Promise.all([f.credit(1), f.credit(1)]); await f.stream.chain;
  assert.equal((await f.credit(1, { resend: true })).sequence, 2); assert.equal((await f.credit(2)).sequence, 3); assert.equal(f.seen.snapshots, 0);
 });
-test('row 2285: a page that hangs still ends the credit as a busy page, and the next credit copies it anew', async () => {
- const f = lateFixture(); f.seen.takes = Infinity; const started = performance.now();
- assert.equal((await f.credit(1)).code, 'browser_cdp_timeout'); assert.ok(performance.now() - started < 1400); assert.equal(f.stream.resetAt, f.stream.issued + 1);
+test('row 2285: a page that hangs is reported as busy once its delivery ends, and is copied anew after that', async () => {
+ const f = lateFixture(); f.seen.takes = Infinity;
+ const first = await f.credit(1); assert.equal(first.code, undefined); assert.equal(first.sequence, 1); assert.equal(first.ops, undefined);
+ await f.stream.chain; const second = await f.credit(1);
+ assert.equal(second.code, 'browser_cdp_timeout', 'the next credit hears of it'); assert.equal(f.stream.resetAt, f.stream.issued + 1);
+});
+test('row 2285: a credit whose time ended behind another one asks the page nothing and costs no new copy', async () => {
+ const f = lateFixture(); f.seen.takes = 850;
+ const [first, resend, again] = await Promise.all([f.credit(1), f.credit(1, { resend: true }), f.credit(1, { resend: true })]);
+ for (const credit of [first, resend, again]) { assert.equal(credit.code, undefined); assert.equal(credit.sequence, 1); }
+ await f.stream.chain; assert.equal(f.seen.drains, 1, 'the two behind it asked nothing');
+ f.seen.takes = 0; const next = await f.credit(1); assert.equal(next.ops?.[0]?.text, 'change 1'); assert.equal((await f.credit(2)).ops?.[0]?.text, 'change 2');
+ assert.equal(f.seen.snapshots, 0, 'no new copy');
+});
+test('row 2285: a flush that outlasts its time is told that the page is busy, and its delivery still arrives', async () => {
+ const f = lateFixture(); f.seen.takes = 500;
+ const [first, flush] = await Promise.all([f.credit(1), f.credit(1, { flush: true })]);
+ assert.equal(first.ops?.[0]?.text, 'change 1'); assert.equal(flush.code, 'browser_cdp_timeout');
+ await f.stream.chain; f.seen.takes = 0; const next = await f.credit(2);
+ assert.equal(next.sequence, 3); assert.equal(next.ops?.[0]?.text, 'change 2'); assert.equal(f.seen.snapshots, 0);
 });
 
 // r67 (review #1016 @5947a7dad P2): a waiting image keeps its retry for the load count it was last attempted at. A font
@@ -1784,10 +1803,14 @@ test('MP-08/MP-10 repeated layout changes during one credit still answer it with
   // The retries stay within the credit's own budget: past it the layout error reaches the viewer.
   mirror.busyMs = 0; mirror.creditSlackMs = 30; builds = 0;
   mirror.packet = async () => { builds++; await new Promise(resolve => setTimeout(resolve, 10)); throw new Error('MP-11: mirror layout changed during observation'); };
-  await assert.rejects(mirror.next(stream, { subscription_id: 's', after_sequence: 5, wait_ms: 0 }, 'scope'), /layout changed during observation/);
+  await assert.rejects(mirror.next(stream, { subscription_id: 's', after_sequence: 0, wait_ms: 0 }, 'scope'), /layout changed during observation/);
+  assert(builds >= 2 && builds <= 5, `bounded by the credit deadline (${builds} builds)`);
+  // Row 2285: a credit that asks for changes is answered by its own clock; the retries behind it end just the same, and the next credit hears of it.
+  builds = 0; assert.deepEqual(await mirror.next(stream, { subscription_id: 's', after_sequence: 5, wait_ms: 0 }, 'scope'), { wire: 2, sequence: 5 });
+  await stream.chain; assert.match(stream.late.error.message, /layout changed during observation/); stream.late = null;
   assert(builds >= 2 && builds <= 5, `bounded by the credit deadline (${builds} builds)`);
   // A cancelled credit stops retrying at once.
-  const controller = new AbortController(); controller.abort(); builds = 0; mirror.creditSlackMs = 10000;
+  const controller = new AbortController(); controller.abort(); builds = 0; mirror.busyMs = 5000; mirror.creditSlackMs = 10000;
   await assert.rejects(mirror.next(stream, { subscription_id: 's', after_sequence: 6, wait_ms: 0 }, 'scope', { signal: controller.signal }), /layout changed during observation/);
   assert.equal(builds, 1);
 });
