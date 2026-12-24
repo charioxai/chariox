@@ -57,6 +57,42 @@ fn close_outlived(
     save(tx, t)
 }
 
+/// `t`'s last turn is over, Done or Blocked. The end of watched work that came while that turn ran
+/// and that no turn has read reaches the agent as an event of its own; left tied to the ended task
+/// it would expire unread (row 2129).
+pub(super) fn tell_unread_ends_after_turn(
+    tx: &Transaction<'_>,
+    t: &AgentTaskExecution,
+) -> Result<(), DaemonError> {
+    let sources = t
+        .obligations
+        .iter()
+        .filter(|o| o.reports_after_turn(&t.state))
+        .filter_map(|o| o.completion_source());
+    for source in sources {
+        let unread: Vec<i64> = tx
+            .prepare(
+                "SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3
+                 AND json_extract(payload,'$.kind') IN ('source_completed','source_lost')
+                 AND json_extract(payload,'$.state')='pending'
+                 AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence)",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map(params![t.room_id, t.agent_id, source], |row| row.get(0))?
+                    .collect()
+            })
+            .map_err(sql)?;
+        for sequence in unread {
+            let sequence = u64::try_from(sequence).map_err(|_| error("corrupt inbox sequence"))?;
+            let mut end = get_event(tx, &t.room_id, &t.agent_id, sequence)?;
+            end.payload["after_turn"] = true.into();
+            save_event(tx, &end)?;
+        }
+    }
+    Ok(())
+}
+
 /// Ends the open delegate obligations of `t` that `release` picks, and the registrations that
 /// follow them: the delegate is gone or no longer this task's. A task parked on one of them wakes
 /// to see it ended.
@@ -363,6 +399,16 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     && t.reason == super::transitions::INVALID_TURN_END_REASON
                     && t.goal.is_none()
                     && t.wait.is_none();
+                // Its turn is over all the same: the agent hears of watched work in a new turn.
+                let after_turn = t.state == ExecutionState::Blocked
+                    && t.reason == super::transitions::INVALID_TURN_END_REASON
+                    && t.goal.is_none()
+                    && t.wait.is_none()
+                    && t.obligations.iter().any(|o| {
+                        o.completion_source() == Some(&source)
+                            && o.status == "open"
+                            && o.reports_after_turn(&t.state)
+                    });
                 let mut changed = false;
                 for o in &mut t.obligations {
                     if o.completion_source() == Some(&source)
@@ -414,7 +460,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     t.reason.clear();
                 }
                 if changed {
-                    let e = super::transitions::source_end(
+                    let mut e = super::transitions::source_end(
                         &t,
                         &source,
                         &id,
@@ -428,6 +474,9 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                             super::transitions::EndHeardBy::Follower
                         },
                     );
+                    if after_turn {
+                        e.payload["after_turn"] = true.into();
+                    }
                     let told = event(tx, e)?;
                     // The child's end was already handled through its child_finished, or the
                     // run's end told by the agent's notification of it, so its receipt arrives

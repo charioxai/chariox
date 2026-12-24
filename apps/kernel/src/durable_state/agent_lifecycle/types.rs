@@ -387,6 +387,17 @@ impl AgentObligation {
                 ))
     }
 
+    /// Watched work whose end the agent hears of in a turn of its own when the turn that started it
+    /// is over: that turn's task may have ended Done or, after two invalid ends, Blocked. A blocked
+    /// task takes no timer (its check-ins wait for the owner); a delegate's end arrives as
+    /// `child_finished`.
+    pub(crate) fn reports_after_turn(&self, state: &ExecutionState) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "process" | "job" | "terminal" | "adopted_process"
+        ) || (self.kind == "timer" && *state == ExecutionState::Done)
+    }
+
     /// A card that waits for the person (row 1216): it stays open until the person answers, it
     /// expires, or its asker withdraws it or is removed. Ending, stopping or cancelling the work
     /// that raised it does not close it; its answer wakes the agent.

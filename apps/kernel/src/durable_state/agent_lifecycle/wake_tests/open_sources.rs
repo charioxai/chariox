@@ -216,3 +216,165 @@ fn a_process_output_match_after_the_turn_ended_reaches_the_agent() {
     assert_eq!(events[0].kind, "process_output_matched");
     assert_eq!(events[0].payload["after_turn"], true);
 }
+
+/// Row 2129: the kernel corrects a turn once; a watch set in the correction turn counts like any.
+struct Corrected {
+    f: Fixture,
+    correction: String,
+}
+
+impl Corrected {
+    /// `first` ends while the first turn runs unread, so that turn is corrected; the correction
+    /// turn reads it and then watches `build`.
+    fn new(owed: bool) -> Self {
+        let f = Fixture::new();
+        f.create("first", "process", None, None);
+        started(&f, "first");
+        ended(&f, "first", Some(0));
+        if owed {
+            f.apply(Operation::RegisterObligation {
+                owner: "owner".into(),
+                room: "room".into(),
+                agent: "agent".into(),
+                prompt: "p".into(),
+                run: Some("run".into()),
+                id: "owed".into(),
+                kind: "hand_off".into(),
+                resource: None,
+                now: 5,
+            });
+        }
+        let Outcome::Settled { task, correction } = f.apply(turn_end("p")) else {
+            panic!("the turn did not settle")
+        };
+        assert!(correction, "{task:?}");
+        let correction = task.pending_prompt_id.unwrap();
+        f.apply(Operation::Begin {
+            owner: "owner".into(),
+            room: "room".into(),
+            agent: "agent".into(),
+            prompt: correction.clone(),
+            run: Some("run".into()),
+            now: 31,
+        });
+        f.apply(Operation::MarkShown {
+            room: "room".into(),
+            agent: "agent".into(),
+            sequences: vec![f.inbox()[0].sequence],
+            reader: None,
+        });
+        let mut wake = f.wake("first");
+        wake.id = "build".into();
+        wake.registration_id = "completion-build".into();
+        wake.state = String::new();
+        wake.pid = None;
+        wake.exit_code = None;
+        wake.last_sequence = None;
+        wake.last_delivery = None;
+        wake.last_fired_at_ms = None;
+        wake.fire_count = 0;
+        f.apply(Operation::CreateWake {
+            task: "p".into(),
+            prompt: correction.clone(),
+            wake,
+        });
+        started(&f, "build");
+        Self { f, correction }
+    }
+
+    fn end_turn(&self) -> AgentTaskExecution {
+        let Outcome::Settled { task, correction } = self.f.apply(turn_end(&self.correction)) else {
+            panic!("the correction turn did not settle")
+        };
+        assert!(!correction);
+        task
+    }
+
+    /// The one end of `build`, waiting to start a turn of its own.
+    fn told(&self) -> InboxEvent {
+        let events = self
+            .f
+            .inbox()
+            .into_iter()
+            .filter(|e| e.source_id == "build")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].state, "pending");
+        events.into_iter().next().unwrap()
+    }
+}
+
+fn started(f: &Fixture, id: &str) {
+    f.apply(Operation::ProcessStarted {
+        id: id.into(),
+        pid: 42,
+        now: 20,
+    });
+}
+
+fn ended(f: &Fixture, id: &str, exit_code: Option<i32>) {
+    f.apply(Operation::ProcessExited {
+        id: id.into(),
+        exit_code,
+        tail: "over".into(),
+        now: 50,
+    });
+}
+
+fn turn_end(prompt: &str) -> Operation {
+    Operation::Settle {
+        room: "room".into(),
+        agent: "agent".into(),
+        prompt: prompt.into(),
+        run: "run".into(),
+        has_answer: true,
+        cancelled: false,
+        now: 30,
+    }
+}
+
+#[test]
+fn a_process_that_ends_unread_in_the_correction_turn_wakes_the_agent_after_it() {
+    let c = Corrected::new(false);
+    ended(&c.f, "build", Some(0));
+    assert_eq!(c.end_turn().state, ExecutionState::Done);
+    assert_eq!(c.told().payload["after_turn"], true, "{:?}", c.told());
+    let first =
+        c.f.inbox()
+            .into_iter()
+            .find(|e| e.source_id == "first")
+            .unwrap();
+    assert!(
+        first.payload["after_turn"].is_null(),
+        "an end a turn has read wakes nobody again: {first:?}"
+    );
+}
+
+#[test]
+fn a_process_from_a_correction_turn_that_ended_invalid_still_wakes_the_agent() {
+    for exit_code in [Some(0), Some(3), None] {
+        let c = Corrected::new(true);
+        let task = c.end_turn();
+        assert_eq!(task.state, ExecutionState::Blocked);
+        ended(&c.f, "build", exit_code);
+        assert_eq!(
+            c.told().payload["after_turn"],
+            true,
+            "{exit_code:?} {:?}",
+            c.told()
+        );
+        assert_eq!(
+            c.f.task().state,
+            ExecutionState::Blocked,
+            "what else is owed stays the owner's to decide"
+        );
+    }
+}
+
+#[test]
+fn a_process_that_ends_unread_before_an_invalid_correction_end_still_wakes_the_agent() {
+    let c = Corrected::new(true);
+    ended(&c.f, "build", Some(0));
+    assert_eq!(c.end_turn().state, ExecutionState::Blocked);
+    assert_eq!(c.told().payload["after_turn"], true, "{:?}", c.told());
+}
