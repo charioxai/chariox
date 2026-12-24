@@ -107,8 +107,10 @@ export const pinPagePoint = (at: PagePoint): Pin => (resolve, replacement) => {
 }
 
 export type RecoveryCapture = ((replacement?: HTMLIFrameElement) => boolean) & { refocus(): void; focus(): void }
+/** Where a button that is still down came down: in the page copy's own pixels, on the screen, and in which window. */
+export type PressPlace = { x: number; y: number; screenX: number; screenY: number; view: Window | null }
 /** `page` names the page the person sees; `pressedAt` is where a button that is still down came down in the page copy. */
-export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLElement, hold: (action: TypingAction | FocusAction, pin?: Pin, at?: PagePoint, page?: string) => void, view: { page?(): string | undefined; pressedAt?(): { x: number; y: number } | undefined } = {}): RecoveryCapture {
+export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLElement, hold: (action: TypingAction | FocusAction, pin?: Pin, at?: PagePoint, page?: string) => void, view: { page?(): string | undefined; pressedAt?(): PressPlace | undefined } = {}): RecoveryCapture {
   const doc = container.ownerDocument, framePage = frame.contentWindow
   let ownsFocus = doc.activeElement === frame
   const previous = deepActiveElement(frame.contentDocument)
@@ -192,7 +194,30 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
   // A button that is down when the view changes comes up on another surface, and the browser then gives no click. The press
   // began on the page held here, so it stays a click on that page. The pointer capture brings the release back here also when
   // the next copy's frame, a document of its own, is under it. A finger's tap is aimed when it ends and needs none of this.
-  type Press = { click: [FocusAction, Pin, PagePoint]; page: string | undefined; x?: number; y?: number }
+  type Press = { click: [FocusAction, Pin, PagePoint]; page: string | undefined; x: number; y: number }
+  /** Makes the click when the button of a press comes up in one of these windows; `mine` is false when another view takes it. */
+  const awaitRelease = (press: Press, windows: (Window | null | undefined)[], mine = () => true) => {
+    const places = new Set<Window>()
+    const stop = () => { for (const place of places) { place.removeEventListener("pointerup", up, true); place.removeEventListener("pointercancel", stop, true); place.removeEventListener("pointerdown", stop, true) }; places.clear() }
+    const up = (event: PointerEvent) => {
+      if (!event.isTrusted || event.pointerType === "touch" || event.button !== 0) return
+      const ends = [...places]
+      stop()
+      // Moved: a drag, which has no page to end on any more.
+      if (!mine() || Math.hypot(event.screenX - press.x, event.screenY - press.y) >= 5) return
+      // Where the browser still gives a click of its own, this one is it.
+      const swallow = (event: Event) => { event.preventDefault(); event.stopImmediatePropagation() }
+      for (const place of ends) place.addEventListener("click", swallow, true)
+      setTimeout(() => { for (const place of ends) place.removeEventListener("click", swallow, true) }, 0)
+      hold(...press.click, press.page)
+    }
+    const add = (place: Window | null | undefined) => {
+      if (!place?.addEventListener || places.has(place)) return
+      places.add(place); place.addEventListener("pointerup", up, true); place.addEventListener("pointercancel", stop, true); place.addEventListener("pointerdown", stop, true)
+    }
+    windows.forEach(add)
+    return { add, stop, get open() { return places.size > 0 } }
+  }
   let press: Press | undefined
   const onPointerDown = (event: PointerEvent) => {
     press = undefined
@@ -203,38 +228,21 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
     try { container.setPointerCapture(event.pointerId) } catch { /* the pointer is gone already */ }
   }
   const onPointerEnd = () => { press = undefined }
-  let frameReleased = false
-  const onFrameUp = () => { frameReleased = true }
-  // The button came down in the live copy, which was held before it came up: the click still arrives there.
-  const onFrameClick = (event: MouseEvent) => {
-    if (!frame.inert || !event.isTrusted || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
-    const click = event.view === framePage ? clickAt(event.clientX, event.clientY) : null
-    if (!click) return
-    event.preventDefault(); event.stopImmediatePropagation()
-    hold(...click)
+  // A button that came down in the live copy, which is held before it comes up: the release goes to the window it came down in
+  // for as long as the copy's frame is there, also under the video. A copy that is live again ends its press itself.
+  let live: ReturnType<typeof awaitRelease> | undefined
+  const watchLive = () => {
+    const from = view.pressedAt?.()
+    if (!from || live?.open) return
+    const click = clickAt(from.x, from.y)
+    if (click) live = awaitRelease({ click, page: view.page?.(), x: from.screenX, y: from.screenY }, [doc.defaultView, framePage, from.view], () => !frame.isConnected || frame.inert)
   }
-  const from = view.pressedAt?.(), live = from && clickAt(from.x, from.y), livePress: Press | undefined = live ? { click: live, page: view.page?.() } : undefined
+  watchLive()
   const finishPress = (next: HTMLIFrameElement | undefined) => {
-    // The live copy that comes back takes the end of its own press.
-    const began = press ?? (frameReleased || next === frame ? undefined : livePress)
+    const place = next === frame ? null : next?.contentWindow
+    if (press) awaitRelease(press, [doc.defaultView, place])
+    else if (live?.open) live.add(place)
     press = undefined
-    if (!began) return
-    const { click, page, x, y } = began
-    // The release of a press in the old copy goes to that copy for as long as its frame is there, also under the video.
-    const places = [doc.defaultView, next === frame ? null : next?.contentWindow, began === livePress ? framePage : null].filter(place => !!place)
-    const stop = () => { for (const place of places) { place.removeEventListener("pointerup", up, true); place.removeEventListener("pointercancel", stop, true); place.removeEventListener("pointerdown", stop, true) } }
-    const up = (event: PointerEvent) => {
-      if (!event.isTrusted || event.pointerType === "touch" || event.button !== 0) return
-      stop()
-      // Moved: a drag, which has no page to end on any more.
-      if (x !== undefined && y !== undefined && Math.hypot(event.screenX - x, event.screenY - y) >= 5) return
-      // With the capture a click follows, on the container: this one is it.
-      const swallow = (event: Event) => { event.preventDefault(); event.stopImmediatePropagation() }
-      doc.defaultView?.addEventListener("click", swallow, true)
-      setTimeout(() => doc.defaultView?.removeEventListener("click", swallow, true), 0)
-      hold(...click, page)
-    }
-    for (const place of places) { place.addEventListener("pointerup", up, true); place.addEventListener("pointercancel", stop, true); place.addEventListener("pointerdown", stop, true) }
   }
   recoveryClicks.set(sink, onClick)
   activeRecoverySinks.add(sink)
@@ -249,8 +257,6 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
   container.addEventListener("pointerdown", onPointerDown, true)
   container.addEventListener("pointerup", onPointerEnd, true)
   container.addEventListener("pointercancel", onPointerEnd, true)
-  framePage?.addEventListener?.("click", onFrameClick, true)
-  framePage?.addEventListener?.("pointerup", onFrameUp, true)
   // A sibling stays focusable when the mirror's container is inert.
   container.parentElement?.append(sink)
   const unsubscribePhoneKeyboard = subscribePhoneKeyboardActive(active => {
@@ -277,8 +283,6 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
     container.removeEventListener("pointerdown", onPointerDown, true)
     container.removeEventListener("pointerup", onPointerEnd, true)
     container.removeEventListener("pointercancel", onPointerEnd, true)
-    framePage?.removeEventListener?.("click", onFrameClick, true)
-    framePage?.removeEventListener?.("pointerup", onFrameUp, true)
     recoveryClicks.delete(sink)
     activeRecoverySinks.delete(sink)
     sink.remove()
@@ -297,6 +301,7 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
   return Object.assign(off, { focus() {
     ownsFocus = true; sink.focus({ preventScroll: true })
   }, refocus() {
+    watchLive()
     const active = doc.activeElement
     if (active === frame) ownsFocus = true
     else if (active && active !== sink && active !== doc.body && !container.contains(active)) ownsFocus = false

@@ -357,7 +357,7 @@ export class BrowserMirror2Renderer {
   private leavesPage = pageKeyExit()
   private pointerDown = false // a held viewer gesture owns its range, even between input receipts
   /** Where a primary press that is still down began in this page, for the view that replaces it before the button comes up. */
-  pressedAt: { x: number; y: number } | undefined
+  pressedAt: { x: number; y: number; screenX: number; screenY: number; view: Window | null } | undefined
   private releasePointer = (): void => {
     this.pointerDown = false; this.pressedAt = undefined
     for (const [id, hold] of [...this.pickedHold]) if (hold.pending === 0) this.schedulePickedHoldReconcile(id)
@@ -2235,7 +2235,8 @@ export class BrowserMirror2Renderer {
       pressed = hit ? { el: hit.el, box: hit.el.getBoundingClientRect(), interactive: interactiveOf(hit.el) } : null
       const wantsDrag = hit && (e.pointerType === 'touch' ? touchDrags(hit.el) : forwardsDrag(doc, hit.el, e.clientX, e.clientY))
       nativePress = wantsDrag ? pageDragPoint(doc, this.frame, e.clientX, e.clientY) : null
-      this.pressedAt = e.pointerType === 'touch' ? undefined : { x: e.clientX, y: e.clientY }
+      const place = e.pointerType === 'touch' || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey ? null : pageDragPoint(doc, this.frame, e.clientX, e.clientY)
+      this.pressedAt = place ? { ...place, screenX: e.screenX, screenY: e.screenY, view: doc.defaultView } : undefined
       if (nativePress) {
         e.preventDefault()
         this.arrestLocalScroll()

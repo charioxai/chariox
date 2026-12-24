@@ -9,7 +9,7 @@ const { build } = await import(process.env.ESBUILD_MODULE ?? 'esbuild')
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? 'playwright-core')
 const src = relative => fileURLToPath(new URL(relative, import.meta.url))
 const bundle = await build({
-  stdin: { contents: `export {startBrowserPage} from './kernel-browser/page-runtime.ts';export {bindBrowserCanvasInput} from './kernel-browser/canvas-text-input.ts';export {bindPageGestures} from './kernel-browser/page-gestures.ts';export {BrowserNavigationTransition} from './kernel-browser/page-navigation.ts'`, resolveDir: src('../src'), loader: 'ts' },
+  stdin: { contents: `export {startBrowserPage} from './kernel-browser/page-runtime.ts';export {bindBrowserCanvasInput} from './kernel-browser/canvas-text-input.ts';export {bindPageGestures} from './kernel-browser/page-gestures.ts';export {pageDragPoint} from './kernel/browser-mirror2-drag.ts';export {BrowserNavigationTransition} from './kernel-browser/page-navigation.ts'`, resolveDir: src('../src'), loader: 'ts' },
   bundle: true, format: 'iife', globalName: 'View', write: false, external: ['node:*'],
   plugins: [{ name: 'workspace', setup(b) {
     b.onResolve({ filter: /^@chariox\/kernel-transport\// }, args => ({ path: src(`../../kernel-transport/src/${args.path.split('/').slice(2).join('/')}.ts`) }))
@@ -139,14 +139,14 @@ for (const outcome of ['the video comes', 'the video fails', 'the video dies bef
 
 // The view changes under a pressed button: the browser gives no click when the button came down on one surface and up on another.
 // The press began on what the person saw, so it is a click there, once.
-for (const swap of ['held copy to video', 'held copy to the next copy', 'copy to held copy', 'copy to video', 'copy to video with the copy still under it', 'video to copy']) test(`MP-08/MP-10 a button held while the view changes from ${swap} is one click`, async t => {
+for (const end of ['click', 'drag', 'embedded']) for (const swap of ['held copy to video', 'held copy to the next copy', 'copy to held copy', 'copy to video', 'copy to video with the copy still under it', 'video to copy'].filter(swap => end !== 'embedded' || swap.startsWith('copy'))) test(`MP-08/MP-10 a button held while the view changes from ${swap} ${end === 'drag' ? 'and moved is no click' : end === 'click' ? 'is one click' : 'in an embedded frame is one click there'}`, async t => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 800, height: 600 } })
   await page.setContent('<!doctype html><style>iframe{position:absolute;inset:0;width:600px;height:400px;border:0}</style><div id="root" style="position:relative;width:600px;height:400px"><div id="wrap" style="position:absolute;inset:0"></div><canvas id="video" tabindex="0" hidden style="position:absolute;inset:0;width:600px;height:400px"></canvas></div>')
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
   const fails = swap === 'held copy to the next copy', toVideo = swap.includes('to video'), stays = swap.endsWith('under it')
-  await page.evaluate(({ fails, stays }) => {
+  await page.evaluate(({ fails, stays, embedded }) => {
     crypto.randomUUID ??= () => `id-${Math.random()}` // this blank page is no secure context
     const container = document.getElementById('wrap'), canvas = document.getElementById('video'), body = '<body style="margin:0"><button id="go" style="position:absolute;left:100px;top:50px;width:80px;height:30px">Go</button></body>'
     const state = window.state = { sent: [], typed: [], live: 0, errors: [], copies: 0 }
@@ -158,10 +158,17 @@ for (const swap of ['held copy to video', 'held copy to the next copy', 'copy to
       mirror2: async (_t, _c, _b, handlers) => {
         const frame = document.createElement('iframe'); container.append(frame); frame.contentDocument.write(body); frame.contentDocument.close()
         state.copies++; state.handlers = handlers; state.frame = frame
+        const pages = [frame.contentDocument]
+        if (embedded) {
+          const inner = frame.contentDocument.createElement('iframe'); inner.style.cssText = 'position:absolute;left:80px;top:40px;width:200px;height:100px;border:3px solid;padding:2px'
+          frame.contentDocument.body.append(inner); inner.contentDocument.write('<body style="margin:0"><button style="width:190px;height:90px">In</button></body>'); inner.contentDocument.close(); pages.push(inner.contentDocument)
+        }
         let pressedAt
-        frame.contentDocument.addEventListener('pointerdown', event => { pressedAt = { x: event.clientX, y: event.clientY } })
-        frame.contentDocument.addEventListener('pointerup', () => { pressedAt = undefined })
-        frame.contentDocument.addEventListener('click', () => { if (!frame.inert) state.live++ })
+        for (const doc of pages) {
+          doc.addEventListener('pointerdown', event => { pressedAt = { ...View.pageDragPoint(doc, frame, event.clientX, event.clientY), screenX: event.screenX, screenY: event.screenY, view: doc.defaultView } })
+          doc.addEventListener('pointerup', () => { pressedAt = undefined })
+          doc.addEventListener('click', () => { if (!frame.inert) state.live++ })
+        }
         const node = locator => frame.contentDocument.getElementById(locator.id)
         return { renderer: { frame, painted: true, documentId: 'd1', get pressedAt() { return frame.isConnected ? pressedAt : undefined }, resolve: locator => node(locator) ? 'node-' + locator.id : null, setInteractive() {} }, close: async options => { if (options?.preserveFrame) frame.inert = true; else if (!stays) frame.remove() }, input: async () => {}, synchronize: async () => {}, wake() {} }
       },
@@ -175,7 +182,7 @@ for (const swap of ['held copy to video', 'held copy to the next copy', 'copy to
     })
     View.bindBrowserCanvasInput(canvas, value => state.runtime.input(value), 1051, true)
     View.bindPageGestures(canvas, value => state.runtime.input(value), () => state.runtime.viewport ?? null, true)
-  }, { fails, stays })
+  }, { fails, stays, embedded: end === 'embedded' })
   await page.waitForFunction(() => window.state.handlers)
   const packet = () => page.evaluate(() => window.state.handlers.packet({ wire: 2, sequence: 1, tab_id: 't', generation: 1, subscription_id: `s${window.state.copies}`, document_id: 'd1', reset: true, snapshot_complete: true, css_width: 600, css_height: 400, scroll: [0, 0] }))
   const held = async () => { await page.evaluate(() => window.state.handlers.packet({ wire: 2, sequence: 2, fallback: 'byte_budget' })); await page.waitForFunction(() => window.state.come && window.state.frame.inert) }
@@ -190,12 +197,14 @@ for (const swap of ['held copy to video', 'held copy to the next copy', 'copy to
   if (toVideo) await video()
   if (swap === 'held copy to the next copy') { await page.evaluate(() => window.state.come()); await nextCopy() }
   if (swap === 'video to copy') await nextCopy()
+  if (end === 'drag') await page.mouse.move(170, 75)
   await page.mouse.up()
   if (swap === 'copy to held copy') { await page.waitForTimeout(50); await video() }
   await page.waitForTimeout(700)
   const out = await page.evaluate(() => ({ sent: window.state.sent, typed: window.state.typed, live: window.state.live, errors: window.state.errors.filter(message => /not delivered|dropped/.test(message)) }))
   const x = 130 - box[0], y = 70 - box[1]
-  if (toVideo || swap === 'copy to held copy') assert.deepEqual(out, { sent: [{ kind: 'click', x: x * 2, y: y * 2 }], typed: [], live: 0, errors: [] })
+  if (end === 'drag') assert.deepEqual(out, { sent: [], typed: [], live: 0, errors: [] })
+  else if (toVideo || swap === 'copy to held copy') assert.deepEqual(out, { sent: [{ kind: 'click', x: x * 2, y: y * 2 }], typed: [], live: 0, errors: [] })
   else {
     assert.deepEqual(out.typed.map(action => [action.kind, action.node_id, Math.round(action.x), Math.round(action.y)]), [['click', 'node-go', x - 100, y - 50]], JSON.stringify(out))
     assert.deepEqual({ ...out, typed: [] }, { sent: [], typed: [], live: 0, errors: [] })
