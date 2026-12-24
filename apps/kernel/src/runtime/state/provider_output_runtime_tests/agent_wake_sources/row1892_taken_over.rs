@@ -258,3 +258,84 @@ async fn row1892_a_task_that_ended_by_itself_names_no_other_task() {
         assert!(told.get(field).is_none(), "{field}: {told}");
     }
 }
+
+/// The parent's own task gave the child the first task and ended. The sweep reads that delegation
+/// while the child is in the turn that took the first task's command over: it must not record the
+/// first task's end before the parent is told of it.
+#[tokio::test]
+async fn row1892_a_sweep_during_the_newer_turn_does_not_swallow_the_first_notice() {
+    let f = child_fixture("row1892-sweep-first").await;
+    let publisher = {
+        let runtime = f.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let first = f.begin(&f.prompt_id);
+    let parent = f.parent.as_ref().unwrap();
+    let now = crate::session::unix_epoch_ms();
+    let delegated = "parent-turn";
+    for step in [
+        Operation::Begin {
+            owner: "local".into(),
+            room: f.room.clone(),
+            agent: parent.clone(),
+            prompt: delegated.into(),
+            run: None,
+            now,
+        },
+        Operation::RegisterObligation {
+            owner: "local".into(),
+            room: f.room.clone(),
+            agent: parent.clone(),
+            prompt: delegated.into(),
+            run: None,
+            id: "delegate".into(),
+            kind: "delegate".into(),
+            resource: Some(f.agent.clone()),
+            now,
+        },
+        Operation::DispatchReceipt {
+            id: "delegate".into(),
+            accepted: true,
+            resource: Some(f.agent.clone()),
+        },
+        Operation::BindDelegate {
+            parent_task: delegated.into(),
+            child_task: first.task_id.clone(),
+        },
+        Operation::Settle {
+            room: f.room.clone(),
+            agent: parent.clone(),
+            prompt: delegated.into(),
+            run: String::new(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        },
+    ] {
+        f.store().agent_lifecycle(step).unwrap();
+    }
+    let delegation = || {
+        let task = f.store().agent_task(delegated).unwrap().unwrap();
+        task.obligations[0].status.clone()
+    };
+    assert_eq!(delegation(), "open");
+
+    // The child's provider turn stays open: it stands for the newer turn, still running.
+    let long = start_command(&f, &first, "long", "build of 40 s");
+    f.wait_on(&first, &long);
+    let second = f.begin("turn-second");
+    f.wait_on(&second, &long);
+    assert_eq!(f.task(&first.task_id).state, ExecutionState::Done);
+    f.runtime.sweep_agent_lifecycle().await.unwrap();
+    assert!(f.child_finished().is_empty(), "the newer turn still runs");
+    assert_eq!(delegation(), "open");
+
+    f.runtime
+        .owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    let told = told_about(&f, &first).await;
+    assert_eq!(told["continues_in_task"], second.task_id.as_str(), "{told}");
+    assert_eq!(delegation(), "satisfied");
+    publisher.abort();
+}

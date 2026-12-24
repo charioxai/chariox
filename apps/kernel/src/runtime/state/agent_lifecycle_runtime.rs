@@ -2719,6 +2719,11 @@ impl KernelRuntimeState {
             let terminal_task = child_task
                 .as_ref()
                 .filter(|t| matches!(t.state, ExecutionState::Done | ExecutionState::Cancelled));
+            if let Some(child) = terminal_task {
+                if !self.child_end_published(child).await? {
+                    continue;
+                }
+            }
             // The child's recorded terminal is its result: a receipt turn that finished an older
             // wait recorded its own answer there, which the older prompt's history does not hold.
             let recorded = terminal_task

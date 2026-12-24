@@ -187,6 +187,28 @@ impl KernelRuntimeState {
         self.publish_agent_task_completion(task, None, answer).await
     }
 
+    /// Whether the sweep may settle a delegation from the end of `child`. The record of that end
+    /// is what keeps a task from publishing twice, so it is made only with the telling: a sweep
+    /// that recorded it first, while the child's agent was in a later turn, left the parent
+    /// without a word. A child that cannot publish yet is read again by a later sweep. One with
+    /// work still running is judged by the caller, one of a deleted Room has no other record.
+    pub(super) async fn child_end_published(
+        &self,
+        child: &AgentTaskExecution,
+    ) -> Result<bool, DaemonError> {
+        let store = &self.owned.durable_state_store;
+        if store.agent_task_terminal_recorded(child)?
+            || self.owned.agent_task_resources_unsettled(child)?
+        {
+            return Ok(true);
+        }
+        let Ok(session) = self.owned.session_store.get_session(&child.room_id) else {
+            return Ok(true);
+        };
+        Box::pin(self.publish_finished_task(child, &session)).await?;
+        store.agent_task_terminal_recorded(child)
+    }
+
     /// Row 777: tells the parent that `task` is finished while work its turn left running goes
     /// on. The task's sources are recorded when that work ends (`publish_agent_task_completion`),
     /// and that receipt reaches the parent already handled.
