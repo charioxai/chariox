@@ -1408,3 +1408,94 @@ async fn row_1936_receipts_on_disk_hold_no_word_of_a_call_and_old_ones_lose_thei
         fs::remove_file(&path).unwrap();
     }
 }
+
+/// Row 1968: the receipt files keep no word of a text message, also not of one that only stands in a notice of the
+/// Inbox. A kernel before this one left them there; they are gone after the next start.
+#[tokio::test]
+async fn row_1968_receipts_on_disk_hold_no_word_of_a_message_and_old_ones_lose_theirs() {
+    let request = |value: Value| serde_json::from_value::<LocalDaemonRequest>(value).unwrap();
+    let dismiss = request(serde_json::json!({"SetInboxCardState": {
+        "card_ids": ["card-1"], "change": {"dismiss": {}}
+    }}));
+    let mute = request(serde_json::json!({"SetInboxMute": {
+        "origin": {"session_id": "s", "agent_id": "a"}, "muted": true
+    }}));
+    let send = request(serde_json::json!({"Messages": {"command": {
+        "op": "send", "to": "+15550100142", "body": "WORDS to send"
+    }}}));
+    let inbox = serde_json::json!({"PersonInbox": {
+        "cards": [{"card_id": "card-2", "body": "WORDS of another message"}], "mutes": []
+    }});
+    let sent = serde_json::json!({"Messages": {"result": {
+        "event": "sent", "message": {"body": "WORDS to send"}
+    }}});
+    let asked = [
+        ("dismiss", &dismiss, &inbox),
+        ("mute", &mute, &inbox),
+        ("send", &send, &sent),
+    ];
+    let now = crate::session::unix_epoch_ms();
+    for gateway in [false, true] {
+        let stored = |answer: &Value| match gateway {
+            true => serde_json::json!({"ok": answer}),
+            false => answer.clone(),
+        };
+        let path = temp_cache_path(if gateway {
+            "messages-gateway"
+        } else {
+            "messages-client"
+        });
+        let left = asked.map(|(id, request, answer)| {
+            let entry = persistent_result_for_test(
+                id,
+                CommandResultCache::fingerprint_for_test(request),
+                now,
+                Some(stored(answer)),
+            );
+            serde_json::to_string(&entry).unwrap() + "\n"
+        });
+        fs::write(&path, left.concat()).unwrap();
+        let cache = if gateway {
+            CommandResultCache::new_at_most_once_expiring(&path, 900_000, 64)
+        } else {
+            CommandResultCache::new_with_persistent_path(&path)
+        }
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("WORDS"), "gateway {gateway}: {text}");
+        // The gateway never runs a request twice, so its receipt stays; a client's request may run again.
+        for (id, ..) in asked {
+            assert_eq!(text.contains(id), gateway, "{id}: {text}");
+        }
+
+        for (id, request, answer) in asked {
+            let id = format!("new-{id}");
+            let fingerprint = CommandResultCache::fingerprint_for_test(request);
+            if gateway {
+                let unknown = serde_json::json!({"interrupted": true});
+                let reserved = cache
+                    .reserve_at_most_once(&id, &fingerprint, unknown.clone())
+                    .await
+                    .unwrap();
+                assert!(matches!(reserved, CommandReservation::Dispatch));
+                cache
+                    .complete_at_most_once(id, fingerprint, stored(answer), unknown)
+                    .await
+                    .unwrap();
+            } else {
+                let frame = KernelOutgoingFrame::Response {
+                    kernel: None,
+                    request_id: id.clone(),
+                    response: Box::new(Some(answer.clone())),
+                    error: None,
+                };
+                cache.complete(id, fingerprint, &frame).await;
+            }
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("WORDS"), "gateway {gateway}: {text}");
+        assert_eq!(text.contains("new-send"), gateway, "{text}");
+        drop(cache);
+        fs::remove_file(&path).unwrap();
+    }
+}
