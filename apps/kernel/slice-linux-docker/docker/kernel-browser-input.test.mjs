@@ -1110,3 +1110,28 @@ test('PageDown and PageUp (including Shift variants) dispatch via CDP keycodes a
   // Unsupported keys remain rejected.
   await assert.rejects(inputHostTab(f.browser, tab, { kind: 'key', key: 'F12' }), /MD-2: unsupported key/);
 });
+
+test('row 2099: a mirror input whose copy ended is refused before anything of it is sent, so the viewer may send it again', async () => {
+  const refusal = 'MP-11: stale mirror protection policy or admitted input';
+  const inputs = {
+    click: guard => ({ input: { kind: 'click', x: 10, y: 20 }, fenced: true, guard }),
+    middle: guard => ({ input: { kind: 'click', x: 10, y: 20, button: 'middle' }, fenced: true, guard }),
+    key: guard => ({ input: { kind: 'key', key: 'a' }, guard }),
+    Enter: guard => ({ input: { kind: 'key', key: 'Enter' }, guard }),
+    text: guard => ({ guard, perform: async send => { await guard(); return send('Input.insertText', { text: 'ü' }); } }),
+  };
+  for (const [name, resolved] of Object.entries(inputs)) {
+    let checks = 0, refusedAt = 0;
+    const physical = sent => sent.filter(call => call.method.startsWith('Input.')).length;
+    const attempt = async endsAt => {
+      const { browser, sent } = fixture(); checks = 0;
+      const guard = async () => { assert.equal(physical(sent), 0, `${name}: no check after the first event`); if (++checks === endsAt) throw new Error(refusal); };
+      const outcome = await inputHostTab(browser, tab, { kind: 'mirror' }, { resolveMirror: async () => resolved(guard) }).then(() => 'sent', error => error.message);
+      return { outcome, physical: physical(sent) };
+    };
+    const whole = await attempt(0), all = checks;
+    assert.equal(whole.outcome, 'sent'); assert(whole.physical > 0); assert(all > 0, `${name}: checked at least once`);
+    for (let endsAt = 1; endsAt <= all; endsAt++) { assert.deepEqual(await attempt(endsAt), { outcome: refusal, physical: 0 }, `${name}: refused at check ${endsAt} of ${all}`); refusedAt = endsAt; }
+    assert.equal(refusedAt, all);
+  }
+});

@@ -357,7 +357,10 @@ function unappliedMirrorInput(error: unknown): boolean {
       // Focus inside a cross-origin frame whose mirror is being rebuilt: refused before any key is dispatched.
       || /\binput_focus_unavailable\b|unavailable native text focus/.test(error.message)
       // The stream is taking a new snapshot (its protection policy was replaced): the input waits for that snapshot.
-      || /\bmirror_policy_stale\b|stale mirror protection policy/.test(error.message))
+      || /\bmirror_policy_stale\b|stale mirror protection policy/.test(error.message)
+      // The copy ended while the kernel was about to carry out an input it had admitted. A click, a key and a text are checked
+      // for this for the last time right before they are sent to the page; a focus or a selection made twice is the same one.
+      || /\binput_policy_stale\b/.test(error.message))
 }
 
 /** A transport refusal does not establish whether the kernel applied an input. */
