@@ -129,7 +129,7 @@ const blankProbeCache = new WeakMap<Document, { readonly context: CanvasRenderin
 export type BrowserDisplayResume = { hint: unknown }
 /** use the shared worker video sink and atomic repair overlay.
  * Native capture, masking, codec dependencies and exact repairs stay in kernel. */
-export async function attachBrowserDisplay(client:UserAppKernelClient,binding:BrowserBinding,canvas:HTMLCanvasElement,loadPresenter?:()=>Promise<PresenterModule>,callbacks?:{watched?:Watched;presented?(binding?:Mirror2RegionBinding,presentation?:Mirror2RegionPresentation):void;presentedSize?(viewport:BrowserViewport):void;resume?:BrowserDisplayResume;tabDisplay?:boolean;sinkFactory?:()=>WritableStream<VideoFrame>;beforeAck?:()=>Promise<void>|void}){
+export async function attachBrowserDisplay(client:UserAppKernelClient,binding:BrowserBinding,canvas:HTMLCanvasElement,loadPresenter?:()=>Promise<PresenterModule>,callbacks?:{watched?:Watched;presented?(binding?:Mirror2RegionBinding,presentation?:Mirror2RegionPresentation):void;presentedSize?(viewport:BrowserViewport):void;resume?:BrowserDisplayResume;keptInDark?():boolean;tabDisplay?:boolean;sinkFactory?:()=>WritableStream<VideoFrame>;beforeAck?:()=>Promise<void>|void}){
  if(binding.target?.kind==='region'&&(client.localDaemonProtocolVersion??0)<pageRegionMinimumProtocolVersion)throw Error(`Page display regions require machine protocol ${pageRegionMinimumProtocolVersion}`)
  if(binding.target?.kind==="browser_window"&&(client.localDaemonProtocolVersion??0)<browserWindowDisplayMinimumProtocol)throw Error(`Browser window display requires machine protocol ${browserWindowDisplayMinimumProtocol}`)
  if(binding.target&&(client.localDaemonProtocolVersion??0)<519)throw Error("Browser display regions require machine protocol 519")
@@ -204,7 +204,11 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   kernelProtocolVersion:client.localDaemonProtocolVersion,
   kernelCapabilities:client.localDaemonCapabilities??[],
   displayEventEncoding:"CXD1",
-  request:async(request:{KernelBrowser?:{command?:{op?:string}}})=>{
+  request:async(request:{KernelBrowser?:{command?:{op?:string;paused?:boolean}}})=>{
+   // Row 2033: a paused display counts as unwatched, and the machine then stops the page's sound. Without the word the kernel
+   // hears of no presented frame and falls back to one picture every two seconds, which nobody decodes.
+   const command=request.KernelBrowser?.command
+   if(command?.op==="display_ack"&&command.paused&&callbacks?.keptInDark?.()){const {paused:_paused,...listening}=command;request={KernelBrowser:{command:listening}}}
    // legacy credits pause while hidden. The shared presenter
    // bounds ACK requests and keeps the pushed relay lease alive.
    if(request.KernelBrowser?.command?.op==="display_next")await visible()

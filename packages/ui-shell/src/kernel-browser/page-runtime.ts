@@ -754,7 +754,7 @@ export function startBrowserPage(options: {
         },waitMs)
       }
       try {
-        display=await adapters.display(options.client,options.binding,options.canvas,undefined,{resume,watched,presentedSize})
+        display=await adapters.display(options.client,options.binding,options.canvas,undefined,{resume,watched,keptInDark:()=>keptInDark,presentedSize})
         if (display.generation!==undefined&&display.generation!==options.binding.generation) options.onGeneration?.(display.generation)
         scheduleBgProbe()
         while (active) {

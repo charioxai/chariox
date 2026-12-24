@@ -318,3 +318,38 @@ test("row 1826: music goes on while the screen is dark: the page that was seen k
   await minutes(1)
   assert.equal(playlist.released(), 1, "hidden with the screen on: released as before")
 })
+
+test("row 2033: a page shown as one video tells its display when it was kept in the dark", async t => {
+  t.after(() => setPageScreenBlanked(false))
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)) }
+  const watched = makeWatched(true), { container, canvas } = makeFakeDom()
+  const halts: (boolean | undefined)[] = []
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1100, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-video", generation: 1, device_scale_factor: 1 },
+    container, canvas, watched, onMode() {}, onError() {}, onMirror() {},
+  }, {
+    mirror: async () => { throw Error("v1 unused") },
+    mirror2: async (_client, _container, _binding, callbacks) => {
+      queueMicrotask(() => callbacks.packet?.({ ...completePacket, fallback: "opaque_region" } as never))
+      return { renderer: { frame: { inert: false, focus() {} }, painted: false, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {}, rest() {} } as never
+    },
+    display: async (_client, _binding, _canvas, _load, callbacks) => {
+      // As the presenter does: it pauses in the very moment the page is no longer watched.
+      if (!callbacks?.tabDisplay) callbacks?.watched?.subscribe(value => { if (!value) halts.push(callbacks.keptInDark?.()) })
+      let end!: () => void
+      const ended = new Promise<boolean>(resolve => { end = () => resolve(false) })
+      return { next: () => ended, close: async () => { end() }, viewport: null } as never
+    },
+    preloadDisplay: () => {},
+  })
+  t.after(() => page.close())
+  await settle()
+  watched.set(false)
+  assert.deepEqual(halts, [false], "hidden with the screen on")
+  watched.set(true)
+  setPageScreenBlanked(true); watched.set(false)
+  assert.deepEqual(halts, [false, true], "seen when the screen went dark")
+  setPageScreenBlanked(false); watched.set(true); watched.set(false)
+  assert.deepEqual(halts, [false, true, false], "the screen was on again")
+})

@@ -204,3 +204,28 @@ test("Row 1449: display_suspend and display_park pass expectedFailure for retire
   }
   await handle.close()
 })
+
+test("Row 2033: in the dark the kernel is told of no pause, so the sound of a page shown as video goes on", async () => {
+  const { attachBrowserDisplay } = await loadDisplayModule()
+  const sent = []
+  let request, dark = false
+  const client = { localDaemonProtocolVersion: 1055, onKernelEvent: () => () => {}, send: async value => { sent.push(value.KernelBrowser.command); return { KernelBrowser: { result: { push: "running" } } } } }
+  const attach = callbacks => attachBrowserDisplay(client, { tab_id: "tab-1", generation: 1, device_scale_factor: 1 }, makeFakeCanvas(), async () => ({
+    async attachBrowserDisplay(_canvas, adapter) { request = adapter.request; return { start() {}, async close() {}, binding: {} } },
+  }), callbacks)
+  const pause = { op: "display_ack", subscription_id: "s", generation: 1, sequence: 7, lost: false, paused: true }, { paused: _paused, ...plain } = pause
+  const page = await attach({ keptInDark: () => dark })
+  await request({ KernelBrowser: { command: pause } })
+  dark = true
+  const answer = await request({ KernelBrowser: { command: pause } })
+  await request({ KernelBrowser: { command: { ...plain, lost: true } } })
+  dark = false
+  await request({ KernelBrowser: { command: pause } })
+  assert.deepEqual(sent, [pause, plain, { ...plain, lost: true }, pause], "only the pause of the page kept in the dark changes")
+  assert.equal(answer.KernelBrowser.result.push, "running", "the answer reaches the presenter as before")
+  await page.close(); sent.length = 0
+  const other = await attach({})
+  await request({ KernelBrowser: { command: pause } })
+  assert.deepEqual(sent, [pause], "a part of the page or Chrome's bar pauses as before")
+  await other.close()
+})
