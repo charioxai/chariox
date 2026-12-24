@@ -47,6 +47,10 @@ test('a function is let through only where the processor is asked first', () => 
   assert.deepEqual(judge('_RNvNtNtNtNtNtCs3GpnaDyeEpO_17compiler_builtins4math9libm_math4arch3x863fma12fma_fallback', ['avx2']), ['avx2'], 'the way out for older processors must stay plain')
   assert.deepEqual(judge('ff_h264_idct_add_10_avx', ['avx2']), [])
   assert.deepEqual(judge('ff_h264_idct_add_10_sse2', ['avx2']), ['avx2'], 'the name promises an older processor')
+  // FFmpeg 7.1.6 dotprod pair in libavcodec/aarch64/me_cmp_init_aarch64.c that omit the ff_ prefix.
+  assert.deepEqual(judge('sse16_neon_dotprod', ['dotprod']), [])
+  assert.deepEqual(judge('vsse_intra16_neon_dotprod', ['dotprod']), [])
+  assert.deepEqual(judge('sse8_neon_dotprod', ['dotprod']), ['dotprod'], 'other names without ff_ must still fail')
   assert.deepEqual(judge('__aarch64_cas4_acq', ['lse']), [])
   assert.deepEqual(judge('_bn_mul4x_mont', ['sve']), [], 'letters, not an instruction')
   // The arm64 kernel: two loops of AWS-LC's SHA-3 and the second half of its gcm_ghash_v8, all behind a question to the processor.
