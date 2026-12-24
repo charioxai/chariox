@@ -3212,6 +3212,10 @@ Rules:
   A withheld number, missing contact name or unavailable machine name is `null`.
   The title gives the caller's name, number or “Unknown caller”. A viewer on
   another machine can add the phone's name once.
+  The device's own locked screen gets only these two cards in its inbox. It may answer
+  them with `answer`, `decline` or `agent_answers`, and with `take_over` or `decline`,
+  without a `custom_reply`. Its `call_hand_over` leaves out the agent's reason. Every
+  other card waits for the unlock.
 - During an active call the owner can send `Call` with
   `command: { op: "send_dtmf", call_id, tones }` (local 1040). The string
   contains 1 to 64 keys from `0–9`, `A–D`, `*` and `#`. The reply is the

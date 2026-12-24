@@ -15,7 +15,7 @@ use crate::local::{
     BUILTIN_PHONE_APP_ID,
 };
 use crate::runtime::command::{caller_user_id, KernelCaller};
-use crate::runtime::state::calls_runtime::CALL_CARD_TYPE;
+use crate::runtime::state::calls_runtime::{call_card_while_locked, is_call_card};
 use crate::runtime::state::KernelRuntimeState;
 use crate::session::{unix_epoch_ms, RuntimeInteraction, RuntimeSession, DEFAULT_LOCAL_USER_ID};
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,7 +151,7 @@ pub(crate) fn lock_notification_summaries(
             for interaction in session.named_active_interactions() {
                 if crate::session::runtime_card_class(interaction.card_type()).is_none()
                     || !interaction_agent_is_live(session, &interaction)
-                    || interaction.card_type() == CALL_CARD_TYPE
+                    || is_call_card(interaction.card_type())
                     || is_snoozed(interaction.id())
                 {
                     continue;
@@ -162,7 +162,7 @@ pub(crate) fn lock_notification_summaries(
             }
         }
         for (_, _, interaction) in &owned.kernel_wide {
-            if interaction.card_type() == CALL_CARD_TYPE || is_snoozed(interaction.id()) {
+            if is_call_card(interaction.card_type()) || is_snoozed(interaction.id()) {
                 continue;
             }
             other_count = other_count.saturating_add(1);
@@ -196,10 +196,11 @@ pub(crate) fn lock_notification_summaries(
 }
 
 /// Filtered `PersonInbox` projection served to the device's own screen while locked:
-/// carries ONLY active `incoming_call` cards (with `answer`, `decline`, and `agent_answers`
-/// choices, stripping any other card or notice) so incoming calls can render full-screen over
-/// the lock screen without exposing private notifications.
-pub(crate) fn locked_incoming_call_inbox_response(
+/// carries ONLY the two call cards, `incoming_call` and `call_hand_over`, with the choices the
+/// locked screen may answer, so a ringing call and the call agent's request to take over can
+/// render full-screen over the lock screen without exposing private notifications. The request
+/// comes without the agent's reason: that is what was said in the call.
+pub(crate) fn locked_call_inbox_response(
     runtime_state: &KernelRuntimeState,
     caller: &KernelCaller,
 ) -> Result<LocalDaemonResponse, DaemonError> {
@@ -207,15 +208,11 @@ pub(crate) fn locked_incoming_call_inbox_response(
     let cards = inbox
         .kernel_wide
         .iter()
-        .filter(|(_, _, interaction)| interaction.card_type() == CALL_CARD_TYPE)
-        .map(|(session_id, _, interaction)| {
-            let mut interaction = interaction.clone();
-            interaction.retain_choices(|choice| {
-                matches!(choice.id(), "answer" | "decline" | "agent_answers")
-            });
+        .filter_map(|(session_id, _, interaction)| {
+            let interaction = call_card_while_locked(interaction.clone())?;
             let card_id = interaction.id().to_owned();
             let origin = inbox.interaction_origin(None, &interaction);
-            PersonInboxCard {
+            Some(PersonInboxCard {
                 card_id,
                 session_id: session_id.clone(),
                 snoozed_until_ms: None,
@@ -224,7 +221,7 @@ pub(crate) fn locked_incoming_call_inbox_response(
                 body: PersonInboxCardBody::NeedsYou {
                     interaction: Box::new(interaction),
                 },
-            }
+            })
         })
         .collect();
     Ok(LocalDaemonResponse::PersonInbox {

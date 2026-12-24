@@ -419,7 +419,8 @@ notes the reason in the transcript, and stops late agent speech/DTMF/hang-up/han
 tool calls from talking over the hand-over. The kernel then raises the same
 `call_hand_over` card the agent's `hand_over` uses, so the phone and the desktop
 banner can take the call. The card names the account and, for a limit, when it is
-back. While the card waits, the caller hears a hold line every 8 s. The person also
+back; on the phone's own locked screen it only asks "Take over the call?".
+While the card waits, the caller hears a hold line every 8 s. The person also
 gets a high-priority inbox notice. If nobody takes the call, the kernel says goodbye,
 ends the call, and the post-call notice says why. Phone-call turns never arm an
 automatic `UsageLimitStop` continuation (so finished calls cannot redial hours later).

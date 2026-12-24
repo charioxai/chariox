@@ -3025,6 +3025,36 @@ test("row 2266: a call the agent has on the locked phone keeps its screen and wo
   )
   assert.ok(!agentScreen("call-agent")!.querySelector("textarea, input, a"), "no guidance field on a locked phone")
 
+  // Row 2279: the agent asks the person to take over. The kernel sends a locked phone the card without the reason.
+  const cardId = "call-hand-over-call-agent"
+  const showCard = async (cards: unknown[]) => {
+    await act(async () => {
+      phone.kernelAccessInteractions = cards as typeof phone.kernelAccessInteractions
+      await phone.pushResources()
+    })
+    await settle()
+  }
+  await showCard([{
+    ...incomingCallInteraction("handover", "+12025550123"), id: cardId, card_type: "call_hand_over", message: "Take over the call?",
+    choices: [{ id: "take_over", label: "Take over", style: "primary" }, { id: "decline", label: "Decline" }],
+  }])
+  const card = agentScreen("call-agent")!.querySelector<HTMLElement>(`[data-interaction-id='${cardId}']`)
+  assert.ok(card, "the request to take over is on the locked phone's call")
+  assert.ok(card.textContent?.includes("Take over the call?"))
+  assert.deepEqual(
+    [...agentScreen("call-agent")!.querySelectorAll("button")].map(button => button.dataset.action ?? button.dataset.choiceId).sort(),
+    ["decline", "phone-hangup", "phone-mute", "phone-speaker", "take_over"],
+    "one Take over, and nothing that leads elsewhere",
+  )
+  assert.ok(!agentScreen("call-agent")!.querySelector("textarea, input, a"), "no field and no link in the card")
+  await click(`[data-interaction-id='${cardId}'] [data-choice-id='decline']`)
+  assert.deepEqual(
+    phone.requests.filter(request => "RespondToInteraction" in request).map(request => request.RespondToInteraction),
+    [{ session_id: "kernel-access", interaction_id: cardId, choice_id: "decline", custom_reply: null }],
+  )
+  await showCard([])
+  assert.ok(agentScreen("call-agent")!.querySelector("[data-choice-id='take_over']"), "without the card its own button is back")
+
   // Longer than the lock screen waits before it goes dark.
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 6_500)) })
   assert.ok(agentScreen("call-agent"), "the buttons stay without a touch")

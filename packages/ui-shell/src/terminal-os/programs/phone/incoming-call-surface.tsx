@@ -945,8 +945,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             reconnecting={reconnecting}
             audioDisabled={audioDisabled}
             onMinimize={() => setMinimizedAgentCallId(activeFullAgent.call.call_id)}
-            // A locked phone cannot answer the card; its own Take over button does the same.
-            handover={locked ? null : handoverCard(activeFullAgent, true)}
+            handover={handoverCard(activeFullAgent, true)}
             openViewLink={navigator?.openViewLink}
             dictationNavigator={dictationNavigator}
             dictationRecorder={dictationRecorder}

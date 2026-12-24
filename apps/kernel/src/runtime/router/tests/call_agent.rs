@@ -3235,6 +3235,115 @@ fn locked_device_screen_answers_incoming_call_by_agent_with_default_instruction_
     }
 }
 
+/// Row 2279: the phone lies locked while its call agent talks. The agent's request to take over reaches that screen
+/// without the reason (it tells what was said in the call), its answer counts, and nothing else in the inbox does.
+#[test]
+fn a_locked_phone_gets_the_request_to_take_over_without_its_reason_and_can_answer_it() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-2279-locked");
+    let state = rig.harness.runtime_state();
+    let thumbprint = "phone-locked-hand-over-2279";
+    state
+        .device_services()
+        .record_device_screen_thumbprint(thumbprint);
+    let mut phone_screen = crate::runtime::command::KernelCaller::default()
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    phone_screen.public_key_thumbprint = Some(thumbprint.into());
+    let lock = |command: crate::local::LockCommand| {
+        rig.harness
+            .dispatch_with_caller(
+                LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(command),
+                }),
+                phone_screen.clone(),
+            )
+            .expect("the device lock")
+    };
+    let answer = |card_id: &str, choice: &str, reply: Option<&str>| {
+        rig.harness.dispatch_with_caller(
+            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE.into(),
+                interaction_id: card_id.into(),
+                choice_id: choice.into(),
+                custom_reply: reply.map(str::to_owned),
+                passkey: None,
+                passkey_remember_minutes: None,
+            }),
+            phone_screen.clone(),
+        )
+    };
+    let refused = |result: Result<LocalDaemonResponse, crate::error::DaemonError>| matches!(result, Err(crate::error::DaemonError::MachineRequest { code, .. }) if code == "device_locked");
+
+    // Another decision waits for the person at the same time.
+    let _other = rig
+        .harness
+        .block_on_test_task(state.create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::named("vault_unlock"),
+            crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            RuntimeInteraction::for_kernel_operation(
+                "vault-unlock-2279",
+                "test:2279",
+                "PRIVATE_TITLE_2279",
+                "PRIVATE_MESSAGE_2279",
+                vec![crate::session::RuntimeInteractionChoice::new(
+                    "take_over",
+                    "Allow",
+                    "take_over",
+                    None,
+                )],
+            ),
+        ))
+        .expect("the other card");
+    lock(crate::local::LockCommand::SetPin {
+        current_pin: None,
+        new_pin: crate::local::DevicePin::new("2580"),
+    });
+    lock(crate::local::LockCommand::Lock);
+
+    let call_id = call_agent_stops_on_a_usage_limit(&rig);
+    let card_id = format!("call-hand-over-{call_id}");
+
+    // Without the lock (another client of the owner) the card is as before, with its reason.
+    let (_, open) = rig.card("call_hand_over").unwrap();
+    assert_eq!(open.id(), card_id);
+    assert!(open.message().contains("reached its usage limit until"));
+    assert!(rig.card("vault_unlock").is_some());
+
+    let LocalDaemonResponse::PersonInbox { cards, .. } =
+        crate::runtime::person_inbox::locked_call_inbox_response(&state, &phone_screen)
+            .expect("the locked screen's inbox")
+    else {
+        panic!("inbox");
+    };
+    let sent = serde_json::to_string(&cards).unwrap();
+    assert!(
+        !sent.contains("usage limit") && !sent.contains("PRIVATE_"),
+        "{sent}"
+    );
+    let [card] = cards.as_slice() else {
+        panic!("only the request to take over: {sent}");
+    };
+    let PersonInboxCardBody::NeedsYou { interaction } = &card.body else {
+        panic!("a card with buttons: {sent}");
+    };
+    assert_eq!(interaction.id(), card_id);
+    assert_eq!(interaction.message(), "Take over the call?");
+    let choices: Vec<_> = interaction.choices().iter().map(|c| c.id()).collect();
+    assert_eq!(choices, ["take_over", "decline"]);
+
+    assert!(refused(answer("vault-unlock-2279", "take_over", None)));
+    assert!(refused(answer(&card_id, "take_over", Some("words"))));
+    assert!(refused(answer(&card_id, "answer", None)));
+    answer(&card_id, "take_over", None).expect("the locked phone's own answer");
+    rig.until("the person has the call", || {
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == call_id && call.handler == CallHandler::Person)
+    });
+    assert!(rig.card("vault_unlock").is_some(), "still waits");
+}
+
 #[test]
 fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
     crate::test_support::isolated_env_test!();
