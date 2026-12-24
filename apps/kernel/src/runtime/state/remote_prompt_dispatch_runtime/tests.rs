@@ -8342,9 +8342,16 @@ mod lost_worker_run {
             if active.as_deref() == Some(fixture.successor_prompt_id.as_str()) {
                 break;
             }
+            // Only the ending has a time limit in the product. The waiting message starts after the
+            // ending is stored, which takes its time on a busy disk: it must not be forgotten.
+            let (limit, what) = if active.as_deref() == Some(fixture.dispatch.prompt_id.as_str()) {
+                (4, "the stopped turn is still open")
+            } else {
+                (20, "the waiting message has not started")
+            };
             assert!(
-                restarted.elapsed() < std::time::Duration::from_secs(4),
-                "the waiting message has not started after the restart; active is {active:?}"
+                restarted.elapsed() < std::time::Duration::from_secs(limit),
+                "{what} after the restart; active is {active:?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
