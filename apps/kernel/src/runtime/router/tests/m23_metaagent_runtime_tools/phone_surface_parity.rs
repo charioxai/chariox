@@ -209,7 +209,13 @@ async fn room_run_command_reaches_calls_contacts_notifications_and_settings_and_
 }
 
 #[test]
-fn call_request_open_to_agents_allows_reads_and_refuses_mutations() {
+fn call_request_open_to_agents_allows_reads_and_deleting_and_refuses_call_control() {
+    assert!(CallRequest {
+        command: CallCommand::Delete {
+            call_id: "call-1".into(),
+        },
+    }
+    .open_to_agents());
     assert!(CallRequest {
         command: CallCommand::History {
             before_ms: None,
@@ -688,6 +694,15 @@ async fn send_as(
     room.router.dispatch(command, request).await.unwrap()
 }
 
+/// Who may come in is read from what the kernel shows of the Room.
+async fn let_a_guest_in(room: &PhoneSurfaceRoom) {
+    let app = room.app.lock().await;
+    let mut session = app.sessions().get_session(&room.session_id).unwrap();
+    session.add_member(GUEST, None, crate::session::CollaborationLevel::Full);
+    app.sessions_mut().restore_session(session.clone());
+    app.session_state_projection_store().update(session);
+}
+
 async fn attach(room: &PhoneSurfaceRoom, who: Option<&str>) -> String {
     let attached = send_as(
         room,
@@ -983,14 +998,7 @@ async fn row_1936_an_elevated_request_from_a_guests_turn_counts_as_the_guests() 
 async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
     let room = setup_room("r1936-guest");
     keep_a_call_with_words(&room).await;
-    {
-        let app = room.app.lock().await;
-        let mut session = app.sessions().get_session(&room.session_id).unwrap();
-        session.add_member(GUEST, None, crate::session::CollaborationLevel::Full);
-        app.sessions_mut().restore_session(session.clone());
-        // Who may come in is read from what the kernel shows of the Room.
-        app.session_state_projection_store().update(session);
-    }
+    let_a_guest_in(&room).await;
     let reads = async |what: &str, words: bool| {
         let read = room.run_cmd("calls read call-1936").await;
         let text = read.payload.to_string();
@@ -1312,6 +1320,11 @@ async fn an_agent_of_another_machine_needs_its_kernels_word() {
             limit: 5,
         })
     };
+    let delete = || {
+        call(CallCommand::Delete {
+            call_id: "call-1936".into(),
+        })
+    };
     let inbox = || LocalDaemonRequest::GetPersonInbox(crate::local::GetPersonInboxRequest);
     let cards = || LocalDaemonRequest::ListInboxCards(Default::default());
     let send = |grant: &'static str, command_id: &'static str, asked: bool, request| {
@@ -1336,6 +1349,10 @@ async fn an_agent_of_another_machine_needs_its_kernels_word() {
         send(agent, "unasked-1", false, read()).await.unwrap_err(),
         "call_text_not_asked"
     );
+    assert_eq!(
+        send(agent, "unasked-5", false, delete()).await.unwrap_err(),
+        "call_delete_not_asked"
+    );
     for (id, request) in [
         ("unasked-2", history()),
         ("unasked-3", inbox()),
@@ -1354,6 +1371,12 @@ async fn an_agent_of_another_machine_needs_its_kernels_word() {
                 .await
                 .unwrap_err(),
             "call_text_only_in_chariox"
+        );
+        assert_eq!(
+            send("grant-of-a-terminal", "outside-3", asked, delete())
+                .await
+                .unwrap_err(),
+            "call_delete_only_in_chariox"
         );
         let text = send("grant-of-a-terminal", "outside-2", asked, history())
             .await
@@ -1394,7 +1417,11 @@ async fn an_agent_of_another_machine_needs_its_kernels_word() {
         .runtime_state()
         .device_services_arc()
         .set_shell_lock_for_test(true);
-    for (id, request) in [("locked-1", read()), ("locked-2", history())] {
+    for (id, request) in [
+        ("locked-1", read()),
+        ("locked-2", history()),
+        ("locked-5", delete()),
+    ] {
         assert_eq!(
             send(agent, id, true, request).await.unwrap_err(),
             "call_text_locked",
@@ -1413,6 +1440,82 @@ async fn an_agent_of_another_machine_needs_its_kernels_word() {
             "{id}: {text}"
         );
     }
+
+    // Row 1802: everything above left the call where it was; the agent whose person asks deletes it, and once more.
+    room.router
+        .runtime_state()
+        .device_services_arc()
+        .set_shell_lock_for_test(false);
+    let store = room.app.lock().await.durable_state_store();
+    assert!(store.call("call-1936").unwrap().is_some());
+    for id in ["delete-1", "delete-2"] {
+        let text = send(agent, id, true, delete()).await.unwrap();
+        assert!(text.contains("\"deleted\""), "{id}: {text}");
+        assert!(store.call("call-1936").unwrap().is_none(), "{id}");
+    }
+}
+
+/// Row 1802: the person asks their agent to delete a call, and the agent does it with its own request. Nobody else's
+/// message is enough, nor the person's while the phone is locked.
+#[tokio::test]
+async fn row_1802_an_agent_deletes_a_call_when_the_person_asks_for_it() {
+    let room = setup_room("r1802-agent-deletes");
+    keep_a_call_with_words(&room).await;
+    keep_another_call(&room, "call-stays", "Ben Kohl", 60_000, true).await;
+    let_a_guest_in(&room).await;
+    let store = room.app.lock().await.durable_state_store();
+    let refused = |answer: crate::transport::runtime_tools::RuntimeToolResult, why: &str| {
+        let text = answer.payload.to_string();
+        assert!(!answer.ok && text.contains(why), "{why}: {text}");
+        assert!(store.call("call-1936").unwrap().is_some(), "{why}");
+    };
+    let not_asked = "A call is deleted when the person asks for it";
+
+    // The turn that runs is another agent's, then a guest's.
+    refused(room.run_cmd("calls delete call-1936").await, not_asked);
+    starts_a_turn(&room, Some(GUEST), "Delete the call with Mia.").await;
+    refused(room.run_cmd("calls delete call-1936").await, not_asked);
+
+    starts_a_turn(&room, None, "Delete the call with Mia.").await;
+    let device = room.router.runtime_state().device_services_arc();
+    device.set_shell_lock_for_test(true);
+    refused(
+        room.run_cmd("calls delete call-1936").await,
+        "The phone is locked",
+    );
+    device.set_shell_lock_for_test(false);
+    for wrong in [
+        "calls delete",
+        "calls delete call-1936 '{\"all\":true}'",
+        "calls delete call-1936 '{}' more",
+    ] {
+        refused(room.run_cmd(wrong).await, "Usage: calls");
+    }
+
+    // The same answer when it was deleted before.
+    for command in ["calls delete call-1936", "calls delete call-1936"] {
+        let deleted = room.run_cmd(command).await;
+        assert!(deleted.ok, "{:?}", deleted.payload);
+        assert!(deleted.payload.to_string().contains("call-1936"));
+        assert!(store.call("call-1936").unwrap().is_none());
+    }
+    assert!(store.call_was_deleted("call-1936").unwrap());
+    let list = room.run_cmd("calls history").await.payload.to_string();
+    assert!(
+        !list.contains("call-1936") && list.contains("call-stays"),
+        "{list}"
+    );
+    assert!(!room.run_cmd("calls read call-1936").await.ok);
+    let unknown = room.run_cmd("calls delete call-unknown").await;
+    assert!(
+        !unknown.ok
+            && unknown
+                .payload
+                .to_string()
+                .contains("There is no such call"),
+        "{:?}",
+        unknown.payload
+    );
 }
 
 /// Row 1936: an agent outside Chariox, on this machine or another, is told who can read the text; so also while the

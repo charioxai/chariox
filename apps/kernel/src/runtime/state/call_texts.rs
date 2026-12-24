@@ -20,7 +20,8 @@ pub(crate) enum CallTexts {
 }
 
 impl CallTexts {
-    /// Refuses what is only words, and while the phone is locked also the call list with its names and times.
+    /// Refuses what is only words and what deletes them, and while the phone is locked also the call list with its
+    /// names and times.
     pub(crate) fn admit(self, command: &CallCommand) -> Result<(), DaemonError> {
         let (code, message) = match (self, command) {
             // First, also while locked: unlocking the phone would not help it.
@@ -28,7 +29,11 @@ impl CallTexts {
                 "call_text_only_in_chariox",
                 "The text of a call can be read by an agent in Chariox.",
             ),
-            (Self::Locked, CallCommand::Read { .. })
+            (Self::OutsideChariox { .. }, CallCommand::Delete { .. }) => (
+                "call_delete_only_in_chariox",
+                "A call can be deleted by the person, or by an agent in Chariox that the person asks.",
+            ),
+            (Self::Locked, CallCommand::Read { .. } | CallCommand::Delete { .. })
             | (
                 Self::Locked | Self::OutsideChariox { locked: true },
                 CallCommand::History { .. },
@@ -39,6 +44,10 @@ impl CallTexts {
             (Self::NotAsked, CallCommand::Read { .. }) => (
                 "call_text_not_asked",
                 "What was said on a call is for the person's own question: read it only in a turn that the person's message began.",
+            ),
+            (Self::NotAsked, CallCommand::Delete { .. }) => (
+                "call_delete_not_asked",
+                "A call is deleted when the person asks for it: delete it only in a turn that the person's message began.",
             ),
             _ => return Ok(()),
         };
