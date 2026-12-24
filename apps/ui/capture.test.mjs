@@ -185,3 +185,45 @@ test("a corner shape the capture does not know is refused", async t => {
   await loadCapture(page)
   assert.equal(await page.evaluate(captureAlone, cornerArea), "Couldn't capture this area exactly — try scrolling it into view")
 })
+
+test("a tiled window with asymmetric corners keeps the wallpaper opaque under ANGLE compositing", async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return }
+  assert.ok(executablePath)
+  const browser = await chromium.launch({
+    executablePath,
+    headless: true,
+    args: ["--disable-dev-shm-usage", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+  })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1280, height: 760 } })
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url())
+    const path = join(import.meta.dirname, "dist", url.pathname === "/terminal" ? "index.html" : url.pathname)
+    return url.origin === origin && existsSync(path) ? route.fulfill({ path }) : route.abort()
+  })
+  await page.goto(origin + "/terminal")
+  await page.locator('[data-terminal-boot="ready"]').waitFor({ state: "attached", timeout: 15_000 })
+  await page.waitForFunction(() => getComputedStyle(document.querySelector(".shell")).backgroundImage.includes("url("))
+  await page.getByText("Connect an account").waitFor()
+  await loadModules(page, 'export * from "@chariox/ui-shell/terminal-os/theme-paint"')
+  for (const id of ["original", "catppuccin-mocha", "dracula"]) {
+    if (id !== await page.evaluate(() => document.querySelector("[data-look]").dataset.look)) {
+      const wallpaper = page.waitForResponse(response => response.url().endsWith("/" + landscapeAssets(id, false).full))
+      await page.evaluate(theme => shell.paintTheme(document.querySelector("[data-look]"), theme), id)
+      await (await wallpaper).finished()
+      await page.waitForTimeout(500)
+    }
+    const screen = await page.screenshot({ caret: "initial" })
+    const transparent = await page.evaluate(async base64 => {
+      const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0))
+      const image = await createImageBitmap(new Blob([bytes]))
+      const canvas = new OffscreenCanvas(image.width, image.height), context = canvas.getContext("2d")
+      context.drawImage(image, 0, 0)
+      const data = context.getImageData(0, 0, image.width, image.height).data
+      let cleared = 0
+      for (let i = 3; i < data.length; i += 4) if (data[i] < 250) cleared++
+      return 100 * cleared / (image.width * image.height)
+    }, screen.toString("base64"))
+    assert.equal(transparent, 0, `${id} left ${transparent.toFixed(2)}% of the desktop transparent`)
+  }
+})
