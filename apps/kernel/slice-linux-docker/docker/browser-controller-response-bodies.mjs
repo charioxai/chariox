@@ -138,6 +138,11 @@ export class BrowserResponseBodies {
       }
     } else if (method === 'Network.loadingFailed') this.requests.delete(id);
   }
+  // The page is still downloading one of these addresses. Chrome answers a second read of it only after the first has ended.
+  underway(world, ...addresses) {
+    for (const entry of this.requests.values()) if (entry.sessionId === world.sessionId && addresses.some(address => entry.urls.has(address))) return true;
+    return false;
+  }
   // Row 342 F3: the stylesheets this document has finished loading, known from Network events (the browser's, not the
   // page's: a page busy with its own load does not delay the list), so their bodies can be read before the snapshot names them.
   stylesheets(world, limit = 16) {

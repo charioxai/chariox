@@ -1823,7 +1823,10 @@ export class Mirror2 {
           // The response index itself proves this exact frame/document fetched
           // the URL. A cache miss retains the existing Resource Timing/tree gate.
           if (!body) {
-            const loadedKeys = await loadedByPage(), frameMap = loadedKeys.has(entry.key) ? null : await frames();
+            const loadedKeys = await loadedByPage();
+            // The frame tree names it from the first byte on, and the reads below would wait for the last one, with the whole packet behind them.
+            if (!loadedKeys.has(entry.key) && this.host.browser?.responseBodies?.underway?.(world, entry.url, unhashedUrl)) { entry.state = 'waiting'; continue; }
+            const frameMap = loadedKeys.has(entry.key) ? null : await frames();
             if (!loadedKeys.has(entry.key) && !frameMap.has(entry.url) && !frameMap.has(unhashedUrl)) { entry.state = 'waiting'; continue; }
             const resolvedFrames = frameMap ?? await frames();
             const frameUrl = resolvedFrames.has(entry.url) ? entry.url : unhashedUrl;
