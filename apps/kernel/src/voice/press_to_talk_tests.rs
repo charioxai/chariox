@@ -309,10 +309,13 @@ async fn row_1409_pauses_do_not_count_as_the_voice_that_is_compared() {
 
 #[tokio::test(start_paused = true)]
 async fn row_1409_silence_alone_is_no_reason_to_compare_the_voice_again() {
-    let ends_just_before = [(ROOM, 500), (VOICE, 4700), (ROOM, 5000)];
-    let (last, asked, _) = slowly_compared(100, false, &ends_just_before).await;
-    assert_eq!(last.state, LockTalkState::Heard);
-    assert_eq!(asked.len(), 1, "{asked:?}");
+    // The first ends before 5 s of sound, the second before 5 s of speech.
+    for voice in [4400, 4860] {
+        let ends_just_before = [(ROOM, 500), (VOICE, voice), (ROOM, 5000)];
+        let (last, asked, _) = slowly_compared(100, false, &ends_just_before).await;
+        assert_eq!(last.state, LockTalkState::Heard);
+        assert_eq!(asked.len(), 1, "{voice} ms: {asked:?}");
+    }
 }
 
 /// Fails once, as soon as it has heard this much.
@@ -495,13 +498,16 @@ async fn a_recorder_that_ends_and_words_that_fail_are_said_plainly() {
 }
 
 /// Works like a phone: on one piece of sound after the other, for as long as measured there, and also when nobody waits
-/// for it any more. Hears the loudness of each part.
+/// for it any more. Hears the loudness of each part, and like the real recogniser nothing in a piece that begins or ends
+/// in the middle of speech.
 #[derive(Default)]
 struct Phone {
     works: Arc<tokio::sync::Mutex<()>>,
     /// How much sound each piece had, in milliseconds.
     pieces: Mutex<Vec<usize>>,
     fails: Option<usize>,
+    /// This piece comes back without words, though somebody spoke in it.
+    deaf: Option<usize>,
     /// Without the speech library: the small recogniser works once, at the end.
     small: bool,
 }
@@ -526,6 +532,21 @@ impl CallTranscriber for Phone {
             if level > 1000 && said.last() != Some(&level) {
                 said.push(level);
             }
+        }
+        let moment = SECOND_OF_SOUND / 10;
+        let abrupt = [&sound[..moment], &sound[sound.len() - moment..]]
+            .iter()
+            .any(|edge| {
+                edge.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|sample| i16::from_le_bytes(*sample).abs() > 1000)
+            });
+        if abrupt {
+            said.clear();
+        }
+        if self.deaf == Some(pieces.len() - 1) {
+            said.clear();
         }
         let words = said.iter().map(i16::to_string).collect::<Vec<_>>();
         let works = Arc::clone(&self.works);
@@ -643,7 +664,8 @@ async fn a_phone_shows_new_words_every_six_seconds_without_a_breath_and_takes_no
     assert!(news >= 4, "{news}");
     let end = Duration::from_millis(500 + 40 * 460);
     let wait = started.elapsed() - end;
-    assert!(wait < Duration::from_millis(3600), "{wait:?}");
+    // 0.1 s of it for the silence at the cuts.
+    assert!(wait < Duration::from_millis(3700), "{wait:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -679,6 +701,38 @@ async fn a_phone_that_still_works_on_an_earlier_piece_loses_no_words() {
     let (last, _, pieces, _) = on_a_phone(&start, None).await;
     assert_eq!(last.words, heard(4000..4004));
     assert!(*pieces.last().unwrap() > 2000, "{pieces:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_1409_a_piece_without_words_is_worked_out_again_with_more_sound() {
+    // Cut while the person speaks on, and ended while the last piece is, or is not yet, worked on.
+    for words in [8, 9, 10, 12, 20] {
+        for deaf in 0..4 {
+            let phone = Arc::new(Phone {
+                deaf: Some(deaf),
+                ..Phone::default()
+            });
+            let mut parts = after_a_moment(&[spoken(4000, words)]);
+            parts.push((ROOM, 5000));
+            let (last, _, _) = hear(&parts, phone.clone()).await;
+            let pieces = phone.pieces.lock().unwrap().clone();
+            assert_eq!(
+                last.words,
+                heard(4000..4000 + words),
+                "{deaf} of {pieces:?}"
+            );
+            assert!(pieces.iter().all(|ms| *ms < 11_000), "{pieces:?}");
+        }
+    }
+    // A word that is not understood is not worked on twice; the phone is done with it before the pause ends.
+    let phone = Arc::new(Phone {
+        deaf: Some(0),
+        ..Phone::default()
+    });
+    let short = [(ROOM, 500), (4000, 340), (ROOM, 5000)];
+    let (last, _, _) = hear(&short, phone.clone()).await;
+    assert_eq!(last.state, LockTalkState::NothingHeard);
+    assert_eq!(phone.pieces.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

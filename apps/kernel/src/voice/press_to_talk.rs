@@ -46,6 +46,10 @@ const NO_BREATH: usize = SECOND_OF_SOUND * 7 / 2;
 /// The quietest place is looked for in this many frames at the end of the piece, and is itself this many long.
 const LOOK_BACK: usize = 60;
 const QUIET: usize = 5;
+/// Silence added where a piece was cut without a breath, on both sides of the cut. The recogniser loses words, or the
+/// whole piece, when speech begins or ends abruptly. On 48 open recordings of about 10 s, 16.4 of 100 words were wrong
+/// without it and 6.6 with it; 3.0 when a piece without words is also worked out again, and 1.6 in one go.
+const AT_A_CUT: usize = VAD_FRAME_BYTES * 8;
 /// Silence that belongs to the piece after the breath as well, for a soft first sound.
 const SOFT_START: usize = VAD_FRAME_BYTES * 6;
 /// The first speech that says whose voice it is; what is said later is not compared. On 800 questions of 10 s by 40 people
@@ -126,12 +130,18 @@ impl<T> Drop for Early<T> {
     }
 }
 
-fn decode_words(transcriber: &Arc<dyn CallTranscriber>, heard: &[u8]) -> Early<String> {
-    let (transcriber, sound) = (Arc::clone(transcriber), heard.to_vec());
+fn decode_words(transcriber: &Arc<dyn CallTranscriber>, sound: Vec<u8>) -> Early<String> {
+    let transcriber = Arc::clone(transcriber);
     Early::start(async move {
         let words = transcriber.transcribe_16khz_pcm(&sound).await?;
         Ok(words.trim().to_owned())
     })
+}
+
+/// A piece of what was heard, with silence where it begins or ends at a cut.
+fn piece_of(heard: &[u8], from: usize, to: usize, cuts: &[usize]) -> Vec<u8> {
+    let silence = |at: usize| vec![0; if cuts.contains(&at) { AT_A_CUT } else { 0 }];
+    [silence(from), heard[from..to].to_vec(), silence(to)].concat()
 }
 
 fn joined(kept: &str, following: &str) -> String {
@@ -310,6 +320,13 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     // The words that stay, and where the sound begins that they do not stand for. `keep`: those being worked out stay
     // too, and the next piece begins there.
     let (mut kept, mut piece, mut keep) = (String::new(), 0, None);
+    // The places that were cut without a breath.
+    let mut cuts = Vec::new();
+    // `kept` and `piece` before the last piece that was kept, for when what follows a cut comes back without words.
+    let mut before = None;
+    // Somebody spoke in every piece, so one without words is worked out once more with more sound. Not for ever: a loud
+    // place may have no words at all.
+    let nothing_in = |words: &str, sound: usize| words.is_empty() && sound < 2 * NO_BREATH;
     let after_the_breath = |decoded: usize| (decoded - SOFT_START) & !1;
     let mut silence = 0;
     // Started with each pause, like the words, so that the answer does not wait for it.
@@ -335,10 +352,20 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
             read = microphone.read(&mut chunk) => read.unwrap_or(0),
             result = async { decode.as_mut().expect("checked below").result().await }, if decode.is_some() => {
                 decode = None;
-                if let Ok(so_far) = result {
+                let after_a_cut = cuts.contains(&piece) && before.is_some();
+                let again = slow && (keep.is_some() || after_a_cut);
+                let result = result.ok().filter(|words| !again || !nothing_in(words, decoded - piece));
+                if result.is_none() && keep.is_none() && after_a_cut {
+                    if let Some(earlier) = before.take() {
+                        (kept, piece) = earlier;
+                        decoded = piece;
+                    }
+                }
+                if let Some(so_far) = result {
                     understood = decoded;
                     let so_far = joined(&kept, &so_far);
                     if let Some(next) = keep {
+                        before = Some((kept, piece));
                         (kept, piece) = (so_far.clone(), next);
                     }
                     if so_far != words {
@@ -378,6 +405,8 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
                 (voiced_until, decoded, compared, understood) = (0, 0, 0, 0);
                 (decode, recognise) = (None, None);
                 (spoken, whose) = (0, None);
+                cuts.clear();
+                before = None;
                 (kept, piece, keep, silence) = (String::new(), 0, None, 0);
                 if !words.is_empty() {
                     words.clear();
@@ -424,7 +453,10 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         let in_between = !slow && heard.len() - decoded >= SECOND_OF_SOUND;
         if decode.is_none() && transcriber.early_decode() && (paused || in_between) {
             decoded = heard.len();
-            decode = Some(decode_words(&transcriber, &heard[piece..]));
+            decode = Some(decode_words(
+                &transcriber,
+                piece_of(&heard, piece, heard.len(), &cuts),
+            ));
         } else if slow
             && transcriber.early_decode()
             && decode.is_none()
@@ -433,7 +465,9 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         {
             decoded = piece + quietest(&heard[piece..]);
             keep = Some(decoded);
-            decode = Some(decode_words(&transcriber, &heard[piece..decoded]));
+            cuts.push(decoded);
+            let sound = piece_of(&heard, piece, decoded, &cuts);
+            decode = Some(decode_words(&transcriber, sound));
         }
     };
     drop(recorder);
@@ -466,18 +500,32 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     show(talk(Understanding, &words));
     let understand = async {
         if decoded < voiced_until || (decode.is_none() && understood < voiced_until) {
-            if let (Some(before), Some(next)) = (decode.as_mut(), keep) {
-                // Failed: everything after the last kept words is worked out again.
-                if let Ok(before) = before.result().await {
-                    (kept, piece) = (joined(&kept, &before), next);
+            if let (Some(last), Some(next)) = (decode.as_mut(), keep) {
+                // Failed or without words: everything after the last kept words is worked out again.
+                let last = last.result().await.ok();
+                if let Some(last) = last.filter(|words| !nothing_in(words, decoded - piece)) {
+                    let words = joined(&kept, &last);
+                    before = Some((kept, piece));
+                    (kept, piece) = (words, next);
                 }
             }
-            decode = Some(decode_words(&transcriber, &heard[piece..]));
+            decode = Some(decode_words(
+                &transcriber,
+                piece_of(&heard, piece, heard.len(), &cuts),
+            ));
         }
-        let said = match decode {
-            Some(mut last) => last.result().await.map(|last| joined(&kept, &last)),
-            None => Ok(words),
+        let mut said = match decode {
+            Some(mut last) => last.result().await,
+            None => return (Ok(words), voiced_at.elapsed()),
         };
+        if slow && cuts.contains(&piece) && said.as_ref().is_ok_and(String::is_empty) {
+            if let Some(earlier) = before {
+                (kept, piece) = earlier;
+                let sound = piece_of(&heard, piece, heard.len(), &cuts);
+                said = decode_words(&transcriber, sound).result().await;
+            }
+        }
+        let said = said.map(|last| joined(&kept, &last));
         (said, voiced_at.elapsed())
     };
     let whose = whose.unwrap_or(heard.len());
