@@ -322,3 +322,102 @@ test("Row 2278: useOverviewSwipeClose does not dismiss outside on non-cancelable
   })
   assert.equal(outsideCount, 0, "non-cancelable touchend must leave dismissal to compatibility click")
 })
+
+test("Row 2278: sibling useOutsidePressDismiss menus both close on outside touch without activating Calendar behind them", async t => {
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell variant-a"></div>`
+  document.body.append(host)
+  const shellEl = host.querySelector<HTMLElement>(".shell")!
+  const root = createRoot(shellEl)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  let closedA = 0, closedB = 0, calOpens = 0
+  function Menu({ id, anchor, onClose }: { id: string; anchor: HTMLElement; onClose: () => void }) {
+    const ref = useRef<HTMLDivElement>(null)
+    useMenuKeys(anchor, ref, onClose)
+    return <div ref={ref} role="menu" data-menu-id={id}><button type="button">Item {id}</button></div>
+  }
+  function Harness() {
+    const [openA, setOpenA] = useState(true)
+    const [openB, setOpenB] = useState(true)
+    const [anchorA, setAnchorA] = useState<HTMLButtonElement | null>(null)
+    const [anchorB, setAnchorB] = useState<HTMLButtonElement | null>(null)
+    const gridRef = useRef<HTMLDivElement>(null)
+    useFastTouchTap(gridRef, true, ".desktop-app-tile")
+    return <>
+      <div ref={gridRef} className="desktop-icon-grid">
+        <div id="cal" className="desktop-tile desktop-app-tile" role="button" tabIndex={0} onClick={() => { calOpens++ }}>Calendar</div>
+      </div>
+      <button ref={setAnchorA} type="button">A</button>
+      <button ref={setAnchorB} type="button">B</button>
+      {openA && anchorA && <Menu id="a" anchor={anchorA} onClose={() => { closedA++; setOpenA(false) }} />}
+      {openB && anchorB && <Menu id="b" anchor={anchorB} onClose={() => { closedB++; setOpenB(false) }} />}
+    </>
+  }
+
+  await act(async () => root.render(<Harness />))
+  const cal = shellEl.querySelector<HTMLElement>("#cal")!
+  assert.ok(shellEl.querySelector('[data-menu-id="a"]'))
+  assert.ok(shellEl.querySelector('[data-menu-id="b"]'))
+
+  await act(async () => {
+    cal.dispatchEvent(makePointer(window, "pointerdown", 40, 40, "touch"))
+    cal.dispatchEvent(makeTouch(window, "touchstart", cal, 40, 40, true))
+    cal.dispatchEvent(makePointer(window, "pointerup", 40, 40, "touch"))
+    const te = makeTouch(window, "touchend", cal, 40, 40, true)
+    cal.dispatchEvent(te)
+    assert.equal(te.defaultPrevented, true)
+  })
+  assert.equal(closedA, 1, "first open menu must close")
+  assert.equal(closedB, 1, "sibling open menu must also close, not be stranded by stopImmediatePropagation")
+  assert.equal(shellEl.querySelector('[data-menu-id="a"]'), null)
+  assert.equal(shellEl.querySelector('[data-menu-id="b"]'), null)
+  assert.equal(calOpens, 0, "Calendar tile behind sibling menus must never open")
+})
+
+test("Row 2278: stale outside press never hijacks a subsequent keyboard click inside the menu", async t => {
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell variant-a"></div>`
+  document.body.append(host)
+  const shellEl = host.querySelector<HTMLElement>(".shell")!
+  const root = createRoot(shellEl)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  let closes = 0, itemClicks = 0
+  function Menu({ anchor, onClose }: { anchor: HTMLElement; onClose: () => void }) {
+    const ref = useRef<HTMLDivElement>(null)
+    useMenuKeys(anchor, ref, onClose)
+    return <div ref={ref} role="menu"><button type="button" id="menu-item" onClick={() => { itemClicks++ }}>Choose</button></div>
+  }
+  function Harness() {
+    const [open, setOpen] = useState(true)
+    const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null)
+    return <>
+      <div id="outside">Outside</div>
+      <button ref={setAnchor} type="button">Anchor</button>
+      {open && anchor && <Menu anchor={anchor} onClose={() => { closes++; setOpen(false) }} />}
+    </>
+  }
+
+  await act(async () => root.render(<Harness />))
+  const outside = shellEl.querySelector<HTMLElement>("#outside")!
+  const item = shellEl.querySelector<HTMLButtonElement>("#menu-item")!
+
+  // Outside press whose non-cancelable touchend emits no compatibility click leaves press pending.
+  await act(async () => {
+    outside.dispatchEvent(makePointer(window, "pointerdown", 40, 40, "touch"))
+    outside.dispatchEvent(makeTouch(window, "touchstart", outside, 40, 40, false))
+    outside.dispatchEvent(makePointer(window, "pointerup", 40, 40, "touch"))
+    outside.dispatchEvent(makeTouch(window, "touchend", outside, 40, 40, false))
+  })
+  assert.equal(closes, 0)
+
+  // Keyboard/programmatic click (detail === 0) on an item inside the menu must activate it, not dismiss or swallow it.
+  await act(async () => {
+    item.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }))
+  })
+  assert.equal(itemClicks, 1, "keyboard click inside menu must reach the menu item")
+  assert.equal(closes, 0, "stale outside press must not dismiss the menu on an inside keyboard click")
+})
