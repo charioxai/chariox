@@ -129,14 +129,14 @@ fn call_mark_missed_seen_and_missed_count_round_trip() {
 }
 
 #[test]
-fn deleting_a_call_round_trips_and_only_the_person_may_ask_for_it() {
+fn deleting_a_call_round_trips_and_an_agent_may_send_it() {
     let request = serde_json::json!({"Call": {"command": {"op": "delete", "call_id": "call-1"}}});
     let parsed: crate::local::LocalDaemonRequest = serde_json::from_value(request.clone()).unwrap();
     assert_eq!(serde_json::to_value(&parsed).unwrap(), request);
     let crate::local::LocalDaemonRequest::Call(call) = parsed else {
         panic!("a call request");
     };
-    assert!(!call.open_to_agents());
+    assert!(call.open_to_agents());
 
     let answer = serde_json::json!({"event": "deleted", "call_id": "call-1"});
     let parsed: crate::local::CallResult = serde_json::from_value(answer.clone()).unwrap();

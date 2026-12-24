@@ -180,7 +180,7 @@ fn wrap_kernel_request(
 }
 
 fn parse_calls(rest: &[String]) -> Result<Value, DaemonError> {
-    let usage = "Usage: calls <history|read|status> [arg] ['<json>'] (optional kernel in JSON). Active call actions use chariox.call.* tools.";
+    let usage = "Usage: calls <history|read|delete|status> [arg] ['<json>'] (optional kernel in JSON). Active call actions use chariox.call.* tools.";
     let action = rest.first().map(String::as_str).unwrap_or("history");
     match action {
         "status" => {
@@ -260,6 +260,25 @@ fn parse_calls(rest: &[String]) -> Result<Value, DaemonError> {
             wrap_kernel_request(
                 LocalDaemonRequest::Call(CallRequest {
                     command: CallCommand::Read { call_id, after_seq },
+                }),
+                kernel,
+                usage,
+            )
+        }
+        "delete" => {
+            let call_id = rest
+                .get(1)
+                .filter(|id| rest.len() <= 3 && !id.trim().is_empty() && !id.starts_with('{'))
+                .ok_or_else(|| invalid(usage))?
+                .clone();
+            let mut obj = parse_optional_json(rest.get(2).map(String::as_str), usage)?;
+            let kernel = obj.remove("kernel");
+            if !obj.is_empty() {
+                return Err(invalid(usage));
+            }
+            wrap_kernel_request(
+                LocalDaemonRequest::Call(CallRequest {
+                    command: CallCommand::Delete { call_id },
                 }),
                 kernel,
                 usage,
