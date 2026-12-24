@@ -4,7 +4,9 @@
 use super::*;
 use crate::local::MachineLogin;
 use crate::managed_bootstrap::MAX_PROVIDER_ACCOUNTS;
-use crate::runtime::provider_account_portability::{all_owner_accounts, login_owner};
+use crate::runtime::provider_account_portability::{
+    all_owner_accounts, login_owner, omitted_claude_accounts,
+};
 
 impl KernelRuntimeState {
     /// The named logins by account id, once each and in one order. A name may be the id, the
@@ -61,6 +63,21 @@ impl KernelRuntimeState {
         let Some(unknown) = named.iter().find(|login| !known.contains(login)) else {
             return Ok(named);
         };
+        // Signed in, but with a normal Claude sign-in: it exists and cannot be copied.
+        let stays = omitted_claude_accounts(self.provider_account_profile_registry(), &owner)?;
+        if unknown.provider == "claude"
+            && stays
+                .iter()
+                .any(|profile| profile.profile_id == unknown.account_profile)
+        {
+            return Err(acquisition_error(
+                "invalid_request",
+                &format!(
+                    "The login {} is a normal Claude sign-in, and those are not copied to a machine. Create a Claude setup token for it in Provider Accounts first. Nothing was ordered",
+                    login_reference(unknown)
+                ),
+            ));
+        }
         let known = if known.is_empty() {
             "it has none".to_owned()
         } else {
