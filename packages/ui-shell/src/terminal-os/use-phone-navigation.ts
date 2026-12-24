@@ -5,7 +5,7 @@ import { activeTabForFrame, tabsForFrame, type WindowFrame } from "@chariox/term
 
 const attributes = ["data-phone-service-menu", "data-phone-section", "data-machines-tab", "data-center-tab", "data-room-panel", "data-room-agent", "data-room-action", "data-settings-section", "data-terminal-tab", "data-files-view-toggle", "data-files-tab", "data-tab-id"]
 const selector = attributes.map(attr => `button[${attr}]`).join(",")
-export type PhoneChoice = { attribute: string; value: string; id: string; tabId?: string; label: string; selected: boolean; open: () => void }
+export type PhoneChoice = { attribute: string; value: string; id: string; tabId?: string; label: string; selected: boolean; open: () => void; remove?: { label: string; run: () => void } }
 const serviceMarkers = "[data-phone-service-subtitle],button[data-phone-service-back],button[data-phone-service-forward],button[data-phone-service-action]"
 /** An action a window hands to the shell's Window menu because it draws its own header (the Browser's Tabs and Reload). */
 export type PhoneServiceAction = { label: string; disabled: boolean; run: () => void }
@@ -157,6 +157,8 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
           if (button.disabled || button.getAttribute("aria-disabled") === "true" || source.contains(button.closest("[inert]"))) continue
           if (choiceAttr !== undefined) {
             const value = button.getAttribute(choiceAttr)!
+            // The narrow Room bar does not show an opened view's own "Close" button; the Room menu lists it instead.
+            const closer = choiceAttr === "data-room-panel" ? button.closest(".room-view-closable")?.querySelector<HTMLButtonElement>("[data-action='close-room-view']") : undefined
             nextButtons.push(button)
             next.push({
               attribute: choiceAttr,
@@ -165,6 +167,7 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
               label: readButtonLabel(button),
               selected: button.getAttribute("aria-current") === "true" || button.getAttribute("aria-selected") === "true",
               open: () => button.click(),
+              ...(closer ? { remove: { label: readButtonLabel(closer), run: () => closer.click() } } : {}),
             })
           }
           if (windowActionValue !== null) {

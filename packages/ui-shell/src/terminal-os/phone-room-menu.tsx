@@ -63,6 +63,8 @@ export const PhoneRoomMenu = memo(function PhoneRoomMenu({ choices, close, close
             : <PhoneLocalButton data-phone-local="room-menu-item" {...props}>{choice.label}</PhoneLocalButton>}
           {choice.tabId && <ActionControl action="tab.close"><button type="button" role="menuitem" className="nav-row" aria-label={`Close ${choice.label} tab`}
             onClick={() => { close(); closeTab(choice.tabId!) }}>Close {choice.label} tab</button></ActionControl>}
+          {choice.remove && <ActionControl action="room.view_remove"><button type="button" role="menuitem" className="nav-row"
+            onClick={() => { close(); choice.remove!.run() }}>{choice.remove.label}</button></ActionControl>}
         </Fragment>
       })}
     </div>
