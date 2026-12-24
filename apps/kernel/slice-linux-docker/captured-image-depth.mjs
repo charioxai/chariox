@@ -11,6 +11,10 @@ import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 
 export const MAX_CAPTURED_IMAGE_LAYERS = 100
+// The most layers the slice image itself may have. A machine made from an image at
+// the limit above is exported and imported whole at every backup and save, so the
+// image must stay well below it.
+export const MAX_BUILT_IMAGE_LAYERS = 90
 
 export function captureNeedsFlatten(parentLayerCount, maxLayers = MAX_CAPTURED_IMAGE_LAYERS) {
   if (!Number.isSafeInteger(parentLayerCount) || parentLayerCount < 1) {

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 
+import { MAX_BUILT_IMAGE_LAYERS } from '../apps/kernel/slice-linux-docker/captured-image-depth.mjs';
 import { ARCHIVE, DESCRIPTOR, SCHEMA, exportSliceImage, validateSliceImage } from './slice-image-archive.mjs';
 
 const revision = `sha256:${'e'.repeat(64)}`;
@@ -13,11 +14,11 @@ const layers = [`sha256:${'1'.repeat(64)}`, `sha256:${'2'.repeat(64)}`];
 const saved = Buffer.from('docker save output\n'.repeat(5000));
 
 // A Docker that knows one image: inspect reports its labels and layers, save streams fixed bytes.
-async function fakeDocker(root, labels = { 'io.chariox.runtime-source-revision': revision, 'io.chariox.relay-peer-protocol-version': '128' }) {
+async function fakeDocker(root, labels = { 'io.chariox.runtime-source-revision': revision, 'io.chariox.relay-peer-protocol-version': '128' }, rootfs = layers) {
   await writeFile(join(root, 'saved.bin'), saved);
   await writeFile(join(root, 'docker'), `#!/usr/bin/env node
 const args = process.argv.slice(2);
-if (args[0] === 'image' && args[1] === 'inspect') console.log(JSON.stringify([{ Id: 'sha256:' + 'c'.repeat(64), Architecture: 'amd64', Config: { Labels: ${JSON.stringify(labels)} }, RootFS: { Layers: ${JSON.stringify(layers)} } }]));
+if (args[0] === 'image' && args[1] === 'inspect') console.log(JSON.stringify([{ Id: 'sha256:' + 'c'.repeat(64), Architecture: 'amd64', Config: { Labels: ${JSON.stringify(labels)} }, RootFS: { Layers: ${JSON.stringify(rootfs)} } }]));
 else if (args[0] === 'tag') {}
 else if (args[0] === 'save') { if (args[1] !== 'sha256:' + 'c'.repeat(64)) { console.error('export must save the inspected immutable image ID'); process.exit(3); } process.stdout.write(require('node:fs').readFileSync(${JSON.stringify(join(root, 'saved.bin'))})); }
 else { console.error('unexpected ' + args.join(' ')); process.exit(2); }
@@ -54,4 +55,14 @@ test('export refuses an image the provisioner did not build', async (context) =>
   context.after(() => rm(root, { recursive: true, force: true }));
   await fakeDocker(root, { 'io.chariox.runtime-source-revision': 'unknown', 'io.chariox.relay-peer-protocol-version': '128' });
   await assert.rejects(exportSliceImage('chariox-slice-linux:0.1.0', join(root, 'out')), /no runtime source revision label/);
+});
+
+test('export refuses an image with so many layers that each backup would write the whole machine', async (context) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'chariox-slice-image-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const deep = count => Array.from({ length: count }, (_, index) => `sha256:${index.toString(16).padStart(64, '0')}`);
+  await fakeDocker(root, undefined, deep(MAX_BUILT_IMAGE_LAYERS + 1));
+  await assert.rejects(exportSliceImage('chariox-slice-linux:0.1.0', join(root, 'out')), /has 91 layers, at most 90 are allowed/);
+  await fakeDocker(root, undefined, deep(MAX_BUILT_IMAGE_LAYERS));
+  await exportSliceImage('chariox-slice-linux:0.1.0', join(root, 'out'));
 });

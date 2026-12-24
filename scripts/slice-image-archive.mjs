@@ -10,6 +10,7 @@
 // release-bundle.mjs assemble ships both inside the signed manifest; the installed
 // provisioner verifies them again before `docker load` (released-slice-image.py).
 import { spawnSync } from 'node:child_process';
+import { MAX_BUILT_IMAGE_LAYERS } from '../apps/kernel/slice-linux-docker/captured-image-depth.mjs';
 import { spawnOwned } from '../apps/kernel/slice-linux-docker/owned-process-signals.mjs';
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -39,6 +40,8 @@ function inspectImage(image) {
   if (!/^sha256:[a-f0-9]{64}$/.test(inspected.Id ?? '') || !Array.isArray(inspected.RootFS?.Layers)
       || !inspected.RootFS.Layers.length || inspected.RootFS.Layers.some(layer => !/^sha256:[a-f0-9]{64}$/.test(layer)))
     fail(`${image} has no complete image identity and layer list`);
+  if (inspected.RootFS.Layers.length > MAX_BUILT_IMAGE_LAYERS)
+    fail(`${image} has ${inspected.RootFS.Layers.length} layers, at most ${MAX_BUILT_IMAGE_LAYERS} are allowed: join steps in the final stage of its Dockerfile, or every backup of a machine made from it writes the whole machine`);
   const labels = inspected.Config?.Labels ?? {};
   const revision = labels['io.chariox.runtime-source-revision'];
   const protocol = labels['io.chariox.relay-peer-protocol-version'];
