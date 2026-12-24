@@ -850,7 +850,7 @@ export class Mirror2 {
         const packet = await observe();
         if (place.givenBack) stream.late = { packet };
         return packet;
-      } catch (error) { if (place.givenBack && !signal?.aborted) stream.late = { error }; throw error; }
+      } catch (error) { if (place.givenBack && !signal?.aborted && error !== MIRROR_YIELD) stream.late = { error }; throw error; }
     };
     const once = () => { const segment = stream.chain.then(step); stream.chain = segment.catch(() => {}); return segment; };
     const answered = (async () => { for (;;) { try { return await once(); } catch (error) { if (error !== MIRROR_YIELD) throw error; } } })();
@@ -876,7 +876,12 @@ export class Mirror2 {
     if (late.error) return late; // what failed has already said that the next copy is a new one
     const { packet } = late, tab = this.host.tabs?.get(stream.tab_id), layoutKey = this.layoutKey(stream.tab_id);
     if (packet.sequence === stream.issued && command.after_sequence < packet.sequence && this.kept(stream, command.generation) && tab.document_id === stream.document_id
-      && stream.policy === this.host.protection && (stream.layoutKey ?? layoutKey) === layoutKey) return late;
+      && stream.policy === this.host.protection && (stream.layoutKey ?? layoutKey) === layoutKey) {
+      // A flush wants the page as it is now (an input went to it just before), not as it was when the late delivery began. It gets a
+      // new one; the viewer sees that one is missing before it and has the late one sent again, like any lost packet.
+      return command.flush ? null : late;
+    }
+    if (command.after_sequence === packet.sequence) return null; // the viewer has it already
     stream.resetAt = Math.max(stream.resetAt ?? 0, stream.issued + 1);
     return null;
   }
@@ -1439,6 +1444,7 @@ export class Mirror2 {
     if (!entry) return null;
     this.service.require(command.subscription_id, scope, command.generation);
     this.host.timing?.('mirror2_resend', timestamp());
+    if (stream.late?.packet?.sequence === next) stream.late = null; // this was it: there is no second one to deliver
     return entry.wire;
   }
   // Protocol 489: the body (without media) deflates in the subscription's

@@ -1725,6 +1725,27 @@ test('row 2285: a credit whose time ended behind another one asks the page nothi
  f.seen.takes = 0; const next = await f.credit(1); assert.equal(next.ops?.[0]?.text, 'change 1'); assert.equal((await f.credit(2)).ops?.[0]?.text, 'change 2');
  assert.equal(f.seen.snapshots, 0, 'no new copy');
 });
+const heldFixture = async () => { const f = lateFixture(); await Promise.all([f.credit(1), f.credit(1)]); await f.stream.chain; assert.equal(f.stream.late?.packet?.sequence, 3); f.seen.takes = 0; return f; };
+test('row 2285: a late delivery that a resend brought already is not waited for again and costs no new copy', async () => {
+ const f = await heldFixture(); assert.equal((await f.credit(2, { resend: true })).ops?.[0]?.text, 'change 2');
+ const next = await f.credit(3); assert.equal(next.sequence, 4); assert.equal(next.reset, undefined); assert.equal(next.ops?.[0]?.text, 'change 3'); assert.equal(f.seen.snapshots, 0);
+ // The same when the viewer has it by any other way.
+ const g = await heldFixture(), other = await g.credit(3); assert.equal(other.reset, undefined); assert.equal(other.sequence, 4); assert.equal(g.seen.snapshots, 0);
+});
+test('row 2285: a flush brings the page as it is now, never the late delivery, which follows as a lost packet', async () => {
+ const f = await heldFixture(), flush = await f.credit(2, { flush: true });
+ assert.equal(flush.sequence, 4); assert.equal(flush.ops?.[0]?.text, 'change 3', 'drained after the flush was asked');
+ assert.equal((await f.credit(2, { resend: true })).ops?.[0]?.text, 'change 2'); assert.equal(f.seen.snapshots, 0);
+ const g = await heldFixture(); g.stream.late = { error: Object.assign(new Error('busy'), { code: 'browser_cdp_timeout' }) }; assert.equal((await g.credit(2, { flush: true })).code, 'browser_cdp_timeout', 'a failed delivery is still told');
+});
+// What a credit throws to itself when it steps aside: caught from one that does.
+const steppedAside = async () => { const f = lateFixture(); let thrown; const chain = f.stream.chain; f.seen.takes = 0; f.stream.regionWaiting = 1; f.stream.chain = { then: step => { const run = chain.then(step); run.catch(error => { thrown = error; f.stream.regionWaiting = 0; }); return run; } }; await f.credit(1, { wait_ms: 200 }); assert.equal(thrown?.code, 'mirror_yield'); return thrown; };
+test('row 2285: a credit that steps aside for a region after it was answered leaves nothing for the next one', async () => {
+ const f = lateFixture(); let answer; f.mirror.packet = () => new Promise((_, reject) => { answer = reject; });
+ const first = f.credit(1); await new Promise(resolve => setTimeout(resolve, 5)); [...f.stream.queued][0].end(); assert.equal((await first).ops, undefined);
+ delete f.mirror.packet; f.seen.takes = 0; answer(await steppedAside()); await f.stream.chain;
+ assert.ok(!f.stream.late); assert.equal((await f.credit(1)).ops?.[0]?.text, 'change 1');
+});
 test('row 2285: a flush that outlasts its time is told that the page is busy, and its delivery still arrives', async () => {
  const f = lateFixture(); f.seen.takes = 500;
  const [first, flush] = await Promise.all([f.credit(1), f.credit(1, { flush: true })]);
