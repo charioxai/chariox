@@ -1668,6 +1668,52 @@ test('MP-08/MP-10/MP-11 a credit queued behind a stuck one spends its own deadli
  assert.ok(performance.now() - started < 250, `the queued credit ends with the first one's deadline, not a full deadline later: ${Math.round(performance.now() - started)} ms`);
 });
 
+// Row 2285: while YouTube loads, one delivery takes 4 to 6 s. A credit that had waited behind another one ran out of time during its
+// own delivery; that was dropped shortly before its end, and the whole page was copied, sent and built again, up to three times.
+const lateFixture = () => {
+ const { mirror, stream, world } = busyFixture({ issued: 1, acked: 1, document_id: 'D1', resetAt: 1 });
+ stream.policy = mirror.host.protection; mirror.busyMs = 700; mirror.creditSlackMs = 200;
+ const seen = { snapshots: 0, drains: 0, takes: 650 };
+ mirror.evaluate = async (_, expression) => {
+  if (expression === 'm.snapshot()') { seen.snapshots++; return SNAPSHOT; }
+  if (!expression.includes('drain')) return { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0] };
+  const n = ++seen.drains; await new Promise(resolve => { if (seen.takes !== Infinity) setTimeout(resolve, seen.takes); });
+  return { ops: [{ op: 'text', id: 'n1', text: `change ${n}` }], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, pressed: 0 };
+ };
+ const credit = (after_sequence, more = {}) => mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence, wait_ms: 0, ...more }, 'scope').catch(error => error);
+ return { mirror, stream, world, seen, credit };
+};
+test('row 2285: a delivery that outlasts the credit it was built for goes to the next credit; the page is not copied again', async () => {
+ const { stream, seen, credit } = lateFixture(), started = performance.now();
+ const [first, second] = await Promise.all([credit(1), credit(1)]);
+ assert.equal(first.ops?.[0]?.text, 'change 1');
+ assert.equal(second.code, undefined, 'not an error: nothing is wrong with the page'); assert.equal(second.sequence, 1); assert.equal(second.ops, undefined);
+ assert.ok(performance.now() - started < 1250, 'the queued credit is answered at its own deadline');
+ const third = await credit(2);
+ assert.equal(third.sequence, 3); assert.equal(third.reset, undefined); assert.equal(third.ops?.[0]?.text, 'change 2');
+ assert.equal(seen.snapshots, 0, 'the page is not copied again'); assert.equal(seen.drains, 2, 'and nothing is asked twice');
+ seen.takes = 0; const fourth = await credit(3); assert.equal(fourth.sequence, 4); assert.equal(fourth.ops?.[0]?.text, 'change 3'); assert.equal(stream.late, null);
+});
+test('row 2285: a late delivery never reaches a viewer it no longer describes the page for', async () => {
+ await Promise.all([
+  ['another protection', ({ mirror }) => { mirror.host.protection = { ...mirror.host.protection }; }, {}],
+  ['a revoked protection', ({ mirror, stream }) => { mirror.invalidate(stream); }, {}],
+  ['a viewer that starts again', () => {}, { after_sequence: 0 }],
+ ].map(async ([what, change, more]) => {
+  const f = lateFixture(); await Promise.all([f.credit(1), f.credit(1)]); await f.stream.chain; assert.ok(f.stream.late, `${what}: a delivery is held`);
+  f.seen.takes = 0; change(f); const next = await f.credit(2, more);
+  assert.equal(next.reset, true, `${what}: a new copy`); assert.ok(!JSON.stringify(next).includes('change 2'), `${what}: nothing of the held delivery`); assert.equal(f.seen.snapshots, 1); assert.ok(!f.stream.late);
+ }));
+});
+test('row 2285: a viewer that lost an earlier packet gets that one before the late delivery', async () => {
+ const f = lateFixture(); await Promise.all([f.credit(1), f.credit(1)]); await f.stream.chain;
+ assert.equal((await f.credit(1, { resend: true })).sequence, 2); assert.equal((await f.credit(2)).sequence, 3); assert.equal(f.seen.snapshots, 0);
+});
+test('row 2285: a page that hangs still ends the credit as a busy page, and the next credit copies it anew', async () => {
+ const f = lateFixture(); f.seen.takes = Infinity; const started = performance.now();
+ assert.equal((await f.credit(1)).code, 'browser_cdp_timeout'); assert.ok(performance.now() - started < 1400); assert.equal(f.stream.resetAt, f.stream.issued + 1);
+});
+
 // r67 (review #1016 @5947a7dad P2): a waiting image keeps its retry for the load count it was last attempted at. A font
 // that fills the packet budget at the new count must not spend the image's retry without attempting it.
 test('MP-10: a waiting image is retried after a font filled the packet budget at the new load count', async () => {

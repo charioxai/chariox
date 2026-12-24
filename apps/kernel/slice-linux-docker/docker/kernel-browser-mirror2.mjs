@@ -685,7 +685,7 @@ export class Mirror2 {
     return unpackObserverSheets(json ? JSON.parse(reply.result.value) : reply.result.value);
   }
   // A closed subscription's observers stop (best effort: a gone world has none).
-  // MP-11: nothing built under the old protection (early packet, cached replies, resend history) reaches the viewer.
+  // MP-11: nothing built under the old protection (early or late packet, cached replies, resend history) reaches the viewer.
   // Protocol 560/168: the page size a packet describes (and the layout changes seen, so A->B->A differs); a stream whose last packet described another one resets.
   layoutKey(tabId) { const size = this.host.pageSize?.(tabId); return size ? `${size.width}x${size.height}#${this.host.layoutRevision?.(tabId) ?? 0}` : ''; }
   // The observation consumed the page's pending changes: a refused packet retires the stream base. The stream's layout key
@@ -697,7 +697,7 @@ export class Mirror2 {
   }
   // Row 486: the page or one of its attached child frames plays a video or audio element (muted or not).
   mediaPlaying(stream, source) { return source?.media_playing === true || [...(stream.frames?.values() ?? [])].some(entry => entry.playing === true); }
-  invalidate(stream) { stream.policy = null; stream.early = null; stream.replies = null; stream.history = null; stream.historyBytes = 0; stream.resources.clear(); }
+  invalidate(stream) { stream.policy = null; stream.early = null; stream.late = null; stream.replies = null; stream.history = null; stream.historyBytes = 0; stream.resources.clear(); }
   dispose(stream) {
     if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
     this.regions.retireStream(stream);
@@ -814,7 +814,15 @@ export class Mirror2 {
     const hurry = stream.hurry;
     // The credit's own clock starts here: waiting behind an earlier credit of the subscription spends it too.
     const hard = arrival + Math.min(wait + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS), KERNEL_CONTROLLER_DEADLINE_MS - 1000);
-    const build = () => resend && this.lost(stream, command, scope, true) || this.packet(stream, command, scope, signal, Math.min(arrival + 3 * wait, Date.now() + wait), hurry, hard);
+    // Row 426: a region operation (a lease check, once per region video frame) waits on this chain. A plain credit with nothing
+    // to send steps aside for it (no packet, no sequence spent) and queues again behind it; the viewer's own urgent credits
+    // (reset, resend, flush) are answered as before.
+    const plain = command.after_sequence > 0 && !resend && !command.flush;
+    const place = { queued: true, givenBack: false, end: null, limit: 0 };
+    // Row 2285: a plain credit's clock ends its answer, not the delivery it waits for. The delivery has the same time from its own
+    // start; a finished one whose credit was answered meanwhile goes to the next credit. It used to be dropped with everything the
+    // page had handed over for it, and the whole page was copied, sent and built again, on a page that was already too busy.
+    const build = () => resend && this.lost(stream, command, scope, true) || this.packet(stream, command, scope, signal, Math.min(arrival + 3 * wait, Date.now() + wait), hurry, place.limit);
     // A live resize can land while a packet is observed: that packet describes the old size. The viewer gets the
     // reset at the new size on this same credit instead of an error that retires its mirror mid-drag. A drag can
     // retire each replacement too, so keep observing until the credit's own deadline or cancellation.
@@ -822,19 +830,19 @@ export class Mirror2 {
     // goes on with the new document (its preview or reset) instead of an error the viewer would answer by ending the subscription.
     const observe = async () => {
       for (;;) {
-        try { return await build(); } catch (error) { if (!(LAYOUT_MOVED.test(error?.message ?? '') || error?.code === 'stale_document_reference') || signal?.aborted || Date.now() >= hard) throw error; }
+        try { return await build(); } catch (error) { if (!(LAYOUT_MOVED.test(error?.message ?? '') || error?.code === 'stale_document_reference') || signal?.aborted || Date.now() >= place.limit) throw error; }
       }
     };
-    // Row 426: a region operation (a lease check, once per region video frame) waits on this chain. A plain credit with nothing
-    // to send steps aside for it (no packet, no sequence spent) and queues again behind it; the viewer's own urgent credits
-    // (reset, resend, flush) are answered as before.
-    const plain = command.after_sequence > 0 && !resend && !command.flush;
-    const place = { queued: true, givenBack: false, end: null };
-    const step = () => {
+    const step = async () => {
       if (place.givenBack) return null;
-      if (plain && stream.regionWaiting > 0 && Date.now() < arrival + wait) return Promise.reject(MIRROR_YIELD);
+      const late = this.takeLate(stream, command, scope);
+      if (late) { place.queued = false; return late; }
+      if (plain && stream.regionWaiting > 0 && Date.now() < arrival + wait) throw MIRROR_YIELD;
       place.queued = false;
-      return observe();
+      place.limit = plain ? Math.max(hard, Date.now() + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS)) : hard;
+      const packet = await observe();
+      if (place.givenBack) stream.late = packet;
+      return packet;
     };
     const once = () => { const segment = stream.chain.then(step); stream.chain = segment.catch(() => {}); return segment; };
     const answered = (async () => { for (;;) { try { return await once(); } catch (error) { if (error !== MIRROR_YIELD) throw error; } } })();
@@ -843,10 +851,27 @@ export class Mirror2 {
       const queue = stream.queued ??= new Set(); queue.add(place);
       const settled = this.noteAsked(stream, place);
       const own = { wire: 2, sequence: command.after_sequence }; // the packet this viewer already has: nothing new, and no sequence spent
-      run = Promise.race([answered, new Promise(resolve => { place.end = () => { place.givenBack = true; resolve(own); }; })]).finally(() => { queue.delete(place); settled(); });
+      run = Promise.race([answered, new Promise(resolve => { place.end = () => { place.givenBack = true; resolve(own); }; })]).finally(() => { clearTimeout(timer); queue.delete(place); settled(); });
+      // A delivery that ends with this credit's clock still says itself that the page is busy.
+      const timer = setTimeout(() => { if (place.queued || place.limit > hard) place.end(); }, Math.max(0, hard - Date.now()));
     }
     if (replayKey) { const entry = { run, done: false }; run.finally(() => { entry.done = true; }).catch(() => {}); (stream.replies ??= new Map()).set(replayKey, entry); if (stream.replies.size > 8) stream.replies.delete(stream.replies.keys().next().value); }
     return run;
+  }
+  // Row 2285: the delivery that outlasted its credit, for the first credit after it, whichever kind that is. Only while it still
+  // describes this viewer's page: another document, protection or layout, or a viewer that starts again, needs a new copy.
+  takeLate(stream, command, scope) {
+    const packet = stream.late;
+    // A viewer that asks for an earlier packet it lost gets that one first.
+    if (!packet || command.resend === true && command.after_sequence > 0 && command.after_sequence + 1 !== packet.sequence) return null;
+    stream.late = null;
+    if (command.after_sequence === 0) return null;
+    this.service.require(command.subscription_id, scope, command.generation);
+    const tab = this.host.tabs?.get(stream.tab_id), layoutKey = this.layoutKey(stream.tab_id);
+    if (packet.sequence === stream.issued && command.after_sequence < packet.sequence && this.kept(stream, command.generation) && tab.document_id === stream.document_id
+      && stream.policy === this.host.protection && (stream.layoutKey ?? layoutKey) === layoutKey) return packet;
+    stream.resetAt = Math.max(stream.resetAt ?? 0, stream.issued + 1);
+    return null;
   }
   kept(stream, generation) {
     const stored = this.host.tabs?.get(stream.tab_id), world = stream.world, browser = this.host.browser;
