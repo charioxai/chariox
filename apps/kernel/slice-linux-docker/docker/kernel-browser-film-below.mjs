@@ -65,12 +65,16 @@ export class FilmBelow {
   if(!this.current()||age>=VERIFIED_MS+LATE_MS){this.end('not_current');return;}
   if(!this.checking&&this.now()-this.lastCheck>=CHECK_MS){
    this.checking=true;this.lastCheck=this.now();
-   void this.verified().then(ok=>{this.checking=false;if(!ok)this.end('not_current');else if(!this.ended){const late=this.now()-this.lastVerified>=VERIFIED_MS;this.lastVerified=this.now();if(late)this.renew();}},()=>{this.checking=false;this.end('not_current');});
+   void this.verified().then(ok=>{this.checking=false;if(!ok)this.end('not_current');else if(!this.ended){this.lastVerified=this.now();this.renew();}},()=>{this.checking=false;this.end('not_current');});
   }
-  if(age<VERIFIED_MS)this.permit();
+  this.permit();
  }
- // By the wall clock, which the worker reads too: performance.now() stands still while a phone sleeps.
- permit(){this.worker.notify({film_allow:{generation:this.generation,until_ms:Date.now()+PERMISSION_MS}},true);}
+ // Never longer than the last check counts, whoever asks. By the wall clock, which the worker reads too:
+ // performance.now() stands still while a phone sleeps.
+ permit(){
+  const left=Math.min(PERMISSION_MS,this.lastVerified+VERIFIED_MS-this.now());
+  if(left>0)this.worker.notify({film_allow:{generation:this.generation,until_ms:Date.now()+left}},true);
+ }
  // The worker says that the film's first picture is on its way to the glass, or that the screen is gone.
  news(shown){if(shown)this.shown?.();else this.end('screen_gone');}
  // The page wants its own pictures: the stream wakes now, the film goes when the page has one (its second call) or soon.

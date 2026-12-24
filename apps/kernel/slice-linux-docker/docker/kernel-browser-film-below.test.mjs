@@ -192,6 +192,19 @@ test('row 1363 a check that is only late lets the last picture stand, and the fi
  }finally{await r.close();}
 });
 
+test('row 1363 no permission reaches beyond the time a check counts, also when an encoder ends meanwhile',async()=>{
+ const r=rig(),allows=()=>r.log.filter(entry=>entry.film_allow).map(entry=>entry.film_allow);
+ try{
+  assert.deepEqual(await r.ask({spot,screen}),{film:true});
+  let answer;r.source.occluded=()=>new Promise(resolve=>{answer=()=>resolve(false);});
+  await delay(650);const film=r.stream.film,checked=Date.now()-(performance.now()-film.lastVerified);
+  for(const {until_ms} of allows())assert.ok(until_ms<=checked+400+5,`a permission ends ${Math.round(until_ms-checked)} ms after the last check`);
+  const given=allows().length;film.generation=++r.worker.generation;film.permit();
+  assert.equal(allows().length,given,'an encoder that ends while the check is late brings no new permission');
+  answer();await delay(20);assert.ok(allows().length>given,'the answer does');
+ }finally{await r.close();}
+});
+
 test('row 1363 a check that never answers ends the film after a moment',async()=>{
  const r=rig();
  try{
