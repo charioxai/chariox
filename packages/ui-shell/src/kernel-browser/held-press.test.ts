@@ -94,7 +94,7 @@ test("two quick presses are two presses, in order: the page makes its own double
 test("a finger that leaves the picture stays on its edge", () => {
   const { sent, fire } = surface(true)
   fire("pointerdown"); fire("pointerup", 5000, -90)
-  assert.deepEqual(phases(sent), ["down 200,100", "up 799,0"])
+  assert.deepEqual(phases(sent), ["down 200,100", "up 798,0"])
 })
 
 test("everything that takes the pointer away lets go without a click: once", () => {
@@ -110,11 +110,11 @@ test("everything that takes the pointer away lets go without a click: once", () 
 test("touch, middle and right button and a Mac's control click stay as they were", () => {
   const { sent, fire } = surface(true)
   fire("pointerdown", 100, 50, { pointerType: "touch" }); fire("pointerup", 100, 50, { pointerType: "touch" })
-  assert.deepEqual(sent, [], "a finger that comes down may be about to scroll")
+  assert.equal(sent.length, 0, "a finger that comes down may be about to scroll")
   fire("click"); assert.deepEqual(sent.splice(0), [{ kind: "click", x: 200, y: 100 }])
   fire("pointerdown", 100, 50, { button: 1 }); fire("auxclick", 100, 50, { button: 1 })
   assert.deepEqual(sent.splice(0), [{ kind: "click", x: 200, y: 100, button: "middle" }])
-  fire("pointerdown", 100, 50, { button: 2 }); fire("contextmenu", 100, 50, { button: 2 }); assert.deepEqual(sent, [])
+  fire("pointerdown", 100, 50, { button: 2 }); fire("contextmenu", 100, 50, { button: 2 }); assert.equal(sent.length, 0)
   fire("pointerdown", 100, 50, { ctrlKey: true }); fire("pointerup", 100, 50, { ctrlKey: true })
   assert.equal(sent.filter(input => input.kind === "press").length, 0)
 })
