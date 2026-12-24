@@ -155,8 +155,8 @@ async fn assert_queued_command(end_turn: bool, include_run: bool) {
         .unwrap();
 }
 
-/// Row 1936: what an agent starts or forks with elevated rights in a turn that a guest wrote in is the guest's, as
-/// what it starts with its usual rights. In the person's own turn it is not.
+/// Row 1936: what an agent starts with elevated rights in a turn that a guest wrote in is the guest's, as what it
+/// starts with its usual rights. In the person's own turn it is not. A fork is refused with elevated rights.
 #[tokio::test]
 async fn row_1936_an_agent_started_elevated_in_a_guests_turn_is_the_guests() {
     for guest in [false, true] {
@@ -189,10 +189,12 @@ async fn row_1936_an_agent_started_elevated_in_a_guests_turn_is_the_guests() {
             source_agent_ref: Some(window.agent_id.clone()),
             alias: Some("a-fork".into()),
         });
+        let refused = f.state.authorize_sudo_request(&window.entry_id, &fork);
+        let refused = refused.expect_err("a fork").to_string();
+        assert!(refused.contains("use room spawn"), "{refused}");
         for (alias, request) in [
             ("alone", spawn(&window.session_id, "alone", None)),
             ("in-a-batch", batch.unwrap()),
-            ("a-fork", fork),
         ] {
             f.state
                 .authorize_sudo_request(&window.entry_id, &request)
