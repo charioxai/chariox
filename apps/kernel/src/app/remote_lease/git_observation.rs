@@ -304,4 +304,111 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
     }
+
+    // Row 1878: the next message for this agent, and every other agent on this machine, needs the
+    // app lock while git still looks for the turn's changes.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_git_that_hangs_after_a_leased_turn_does_not_hold_the_app_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = crate::test_support::TestWorktree::new("leased-git-hangs");
+        let root = folder.path().join("repo");
+        init_repo_with_file(&root, "answer.txt", "before\n");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease("home-kernel", "home-session", "home-agent", false, "owner")
+            .unwrap();
+        let leased_agent = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                Some(crate::config::WorkspaceLiveSyncMode::Tracked),
+                Some(root.display().to_string()),
+                None,
+            )
+            .unwrap();
+        let (run, _) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt(&leased_agent.id, "edit the file", Vec::new())
+            .unwrap();
+        RemoteLeaseRuntime::new(&mut app).observe_leased_git_before(
+            &leased_agent,
+            &run,
+            RemoteGitTurnContext {
+                home_session_id: "home-session".to_string(),
+                home_agent_id: "home-agent".to_string(),
+                home_prompt_id: "home-prompt".to_string(),
+                home_turn_id: "home-turn".to_string(),
+                source_attachment_id: None,
+                workspace_live_sync_mode: Some(crate::config::WorkspaceLiveSyncMode::Tracked),
+                prompt_origin: None,
+                external_provider: None,
+                external_provider_session_id: None,
+                external_provider_turn_id: None,
+                prompt_summary: "edit the file".to_string(),
+            },
+        );
+        std::fs::write(root.join("answer.txt"), "before\nafter\n").unwrap();
+
+        // Git asks a file monitor that answers only once the test allows it, or after 30 s.
+        let (asked, go) = (folder.path().join("asked"), folder.path().join("go"));
+        let monitor = folder.path().join("monitor.sh");
+        std::fs::write(
+            &monitor,
+            format!(
+                "#!/bin/sh\n: > '{}'\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\nprintf 'x\\0/\\0'\n",
+                asked.display(),
+                go.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&monitor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run_test_git(
+            &root,
+            &["config", "core.fsmonitor", &monitor.display().to_string()],
+        );
+
+        let app = std::sync::Arc::new(tokio::sync::Mutex::new(app));
+        let state = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            app.clone(),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        )
+        .runtime_state();
+        let id = leased_agent.id.clone();
+        let observing =
+            tokio::spawn(
+                async move { state.observe_relay_leased_git_after(&id, &run, false).await },
+            );
+        let wait = std::time::Duration::from_secs(20);
+        tokio::time::timeout(wait, async {
+            while !asked.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("git asks the file monitor");
+        let lock = tokio::time::timeout(std::time::Duration::from_secs(3), app.lock()).await;
+        let free = lock.is_ok();
+        drop(lock);
+        let still_waiting = !observing.is_finished();
+        std::fs::write(&go, "").unwrap();
+        assert!(free, "a hanging git keeps the app lock");
+        assert!(still_waiting, "git did not hang, so this proves nothing");
+        let (_, change) = tokio::time::timeout(wait, observing)
+            .await
+            .expect("the observation ends once git answers")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            change.expect("the late list is still made").changed_paths,
+            ["answer.txt"]
+        );
+    }
 }
