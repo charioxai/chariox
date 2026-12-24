@@ -28,6 +28,7 @@ pub(crate) mod kernel_presence;
 pub(crate) mod listing;
 pub(crate) mod phone;
 mod provider_account;
+mod slice_updated;
 mod sms;
 
 /// What an agent sends with `chariox.notify_person`.

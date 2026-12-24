@@ -85,6 +85,10 @@ impl Rig {
 
     /// The owner's Inbox notices the kernel raised about its own machine.
     fn device_notices(&self) -> Vec<PersonInboxNotice> {
+        self.notices("device:")
+    }
+
+    fn notices(&self, prefix: &str) -> Vec<PersonInboxNotice> {
         let inbox = crate::runtime::person_inbox::execute_person_inbox_request(
             &self.runtime,
             &crate::runtime::command::KernelCaller::default(),
@@ -95,7 +99,7 @@ impl Rig {
         };
         cards
             .into_iter()
-            .filter(|card| card.card_id.starts_with("device:"))
+            .filter(|card| card.card_id.starts_with(prefix))
             .map(|card| match card.body {
                 PersonInboxCardBody::Notice(notice) => notice,
                 other => panic!("expected a notice, got {other:?}"),
@@ -309,4 +313,27 @@ async fn a_locked_sim_survives_inbox_retention_and_pruning_until_unlock() {
     assert!(stored().is_none());
     assert!(sim().is_none());
     assert!(rig.device_notices().is_empty());
+}
+
+/// Row 2218: an update leaves everything in a virtual computer, and the person reads that.
+#[tokio::test]
+async fn an_updated_virtual_computer_is_one_notice_in_registered_words() {
+    let rig = rig().await;
+    let raise = || {
+        rig.runtime
+            .raise_slice_updated_notice("slice-1", "work\n")
+            .unwrap()
+    };
+    raise();
+    let notices = rig.notices("slice-updated:");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].title, "work was updated");
+    assert_eq!(
+        notices[0].body.as_deref(),
+        Some("Chariox in this virtual computer is new. The programs you installed and your files are still there.")
+    );
+    assert_eq!(notices[0].origin, PersonInboxNoticeOrigin::Kernel);
+    assert_eq!(notices[0].card_type, "notify_person_notice_origin_agent");
+    raise();
+    assert_eq!(rig.notices("slice-updated:").len(), 1);
 }

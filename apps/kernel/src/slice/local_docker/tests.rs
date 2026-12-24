@@ -1590,7 +1590,7 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
     assert!(script.contains("io.chariox.runtime-source-revision"));
     assert!(script.contains("CHARIOX_SLICE_BUILD_CONTEXT_DIGEST"));
     assert!(script.contains("^sha256:[a-f0-9]{64}$"));
-    assert!(script.contains("refresh_saved_state_runtime"));
+    assert!(script.contains("renew_chariox_folders"));
     assert!(script.contains("preserving saved state image"));
     assert!(script.contains(
         "saved state image $SLICE_IMAGE is missing; restoring the saved home archive on $SLICE_BASE_IMAGE"
@@ -1700,7 +1700,8 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
         "the release artifact stage must export only the six signed runtime binaries, the CLI, and the pinned LGPL FFmpeg and MIT VAAPI/DRM libraries with their licenses and notice"
     );
     assert!(script.contains("runtime image $SLICE_IMAGE is stale and build policy is never"));
-    assert!(script.contains("because its worker image is stale"));
+    // Row 2218: a newer image never replaces the container a person installed programs in.
+    assert!(!script.contains("because its worker image is stale"));
     assert!(dockerfile.contains("io.chariox.relay-peer-protocol-version"));
     assert!(dockerfile.contains("io.chariox.runtime-source-revision"));
 }
@@ -3919,4 +3920,33 @@ exit 0
     .expect("started slice with an existing container should invoke the provisioner");
     let invocations = std::fs::read_to_string(&provisioner_log).expect("provisioner log written");
     assert_eq!(invocations.trim(), "import-provider-auth");
+}
+
+/// Row 2218: the line the provisioner ends an update with is what the person's notice comes from.
+#[test]
+fn a_slice_update_is_read_from_the_provisioners_own_line() {
+    let script = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("slice-linux-docker/provision-linux-docker-slice.sh"),
+    )
+    .unwrap();
+    assert!(
+        script.contains("log \"updated Chariox in $SLICE_NAME; its programs and files stayed\"")
+    );
+    let root = tempfile::tempdir().unwrap();
+    let record = test_record();
+    let updated = || super::local_docker_slice_was_updated(root.path(), &record);
+    assert!(!updated());
+    let log =
+        local_docker_slice_action_log_path(root.path(), &record, LocalDockerSliceAction::Provision);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let started = "[slice-linux] updating Chariox in work; its programs and files stay\n";
+    std::fs::write(&log, started).unwrap();
+    assert!(!updated());
+    std::fs::write(
+        &log,
+        format!("{started}[slice-linux] updated Chariox in work; its programs and files stayed\nready\n"),
+    )
+    .unwrap();
+    assert!(updated());
 }

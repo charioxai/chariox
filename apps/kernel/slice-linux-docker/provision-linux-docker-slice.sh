@@ -1019,35 +1019,124 @@ build_image() {
   build_standard_runtime_image "$SLICE_IMAGE"
 }
 
-refresh_saved_state_runtime() {
-  [[ -n "$SLICE_SAVED_HOME_ARCHIVE" ]] || return 0
+# What Chariox itself owns in a slice, the worker's folder last: its revision file says that all of them are new.
+SLICE_CHARIOX_FOLDERS=(opt/chariox-selkies opt/chariox-toolchain usr/local/libexec/chariox opt/chariox-slice)
+
+# The sentence is for the person; the kernel passes a `[slice-image] error:` line on as it is.
+fail_slice_update() {
+  printf '[slice-image] error: %s\n' "$*" >&2
+  exit 1
+}
+
+# Runs in the new image: names the Debian packages it has and the slice (its list comes on stdin) has not, then
+# prints the size of all that has to be copied (`size`) or the files themselves as a tar stream (`copy`).
+SLICE_UPDATE_SOURCE='
+set -euo pipefail
+mode=$1; shift
+cd /; list=tmp/chariox-new-packages; mkdir "$list"
+sort -u > /tmp/slice-packages
+dpkg-query -W -f "\${binary:Package}\n" | sort -u | comm -13 /tmp/slice-packages - > /tmp/new-packages
+: > "$list/status"; mkdir "$list/info"
+while read -r package; do
+  dpkg-query -s "$package" >> "$list/status"; echo >> "$list/status"
+  dpkg-query --control-path "$package" | while read -r file; do cp "$file" "$list/info/"; done
+  # The package list file is no control file, dpkg needs it all the same.
+  for file in "/var/lib/dpkg/info/$package.list" "/var/lib/dpkg/info/${package%%:*}.list"; do [ ! -e "$file" ] || cp "$file" "$list/info/"; done
+  dpkg-query -L "$package" | while read -r file; do [ -L "$file" ] || [ -f "$file" ] || continue; printf "%s\0" "${file#/}"; done
+done < /tmp/new-packages > /tmp/new-files
+if [ "$mode" = size ]; then
+  { printf "%s\0" "$@" "$list"; cat /tmp/new-files; } | du -cm --files0-from=- | tail -n 1 | cut -f1
+else
+  { printf "%s\0" "$@" "$list"; cat /tmp/new-files; } | tar --numeric-owner --null -T - -cf -
+fi
+'
+
+# Runs in the slice before a copy. A start that was killed can leave its copy running, and that one works in this folder.
+SLICE_UPDATE_CLEAR='# clear
+for attempt in {1..50}; do
+  for process in $(find /proc/[0-9]*/cwd -maxdepth 0 -lname "/opt/.chariox-next*" -printf "%h\n"); do kill -9 "${process#/proc/}"; done
+  ! rm -rf /opt/.chariox-next || exit 0
+  sleep 0.2
+done 2>/dev/null
+exit 1
+'
+
+# Runs in the slice after everything is copied. A break here is repaired by the next start, which copies again.
+SLICE_UPDATE_EXCHANGE='
+set -euo pipefail
+next=/opt/.chariox-next; list=$next/tmp/chariox-new-packages; worker=${!#}
+for folder in "${@:1:$#-1}"; do rm -rf "/$folder"; mkdir -p "/${folder%/*}"; mv "$next/$folder" "/$folder"; done
+if [ -s "$list/status" ]; then
+  # A file the person put there stays.
+  (cd "$next" && find . \( -path ./tmp -o -path "./$worker" \) -prune -o ! -type d -print0 | tar --null -T - -cf -) \
+    | tar -C / --skip-old-files -xpf -
+  cp -n "$list"/info/* /var/lib/dpkg/info/
+  { echo; cat "$list/status"; } >> /var/lib/dpkg/status
+  ldconfig
+fi
+rm -rf "/$worker"; mv "$next/$worker" "/$worker"
+rm -rf "$next"
+'
+
+# An update never removes a slice's container: programs installed in it and files outside the home would go with it.
+# The slice goes on, and only Chariox's own folders are exchanged for those of the new image. They are copied beside
+# the old ones first, so a copy that does not finish leaves the slice as it was.
+renew_chariox_folders() {
   local installed_revision=""
   installed_revision="$(run_with_timeout 20 docker exec -u slice "$SLICE_NAME" cat /opt/chariox-slice/runtime-source-revision 2>/dev/null || true)"
-  if [[ "$installed_revision" == "$SLICE_RUNTIME_SOURCE_REVISION" ]]; then
-    return 0
+  [[ "$installed_revision" != "$SLICE_RUNTIME_SOURCE_REVISION" ]] || return 0
+  local source_image="$SLICE_IMAGE"
+  if ! image_runtime_compatible "$source_image"; then
+    # Actions other than a start come here without a current image; they use the slice as it is.
+    [[ -n "$SLICE_SAVED_HOME_ARCHIVE" ]] || return 0
+    ensure_runtime_base_image
+    source_image="$SLICE_BASE_IMAGE"
   fi
 
-  ensure_runtime_base_image
-  local helper="${SLICE_NAME}-runtime-refresh-$$"
-  local runtime_dir
-  runtime_dir="$(mktemp -d "${TMPDIR:-/tmp}/chariox-slice-runtime.XXXXXX")"
-  run_with_timeout 30 docker rm -f "$helper" >/dev/null 2>&1 || true
-  if ! run_with_timeout 60 docker create "${DRILL_LABELS[@]}" --name "$helper" "$SLICE_BASE_IMAGE" sleep infinity >/dev/null \
-    || ! run_with_timeout 60 docker cp "$helper:/opt/chariox-slice/bin/." "$runtime_dir/" \
-    || ! run_with_timeout 60 docker cp "$runtime_dir/." "$SLICE_NAME:/opt/chariox-slice/bin/"; then
-    run_with_timeout 30 docker rm -f "$helper" >/dev/null 2>&1 || true
-    rm -rf "$runtime_dir"
-    fail "failed to refresh the saved slice worker runtime from $SLICE_BASE_IMAGE"
+  log "updating Chariox in $SLICE_NAME; its programs and files stay"
+  local packages needed_mb available_mb
+  # Without a log: Docker would keep the whole stream in it, also when nothing reads it any more.
+  local source=(run --rm -i "${DRILL_LABELS[@]}" --log-driver none --network none --user root --entrypoint bash "$source_image" -c "$SLICE_UPDATE_SOURCE" bash)
+  packages="$(run_with_timeout 30 docker exec -u root "$SLICE_NAME" dpkg-query -W -f '${binary:Package}\n')" \
+    || fail_slice_update "This virtual computer was not updated: the list of its programs could not be read. Nothing in it was changed. Start it again."
+  run_with_timeout 60 docker exec -u root "$SLICE_NAME" bash -c "$SLICE_UPDATE_CLEAR" \
+    || fail_slice_update "This virtual computer was not updated: an unfinished earlier update could not be cleared. Nothing in it was changed. Start it again."
+  needed_mb="$(run_with_timeout 120 docker "${source[@]}" size "${SLICE_CHARIOX_FOLDERS[@]}" <<< "$packages")" || needed_mb=""
+  [[ "$needed_mb" =~ ^[0-9]+$ ]] \
+    || fail_slice_update "This virtual computer was not updated: the new version of Chariox could not be read. Nothing in it was changed. Start it again."
+  # What every start needs stays free after the copy.
+  needed_mb=$((needed_mb + 10#$SLICE_MIN_FREE_MB))
+  available_mb="$(available_mb_for_path /opt || true)"
+  if [[ "$available_mb" =~ ^[0-9]+$ ]] && (( available_mb < needed_mb )); then
+    fail_slice_update "This virtual computer was not updated: that needs ${needed_mb} MB of free disk space and ${available_mb} MB are free. Nothing in it was changed. Make room, then start it again; the update goes on by itself."
   fi
-  if ! run_with_timeout 30 docker exec -u root "$SLICE_NAME" \
-    sh -lc "chown -R slice:slice /opt/chariox-slice/bin && chmod 0755 /opt/chariox-slice/bin/chariox-kernel /opt/chariox-slice/bin/chariox-relay && printf '%s\n' '$SLICE_RUNTIME_SOURCE_REVISION' > /opt/chariox-slice/runtime-source-revision && chown slice:slice /opt/chariox-slice/runtime-source-revision"; then
-    run_with_timeout 30 docker rm -f "$helper" >/dev/null 2>&1 || true
-    rm -rf "$runtime_dir"
-    fail "failed to activate the refreshed saved slice worker runtime"
+
+  local docker_command=("$(type -P docker)")
+  [[ -z "${CHARIOX_SLICE_MANAGED_DOCKER_HOST:-}" ]] || docker_command=(/usr/bin/docker --host "$CHARIOX_SLICE_MANAGED_DOCKER_HOST")
+  # Both ends under one guard: the stream of about 2 GB goes from one to the other and not through this script.
+  if ! run_with_timeout 1800 bash -c '
+      set -o pipefail
+      count=$1; shift; docker=("${@:1:$count}"); shift "$count"; slice=$1; shift
+      "${docker[@]}" "$@" | "${docker[@]}" exec -i -u root "$slice" \
+        sh -c "mkdir -m 700 /opt/.chariox-next && cd /opt/.chariox-next && exec tar -xpf -"' \
+      bash "${#docker_command[@]}" "${docker_command[@]}" "$SLICE_NAME" "${source[@]}" copy "${SLICE_CHARIOX_FOLDERS[@]}" <<< "$packages"; then
+    run_with_timeout 60 docker exec -u root "$SLICE_NAME" rm -rf /opt/.chariox-next >/dev/null 2>&1 || true
+    fail_slice_update "This virtual computer was not updated: copying the new version of Chariox into it did not finish. Nothing in it was changed. Start it again; the update goes on by itself."
   fi
-  run_with_timeout 30 docker rm -f "$helper" >/dev/null 2>&1 || true
-  rm -rf "$runtime_dir"
-  log "refreshed saved slice worker runtime to $SLICE_RUNTIME_SOURCE_REVISION"
+
+  # A managed host trusts a container by its image. The kept one runs the new worker from here on; the start checks
+  # that worker itself against this proof.
+  if [[ -n "${CHARIOX_SLICE_PRIVATE_HOST_ROOT:-}" ]]; then
+    node "$REPO_ROOT/apps/kernel/slice-linux-docker/protected-image-proof.mjs" --carry-to-updated-slice \
+      "$(docker container inspect -f '{{.Image}}' "$SLICE_NAME")" "$(docker image inspect -f '{{.Id}}' "$source_image")" \
+      || fail_slice_update "This virtual computer was not updated: the new version of Chariox could not be verified for it. Nothing in it was changed."
+  fi
+
+  # Only Chariox's own processes end; a service the person runs in the slice goes on.
+  stop_chariox_processes
+  run_with_timeout 300 docker exec -u root "$SLICE_NAME" bash -c "$SLICE_UPDATE_EXCHANGE" bash "${SLICE_CHARIOX_FOLDERS[@]}" \
+    || fail_slice_update "The update of this virtual computer did not finish. Your programs and files are still in it. Start it again; the update goes on by itself."
+  log "updated Chariox in $SLICE_NAME; its programs and files stayed"
 }
 
 probe_provider_sandbox_compatibility() {
@@ -1098,15 +1187,6 @@ ensure_container() {
   if [[ "$SLICE_RECREATE" == "1" ]] && container_exists; then
     log "recreating container $SLICE_NAME"
     run_with_timeout 60 docker rm -f "$SLICE_NAME" >/dev/null
-  fi
-  if container_exists; then
-    local container_image_id desired_image_id
-    container_image_id="$(docker container inspect -f '{{.Image}}' "$SLICE_NAME" 2>/dev/null || true)"
-    desired_image_id="$(docker image inspect -f '{{.Id}}' "$SLICE_IMAGE" 2>/dev/null || true)"
-    if [[ -n "$desired_image_id" && "$container_image_id" != "$desired_image_id" ]]; then
-      log "recreating $SLICE_NAME because its worker image is stale"
-      run_with_timeout 60 docker rm -f "$SLICE_NAME" >/dev/null
-    fi
   fi
   case "$SLICE_WORKSPACE_MOUNT_MODE" in
     rw|ro) ;;
@@ -1277,11 +1357,11 @@ ensure_container() {
       || log "home directory ownership refresh unavailable; continuing"
     prepare_development_workspace_access
   fi
+  renew_chariox_folders
   configure_stable_machine_identity
   configure_chromium_browser_policy
   configure_slice_state_directory
   refresh_slice_support_files
-  refresh_saved_state_runtime
   probe_provider_sandbox_compatibility
 }
 
@@ -1906,6 +1986,14 @@ print_status() {
   print_provider_auth_status
 }
 
+stop_chariox_processes() {
+  docker exec -u slice "$SLICE_NAME" bash -lc "
+    screen -S chariox-slice-relay -X quit >/dev/null 2>&1 || true
+    screen -S chariox-slice-kernel -X quit >/dev/null 2>&1 || true
+    /opt/chariox-slice/slice-screen.sh stop >/dev/null 2>&1 || true
+  " || true
+}
+
 stop_container() {
   local all_names running_names
   all_names="$(docker ps -a --format '{{.Names}}')" || fail "failed to inspect containers before stop"
@@ -1916,11 +2004,7 @@ stop_container() {
   running_names="$(docker ps --format '{{.Names}}')" || fail "failed to inspect running containers before stop"
   if grep -Fxq "$SLICE_NAME" <<< "$running_names"; then
     log "stopping slice processes in $SLICE_NAME"
-    docker exec -u slice "$SLICE_NAME" bash -lc "
-      screen -S chariox-slice-relay -X quit >/dev/null 2>&1 || true
-      screen -S chariox-slice-kernel -X quit >/dev/null 2>&1 || true
-      /opt/chariox-slice/slice-screen.sh stop >/dev/null 2>&1 || true
-    " || true
+    stop_chariox_processes
     docker stop "$SLICE_NAME" >/dev/null
   else
     log "container $SLICE_NAME is already stopped"

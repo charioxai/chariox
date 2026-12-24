@@ -1730,6 +1730,16 @@ pub(super) fn run_local_docker_slice_screen(
     }
 }
 
+/// Whether the last provision brought a new Chariox into the slice's container, by the provisioner's own line.
+pub(crate) fn local_docker_slice_was_updated(root: &Path, record: &SliceRecord) -> bool {
+    let log = local_docker_slice_action_log_path(root, record, LocalDockerSliceAction::Provision);
+    std::fs::read(log).is_ok_and(|log| {
+        String::from_utf8_lossy(&log)
+            .lines()
+            .any(|line| line.ends_with("; its programs and files stayed"))
+    })
+}
+
 pub(super) fn local_docker_slice_action_log_path(
     root: &Path,
     record: &SliceRecord,

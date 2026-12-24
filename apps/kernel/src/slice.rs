@@ -43,7 +43,10 @@ use local_docker::{
     ensure_local_docker_slice_ports_available, local_docker_slice_action_log_path,
     relay_url_for_container,
 };
-pub(crate) use local_docker::{local_docker_slices_unavailable, managed_docker_broker_configured};
+pub(crate) use local_docker::{
+    local_docker_slice_was_updated, local_docker_slices_unavailable,
+    managed_docker_broker_configured,
+};
 pub use model::{
     CreateSliceInput, LocalDockerSliceAction, SliceBackendKind, SliceBackupRecord,
     SliceBackupRestoreAcknowledgementRecord, SliceBackupRestoreTransactionRecord,

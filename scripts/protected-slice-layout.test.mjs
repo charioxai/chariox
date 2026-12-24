@@ -154,7 +154,7 @@ test("trusted host receipts and retained identity cannot be replaced by labels o
   } finally { rmSync(root, {recursive: true}) }
 })
 
-import { recordManagedImageProof, requireManagedImageProof } from "../apps/kernel/slice-linux-docker/protected-image-proof.mjs"
+import { carryImageProofToUpdatedSlice, recordManagedImageProof, requireManagedImageProof, requireManagedRuntimeHash } from "../apps/kernel/slice-linux-docker/protected-image-proof.mjs"
 test("managed image proof binds actual immutable image ID to signed source context", () => {
   const root = mkdtempSync(join(process.env.HOME, ".chariox-layout-image-test-"))
   try {
@@ -171,6 +171,25 @@ test("managed image proof binds actual immutable image ID to signed source conte
 
 import { createManagedLayoutController, findRetainedCaptureOrigin } from "../apps/kernel/slice-linux-docker/protected-managed-layout.mjs"
 import { verifyNamespaceEntryDocuments } from "../apps/kernel/slice-linux-docker/protected-namespace-entry.mjs"
+// Row 2218: an update keeps the container, whose image is the old one, and exchanges the worker inside it.
+test("an updated slice keeps its image's lineage with the updated worker's hash", () => {
+  const root = mkdtempSync(join(process.env.HOME, ".chariox-layout-image-test-"))
+  try {
+    const [before, after] = ["b", "d"].map(part => `sha256:${part.repeat(64)}`)
+    const kept = {Id: digest, Config: {User: "slice"}, RootFS: {Layers: [`sha256:${"c".repeat(64)}`]}}
+    const updated = {...kept, Id: `sha256:${"e".repeat(64)}`}
+    recordManagedImageProof(root, before, kept, "1".repeat(64))
+    // Only an image proven for this very version can be carried over.
+    assert.throws(() => carryImageProofToUpdatedSlice(root, after, kept.Id, updated.Id))
+    recordManagedImageProof(root, after, updated, "2".repeat(64))
+    assert.throws(() => requireManagedRuntimeHash(root, after, kept.Id))
+    // An image this host never proved stays unproven.
+    assert.throws(() => carryImageProofToUpdatedSlice(root, after, `sha256:${"f".repeat(64)}`, updated.Id))
+    carryImageProofToUpdatedSlice(root, after, kept.Id, updated.Id)
+    assert.equal(requireManagedRuntimeHash(root, after, kept.Id), "2".repeat(64))
+  } finally { rmSync(root, {recursive: true}) }
+})
+
 test("daemon namespace proof pins actual maps and namespace identity without treating control UID0 as host root", () => {
   const namespaces = Object.fromEntries(["user", "mnt", "net"].map((name, index) => [name, {dev: "4", ino: String(100 + index)}]))
   const uidMap = "0 997 1\n1 231072 65536\n"

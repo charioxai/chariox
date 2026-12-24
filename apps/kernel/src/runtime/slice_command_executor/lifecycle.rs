@@ -716,7 +716,8 @@ async fn execute_start_slice_request_with_relaunch_manifests(
         }
     }
     let supervisor_relay = Some(relay.clone());
-    let discovery_config = match provision_and_prepare_worker_discovery(
+    let docker_root = docker_options.root.clone();
+    let provisioned = provision_and_prepare_worker_discovery(
         runtime_state,
         config_projection,
         &relay,
@@ -732,8 +733,18 @@ async fn execute_start_slice_request_with_relaunch_manifests(
             )
         }),
     )
-    .await
+    .await;
+    // Also when a later step of the start fails: the next start finds the slice updated and says nothing.
+    if docker_action == crate::slice::LocalDockerSliceAction::Provision
+        && crate::slice::local_docker_slice_was_updated(&docker_root, &initial_record)
     {
+        if let Err(error) =
+            runtime_state.raise_slice_updated_notice(&initial_record.id, &initial_record.name)
+        {
+            tracing::warn!(slice_id = %initial_record.id, %error, "the notice of a slice update was not kept");
+        }
+    }
+    let discovery_config = match provisioned {
         Ok(config) => config,
         Err(error) => {
             let _ = runtime_state.mark_slice_operation_failed(&request.slice_ref, "start", &error);

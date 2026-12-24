@@ -386,6 +386,8 @@
       "usage_alert_context_account": " ({acct})",
       "usage_alert_window_named": " of {meter}",
       "usage_alert_window_unnamed": " of its usage window",
+      "slice_updated_title": "{name} was updated",
+      "slice_updated_body": "Chariox in this virtual computer is new. The programs you installed and your files are still there.",
       "device_battery_low_title": "Battery is low",
       "device_battery_low_body": "Plug this machine in before it runs out of power.",
       "device_sim_pin_required_title": "The SIM card needs its PIN",

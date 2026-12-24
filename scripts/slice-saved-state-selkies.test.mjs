@@ -120,7 +120,7 @@ test("saved-state capability is checked before a Selkies volume mutation", async
   const dockerfile = await readFile(new URL("../apps/kernel/slice-linux-docker/docker/Dockerfile", import.meta.url), "utf8")
   assert.match(source, /SLICE_VIEWER_BACKEND="\$\{CHARIOX_SLICE_VIEWER_BACKEND:-selkies\}"/)
   assert.match(dockerfile, /LABEL io\.chariox\.selkies-source-revision/)
-  const buildImage = section(source, "build_image() {", "refresh_saved_state_runtime() {")
+  const buildImage = section(source, "build_image() {", "fail_slice_update() {")
   assert.ok(buildImage.indexOf("ensure_saved_state_capable_base") < buildImage.indexOf("require_saved_state_compatibility"))
   const ensure = section(source, "ensure_container() {", "exec_slice_with_timeout() {")
   assert.ok(ensure.indexOf("require_saved_state_compatibility") < ensure.indexOf("container_exists"))
