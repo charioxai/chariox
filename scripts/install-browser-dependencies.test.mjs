@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -66,6 +66,38 @@ test('--check finds ldconfig for a user whose PATH has no sbin folder', async ()
       assert.equal(look.status, 0, look.stderr)
     } finally { await rm(f.root, { recursive: true, force: true }) }
   }
+})
+
+// Row 2295: Ubuntu 22.04 has python3-xlib 0.29. Xlib and xtest load there, but not Xlib.ext.res, and without it
+// the kernel's keyboard helper, and with it every start of the Browser, fails.
+const probe = /-c '([^']+)' >\/dev\/null/.exec(readFileSync(script, 'utf8'))[1]
+test('a system whose python3-xlib is too old for the kernel helpers is not called ready, also after the installation', async () => {
+  for (const [old, status] of [[true, 1], [false, 0]]) {
+    const f = await fixture({ desktop: true, libraries: true })
+    try {
+      const lib = join(f.root, 'python')
+      for (const name of ['Xlib/__init__', 'Xlib/X', 'Xlib/XK', 'Xlib/display', 'Xlib/error', 'Xlib/threaded', 'Xlib/protocol/__init__', 'Xlib/protocol/event', 'Xlib/ext/__init__', 'Xlib/ext/record', 'Xlib/ext/xtest', ...(old ? [] : ['Xlib/ext/res']), 'PIL/__init__', 'PIL/Image', 'gi/__init__', 'gi/repository/__init__', 'gi/repository/GLib', 'gi/repository/Gio', 'pyatspi']) {
+        await mkdir(dirname(join(lib, name)), { recursive: true }); await writeFile(join(lib, `${name}.py`), '')
+      }
+      await writeFile(join(f.root, 'usr/bin/python3'), `#!/bin/sh\nfor code; do :; done\nexec /usr/bin/python3 -I -S -B -c 'import sys; sys.path.insert(0, "${lib}"); exec(sys.argv[1])' "$code"\n`)
+      assert.equal(run(f, '--check').status, status)
+      const installed = run(f)
+      assert.equal(installed.status, status, installed.stderr)
+      if (old) assert.match(installed.stderr, /^This system's packages are too old for the Browser \(ImportError: cannot import name 'res' from 'Xlib\.ext'.*\)\.$/m)
+    } finally { await rm(f.root, { recursive: true, force: true }) }
+  }
+})
+test('the look at Python imports everything that the kernel helpers import from the system', () => {
+  const repository = resolve(dirname(script), '../..'), docker = join(repository, 'apps/kernel/slice-linux-docker/docker')
+  const helpers = [...new Set(readFileSync(join(repository, 'apps/kernel/src/runtime/kernel_browser_assets.rs'), 'utf8').match(/[a-z0-9_-]+\.py(?=")/g))]
+  assert.ok(helpers.includes('x11-keymap-fence.py') && helpers.includes('native-computer.py'), helpers.join())
+  const names = code => spawnSync('/usr/bin/python3', ['-I', '-c', `import ast, sys
+for n in ast.walk(ast.parse(sys.stdin.read())):
+    if isinstance(n, ast.Import): print(*(a.name for a in n.names), sep="\\n")
+    if isinstance(n, ast.ImportFrom) and n.module: print(*(n.module + "." + a.name for a in n.names), sep="\\n")`], { input: code, encoding: 'utf8' }).stdout.split('\n').filter(name => /^(Xlib|PIL|gi|pyatspi)\b/.test(name))
+  const looked = names(probe), needed = new Set(helpers.flatMap(name => names(readFileSync(join(docker, name), 'utf8'))))
+  assert.ok(needed.has('Xlib.ext.res'))
+  assert.deepEqual([...needed].filter(name => name !== 'Xlib' && !looked.includes(name)), [])
 })
 
 test('a fresh server image with the desktop tools but no Chromium libraries and empty APT lists installs them (t64 names resolved after update)', async () => {

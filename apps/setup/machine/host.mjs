@@ -124,6 +124,7 @@ function elevate([program, ...args]) {
 const system = () => ({
   invoke: command, uid: process.getuid(), user: userInfo().username, path: process.env.PATH, profiles: PROFILES,
   browserMark: SETUP_BROWSER, browserReady, terminal, elevate, notice: message => process.stderr.write(`${message}\n`),
+  release: () => readFile("/etc/os-release", "utf8").catch(() => ""),
   restricted: () => readFile(RESTRICTION, "utf8").then(value => value.trim() === "1", () => false),
 })
 // A system without sudo has an administrator who works as root.
@@ -137,15 +138,23 @@ async function browserReady(files) {
     return true
   } catch { return false } finally { await rm(kit, { recursive: true, force: true }) }
 }
+// Ubuntu 22.04 and Debian 11 have a python3-xlib without the part that the kernel's keyboard helper needs.
+async function tooOld(host) {
+  const text = await host.release()
+  const value = name => new RegExp(`^${name}="?([^"\\n]*)`, "m").exec(text)?.[1]
+  return parseFloat(value("VERSION_ID")) < ({ ubuntu: 24.04, debian: 12 }[value("ID")] ?? 0)
+}
 /** What stands between this system and a working Browser: null when nothing does, else "apt" when Setup can bring it. */
 async function browserNeed(host) {
   const { browser, notice } = host
   // Setup looks twice in one run; the Browser gets one try and one message.
   if (!browser?.files || browser.done) return null
   if (await host.browserReady(browser.files)) return null
-  if (browser.platform === "linux-x64" && await onPath("apt-get", host.path)) return "apt"
+  const apt = browser.platform === "linux-x64" && await onPath("apt-get", host.path), old = apt && await tooOld(host)
+  if (apt && !old) return "apt"
   browser.done = true
-  notice(browser.platform === "linux-x64"
+  notice(old ? "The Browser needs a newer system, Ubuntu 24.04 or Debian 13 for example, so it will not start on this one. Everything else works."
+    : browser.platform === "linux-x64"
     ? "Setup can bring what the Browser needs only on Ubuntu and Debian, so the Browser will not start on this system. Everything else works."
     : "This version of Chariox brings no Browser for ARM computers. Everything else works.")
   return null
@@ -222,13 +231,13 @@ export async function prepareHost(overrides = {}) {
   const required = Boolean(needs.manager || needs.bwrap || needs.linger)
   const browser = await browserNeed(host)
   if (!required && !browser) return
-  const why = list([
-    ...(needs.manager ? ["install Bubblewrap, which keeps agents away from Chariox's secrets"] : []),
+  const why = [
+    ...(needs.manager ? ["install Bubblewrap (it keeps agents away from Chariox's secrets)"] : []),
     ...(needs.bwrap ? ["let Bubblewrap make its sandbox on this system"] : []),
     ...(needs.linger ? ["keep Chariox running after you log out"] : []),
     ...(browser ? ["bring Chrome and the system packages the Browser needs (about 310 MB, a few minutes)"] : []),
-  ])
-  notice(`Setup needs administrator rights once, to ${why}.${uid !== 0 && host.terminal() ? " If sudo asks for your password, only sudo reads it." : ""}`)
+  ]
+  notice(`Setup needs administrator rights once, ${why.length > 1 ? "for this: " : "to "}${why.join("; ")}.${uid !== 0 && host.terminal() ? " If sudo asks for your password, only sudo reads it." : ""}`)
   const code = await administrator(host, PREPARE, [
     needs.manager ?? "-", needs.bwrap ?? "-", needs.linger ?? "-", profiles,
     needs.bwrap ? bubblewrapProfile(needs.bwrap) : "", needs.bwrap ? attachment(needs.bwrap, "[[:space:]]") : "", "600",

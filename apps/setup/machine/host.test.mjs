@@ -30,6 +30,7 @@ async function machine(t, { manager = "apt-get", sudo = true, restricted = true,
   }
   const host = {
     invoke, uid: 1001, user: "kim", path: bin, profiles, terminal: () => true, restricted: async () => restricted,
+    release: async () => 'ID=ubuntu\nVERSION_ID="24.04"\n',
     notice: message => notices.push(message),
     elevate: async argv => { elevated.push(argv); if (code === 0) { now.sandbox = true; now.linger = true } return code },
     ...overrides,
@@ -50,7 +51,7 @@ test("a bare Ubuntu 24.04 gets the package, the permission and lingering behind 
   assert.equal(m.elevated.length, 1)
   assert.deepEqual(m.elevated[0].slice(0, 5), ["sudo", "--", "/bin/sh", "-c", PREPARE])
   assert.deepEqual(m.args().slice(0, 5), ["apt-get", "/usr/bin/bwrap", "kim", m.profiles, bubblewrapProfile("/usr/bin/bwrap")])
-  assert.equal(m.notices[0], "Setup needs administrator rights once, to install Bubblewrap, which keeps agents away from Chariox's secrets, let Bubblewrap make its sandbox on this system and keep Chariox running after you log out. If sudo asks for your password, only sudo reads it.")
+  assert.equal(m.notices[0], "Setup needs administrator rights once, for this: install Bubblewrap (it keeps agents away from Chariox's secrets); let Bubblewrap make its sandbox on this system; keep Chariox running after you log out. If sudo asks for your password, only sudo reads it.")
   await prepareHost(m.host)
   assert.equal(m.elevated.length, 1, "the second look finds nothing missing")
 })
@@ -200,7 +201,7 @@ test("a bare Ubuntu gets the Browser behind the same one sudo, and is told how m
   assert.equal(m.elevated.length, 1)
   assert.deepEqual(m.args().slice(0, 3), ["apt-get", "/usr/bin/bwrap", "kim"])
   assert.deepEqual(m.args().slice(7), Object.values(files))
-  assert.match(m.notices[0], /and bring Chrome and the system packages the Browser needs \(about 310 MB, a few minutes\)\. If sudo asks/)
+  assert.match(m.notices[0], /; bring Chrome and the system packages the Browser needs \(about 310 MB, a few minutes\)\. If sudo asks/)
   ready = true
   await prepareHost({ ...m.host, browser: { files, platform: "linux-x64" } })
   assert.equal(m.elevated.length, 1, "nothing is missing any more")
@@ -233,6 +234,26 @@ test("whatever happens to the Browser, Chariox itself still gets installed, with
     assert.equal(m.notices.length, 1)
     assert.match(m.notices[0], says)
   }
+})
+test("a system that is too old for the Browser is told so in one sentence, before any password or download", async t => {
+  const release = (id, version) => async () => `NAME="x"\nID=${id}\nVERSION_ID="${version}"\n`
+  for (const [id, version, old] of [["ubuntu", "22.04", true], ["debian", "11", true], ["ubuntu", "24.04", false], ["ubuntu", "26.04", false], ["debian", "12", false], ["debian", "13", false]]) {
+    const m = await machine(t, { state: { sandbox: true, linger: true }, browser: { files, platform: "linux-x64" }, browserReady: async () => false, release: release(id, version) })
+    await prepareHost(m.host); await prepareHost(m.host)
+    assert.equal(m.elevated.length, old ? 0 : 1, `${id} ${version}`)
+    if (!old) continue
+    assert.deepEqual(m.notices, ["The Browser needs a newer system, Ubuntu 24.04 or Debian 13 for example, so it will not start on this one. Everything else works."])
+    const only = await machine(t, { browser: { files, platform: "linux-x64" }, browserReady: async () => false, release: release(id, version) })
+    assert.equal(await prepareBrowser(only.host), false)
+    assert.deepEqual(only.elevated, [])
+  }
+})
+test("the sentence before the password reads well with one, two and all reasons", async t => {
+  const works = { sandbox: true, linger: true }, browser = () => ({ browser: { files, platform: "linux-x64" }, browserReady: async () => false })
+  const says = async change => { const m = await machine(t, change); await prepareHost(m.host); return m.notices[0].replace(/ If sudo asks.*/, "") }
+  assert.equal(await says({ state: { ...works, linger: false } }), "Setup needs administrator rights once, to keep Chariox running after you log out.")
+  assert.equal(await says({ state: { ...works, linger: false }, ...browser() }), "Setup needs administrator rights once, for this: keep Chariox running after you log out; bring Chrome and the system packages the Browser needs (about 310 MB, a few minutes).")
+  assert.equal(await says(browser()), "Setup needs administrator rights once, for this: install Bubblewrap (it keeps agents away from Chariox's secrets); let Bubblewrap make its sandbox on this system; keep Chariox running after you log out; bring Chrome and the system packages the Browser needs (about 310 MB, a few minutes).")
 })
 test("chariox-setup --browser brings only the Browser and says when it could not", async t => {
   let ready = false

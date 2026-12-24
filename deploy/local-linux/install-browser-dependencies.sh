@@ -24,7 +24,12 @@ system_browsers=(/usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chr
 probe() {
   for name in "${desktop[@]}"; do [[ -x $root/usr/bin/$name ]] || return 1; done
   [[ -r $root/etc/at-spi2/accessibility.conf || -r $root/usr/share/defaults/at-spi2/accessibility.conf ]] || return 1
-  "$python" -I -B -c 'from Xlib import X, display; from Xlib.ext import xtest; from PIL import Image; import gi, pyatspi' >/dev/null 2>&1
+  probe_python
+}
+# Exactly what the kernel's own helpers import from the system; a test compares the two. Ubuntu 22.04's
+# python3-xlib 0.29 has no Xlib.ext.res, and then the kernel cannot start the Browser.
+probe_python() {
+  "$python" -I -B -c 'import Xlib.threaded, pyatspi; from Xlib import X, XK, display, error; from Xlib.ext import record, res, xtest; from Xlib.protocol import event; from PIL import Image; from gi.repository import GLib, Gio' >/dev/null 2>"${python_said:-/dev/null}"
 }
 probe_libraries() {
   local cache; cache=$("$ldconfig" -p 2>/dev/null) || return 1
@@ -75,6 +80,9 @@ probe && probe_libraries && probe_system_browser || {
     printf '[chariox-install] system Chromium still missing after installation (expected /usr/bin/chromium, /usr/bin/chromium-browser, or /usr/bin/google-chrome)\n' >&2
   else
     printf '[chariox-install] browser dependencies still missing after installation\n' >&2
+    python_said=$(mktemp)
+    probe_python || printf "This system's packages are too old for the Browser (%s).\n" "$(tail -n 1 "$python_said")" >&2
+    rm -f "$python_said"
   fi
   exit 1
 }

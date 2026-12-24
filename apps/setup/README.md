@@ -27,8 +27,8 @@ an administrator. The permission is one AppArmor profile, `/etc/apparmor.d/chari
 one `bwrap` program and only for user namespaces; it stays over a restart. Setup leaves a profile
 that already covers that program as it is, and never switches a protection of the system off.
 `--uninstall` takes its own profile out again after the last Chariox install of any user.
-The same step brings what the machine's Browser needs on Ubuntu and Debian (x86_64): the pinned Chrome,
-owned by root, its system packages (`Xvfb`, `openbox`, Python parts, libraries), and an AppArmor
+The same step brings what the machine's Browser needs on Ubuntu 24.04, Debian 12 and later (x86_64);
+older ones lack a part that the kernel's keyboard helper imports. It is the pinned Chrome, owned by root, its system packages (`Xvfb`, `openbox`, Python parts, libraries), and an AppArmor
 permission for exactly that Chrome and its launcher. Setup carries the files of the root installer for
 that (`deploy/local-linux/install-root.sh install-browser`) and has no list of its own. About 310 MB are
 loaded on a new system; Setup says so before and shows how far it is. The Browser never stops the
