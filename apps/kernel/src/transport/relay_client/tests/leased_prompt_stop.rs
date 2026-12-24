@@ -47,6 +47,11 @@ struct Worker {
     restoring: Option<&'static str>,
     /// The worker was reset: it knows neither the leased agent nor the prompt.
     reset: bool,
+    /// Its program is about to be replaced: it has put its windows away and refuses the home's
+    /// questions for output.
+    window_away: bool,
+    /// How often it refused one for that.
+    window_refusals: usize,
     /// The worker's connection is gone for good.
     gone: bool,
     submitted: Vec<String>,
@@ -404,6 +409,14 @@ impl Worker {
                 provider_run_id,
                 ..
             } if !self.away => {
+                if self.window_away {
+                    self.window_refusals += 1;
+                    return Some(Err(chariox_relay::protocol::RelayError {
+                        code: "attachment_not_found".to_string(),
+                        message: "attachment `the-home's-window` was not found".to_string(),
+                        retryable: false,
+                    }));
+                }
                 if let Some(run) = self.one_run.clone() {
                     return Some(Ok(self.drain_one_run(run, acknowledged_projection_sequence)));
                 }
@@ -576,6 +589,8 @@ impl StopWorld {
             cancel,
             first_run_over: false,
             away: false,
+            window_away: false,
+            window_refusals: 0,
             restoring: None,
             reset: false,
             gone: false,
@@ -1032,6 +1047,40 @@ impl StopWorld {
             .await
             .expect("relay server task should join");
     }
+}
+
+/// A worker takes a message just before its program is replaced and refuses the home's next question
+/// for output. The new program finishes the turn: the home still asks, takes the answer and goes on.
+#[test]
+fn a_turn_taken_just_before_a_program_replacement_still_ends_at_home() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("drain-refused-once", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        world.worker.lock().unwrap().window_away = true;
+        let first = world.message(STOPPED).await;
+        let waiting = world.message(WAITING).await;
+        world
+            .until(
+                "the worker refuses a question for output",
+                Duration::from_secs(20),
+                |worker| worker.window_refusals > 0,
+            )
+            .await;
+        assert_eq!(world.active().await.as_deref(), Some(first.as_str()));
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.window_away = false;
+            worker.first_run_over = true;
+            worker.rest = true;
+        }
+
+        world.waiting_message_runs(&waiting).await;
+        assert!(world.home_shows("late answer of the stopped turn").await);
+        assert_eq!(world.worker.lock().unwrap().submitted, [first, waiting]);
+        world.end().await;
+    });
 }
 
 /// An ordinary Stop: the worker ends the run at once, and its own ending settles the turn.
