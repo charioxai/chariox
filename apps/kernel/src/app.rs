@@ -157,6 +157,8 @@ use crate::terminal::{TerminalStreamHealthStore, TerminalStreamStore};
 use crate::transport::relay_client::RelayClientState;
 pub(crate) use kernel_agent::KernelAgentService;
 #[cfg(test)]
+pub(crate) use kernel_agent::BEFORE_QUEUE_COMMIT;
+#[cfg(test)]
 pub(crate) use kernel_session::settle_remote_spawn_failure;
 pub(crate) use kernel_session::{KernelSessionReadService, KernelSessionService};
 pub(crate) use legacy_workflow_history::LegacyWorkflowHistoryStore;

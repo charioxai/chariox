@@ -172,6 +172,23 @@ impl World {
     }
 
     async fn submit(&self, text: &str) -> String {
+        let outcome = self.submission(text).await;
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
+            panic!("the prompt starts on the idle remote agent: {outcome:?}");
+        };
+        prompt.id().to_string()
+    }
+
+    /// Submits the prompt after a turn that has just ended.
+    async fn submit_next(&self, text: &str) -> String {
+        self.submission(text).await;
+        next_home_turn(&self.home, &self.session_id, &self.child_id, text).await
+    }
+
+    async fn submission(
+        &self,
+        text: &str,
+    ) -> crate::session::PromptSubmissionOutcome<crate::local::PromptReceipt> {
         let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
             session_id: self.session_id.clone(),
             attachment_id: self.attachment_id.clone(),
@@ -188,10 +205,7 @@ impl World {
         else {
             panic!("the home answers a prompt submission with its state");
         };
-        let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
-            panic!("the prompt starts on the idle remote agent: {outcome:?}");
-        };
-        prompt.id().to_string()
+        outcome
     }
 
     /// Submits a prompt and replaces the worker's program at `point` of its admission.
@@ -300,7 +314,7 @@ impl World {
     /// The agent is free: the next prompt runs, ends and is answered.
     async fn next_prompt_is_answered(&self) {
         let before = self.answers_at_home().await;
-        let next = self.submit("next turn").await;
+        let next = self.submit_next("next turn").await;
         assert!(
             self.turn_ends_at_home(&next, Duration::from_secs(30))
                 .await
@@ -448,7 +462,7 @@ fn stop_ends_a_turn_whose_admission_the_hot_reload_cut_at_once() {
                 .is_some(),
             "Stop ends the turn at the home without the worker's receipt"
         );
-        world.submit("the agent is free").await;
+        world.submit_next("the agent is free").await;
         world.stop().await;
     });
 }

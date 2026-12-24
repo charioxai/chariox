@@ -966,6 +966,8 @@ mod leased_computer_runtime_tests;
 #[cfg(test)]
 mod leased_mid_turn_settings_tests;
 #[cfg(test)]
+mod leased_queue_ready_run_tests;
+#[cfg(test)]
 mod leased_worker_route_tests;
 mod notes_runtime;
 mod provider_turn_adoption;

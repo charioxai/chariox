@@ -2107,6 +2107,180 @@ mod receipt_tests {
             .is_none());
     }
 
+    /// A stop for a prompt that is over here must say so, or the home takes the worker for silent.
+    fn assert_stop_learns_that_it_is_over(
+        app: &mut crate::app::DaemonApp,
+        leased: &str,
+        home_prompt: &str,
+        run: &str,
+    ) {
+        use crate::transport::relay_peer::LeasedPromptRejection;
+        for named_run in [run, "no-run"] {
+            let stopped =
+                RemoteLeaseRuntime::new(app).cancel_leased_prompt(leased, home_prompt, named_run);
+            assert!(
+                matches!(stopped, Err(DaemonError::NoActivePrompt { .. })),
+                "{named_run}: {stopped:?}"
+            );
+        }
+        let late = RemoteLeaseRuntime::new(app)
+            .begin_leased_prompt_receipt(leased, home_prompt)
+            .unwrap()
+            .expect("the receipt stands");
+        assert_eq!(
+            late.receipt.phase,
+            WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::NotReceived),
+            "a copy that arrives late is not admitted"
+        );
+    }
+
+    // The home asks once more before it sends the next message: its first stop may have been
+    // answered while it ended the turn by itself.
+    #[test]
+    fn a_repeated_stop_of_a_message_taken_out_of_the_queue_learns_that_it_is_over() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, session, agent, running, run) = submit_cancellable_prompt(&mut app, "runs");
+        let leased_agent = app.leased_agents.get(&leased).cloned().unwrap();
+        let lease = app
+            .execution_leases
+            .get(&leased_agent.lease_id)
+            .cloned()
+            .unwrap();
+        let (waiting, _, outcome) = offer_home_prompt(&mut app, &lease, &leased_agent, "waits");
+        assert!(matches!(outcome, PromptSubmissionOutcome::Queued { .. }));
+        RemoteLeaseRuntime::new(&mut app)
+            .cancel_leased_prompt(&leased, &waiting, &run)
+            .expect("the worker stops the message that waits");
+
+        assert_stop_learns_that_it_is_over(&mut app, &leased, &waiting, &run);
+        assert_eq!(
+            app.prompt_owner_queued_prompt_count_for_agent(&session, &agent)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            reconciled_phase(&mut app, &leased, &running),
+            LeasedPromptReceiptPhase::Active,
+            "the running turn goes on"
+        );
+    }
+
+    // The worker's program is replaced while the provider starts: the next program finds the
+    // message in the queue and no turn. The stop is repeated there, and by the program after it.
+    #[test]
+    fn a_repeated_stop_learns_from_a_restarted_worker_that_the_message_is_over() {
+        crate::test_support::isolated_env_test!();
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
+        let (leased, session, agent, _, run) = submit_cancellable_prompt(&mut app, "runs");
+        let leased_agent = app.leased_agents.get(&leased).cloned().unwrap();
+        let lease = app
+            .execution_leases
+            .get(&leased_agent.lease_id)
+            .cloned()
+            .unwrap();
+        let (waiting, _, _) = offer_home_prompt(&mut app, &lease, &leased_agent, "waits");
+        app.prompt_owner_complete_active_prompt_only(&session, &agent)
+            .unwrap();
+        app.leased_agents
+            .get_mut(&leased)
+            .unwrap()
+            .active_home_prompt_id = Some(waiting.clone());
+        let restart = |mut app: crate::app::DaemonApp| {
+            let prepared = crate::hot_reload::PreparedForTests::new();
+            app.shutdown_cleanup()
+                .expect("the worker stops for its next program");
+            drop(app);
+            crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
+            crate::app::DaemonApp::bootstrap(config.clone()).expect("the next program starts")
+        };
+
+        let mut app = restart(app);
+        assert_eq!(
+            app.prompt_owner_queued_prompt_count_for_agent(&session, &agent)
+                .unwrap(),
+            1,
+            "the next program finds the message in the queue"
+        );
+        RemoteLeaseRuntime::new(&mut app)
+            .cancel_leased_prompt(&leased, &waiting, &run)
+            .expect("the restarted worker stops the message that waits");
+        assert_stop_learns_that_it_is_over(&mut app, &leased, &waiting, &run);
+
+        let mut app = restart(app);
+        assert_stop_learns_that_it_is_over(&mut app, &leased, &waiting, &run);
+        assert_eq!(
+            app.prompt_owner_queued_prompt_count_for_agent(&session, &agent)
+                .unwrap(),
+            0,
+            "nothing is left that could start later"
+        );
+    }
+
+    // Only the rejection of this very prompt under this very lease says that nothing can start.
+    #[test]
+    fn a_message_that_may_still_arrive_is_never_called_over() {
+        use crate::transport::relay_peer::LeasedPromptRejection;
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, _, _, _, run) = submit_cancellable_prompt(&mut app, "runs");
+        let (other, ..) = submit_cancellable_prompt(&mut app, "other-agent");
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        for (home_prompt, phase, bound) in [
+            ("on-its-way-in", None, false),
+            ("on-its-way-in-with-a-run", None, true),
+            (
+                "interrupted",
+                Some(LeasedPromptRejection::Interrupted),
+                true,
+            ),
+            ("refused", Some(LeasedPromptRejection::NotReceived), false),
+        ] {
+            runtime
+                .begin_leased_prompt_receipt(&leased, home_prompt)
+                .unwrap();
+            runtime
+                .update_leased_prompt_receipt(
+                    &leased,
+                    home_prompt,
+                    phase.map_or(
+                        WorkerPromptReceiptPhase::Dispatching,
+                        WorkerPromptReceiptPhase::Rejected,
+                    ),
+                    bound.then_some(run.as_str()),
+                )
+                .unwrap();
+        }
+        runtime
+            .wait_for_leased_prompt_memory(&leased, "waits-for-memory")
+            .unwrap();
+        let this = app.leased_agents.get(&leased).cloned().unwrap();
+        let other = app.leased_agents.get(&other).cloned().unwrap();
+        let mut renewed = this.clone();
+        renewed.lease_id = "another-lease".into();
+        let mut over = |leased_agent: &LeasedAgent, home_prompt: &str| {
+            RemoteLeaseRuntime::new(&mut app)
+                .leased_turn_is_certainly_over(leased_agent, home_prompt)
+                .unwrap()
+        };
+        assert!(over(&this, "refused"));
+        assert!(!over(&renewed, "refused"), "refused under another lease");
+        assert!(!over(&other, "refused"), "refused for another agent");
+        for home_prompt in [
+            "on-its-way-in",
+            "on-its-way-in-with-a-run",
+            "interrupted",
+            "waits-for-memory",
+            "never-received",
+        ] {
+            assert!(!over(&this, home_prompt), "{home_prompt}");
+        }
+    }
+
     // A worker short of memory answers the home, which keeps the message and sends it again. That
     // is over only when the lease is.
     #[test]

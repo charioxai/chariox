@@ -189,12 +189,39 @@ async fn assert_revoked_remote_control(operation: RemoteControl) {
         .await
         .unwrap()
         .unwrap();
+    let after = state.session_snapshot(session.id()).await.unwrap();
+    if operation == RemoteControl::Cancel
+        && after
+            .active_prompt_for_agent(agent.id())
+            .is_none_or(|prompt| prompt.id() != active_id)
+    {
+        // The worker had no time to answer within the grace of a Stop, so the home ended the turn
+        // itself. The committed stop is not lost: it reached the worker or is still owed to it.
+        let owed = state.unstopped_worker_runs_for_test();
+        assert!(
+            owed == 1 || worker.request_count() > 0,
+            "a committed cancellation reaches the worker despite the revocation"
+        );
+        let next = after
+            .active_prompt_for_agent(agent.id())
+            .into_iter()
+            .chain(
+                after
+                    .queued_prompts_for_agent(agent.id())
+                    .into_iter()
+                    .flatten(),
+            )
+            .filter(|prompt| prompt.prompt() == "steering")
+            .count();
+        assert_eq!(next, 1, "the waiting message is kept once");
+        result.unwrap();
+        return;
+    }
     assert_eq!(
         worker.request_count(),
         usize::from(operation == RemoteControl::Cancel),
         "only an already committed cancellation may reach the worker after revocation"
     );
-    let after = state.session_snapshot(session.id()).await.unwrap();
     assert_eq!(
         after.active_prompt_for_agent(agent.id()).unwrap().id(),
         active_id

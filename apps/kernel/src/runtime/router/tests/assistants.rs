@@ -354,6 +354,22 @@ fn the_requests_in_an_assistants_instructions_are_real_requests() {
     }
 }
 
+/// An Assistant starts its provider in the background; a message sent before that has finished is
+/// queued and does not start its turn at once.
+async fn wait_for_early_start(app: &Arc<Mutex<DaemonApp>>, assistant: &AssistantView) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !session_runs(app, &assistant.thread.session_id)
+            .await
+            .iter()
+            .any(|run| run.state() == crate::provider::ProviderRunState::Running)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the Assistant's early provider start should finish");
+}
+
 /// Natural-words App and device prompts ("open the camera", "take a picture", "show me my photos")
 /// must route through Chariox UI/room/device tools rather than OS desktop binaries or shell hacks,
 /// and those tools must exist and be discoverable in a fresh assistant's MCP catalog.
@@ -429,6 +445,7 @@ async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
     else {
         panic!("an assistant")
     };
+    wait_for_early_start(&app, &assistant).await;
     let assistant_token = {
         let mut app = app.lock().await;
         launch_test_provider(
@@ -545,6 +562,7 @@ async fn assistant_reach() {
             .create_session(CreateSessionRequest::new(folder.clone(), folder).with_alias(name))
             .unwrap()
     };
+    wait_for_early_start(&app, &assistant).await;
     let (other, worker, doomed, sitter_token, assistant_token) = {
         let mut app = app.lock().await;
         let (other, worker) = room(&mut app, "other");
@@ -853,6 +871,7 @@ async fn assistant_app_views() {
     else {
         panic!("an assistant")
     };
+    wait_for_early_start(&app, &assistant).await;
     let (assistant_token, sitter_token) = {
         let mut app = app.lock().await;
         let folder = home.path().join("sitter");
