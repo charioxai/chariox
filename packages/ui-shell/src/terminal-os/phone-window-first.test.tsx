@@ -36,13 +36,16 @@ for (const early of [false, true]) test(`row 1394: a list whose window was chose
       await act(async () => { page.textContent = "changed" })
       assert.equal(copy(), "changed", "an open list follows its windows")
     }
-    await act(async () => { before[1]!.querySelector<HTMLButtonElement>(".phone-card-open")!.click() })
+    const card = before[1]!.querySelector<HTMLButtonElement>(".phone-card-open")!
+    card.focus()
+    await act(async () => { card.click() })
     assert.deepEqual([chosen, layer.style.opacity], [[], "0"], "the list begins to go in a picture of its own")
     await act(async () => { t.mock.timers.tick(16) })
     await act(async () => { t.mock.timers.tick(0) })
     assert.deepEqual(chosen, ["b"], "the window is built from the list's first picture on, not after its movement")
     await show({ id: "d", name: "Desk", focusedWindowId: "b", windows: [{ ...windows[1], minimized: false }], splits: [] }, true)
     assert.deepEqual(cards(), before, "it stays as it was")
+    assert.ok(document.activeElement === document.body, "no key reaches the card that nobody sees any more")
     const field = document.createElement("textarea"), escape = new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
     host.querySelector(".window-body")!.append(field); field.focus()
     layer.dispatchEvent(Object.assign(new window.Event("transitionend", { bubbles: true }), { propertyName: "opacity" }))

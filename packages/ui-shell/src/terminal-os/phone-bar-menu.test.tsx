@@ -60,6 +60,13 @@ test("on a phone, the window's tabs still open as a sheet that no control places
 })
 
 test("row 1394: the window list goes only after the chosen window has come in, and can be opened again before that", async t => {
+  // The chosen window, with a page of its own that can go back.
+  const shown = document.body.appendChild(document.createElement("div"))
+  shown.innerHTML = `<div class="desktop"><section data-window-id="window-1"><button data-phone-page-back>Back</button></section></div>`
+  t.after(() => shown.remove())
+  let wentBack = 0
+  shown.querySelector("button")!.addEventListener("click", () => { wentBack++ })
+  const escape = () => act(async () => { document.body.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })) })
   await phoneBar(t, twoTabs)
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const frames = { requestAnimationFrame: window.requestAnimationFrame, cancelAnimationFrame: window.cancelAnimationFrame }
@@ -75,6 +82,8 @@ test("row 1394: the window list goes only after the chosen window has come in, a
   assert.equal(list(), first)
   assert.equal(first.style.opacity, "0", "not seen any more")
   assert.equal(document.querySelector(".phone-controls")!.hasAttribute("inert"), false, "the window's own controls answer at once")
+  await escape()
+  assert.equal(wentBack, 1, "Escape goes back in the chosen window at once")
   await wait(1_199)
   assert.equal(list(), first, "still there while the window and its page come in")
   await wait(1)

@@ -139,6 +139,11 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk: cur
     }
     return { card: best, index: bestIndex }
   }
+  // Where the list was opened from may be gone by now: a key must not reach a card nobody sees.
+  useLayoutEffect(() => {
+    const focused = surface.current?.ownerDocument.activeElement as HTMLElement | null | undefined
+    if (leaving && focused && surface.current?.contains(focused)) focused.blur()
+  }, [leaving])
   const hasOpenPhoneWindow = Boolean(desk.focusedWindowId && !desk.windows.find(win => win.id === desk.focusedWindowId)?.minimized)
   useLayoutEffect(() => {
     const row = track.current

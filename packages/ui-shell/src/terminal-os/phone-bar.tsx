@@ -252,7 +252,7 @@ const WindowPageHistory = memo(function WindowPageHistory({ button }: { button: 
   useEffect(() => {
     const doc = button.ownerDocument
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || !button.isConnected || button.closest("[inert]") || doc.querySelector("[data-phone-sheet],dialog[open],.phone-bar-menu,.phone-switcher") || doc.activeElement?.closest("[role=menu]")) return
+      if (event.key !== "Escape" || event.defaultPrevented || !button.isConnected || button.closest("[inert]") || doc.querySelector("[data-phone-sheet],dialog[open],.phone-bar-menu,.phone-switcher[role=dialog]") || doc.activeElement?.closest("[role=menu]")) return
       // Terminal and browser surfaces own Escape, as do an active field and its native picker.
       if ((event.target as Element | null)?.closest?.("input,textarea,select,[contenteditable=true],[data-room-terminal-screen],canvas")) return
       event.preventDefault()
