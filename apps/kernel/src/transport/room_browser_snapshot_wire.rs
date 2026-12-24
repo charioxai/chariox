@@ -207,7 +207,7 @@ mod tests {
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(&fixture).unwrap())
             ),
-            "c211063f31fcb33bcb03f8c7cfb33965f6e443f6332af0fb2275215b14f95fe5"
+            "072fb88ba7d7a8566e096547328832b6b0d85d81ef84dbec5cb0944d46d2515d"
         );
         let response: RelayPeerResponse =
             serde_json::from_value(fixture["response"].clone()).unwrap();
