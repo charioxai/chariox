@@ -968,6 +968,52 @@ async fn row_2269_a_hang_up_that_was_stopped_does_not_silence_the_agent() {
         .await;
 }
 
+/// The same with a goodbye of the agent's own: it is not said later, neither alone nor in front of the next words.
+#[tokio::test]
+async fn row_2269_the_goodbye_of_a_stopped_hang_up_is_never_said() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-stopped-words").await;
+    voice.says("The person is back tomorrow.", 1_000);
+    until("the voice answers", || conversation.is_agent_speaking()).await;
+    let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_stopped"}))
+        .unwrap();
+    conversation.speak("Tell them the address.", false).await;
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame.to_string().contains("Tell them the address.")
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(goodbyes(&voice), 0, "the stopped goodbye was said");
+    assert!(!conversation.farewell_queued(), "the call goes on");
+}
+
+/// A stopped hang-up without a goodbye of its own keeps what the agent had to say, as ordinary words.
+#[tokio::test]
+async fn row_2269_a_stopped_hang_up_keeps_what_the_agent_said_before() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-stopped-keeps").await;
+    voice.says("The person is back tomorrow.", 1_000);
+    until("the voice answers", || conversation.is_agent_speaking()).await;
+    conversation.speak("Tell them the address.", false).await;
+    let first = hang_up(&phone, &call_id, None);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame.to_string().contains("Tell them the address.")
+        })
+        .await;
+    assert!(!conversation.farewell_queued(), "the call goes on");
+}
+
 /// A cough before the goodbye: nobody said anything, so the goodbye is said, once, and the call ends.
 #[tokio::test]
 async fn row_2269_after_a_noise_the_goodbye_is_still_said() {
