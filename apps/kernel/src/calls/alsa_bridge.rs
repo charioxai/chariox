@@ -474,7 +474,8 @@ fn lock_player(player: &RunningPlayer) -> MutexGuard<'_, Option<u32>> {
 /// Ends the player at once. Its process is reaped only after `player` was emptied under this lock, so the number is still
 /// its own.
 fn end_player(player: &RunningPlayer) {
-    if let Some(process) = *lock_player(player) {
+    let running = lock_player(player);
+    if let Some(process) = *running {
         // SAFETY: plain kill(2) on a child of this process that is not reaped yet.
         unsafe { libc::kill(process as libc::pid_t, libc::SIGKILL) };
     }
