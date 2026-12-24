@@ -1392,6 +1392,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
           quietKernels={banners.quietKernels}
           preferences={banners.preferences}
           call={incomingCalls.length > 0 ? "rings" : activeAgentCalls.open ? "runs" : null}
+          lockedBy={enforcedLock?.kernel.id ?? null}
           hidden={Boolean(enforcedLock || popouts.child)}
           compact={compact}
           targets={bannerTargets}

@@ -8,7 +8,7 @@ import type { KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { Icon } from "./icon.js"
-import { BANNER_AUTO_HIDE_MS, bannerContent, bannerKeyNow, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound, type BannerCall } from "./notification-banner-state.js"
+import { BANNER_AUTO_HIDE_MS, bannerContent, bannerKeyNow, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound, type BannerCall, type BannerUnlock } from "./notification-banner-state.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { notificationBannerStyles } from "./notification-banner-styles.js"
 
@@ -186,7 +186,7 @@ export function playNotificationChime(closeFallbackMs = 600): void {
   }
 }
 
-export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, call, hidden, compact, targets }: {
+export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, call, lockedBy, hidden, compact, targets }: {
   readonly waiting: readonly InboxSnapshot[]
   readonly entries: readonly InboxEntry[]
   readonly loadedKernels: ReadonlySet<KernelId>
@@ -194,6 +194,8 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   readonly quietKernels: ReadonlySet<KernelId>
   readonly preferences?: NotificationDeliveryPreferences
   readonly call: BannerCall
+  /** The machine whose lock screen covers this shell. */
+  readonly lockedBy: KernelId | null
   readonly hidden: boolean
   readonly compact: boolean
   readonly targets: BannerTargets
@@ -202,12 +204,12 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     (state, change) => reconcileBannerQueue(state, change.entries, change.loadedKernels, { doNotDisturb: change.doNotDisturb, quietKernels: change.quietKernels, preferences: change.preferences }),
     emptyBannerQueueState(),
   ))
-  const shownSinceMs = useRef(0)
+  const unlocked = useRef<BannerUnlock | null>(null)
   useEffect(() => {
-    if (hidden) return () => { shownSinceMs.current = Date.now() }
-  }, [hidden])
+    if (lockedBy) return () => { unlocked.current = { kernel: lockedBy, atMs: Date.now() } }
+  }, [lockedBy])
   useEffect(() => {
-    setQueue(previous => reconcileBannerQueue(previous, entries, loadedKernels, { doNotDisturb, quietKernels, preferences, call, hidden, shownSinceMs: shownSinceMs.current }))
+    setQueue(previous => reconcileBannerQueue(previous, entries, loadedKernels, { doNotDisturb, quietKernels, preferences, call, hidden, unlocked: unlocked.current }))
   }, [entries, loadedKernels, doNotDisturb, quietKernels, preferences, call, hidden])
   const dismiss = useCallback((key: string) => { setQueue(previous => dismissBannerKey(previous, key)) }, [])
   const entry = entries.find(item => item.key === bannerKeyNow(queue, call))

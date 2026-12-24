@@ -56,6 +56,9 @@ function joinOrigin(senderLabel: string, machineLabel: string | null): string {
     : senderLabel
 }
 
+/** This device's own machine and when it last unlocked this screen. Only its cards are held back until then, and it shares this page's clock. */
+export interface BannerUnlock { readonly kernel: string; readonly atMs: number }
+
 /** What the owner's phones do: a call rings, a call goes on, or neither. Every device reads it from the same kernel cards and calls. */
 export type BannerCall = "rings" | "runs" | null
 
@@ -319,7 +322,7 @@ export function bannerContent(entry: InboxEntry, options?: { readonly locked?: b
  * - Drops any queued banner whose card left the Inbox (answered/withdrawn/handled on any client).
  * - Suppresses banners during Do Not Disturb (this device's, or the card's machine's) without replaying them later.
  * - Raises nothing for what came while this screen was locked (`hidden`), also when the unlocked phone gets to read it only now
- *   (`shownSinceMs`): the locked phone has lit up and sounded for it already, and it stands in the Notification center.
+ *   (`unlocked`): the locked phone has lit up and sounded for it already, and it stands in the Notification center.
  * - Notes which cards waited while a call rang (`waited`).
  */
 export function reconcileBannerQueue(
@@ -333,11 +336,11 @@ export function reconcileBannerQueue(
     readonly preferences?: NotificationDeliveryPreferences
     readonly call?: BannerCall
     readonly hidden?: boolean
-    readonly shownSinceMs?: number
+    readonly unlocked?: BannerUnlock | null
   },
 ): BannerQueueState {
   const quiet = (entry: InboxEntry) => options.hidden === true || isQuietEntry(entry, options)
-  const shownSinceMs = options.shownSinceMs ?? 0
+  const cameLocked = (entry: InboxEntry) => entry.kernel.id === options.unlocked?.kernel && raisedAtMs(entry) < options.unlocked.atMs
   const worthyKeys = new Set(
     entries
       .filter(entry => !quiet(entry) && isBannerWorthyEntry(entry, options.appModes, options.preferences))
@@ -382,7 +385,7 @@ export function reconcileBannerQueue(
   for (const entry of entries) {
     if (!baselinedKernels.has(entry.kernel.id)) continue
     if (seenArrival(entry, seenArrivals)) continue
-    if (quiet(entry) || raisedAtMs(entry) < shownSinceMs) {
+    if (quiet(entry) || cameLocked(entry)) {
       markSeen(entry)
       changed = true
       continue

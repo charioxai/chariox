@@ -37,8 +37,12 @@ async function phone(t: TestContext, startsLocked = false) {
   } })
   t.after(() => { if (real) Object.defineProperty(globalThis, "AudioContext", real); else Reflect.deleteProperty(globalThis, "AudioContext") })
   const kernel = new FakeKernel(id("phone-1"))
-  const entries: KernelEntry[] = [{ kernelId: id("phone-1"), displayName: "Phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" }]
-  const shell = await mount(t, { kernels: [kernel], entries, compact: true, localKernelId: id("phone-1") })
+  const studio = new FakeKernel(id("studio-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+    { kernelId: id("studio-1"), displayName: "Studio", machineId: "studio", machineName: "studio", issuer: "cloud", presence: "online" },
+  ]
+  const shell = await mount(t, { kernels: [kernel, studio], entries, compact: true, localKernelId: id("phone-1") })
   const hides = new Map<unknown, () => void>()
   const view = shell.doc.defaultView!
   const { setTimeout: later, clearTimeout: never } = view
@@ -48,7 +52,7 @@ async function phone(t: TestContext, startsLocked = false) {
     return handle
   }) as typeof view.setTimeout
   view.clearTimeout = (handle => { hides.delete(handle); never.call(view, handle) }) as typeof view.clearTimeout
-  await act(async () => { kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await act(async () => { kernel.setStatus({ state: "ready", protocol: 1041 }); studio.setStatus({ state: "ready", protocol: 1041 }) })
   const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
   const emit = (event: object) => act(async () => { kernel.emit(event as KernelEventRecord) })
   let revision = 0
@@ -65,6 +69,12 @@ async function phone(t: TestContext, startsLocked = false) {
     await emit({ event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: `lock-${++revision}`, body: { snapshot: { data: { result: { op: "lock", lock } } } } })
     await settle()
   }
+  const studioNotices = async (...notices: ReturnType<typeof missed>[]) => {
+    studio.notices = notices
+    await act(async () => { await studio.pushResources([{ resource: "person_inbox", params: {}, known_revision: null }]) })
+    await settle()
+  }
+  await studioNotices()
   if (startsLocked) await lock(true)
   await push()
   return {
@@ -78,6 +88,7 @@ async function phone(t: TestContext, startsLocked = false) {
       await settle()
     },
     notices: async (...notices: ReturnType<typeof missed>[]) => { all = notices; await push() },
+    studioNotices,
     rings: async (ringing: boolean) => { kernel.kernelAccessInteractions = ringing ? [callCard] : []; await push() },
     calls: async (state: string | null) => {
       const call = { call_id: "c1", direction: "incoming", number: "+491705550101", state: { phase: state }, handler: { kind: state === "active" ? "person" : "none" }, started_at_ms: 1000 }
@@ -152,4 +163,15 @@ test("row 1546 while a call rings no banner shows and no chime sounds; what wait
   assert.deepEqual([after, p.chimes()], [["Anna", "Ben", "Carla", null], 1])
   await p.notices(missed("Emil"))
   assert.deepEqual([p.banner(), p.chimes()], ["Emil", 2], "and the next one sounds again")
+})
+
+test("row 1546 a new notice of another machine whose clock is behind this phone's raises its banner right after the unlock", async t => {
+  const p = await phone(t)
+  const anna = missed("Anna", Date.now() - 10_000)
+  await p.lock(true)
+  await p.studioNotices(anna)
+  await p.lock(false)
+  assert.deepEqual([p.banner(), p.chimes()], [null, 0], "it came while the phone was locked")
+  await p.studioNotices(anna, missed("Ben", Date.now() - 10_000))
+  assert.deepEqual([p.banner(), p.chimes()], ["Ben", 1])
 })
