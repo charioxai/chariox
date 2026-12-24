@@ -196,7 +196,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   const hideSystemPrompt = prompt !== undefined && isHiddenKernelWakePrompt(turn, prompt.sourceText ?? prompt.text)
   // Until the kernel opens the next turn, the outline can list that turn's prompt after this reply; the reply is still the answer.
   // The note that nobody confirmed a steered message is not the answer either.
-  const candidate = content.filter(item => item.kind !== "rest" && !(item.kind === "entry" && item.entry.noticeReason === "steer_unconfirmed") && !(item.kind === "blob" && item.blob.kind === "user_prompt") && !(item.kind === "entry" && item.entry.role === "user")).at(-1)
+  const candidate = content.filter(item => item.kind !== "rest" && !(item.kind === "entry" && deliveryNote(item.entry)) && !(item.kind === "blob" && item.blob.kind === "user_prompt") && !(item.kind === "entry" && item.entry.role === "user")).at(-1)
   const finalKey = candidate?.kind === "entry" && (candidate.entry.role === "assistant" || candidate.entry.role === "error") ? candidate.entry.key : undefined
   // In a settled turn that prompt is the next turn's, not a step of this one; a steered prompt belongs to this turn and stays where it was sent.
   const answerAt = candidate ? content.indexOf(candidate) : -1
@@ -204,7 +204,10 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   const proposing = useContext(PanePlanContext)?.planning === true && latest && turn.lifecycle === "completed"
   const nextPrompt = (item: typeof content[number], index: number) => turn.lifecycle !== "open" && answerAt >= 0 && index > answerAt && (item.kind === "blob" && item.blob.kind === "user_prompt" || item.kind === "entry" && item.entry.role === "user" && item.entry.promptRole !== "steering")
   const hiddenWakeRest = (item: typeof content[number]) => hideSystemPrompt && (item.kind === "rest" && item.message.sequence === prompt?.sequence || item.kind === "blob" && item.blob.kind === "user_prompt" && item.blob.sequence_start === prompt?.sequence)
-  const flow = content.filter((item, index) => !nextPrompt(item, index) && !hiddenWakeRest(item) && (item.kind !== "entry" || item.entry.key !== prompt?.key && !(outcome?.reason && item.entry.role === "error" && item.entry.key === finalKey)))
+  // That another machine has not confirmed the prompt holds only until the agent's own output follows it or the turn ends.
+  const confirmedSince = (item: typeof content[number], index: number) => item.kind === "entry" && item.entry.noticeReason === "prompt_unconfirmed" && (turn.lifecycle !== "open" || content.slice(index + 1).some(later =>
+    later.kind === "blob" ? later.blob.kind !== "user_prompt" && later.blob.kind !== "provider_error" : later.kind === "entry" && (later.entry.role === "assistant" || later.entry.role === "reasoning" || later.entry.role === "tool")))
+  const flow = content.filter((item, index) => !nextPrompt(item, index) && !confirmedSince(item, index) && !hiddenWakeRest(item) && (item.kind !== "entry" || item.entry.key !== prompt?.key && !(outcome?.reason && item.entry.role === "error" && item.entry.key === finalKey)))
   // A settled turn runs nothing: a call it left running was stopped with it, except one the agent left running in the background
   // and a job, whose row the kernel ends when the job ends.
   const ended = (source: ActivitySource | null) => source && turn.lifecycle !== "open" && source.member.status === "running" && source.background === undefined && source.job === undefined ? { ...source, member: { ...source.member, status: "stopped" as const } } : source
@@ -583,7 +586,7 @@ const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false }:
   if (entry.role === "tool") return <div data-entry-key={entry.key}><PaneTool text={entry.sourceText ?? entry.text} /></div>
   if (entry.role === "error") return null
   // Said in full, right after the message it is about: what may have happened to it, and what to do.
-  if (entry.noticeReason === "steer_unconfirmed") return <div data-entry-key={entry.key} className="ap-queue-notice" role="status"><p>{entry.sourceText ?? entry.text}</p></div>
+  if (deliveryNote(entry)) return <div data-entry-key={entry.key} className="ap-queue-notice" role="status"><p>{entry.sourceText ?? entry.text}</p></div>
   if (entry.role === "reasoning") return <div data-entry-key={entry.key} className="ap-thought"><PaneMarkdown text={entry.sourceText ?? entry.text} /></div>
   if (entry.role === "compaction") return <CompactionRow entry={entry} />
   const html = renderFreeformTranscriptEntry(entry, { renderTranscriptHtml: typeof library === "string" ? markdownSourceHtml(library) : library.renderTranscriptHtml, expandedEntryKeys: expanded ? new Set([entry.key]) : new Set(), ...system ? { systemPrompt: true } : {} })
@@ -638,6 +641,11 @@ export const PromptWithCode = memo(function PromptWithCode({ text }: { readonly 
 })
 
 /** A turn's entries in kernel order, with long messages joined from their blobs and the blobs they leave. */
+/** The kernel's note on what may have happened to the message above it. */
+function deliveryNote(entry: Pick<TerminalOutputEntry, "noticeReason">): boolean {
+  return entry.noticeReason === "steer_unconfirmed" || entry.noticeReason === "prompt_unconfirmed"
+}
+
 function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, agentId: string) {
   const messages = longMessages(turn, transcript)
   const absorbed = new Set(messages.flatMap(message => message.blobs))

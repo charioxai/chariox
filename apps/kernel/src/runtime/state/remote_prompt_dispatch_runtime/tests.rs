@@ -3658,7 +3658,7 @@ mod receipt_reconciliation {
                     .into_iter()
                     .filter(|entry| {
                         entry.kind == crate::history::SessionHistoryEntryKind::Notice
-                            && entry.text.ends_with(crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED)
+                            && entry.text == crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED
                     })
                     .count()
             };

@@ -44,6 +44,14 @@ const terminalSteerDeliveryNoticePatterns = [
   /^Chariox stopped while this message was being sent\. /,
 ]
 
+// Another machine has not confirmed the message above it, or its confirmation is not saved. The kernel's sentences stand in
+// remote_prompt_receipt_reconciliation_runtime.rs.
+const terminalPromptDeliveryNoticePatterns = [
+  /^The other machine has not confirmed this message yet\. /,
+  /^The connection to the other machine was replaced before that machine confirmed this message\. /,
+  /^The other machine has this message, but this machine could not save that yet\. /,
+]
+
 const terminalWorkflowCorrectiveOutcomePatterns = [
   /^Workflow run `[^`]+` produced no structured output on attempt \d+\/\d+; a corrective turn was scheduled\.$/i,
   /^Workflow run `[^`]+` final output failed validation on attempt \d+\/\d+; a corrective turn was scheduled:/i,
@@ -62,6 +70,7 @@ export function terminalRuntimeNoticeShouldRenderInAgentPane(message: string): b
     && (terminalRuntimeNoticeEffect(trimmed) === "failure"
       || terminalWorkflowCorrectiveOutcomePatterns.some((pattern) => pattern.test(trimmed))
       || terminalRuntimeNoticeIsSteerDelivery(trimmed)
+      || terminalRuntimeNoticeIsPromptDelivery(trimmed)
       || terminalRuntimeNoticeIsTaskStatus(trimmed))
     && !terminalPaneSuppressedNoticePatterns.some((pattern) => pattern.test(trimmed))
 }
@@ -72,6 +81,10 @@ export function terminalRuntimeNoticeIsTaskStatus(message: string): boolean {
 
 export function terminalRuntimeNoticeIsSteerDelivery(message: string): boolean {
   return terminalSteerDeliveryNoticePatterns.some((pattern) => pattern.test(message.trim()))
+}
+
+export function terminalRuntimeNoticeIsPromptDelivery(message: string): boolean {
+  return terminalPromptDeliveryNoticePatterns.some((pattern) => pattern.test(message.trim()))
 }
 
 export function terminalRuntimeNoticeEntryRole(message: string): "assistant" | "error" | "status" {

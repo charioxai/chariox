@@ -6,6 +6,7 @@ import { terminalPromptAttachmentKind } from "./prompt-attachment-controller.js"
 import {
   terminalRuntimeNoticeEntryKey,
   terminalRuntimeNoticeEntryRole,
+  terminalRuntimeNoticeIsPromptDelivery,
   terminalRuntimeNoticeIsSteerDelivery,
   terminalRuntimeNoticeIsTaskStatus,
   terminalRuntimeNoticeShouldRenderInAgentPane,
@@ -140,7 +141,8 @@ export function projectTerminalHistoryEntry(
   const deadlineRefusal = outputKind === "notice"
     && readStringField(record, "notice_reason") === "agent_deadline_reached"
   const noticeReason = deadlineRefusal ? "agent_deadline_reached" as const
-    : outputKind === "notice" && terminalRuntimeNoticeIsSteerDelivery(text) ? "steer_unconfirmed" as const : undefined
+    : outputKind === "notice" && terminalRuntimeNoticeIsSteerDelivery(text) ? "steer_unconfirmed" as const
+    : outputKind === "notice" && terminalRuntimeNoticeIsPromptDelivery(text) ? "prompt_unconfirmed" as const : undefined
   const transcriptProjection = outputKind === "notice"
     ? null
     : terminalRecordTranscriptProjection(record, text)

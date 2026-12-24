@@ -127,3 +127,39 @@ test("a settled turn keeps the message nobody confirmed and says so in full righ
     if (answer) assert.match(html, /ap-final/, "the answer is still the answer")
   }
 })
+
+test("an open turn says under the prompt that another machine has not confirmed it, until the agent's output follows", () => {
+  const now = Date.now()
+  const notes = [
+    "The other machine has not confirmed this message yet. Chariox keeps asking it and will not send the message twice. If that machine is off or not connected, start it again. To end this turn without its answer, press Stop.",
+    "The connection to the other machine was replaced before that machine confirmed this message. Chariox does not send the message again, because the agent may already be working on it. To end this turn, press Stop. Then check what the agent has done before you send the message again.",
+    "The other machine has this message, but this machine could not save that yet. Chariox keeps trying and will not send the message twice. To end this turn now, press Stop.",
+  ]
+  const shown = (note: string, lifecycle: "open" | "failed", answer: boolean) => renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      transcript={{ turns: [{
+        turn_id: "turn-1",
+        started_at_ms: now - 60_000,
+        ...(lifecycle === "open" ? {} : { completed_at_ms: now }),
+        lifecycle,
+        user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Check the build" } },
+        entries: [
+          { entry_index: 2, entry: { kind: "notice", text: "Helper: Worker connection uncertain. The kernel is checking for reconnection." } },
+          { entry_index: 3, entry: { kind: "notice", text: note } },
+          ...(answer ? [{ entry_index: 6, entry: { kind: "provider_output", text: "The answer", merge_key: "answer" } }] : []),
+        ],
+        // The kernel reports the same sentence as an error each time it asks again; the page folds those away.
+        blobs: [{ blob_id: "history:4:5", revision: "1", kind: "provider_error", title: "error", summary: note, sequence_start: 4, sequence_end: 5, entry_count: 2, total_chars: 400, timestamp_ms: now }],
+      } as unknown as SessionHistoryOutlineTurn], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  for (const note of notes) {
+    const waiting = shown(note, "open", false)
+    assert.ok(waiting.indexOf(note) > waiting.indexOf("Check the build"), "the whole note stands under the prompt")
+    assert.equal(waiting.split(note).length, 2, "the note stands there once")
+    assert.ok(!shown(note, "open", true).includes(note), "the agent's output says that the message arrived")
+    assert.ok(!shown(note, "failed", false).includes(note), "a turn that ended no longer waits for it")
+  }
+})
