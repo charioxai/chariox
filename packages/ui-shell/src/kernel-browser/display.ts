@@ -139,8 +139,8 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
  const document=canvas.ownerDocument,abort=new AbortController()
  let documentId: string | undefined
  let closed=false,skipRemoteClose=false,remoteRetired=false,paint=0,acknowledged=0,viewport: BrowserViewport | null = null,closing: Promise<void> | undefined
- // A paint wakes a waiting next() at once; the short poll only notices errors and the deadline.
- let painted:(()=>void)|undefined
+ // Row 2285: a paint, a failure or close() wakes every waiting next(). Nothing polls: a film that rests costs the page one timer a second.
+ const waiting=new Set<()=>void>(),wake=()=>{for(const done of [...waiting])done()}
  const visible=async()=>{
   if(!document.hidden)return
   await new Promise<void>((resolve,reject)=>{
@@ -161,6 +161,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
  const regionSnapshot = binding.target?.kind === 'region' ? (context: CanvasRenderingContext2D) => displayRef?.presenter?.videoSink?.snapshot(context) : undefined
  const regionWriteFrame = binding.target?.kind === 'region' && callbacks?.sinkFactory ? (frame: VideoFrame) => { displayRef?.presenter?.videoSink?.writeExternalFrame?.(frame) } : undefined
  const presenterOptions:Record<string,unknown>={
+  onFailure:wake,
   onTiming:(stage:string,started:number,metadata?:Record<string,unknown>)=>browserDisplayTiming(canvas,stage,started,{...metadata,stream}),
   deviceScaleFactor:binding.device_scale_factor,bitrate:8_000_000,creditWindow:regionDirectVideo?10:5,
   ...(regionDirectVideo?{skipDraw:true}:{}),
@@ -189,7 +190,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
    const videoFrame=regionDirectVideo&&frame.kind==='video'?displayRef?.presenter?.videoSink?.last??undefined:undefined
    callbacks?.presented?.(negotiatedBinding,{sequence:frame.sequence,stream,exact:frame.kind==='png'||frame.kind==='tiles',decodedAt:timing?.decodedAt,...(timing?.writtenAt!==undefined?{writtenAt:timing.writtenAt}:{}),...(Number.isSafeInteger(timing?.mediaTimestamp)?{mediaTimestamp:timing!.mediaTimestamp}:{}),...(Number.isFinite(received)?{receivedAt:received}:{}),...(videoFrame?{videoFrame}:{}),...(regionSnapshot?{snapshot:regionSnapshot}:{}),...(regionWriteFrame?{writeFrame:regionWriteFrame}:{})})
 
-   paint++;painted?.()
+   paint++;wake()
    if(canvas.dataset.streamKind!==frame.kind)canvas.dataset.streamKind=frame.kind
    if(timing){canvas.dataset.displayDecodedAt=String(timing.decodedAt);if(timing.committedAt!==undefined)canvas.dataset.displayCommittedAt=String(timing.committedAt);else if('displayCommittedAt' in canvas.dataset)delete canvas.dataset.displayCommittedAt}
    const presentedEventId=Reflect.get(frame,displayEventIdSymbol)
@@ -265,7 +266,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   generation:(display as unknown as {binding?:{generation?:number}}).binding?.generation,
   async next(){
    const deadline=performance.now()+1000
-   while(!closed&&paint===acknowledged&&!display.error&&performance.now()<deadline)await new Promise<void>(resolve=>{const done=()=>{clearTimeout(timer);if(painted===done)painted=undefined;resolve()};const timer=setTimeout(done,10);painted=done})
+   while(!closed&&paint===acknowledged&&!display.error&&performance.now()<deadline)await new Promise<void>(resolve=>{const done=()=>{clearTimeout(timer);waiting.delete(done);resolve()};const timer=setTimeout(done,Math.max(1,deadline-performance.now()));waiting.add(done)})
    if(display.error)throw display.error
    const changed=paint!==acknowledged;acknowledged=paint;return changed
   },
@@ -276,7 +277,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   blank:()=>{const sink=display.presenter?.videoSink;return !!sink&&canvasIsBlank(canvas,context=>sink.snapshot(context))},
   close(options?:{preserveFrame?:boolean;suspend?:boolean;skipRemote?:boolean}){
    return closing ??= (async()=>{
-    closed=true;skipRemoteClose=options?.skipRemote===true;abort.abort();painted?.();unregisterComposed()
+    closed=true;skipRemoteClose=options?.skipRemote===true;abort.abort();wake();unregisterComposed()
     if(!options?.preserveFrame&&negotiatedId&&canvas.dataset.displaySubId===negotiatedId)delete canvas.dataset.displaySubId
     // The presenter suspends whenever it can report a hint; a normal close retires the producer.
     if(!options?.suspend||remoteRetired)delete presenterOptions.onResumeHint

@@ -362,6 +362,7 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
   if(options.scrollPredictionRegion)presenter.prediction=new ScrollPrediction(canvas,options.scrollPredictionRegion,context=>presenter.videoSink.snapshot(context));
   let pending = null, stopped = false, creditOutstanding = false, predictionEpoch=0;
   let running = false, failure = null, active = new Set();
+  const failed = error => { failure = error; running = false; options.onFailure?.(); };
   const presentationQueue=new PresentationQueue(presenter);
   const frames = [], arrivals = [];
   let nextSequence=null,heldBytes=0;
@@ -377,7 +378,7 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
       options.onAccepted?.(frame);
       if(presenter.wasDrawn(frame) !== false) options.onPresented?.(frame,presenter.outcomes.get(frame));
     });
-    presented.catch(error => { failure=error; running=false; });
+    presented.catch(failed);
     const item={frame,presented,size};
     if (arrivals.length) arrivals.shift()(item);
     else { frames.push(item); queuedBytes += size; }
@@ -408,7 +409,7 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
           const ordered=held.get(nextSequence);held.delete(nextSequence++);
           heldBytes-=frameBytes(ordered);accept(ordered);
         }
-      } catch (error) { failure = error; running = false; }
+      } catch (error) { failed(error); }
     } else { pending?.resolve(event.frame); pending = null; }
   });
   try { await transport.subscribeDisplay?.(binding); }
@@ -478,7 +479,7 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
     receiptOrder = ordered.catch(() => {});
     const slot=ordered.then(changed=>{if(!changed&&running)return idle.wait();});
     active.add(slot);
-    slot.catch(error => { failure=error; running=false; }).finally(() => {
+    slot.catch(failed).finally(() => {
       active.delete(slot);
       if (running && !failure) issue();
     });
@@ -520,7 +521,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   let nextSequence = presenter.sequence + 1, ackableSequence = presenter.sequence, heldBytes = 0, failure = null, running = false, closed = false, ackedAt = 0, predictionEpoch = 0;
   let recovering = false, keyRequestedAt = -Infinity, gapTimer = null, paused = options.watched?.value === false, resync = false;
   let cancelBeforeAck = null;
-  const fail = error => { failure ??= error; for (const wake of waiters) wake(); };
+  const fail = error => { failure ??= error; for (const wake of waiters) wake(); options.onFailure?.(); };
   // MP-08/MP-10/MP-11: ACK replies must not delay delivery feedback by another
   // WAN round trip. Bound outstanding requests and coalesce only at that bound.
   const document=presenter.canvas.ownerDocument;
