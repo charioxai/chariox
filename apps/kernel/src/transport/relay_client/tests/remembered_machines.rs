@@ -878,3 +878,69 @@ async fn a_machine_list_followed_only_by_a_local_client_stays_fresh() {
         .expect("relay thread should be waiting");
     relay_thread.join().expect("relay thread should join");
 }
+
+// Row 2131: the relay restarts and this kernel links again first. A computer that links a moment
+// later is not in the list read on the new link; it is shown online soon, not at the next regular
+// pass (100 heartbeats).
+#[tokio::test(flavor = "multi_thread")]
+async fn row_2131_a_machine_that_links_after_this_kernel_is_soon_online_again() {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _home = RelayTestHome::new();
+    approve("worker-machine");
+    DaemonConfig::update_machine_registry(|registry| {
+        for entry in registry.iter_mut() {
+            entry.last_seen_ms = crate::session::unix_epoch_ms();
+        }
+    })
+    .expect("the sighting should persist");
+    let (addr, registry, relay_stop_tx, relay_thread) = spawn_relay();
+    let relay_url = format!("ws://{}:{}", addr.ip(), addr.port());
+    let mut config = DaemonConfig::for_tests();
+    config.relay_url = Some(relay_url.clone());
+    config.relay_token = Some("secret".to_string());
+    config.relay_heartbeat_ms = 200;
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(config.clone()).expect("daemon should bootstrap"),
+    ));
+    let projection = app.lock().await.remote_relay_inventory_projection_store();
+    let _follower = projection.watch();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let connector_task = tokio::spawn(run_daemon_relay_connector(
+        Arc::clone(&app),
+        Arc::new(RwLock::new(RelayClientState::default())),
+        shutdown_rx,
+    ));
+    wait_for_daemon_registration(registry.clone(), &config.daemon_id).await;
+    let presence = || listed(&projection, "worker-machine").map(|machine| machine.presence);
+    let mut missed = false;
+    for _ in 0..100 {
+        missed = presence() == Some(RemoteMachinePresence::Reconnecting);
+        if missed {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    let _worker = register_silent_kernel(&relay_url, "worker-kernel", "worker-machine").await;
+    wait_for_daemon_registration(registry, "worker-kernel").await;
+
+    // 40 heartbeats: far less than the 100 of the regular pass.
+    let mut online = false;
+    for _ in 0..160 {
+        online = presence() == Some(RemoteMachinePresence::Online);
+        if online {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    let _ = shutdown_tx.send(true);
+    connector_task.await.expect("connector task should join");
+    relay_stop_tx
+        .send(())
+        .expect("relay thread should be waiting");
+    relay_thread.join().expect("relay thread should join");
+    assert!(missed, "the pass on the new link lists it as reconnecting");
+    assert!(
+        online,
+        "the machine is back, yet still shown as reconnecting"
+    );
+}

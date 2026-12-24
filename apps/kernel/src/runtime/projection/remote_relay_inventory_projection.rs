@@ -320,6 +320,15 @@ impl RemoteRelayInventoryProjectionStore {
             .collect()
     }
 
+    pub(crate) fn reconnecting(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remote_machines
+            .iter()
+            .any(|machine| machine.presence == crate::local::RemoteMachinePresence::Reconnecting)
+    }
+
     /// Publishes a live pass only if no pass that started after it published and no Remove
     /// landed since it started: the check and the write are one step under the lock. The caller
     /// holds the registry.

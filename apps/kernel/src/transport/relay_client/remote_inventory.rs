@@ -52,6 +52,32 @@ pub(super) fn inventory_refresh_wanted(
     attached && (due || (!was_attached && no_refresh_running))
 }
 
+/// Row 2131: while the list shows a machine as Reconnecting it is read again soon, not only at the
+/// regular pass: after a relay restart this kernel can link before the others. Counted in
+/// heartbeats since the link or the last such read, each wait twice the one before; a machine
+/// that stays away leaves the list after ten minutes.
+#[derive(Default)]
+pub(super) struct ReconnectingReads {
+    heartbeats: u64,
+    reads: u32,
+}
+
+impl ReconnectingReads {
+    pub(super) fn due(&mut self, reconnecting: bool) -> bool {
+        if !reconnecting {
+            *self = Self::default();
+            return false;
+        }
+        self.heartbeats += 1;
+        if self.heartbeats < 1 << self.reads.min(6) {
+            return false;
+        }
+        self.heartbeats = 0;
+        self.reads += 1;
+        true
+    }
+}
+
 pub(super) fn abort_inventory_refresh_task(task: &mut Option<JoinHandle<bool>>) {
     if let Some(handle) = task.take() {
         handle.abort();
@@ -446,6 +472,18 @@ mod tests {
         assert!(!inventory_refresh_wanted(true, false, false, false));
         assert!(!inventory_refresh_wanted(true, true, false, true));
         assert!(inventory_refresh_wanted(true, true, true, true));
+    }
+
+    #[test]
+    fn row_2131_a_reconnecting_machine_is_looked_for_at_growing_distances() {
+        let mut reads = ReconnectingReads::default();
+        // Ten minutes of heartbeats, after which the machine is offline and not listed.
+        let due = (1..=120).filter(|_| reads.due(true)).count();
+        assert_eq!(due, 6, "after 1, 3, 7, 15, 31 and 63 heartbeats");
+        assert!(!reads.due(false), "nothing is missing");
+        assert!(reads.due(true), "a machine missed later is looked for soon");
+        assert!(!reads.due(true));
+        assert!(reads.due(true));
     }
 
     // MP-08 / MP-11: the home's own machine is "local" in every client; without another kernel on
