@@ -187,6 +187,11 @@ const INTERVAL: Duration = Duration::from_millis(250);
 const IDLE_BACKOFF_TICKS: u8 = 8;
 /// Slowest cadence for a steady workload with no pressure, holds, or disk writes.
 const IDLE_MAX_INTERVAL: Duration = Duration::from_secs(15);
+/// A measurement this old counts without a second look.
+const FRESH_SAMPLE_MS: u64 = 5_000;
+/// A quiet workload is measured again only after `IDLE_MAX_INTERVAL`; until then,
+/// with some room for a late tick, its last measurement counts while the process runs.
+const KEPT_SAMPLE_MS: u64 = IDLE_MAX_INTERVAL.as_millis() as u64 + FRESH_SAMPLE_MS;
 /// Maximum exponential shift (2^6 * 250ms = 16s, clamped to `IDLE_MAX_INTERVAL`).
 const IDLE_MAX_BACKOFF_SHIFT: u8 = 6;
 /// Per-process RSS change below which a tick counts as steady.
@@ -1854,6 +1859,25 @@ impl Observation {
     fn resident(&self) -> u64 {
         self.samples.iter().map(|p| p.resident_set_bytes).sum()
     }
+
+    /// Whether `sample` still says what runs at `now_ms`. Past `FRESH_SAMPLE_MS` its
+    /// process is looked up, so a command that ended leaves no later than that.
+    fn counts(&self, sample: &ProcessSample, now_ms: u64) -> bool {
+        let age = now_ms.saturating_sub(sample.sampled_at_ms);
+        age <= FRESH_SAMPLE_MS
+            || age <= KEPT_SAMPLE_MS
+                && self
+                    .owned
+                    .as_ref()
+                    .is_some_and(|owned| owned.runs(sample.pid))
+    }
+
+    /// The processes that run at `now_ms`, as last measured.
+    fn current_samples(&self, now_ms: u64) -> impl Iterator<Item = &ProcessSample> {
+        self.samples
+            .iter()
+            .filter(move |sample| self.counts(sample, now_ms))
+    }
 }
 
 /// A run whose end its owner could not wait out, on its way to the runs
@@ -2474,15 +2498,11 @@ pub(crate) fn samples_for_key(key: &str) -> Vec<ProcessSample> {
             state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .samples
-                .clone()
+                .current_samples(crate::session::unix_epoch_ms())
+                .cloned()
+                .collect()
         })
         .unwrap_or_default()
-        .into_iter()
-        .filter(|sample| {
-            crate::session::unix_epoch_ms().saturating_sub(sample.sampled_at_ms) <= 5000
-        })
-        .collect()
 }
 
 fn running_command_in_observation(
@@ -2499,7 +2519,7 @@ fn running_command_in_observation(
                 .samples
                 .iter()
                 .find(|sample| sample.pid == command.pid)?;
-            if sample.outlived || now_ms.saturating_sub(sample.sampled_at_ms) > 5_000 {
+            if sample.outlived || !observation.counts(sample, now_ms) {
                 return None;
             }
             let started_at_ms = sample.sampled_at_ms.saturating_sub(sample.age_ms);

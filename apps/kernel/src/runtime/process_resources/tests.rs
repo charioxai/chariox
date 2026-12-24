@@ -869,6 +869,83 @@ fn a_notice_reaches_the_pipe_a_tool_reads_the_error_stream_from() {
     assert_eq!(String::from_utf8(heard).unwrap(), notice);
 }
 
+/// Row 2118: a command that does nothing is measured every 15 s at most, but its last
+/// measurement counted for 5 s only: it left Machines and could not be stopped there.
+#[cfg(unix)]
+#[test]
+fn a_quiet_command_stays_listed_between_its_measurements() {
+    let key = format!("quiet-listed-{:016x}", rand::random::<u64>());
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let domain = PreparedDomain::watchdog("quiet-listed-test", None, roomy())
+        .start(child.id())
+        .unwrap();
+    domain.bind_key(&key);
+    let listed = || {
+        samples_for_key(&key)
+            .iter()
+            .any(|sample| sample.pid == child.id())
+    };
+    let ready = std::time::Instant::now() + Duration::from_secs(5);
+    while !listed() && std::time::Instant::now() < ready {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // The first gap longer than 5 s begins about 10 s in and lasts 8 s.
+    let began = std::time::Instant::now();
+    let mut missing = Vec::new();
+    while began.elapsed() < Duration::from_secs(20) {
+        if !listed() {
+            missing.push(began.elapsed().as_millis());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let ended = std::time::Instant::now();
+    let gone = || samples_for_key(&key).is_empty();
+    while !gone() && ended.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let left_after = ended.elapsed();
+    drop(domain);
+    assert!(missing.is_empty(), "not listed at {missing:?} ms");
+    assert!(
+        left_after < Duration::from_millis(FRESH_SAMPLE_MS + 1_000),
+        "an ended command left the list only after {left_after:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_measurement_counts_only_while_its_process_runs() {
+    let (mut child, _domain, key) = watched_sleep("old-measurement");
+    let pid = child.id();
+    let ready = std::time::Instant::now() + Duration::from_secs(5);
+    while !samples_for_key(&key).iter().any(|sample| sample.pid == pid) {
+        assert!(std::time::Instant::now() < ready, "never sampled");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let state = observation_for_key(&key).unwrap();
+    // Held throughout, so no later sample changes what is asked about.
+    let observation = state.lock().unwrap();
+    let sampled_at = observation.samples[0].sampled_at_ms;
+    let counted = |age_ms: u64| observation.current_samples(sampled_at + age_ms).count();
+    let next_due = IDLE_MAX_INTERVAL.as_millis() as u64;
+    assert_eq!(counted(FRESH_SAMPLE_MS), 1);
+    assert_eq!(counted(next_due), 1, "the next measurement is not due yet");
+    assert_eq!(
+        counted(KEPT_SAMPLE_MS + 1),
+        0,
+        "a watch that measures no more tells nothing"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(counted(FRESH_SAMPLE_MS), 1);
+    assert_eq!(counted(FRESH_SAMPLE_MS + 1), 0, "the command has ended");
+}
+
 #[cfg(unix)]
 #[test]
 fn quiet_watch_backs_off_sampling_interval_when_idle() {

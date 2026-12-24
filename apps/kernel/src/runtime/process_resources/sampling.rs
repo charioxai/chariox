@@ -95,6 +95,18 @@ impl Owned {
             .map(|owned| owned.identity.pid)
     }
 
+    /// Whether the owned process `pid` still runs. A kernel short of descriptors
+    /// for a moment says nothing of it: it is taken to run.
+    pub fn runs(&self, pid: u32) -> bool {
+        self.processes
+            .iter()
+            .find(|owned| owned.identity.pid == pid)
+            .is_some_and(|owned| match inspect(pid) {
+                Ok((current, _)) => same_birth(&current, &owned.identity),
+                Err(error) => shortage(&error).is_some(),
+            })
+    }
+
     /// Drops `pid` so a damaged handover can never target the kernel itself.
     pub fn without_pid(&mut self, pid: u32) {
         self.processes.retain(|owned| owned.identity.pid != pid);

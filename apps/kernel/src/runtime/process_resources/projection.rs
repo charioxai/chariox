@@ -202,22 +202,17 @@ pub(crate) fn try_for_session(
         }
         let states = states_of_observation(&observation);
         for owner in owners {
-            rows.extend(
-                observation
-                    .samples
-                    .iter()
-                    .filter(|sample| now_ms.saturating_sub(sample.sampled_at_ms) <= 5000)
-                    .cloned()
-                    .map(|process| SessionProcess {
-                        remote_available: false,
-                        remote_refusal: None,
-                        estimate: None,
-                        placement: None,
-                        owner: owner.clone(),
-                        state: states.get(&process.pid).cloned().unwrap_or_default(),
-                        process,
-                    }),
-            );
+            rows.extend(observation.current_samples(now_ms).cloned().map(|process| {
+                SessionProcess {
+                    remote_available: false,
+                    remote_refusal: None,
+                    estimate: None,
+                    placement: None,
+                    owner: owner.clone(),
+                    state: states.get(&process.pid).cloned().unwrap_or_default(),
+                    process,
+                }
+            }));
         }
     }
     rows.sort_by_key(|row| row.process.pid);
