@@ -78,6 +78,8 @@ const ASKS_FIRST = [
   /^_bn_mul4x_mont$/,
   // FFmpeg (libavcodec, libavutil): av_get_cpu_flags, then EXTERNAL_AVX(cpu_flags) and the like before each group of functions.
   /^ff_\w+_(avx|avx2|fma3|neon_dotprod|neon_i8mm|dotprod|i8mm|armv8)$/,
+  // FFmpeg 7.1.6 (libavcodec/aarch64/me_cmp_init_aarch64.c:89,125-128): assigned only under have_dotprod(cpu_flags); both omit the ff_ prefix.
+  /^(sse16|vsse_intra16)_neon_dotprod$/,
   // Its helper idct_dc_add_avx has no name of its own and stands behind this one; only ff_h264_idct_add16intra_10_avx calls it.
   /^ff_h264_idct_add16intra_10_sse2$/,
   // Atomics of GCC and Rust on ARM: __aarch64_have_lse_atomics is read in each of them.
