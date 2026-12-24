@@ -6,6 +6,30 @@ import { batteryMode } from "./battery-mode.js"
 const latest = 600
 const leaving = new WeakMap<HTMLElement, () => void>()
 
+/** The surfaces that stay in their place when React takes them out, by the element they stand in. */
+const held = new WeakMap<Node, Map<Node, () => void>>()
+
+/**
+ * React takes `layer` out of the page right after the layout cleanup this is called from. Taken out and put back, everything in it would be laid out
+ * again inside the tap (the Rooms list holds small copies of whole Rooms), so for this one time it stays where it is. `taken` tells that React let go.
+ */
+function holdInPlace(layer: HTMLElement, taken: () => void): void {
+  const parent = layer.parentNode!
+  const layers = held.get(parent) ?? new Map<Node, () => void>()
+  if (!layers.size) {
+    held.set(parent, layers)
+    const remove = parent.removeChild
+    parent.removeChild = function <T extends Node>(child: T): T {
+      const letGo = layers.get(child)
+      if (!letGo) return remove.call(parent, child) as T
+      letGo()
+      return child
+    }
+    queueMicrotask(() => { held.delete(parent); delete (parent as Partial<Node>).removeChild })
+  }
+  layers.set(layer, taken)
+}
+
 /** Not in the saving mode, and not where the person wants no movement. */
 const moves = (doc: Document) => batteryMode(doc) !== "saving" && !doc.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
 
@@ -16,6 +40,8 @@ interface Leave {
   readonly topLayer?: boolean
   /** Where it leaves from when its own parent goes too. */
   readonly host?: HTMLElement
+  /** The surface stands under this one, which leaves with it. */
+  readonly under?: HTMLElement
   /** Gives the surface the look it had while it was open. Returns what takes that look off again. */
   readonly dress?: () => () => void
 }
@@ -25,21 +51,23 @@ interface Leave {
  * or hides it, and the same element is shown for the length of its movement, without input, focus or name, so the next touch reaches what is below
  * at once. In the saving mode, and where the person wants no movement, the surface is just gone.
  */
-export function leaveMoving(layer: HTMLElement, { scroller, topLayer = false, host: elsewhere, dress }: Leave = {}): void {
+export function leaveMoving(layer: HTMLElement, { scroller, topLayer = false, host: elsewhere, under, dress }: Leave = {}): void {
   const doc = layer.ownerDocument, host = elsewhere ?? layer.parentElement
   if (!host || typeof layer.animate !== "function" || !moves(doc) || !doc.defaultView?.matchMedia?.("(max-width: 700px)")?.matches) return
   const top = scroller?.scrollTop ?? 0
+  let taken = false
+  if (!elsewhere) holdInPlace(layer, () => { taken = true })
   queueMicrotask(() => {
-    const kept = layer.isConnected
+    const inPlace = layer.isConnected, kept = inPlace && !taken
     if (kept ? !layer.hidden || leaving.has(layer) : !host.isConnected) return
     for (const named of [layer, ...layer.querySelectorAll("[aria-modal]")]) named.removeAttribute("aria-modal")
     layer.inert = true
     layer.setAttribute("aria-hidden", "true")
     layer.dataset.leaving = ""
     const undress = dress?.()
-    if (!kept) host.append(layer)
+    if (!inPlace) host.insertBefore(layer, under?.parentElement === host ? under : null)
     if (topLayer && layer.showPopover) { layer.popover = "manual"; layer.showPopover() }
-    if (scroller && top) scroller.scrollTop = top
+    if (scroller && top && !taken) scroller.scrollTop = top
     const end = (event: AnimationEvent) => { if (event.target === layer && !event.pseudoElement) gone() }
     const gone = () => {
       clearTimeout(timer)

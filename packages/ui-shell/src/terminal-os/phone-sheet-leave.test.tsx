@@ -4,16 +4,19 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { act } from "react"
+import { createPortal } from "react-dom"
 import { createRoot } from "react-dom/client"
 import PhoneSheetControls from "./phone-sheet-controls.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
+import { Overlay } from "./overlay.js"
+import { loadPhoneSheetControls } from "./phone-sheet.js"
 import { AgentsPanelSlot, type AgentsPanelState } from "./agents-panel-slot.js"
 
 /** A phone shell over a window. `open` puts a surface in it as React would, and returns what closes it. */
 function phone(t: TestContext) {
   const before = window.matchMedia, page = document.createElement("div")
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-  window.matchMedia = ((query: string) => ({ matches: !query.includes(": reduce"), media: query })) as typeof window.matchMedia
+  window.matchMedia = ((query: string) => ({ matches: !query.includes(": reduce"), media: query, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   Object.assign(window.HTMLElement.prototype, { animate: () => ({}) })
   page.className = "terminal-os"; page.innerHTML = '<div class="shell" data-phone-window="true"></div>'; document.body.append(page)
   const shell = page.firstElementChild as HTMLElement
@@ -137,4 +140,29 @@ test("row 1394: a menu pulled down over a sheet fades its own shade and leaves t
   drag.onPointerDown(at(0, 0)); drag.onPointerMove(at(200, 100)); drag.onPointerUp(at(200, 110))
   assert.equal(scrim!.style.opacity, "0"); assert.equal(layer.style.backgroundColor, "")
   drag.cancel()
+})
+
+test("row 1394: a list that closes is never taken out of the page, so nothing in it is laid out a second time", async t => {
+  const { shell } = phone(t), app = shell.appendChild(document.createElement("div")), root = createRoot(app)
+  t.after(() => act(async () => root.unmount()))
+  await loadPhoneSheetControls()
+  const page = (list: boolean, menu = false) => act(async () => root.render(<>
+    {list && <Overlay label="Rooms" className="overview-sheet" onClose={() => {}}><button type="button">main-room</button></Overlay>}
+    {menu && createPortal(<div className="provider-menu" role="menu"><PhoneSheetControls back={() => {}} /></div>, shell)}
+    {(list || menu) && createPortal(<aside />, shell)}
+  </>))
+  await page(true)
+  const layer = shell.querySelector<HTMLElement>(".shell-overlay")!, taken: Node[] = []
+  const watch = new window.MutationObserver(changes => { for (const change of changes) taken.push(...change.removedNodes) })
+  watch.observe(shell, { childList: true, subtree: true }); t.after(() => watch.disconnect())
+  await page(false)
+  assert.equal(layer.dataset.leaving, ""); assert.equal(layer.parentElement, shell)
+  await new Promise(resolve => setTimeout(resolve))
+  assert.equal(taken.includes(layer), false, "it stays where it is for its movement")
+  assert.equal(shell.querySelector("aside"), null, "what does not move is gone at once")
+  assert.equal(Object.hasOwn(shell, "removeChild"), false)
+  layer.dispatchEvent(new window.Event("animationend")); assert.equal(layer.isConnected, false)
+  await page(false, true); await page(false)
+  const menu = shell.querySelector<HTMLElement>(".provider-menu")!, scrim = shell.querySelector<HTMLElement>(".phone-menu-scrim")!
+  assert.deepEqual([menu.dataset.leaving, scrim.dataset.leaving, scrim.nextElementSibling === menu], ["", "", true], "the shade of a menu lies under it")
 })
