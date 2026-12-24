@@ -259,7 +259,7 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
       if (target.height !== canvas.height) target.height = canvas.height
       target.getContext("2d")?.drawImage(canvas, 0, 0)
     }
-    for (const [video, target] of videoNodes) {
+    if (!options?.still) for (const [video, target] of videoNodes) {
       if (target.srcObject !== video.srcObject) {
         target.srcObject = video.srcObject; target.muted = true; target.autoplay = true
         if (target.srcObject) void target.play().catch(() => {})
@@ -357,8 +357,19 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
     }
     for (const frame of frames) frame.removeEventListener("load", loaded)
   }
+  // The source's stream may stop as soon as the still picture covers it: hold the frame, never the stream.
+  const holdVideoFrames = () => {
+    for (const [video, copy] of videoNodes) {
+      const frame = copy.ownerDocument.createElement("canvas")
+      for (const { name, value } of copy.attributes) frame.setAttribute(name, value)
+      frame.width = video.videoWidth; frame.height = video.videoHeight
+      if (video.readyState >= 2) frame.getContext("2d")?.drawImage(video, 0, 0)
+      copy.replaceWith(frame)
+    }
+    videoNodes.clear()
+  }
   refresh()
-  if (options?.still) stopFollowing()
+  if (options?.still) { stopFollowing(); holdVideoFrames() }
   // Only canvas and video paint frames without DOM mutations or form events.
   // Form controls sync via capture input/change listeners; stylesheets sync on refresh/mutations.
   const needsFrameSync = () => !options?.still && (canvasNodes.size > 0 || videoNodes.size > 0)

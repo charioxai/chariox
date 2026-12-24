@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { PhoneBrowserPages } from "./phone-browser-pages.js"
+import { windowPreview } from "../terminal-os/window-preview.js"
 import { watchElement } from "./watched.js"
 
 type Props = Parameters<typeof PhoneBrowserPages>[0]
@@ -60,8 +61,7 @@ test("row 2283: the open tab list shows one picture of a page with a canvas and 
   mount.querySelector("canvas")!.width = 640
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
   assert.equal(copies, 1, "and follows no change of a page nobody sees")
-  await act(async () => mount.querySelector("[data-phone-browser-tabs]")!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })))
-  if (shown.length === 1) await act(async () => root.render(<section />))
+  await act(async () => document.querySelector<HTMLButtonElement>(".phone-browser-tile-open")!.click())
   assert.deepEqual(shown, [true, false], "the page is seen again once the list is gone")
 })
 
@@ -79,4 +79,24 @@ test("row 2283: a page behind a sheet is unwatched, the shown Tab of a hidden vi
   assert.equal(watch.value, true)
   assert.deepEqual(heard, [false, true])
   watch.close(); element.remove()
+})
+
+test("row 2283: a still picture holds a video's frame and never its live stream", t => {
+  const source = document.body.appendChild(document.createElement("div")), surface = document.body.appendChild(document.createElement("div"))
+  const video = source.appendChild(document.createElement("video"))
+  video.style.objectFit = "fill"; video.className = "film"
+  const stream = {} as MediaStream
+  for (const [name, value] of Object.entries({ srcObject: stream, videoWidth: 320, videoHeight: 180, readyState: 4 })) Object.defineProperty(video, name, { configurable: true, value })
+  const drawn: unknown[] = []
+  const canvasPrototype = window.HTMLCanvasElement.prototype, getContext = canvasPrototype.getContext
+  canvasPrototype.getContext = (() => ({ drawImage(image: unknown) { drawn.push(image) } })) as unknown as typeof getContext
+  t.after(() => { canvasPrototype.getContext = getContext; source.remove(); surface.remove() })
+  const preview = windowPreview(source, surface, { still: true })
+  assert.equal(surface.querySelector("video"), null)
+  const frame = surface.querySelector<HTMLCanvasElement>("canvas.film")
+  assert.ok(frame, "the frame stands where the video stood")
+  assert.deepEqual([frame.width, frame.height, frame.style.objectFit], [320, 180, "fill"])
+  assert.deepEqual(drawn, [video])
+  preview.close()
+  assert.equal(surface.childNodes.length, 0)
 })
