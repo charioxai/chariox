@@ -214,6 +214,8 @@ impl KernelRuntimeState {
             return std::future::pending().await;
         };
         loop {
+            // Listens before it looks, so an ending in between is not missed.
+            let ended_now = ended.notified();
             let still_active =
                 self.owned
                     .session_store
@@ -227,7 +229,7 @@ impl KernelRuntimeState {
             if !still_active {
                 return;
             }
-            ended.notified().await;
+            ended_now.await;
         }
     }
 

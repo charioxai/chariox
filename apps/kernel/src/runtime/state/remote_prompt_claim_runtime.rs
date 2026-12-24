@@ -38,7 +38,8 @@ pub(super) fn note_remote_prompt_ended(
     agent_id: &str,
 ) {
     if let Some(ended) = remote_prompt_ended_signal(claims, session_id, agent_id) {
-        ended.notify_one();
+        // Everyone who waits for it: the submission or receipt question and a Stop on its way.
+        ended.notify_waiters();
     }
 }
 

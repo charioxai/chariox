@@ -81,6 +81,8 @@ struct Worker {
     admitted_run: Option<String>,
     /// The first turn ended just before the stop arrives.
     ends_before_stop: bool,
+    /// So many stops do not reach it: the relay says that its connection is gone.
+    stops_not_delivered: usize,
     /// What the one run has said, one projection each.
     said: Vec<Said>,
     /// How many of them the home acknowledged.
@@ -402,6 +404,14 @@ impl Worker {
                         retryable: false,
                     }));
                 }
+                if self.stops_not_delivered > 0 {
+                    self.stops_not_delivered -= 1;
+                    return Some(Err(chariox_relay::protocol::RelayError {
+                        code: "target_disconnected".to_string(),
+                        message: "target daemon disconnected from relay".to_string(),
+                        retryable: true,
+                    }));
+                }
                 if let Some(code) = self.restoring {
                     return Some(Err(chariox_relay::protocol::RelayError {
                         code: code.to_string(),
@@ -634,6 +644,7 @@ impl StopWorld {
             one_run: None,
             admitted_run: None,
             ends_before_stop: false,
+            stops_not_delivered: 0,
             said: Vec::new(),
             acknowledged: 0,
             said_sent: 0,
@@ -1454,6 +1465,81 @@ fn a_stop_after_a_relaunch_takes_the_ending_its_worker_kept() {
             let worker = world.worker.lock().unwrap();
             assert_eq!(worker.submitted, [first.clone(), waiting]);
             assert_eq!(worker.cancelled, [(first, "later-run".to_string())]);
+        }
+        assert_eq!(world.owed_stops(), 0, "the worker ended the turn itself");
+        world.end().await;
+    });
+}
+
+/// The turn is still open over there when the home comes back and ends just before the stop
+/// arrives. The worker is busy, so the ending it kept takes longer to arrive than a Stop pressed
+/// now would wait: after a restart the home has longer, and the answer is not lost.
+#[test]
+fn a_home_that_restarts_after_stop_waits_for_the_ending_of_a_busy_worker() {
+    crate::test_support::isolated_env_test!();
+    a_restarted_home_takes_the_ending("stop-restart-busy-worker", |worker| {
+        worker.holds_completion = true;
+    });
+}
+
+/// The connection to the worker fails just when the stop is sent again after the restart: the
+/// home asks once more instead of ending the turn without its answer.
+#[test]
+fn a_home_that_restarts_after_stop_asks_again_when_the_connection_fails() {
+    crate::test_support::isolated_env_test!();
+    a_restarted_home_takes_the_ending("stop-restart-connection-fails", |worker| {
+        worker.stops_not_delivered = 2;
+    });
+}
+
+fn a_restarted_home_takes_the_ending(name: &'static str, trouble: fn(&mut Worker)) {
+    run_async_with_large_test_stack(name, move || async move {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        world.worker.lock().unwrap().keep_one_run("kept-run");
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message(WAITING).await;
+        world.worker.lock().unwrap().away = true;
+        tokio::select! {
+            stopped = world.press_stop(&first) => stopped.expect("Stop should be taken"),
+            () = world.until("the worker is asked", Duration::from_secs(10), |worker| worker.stop_asked) => {}
+        }
+
+        let world = world.restart_home().await;
+        assert_eq!(world.active().await.as_ref(), Some(&first));
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.away = false;
+            worker.stop_asked = false;
+            worker.ends_before_stop = true;
+            trouble(&mut worker);
+        }
+        let state = world.router.runtime_state();
+        world
+            .home
+            .run(async {
+                tokio::spawn(async move { state.recover_durable_runtime_after_restart().await });
+            })
+            .await;
+        world
+            .until("the stop is sent again", Duration::from_secs(3), |worker| {
+                worker.stop_asked
+            })
+            .await;
+        sleep(Duration::from_secs(1)).await;
+        world.worker.lock().unwrap().holds_completion = false;
+        world.waiting_message_runs(&waiting).await;
+        assert!(
+            world.home_shows("late answer of the stopped turn").await,
+            "the answer the agent wrote before the turn ended is lost"
+        );
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first, waiting]);
+            assert!(!worker.overlapped);
         }
         assert_eq!(world.owed_stops(), 0, "the worker ended the turn itself");
         world.end().await;

@@ -222,7 +222,18 @@ impl KernelRuntimeState {
         let Some(cancellation_intent) = begin_cancellation(active_prompt.id())? else {
             return Ok(None);
         };
-        self.end_stopped_remote_prompt_after_grace(session_id, target_agent_id, active_prompt.id());
+        // The limit of a Stop that only goes on here runs since it was pressed, or since this program
+        // found it after a restart: that one ends the turn, so the worker gets what is left of it.
+        let patience = if record_initiator {
+            self.end_stopped_remote_prompt_after_grace(
+                session_id,
+                target_agent_id,
+                active_prompt.id(),
+            );
+            super::remote_prompt_stop_runtime::STOP_WORKER_ANSWER_GRACE
+        } else {
+            super::remote_prompt_stop_runtime::STOP_AFTER_RESTART_GRACE
+        };
         let Some(mut cancellation_claim) =
             self.try_claim_remote_prompt_cancellation_send(session_id, target_agent_id)
         else {
@@ -230,22 +241,26 @@ impl KernelRuntimeState {
         };
         cancellation_claim.mark_active_prompt(active_prompt.id());
         let stopped_here = cancellation_intent.clone();
-        let sent = tokio::time::timeout(
-            super::remote_prompt_stop_runtime::STOP_WORKER_ANSWER_GRACE,
-            self.send_remote_agent_prompt_cancellation_with_claim(
-                session_id,
-                target_agent_id,
-                attachment_id,
-                &active_prompt,
-                cancellation_intent,
-                &mut cancellation_claim,
-            ),
-        )
-        .await;
+        let sent = tokio::select! {
+            sent = tokio::time::timeout(
+                patience,
+                self.send_remote_agent_prompt_cancellation_with_claim(
+                    session_id,
+                    target_agent_id,
+                    attachment_id,
+                    &active_prompt,
+                    cancellation_intent,
+                    &mut cancellation_claim,
+                ),
+            ) => sent.ok(),
+            () = self.remote_prompt_ended(session_id, target_agent_id, active_prompt.id()) => None,
+        };
         // Without the worker's word the home ends the turn; if it ended meanwhile, that counts.
         let cancellation = match sent {
-            Ok(Ok(cancellation)) => Ok(cancellation),
-            Ok(Err(_)) | Err(_) => self
+            Some(Ok(cancellation)) => Ok(cancellation),
+            // The connection to the worker may only be coming back: whoever goes on asks again.
+            Some(Err(error)) if !record_initiator => Err(error),
+            Some(Err(_)) | None => self
                 .end_stopped_remote_prompt(session_id, target_agent_id, active_prompt.id())
                 .map(|ended| ended.or(Some(stopped_here))),
         };
@@ -490,13 +505,14 @@ impl KernelRuntimeState {
             }),
             // Over there, or not restored yet after its program was replaced: an ending the worker
             // kept settles the turn with its last output. Without one the turn ends here, and the
-            // worker is asked until one of the two is certain.
+            // worker is asked until one of the two is certain. A Stop pressed just now has a
+            // shorter limit, which its caller keeps.
             Err(error) if error.is_no_active_prompt() => {
                 if let Some(settling) =
                     self.spawn_settlement_from_kept_ending(session_id, target_agent_id, &prompt_id)
                 {
                     let _ = tokio::time::timeout(
-                        super::remote_prompt_stop_runtime::STOP_WORKER_ANSWER_GRACE,
+                        super::remote_prompt_stop_runtime::STOP_AFTER_RESTART_GRACE,
                         settling,
                     )
                     .await;
