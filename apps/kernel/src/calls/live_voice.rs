@@ -796,6 +796,7 @@ pub async fn run_live_voice(
                 only_first_words &= !voiced;
                 reply.caller_frame(
                     caller_voice.voiced_frame(),
+                    caller_turn_open && (voiced || caller_voice.voiced_frame()),
                     response_active,
                     conversation.is_muted(),
                 );
@@ -1112,6 +1113,8 @@ struct ReplyProgress {
     dropped: bool,
     /// When the caller's voice, or a noise like it, was last there while it waited finished.
     doubt: Option<Instant>,
+    /// Since when it waits after an unmute.
+    unmuted: Option<Instant>,
     /// The service has started the next reply, and this many of `words` are of the one that waits. It goes with the
     /// first sound of the next: a look at something brings none.
     replacing: Option<usize>,
@@ -1120,8 +1123,13 @@ struct ReplyProgress {
 }
 
 /// How long after the caller's voice an answer in doubt stays back from an unmute, for the words or the new answer that
-/// tell whether it is outdated. After a noise neither comes, and it plays, this long after the unmute at the latest.
+/// tell whether it is outdated. After a noise neither comes, and it plays, this long after the unmute at the latest;
+/// only a voice service that takes the noise for the caller's turn makes it later, by `OPEN_TURN` at most.
 pub(super) const DOUBT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long after the unmute an answer in doubt makes room for a caller who goes on talking. A service that recognises
+/// the words only at the end of the caller's turn cannot tell earlier that they made the answer outdated.
+pub(super) const OPEN_TURN: std::time::Duration = std::time::Duration::from_secs(6);
 
 impl ReplyProgress {
     /// Not for anybody yet, though a reply before it may still play.
@@ -1144,9 +1152,19 @@ impl ReplyProgress {
     /// Another frame from the caller, with their voice or without. Their voice, be it one short "No", puts a finished
     /// reply that a mute holds in doubt: it may be the answer to old words. Sound alone never takes it away; nothing
     /// would make up for a reply dropped by mistake. A reply that is still coming is the service's to stop. After the
-    /// unmute no sound makes the wait longer: in a noise that lasts, nobody would hear anything until it ends.
-    fn caller_frame(&mut self, voiced: bool, response_active: bool, muted: bool) {
-        if voiced && muted && !(response_active || self.begun || self.dropped) {
+    /// unmute sound makes the wait longer only while the service says that the caller has the turn, and not for ever: in
+    /// a noise that lasts, nobody would hear anything until it ends.
+    fn caller_frame(&mut self, voiced: bool, in_turn: bool, response_active: bool, muted: bool) {
+        let doubts = if muted {
+            self.unmuted = None;
+            voiced
+        } else {
+            let unmuted = *self.unmuted.get_or_insert_with(Instant::now);
+            in_turn
+                && unmuted.elapsed() < OPEN_TURN
+                && self.doubt.is_some_and(|at| at.elapsed() < DOUBT)
+        };
+        if doubts && !(response_active || self.begun || self.dropped) {
             self.doubt = Some(Instant::now());
         }
     }

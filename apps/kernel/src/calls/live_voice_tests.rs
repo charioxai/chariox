@@ -364,6 +364,18 @@ impl Phone {
         self.voice
             .caller_says("(heard by the live voice, not the phone)");
     }
+
+    /// Sound on the caller's side without a pause, until the task is aborted.
+    fn lasting_sound(&self) -> tokio::task::JoinHandle<()> {
+        let kit = Arc::clone(&self.voice);
+        tokio::spawn(async move {
+            loop {
+                // The phone's ear takes 80 ms on end for a voice, no less.
+                kit.speech(8);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    }
 }
 
 async fn heard(conversation: &AgentConversation) -> Heard {
@@ -2919,38 +2931,33 @@ async fn row_1845_words_that_gemini_recognised_take_the_waiting_answer_away_befo
     }
 }
 
-/// A noise that never ends, as in a car, is no reason to keep the answer back for ever: it plays a little after the
-/// unmute, whole, while the noise goes on (row 1845).
+/// Gemini writes `<noise>` for a sound that is no word. It takes nothing away: the answer plays whole after the unmute,
+/// and the marker is not in the transcript (row 1845).
 #[tokio::test]
-async fn row_1845_a_noise_that_goes_on_after_the_unmute_does_not_hold_the_answer() {
-    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+async fn row_1845_geminis_marker_for_a_noise_does_not_take_the_waiting_answer_away() {
+    let voice = LoopbackVoice::start(Service::Gemini).await;
     let (phone, call_id, conversation, _ear) =
-        talking_with_an_ear("row1845-live-lasting-noise", &voice).await;
+        talking_with_an_ear("row1845-live-gemini-noise", &voice).await;
     let line = Arc::clone(&phone.voice.sink);
     let sent = line.total_bytes_written();
+    let pause = || tokio::time::sleep(Duration::from_millis(300));
 
     phone.mute(&call_id, true).await;
     voice.says("Yes, it is hot.", 300);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let kit = Arc::clone(&phone.voice);
-    let noise = tokio::spawn(async move {
-        loop {
-            // The phone's ear takes 80 ms on end for a voice, no less.
-            kit.speech(8);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    pause().await;
+    phone.voice.speech(8);
+    phone.voice.silence(10);
+    pause().await;
+    voice
+        .send
+        .send(json!({"serverContent": {"inputTranscription": {"text": "<noise>"}}}))
+        .unwrap();
+    pause().await;
     phone.mute(&call_id, false).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(line.total_bytes_written(), sent, "in doubt at first");
-
     until("the caller hears the answer whole", || {
         line.total_bytes_written() > sent && !conversation.is_agent_speaking()
     })
     .await;
-    assert!(!noise.is_finished(), "the noise went on all the time");
-    noise.abort();
     assert!(
         about(line.total_bytes_written() - sent, 300),
         "the whole answer: {}",
@@ -2960,6 +2967,113 @@ async fn row_1845_a_noise_that_goes_on_after_the_unmute_does_not_hold_the_answer
         phone.agent_lines(&call_id).last().unwrap(),
         "Yes, it is hot."
     );
+    let lines = phone.service.lines(&call_id, 0);
+    assert!(lines.iter().all(|line| !line.text.contains("noise")));
+}
+
+/// OpenAI recognises the caller's words only at the end of their turn. Until then the old answer does not talk over a
+/// caller who goes on after the unmute, and the words then take it away (row 1845).
+#[tokio::test]
+async fn row_1845_an_old_answer_does_not_play_over_a_caller_who_talks_on_after_the_unmute() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let (phone, call_id, conversation, ear) =
+        talking_with_an_ear("row1845-live-talks-on", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+
+    phone.mute(&call_id, true).await;
+    voice.says("Yes, it is hot.", 300);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let words = phone.lasting_sound();
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_started"}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    phone.mute(&call_id, false).await;
+    tokio::time::sleep(super::live_voice::DOUBT + Duration::from_secs(1)).await;
+    words.abort();
+    for frame in [
+        json!({"type": "input_audio_buffer.speech_stopped"}),
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+               "transcript": "No, I meant the other one, the one with cheese."}),
+    ] {
+        voice.send.send(frame).unwrap();
+    }
+    tokio::time::sleep(super::live_voice::DOUBT + Duration::from_millis(300)).await;
+    assert_eq!(line.total_bytes_written(), sent, "nothing for the caller");
+    assert_eq!(ear.total_bytes_written(), heard, "nothing for the person");
+
+    voice.says("All right.", 300);
+    until("the caller hears the new answer", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        about(line.total_bytes_written() - sent, 300),
+        "only the new answer: {}",
+        line.total_bytes_written() - sent
+    );
+    let lines = phone.agent_lines(&call_id);
+    assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
+}
+
+/// A noise that never ends, as in a car, is no reason to keep the answer back for ever: it plays a little after the
+/// unmute, whole, while the noise goes on, also when the service takes the noise for the caller's turn (row 1845).
+#[tokio::test]
+async fn row_1845_a_noise_that_goes_on_after_the_unmute_does_not_hold_the_answer() {
+    use super::live_voice::{DOUBT, OPEN_TURN};
+    for (name, turn, at_most) in [
+        ("row1845-live-lasting-noise", false, DOUBT),
+        ("row1845-live-lasting-turn", true, OPEN_TURN + DOUBT),
+    ] {
+        let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+        let (phone, call_id, conversation, _ear) = talking_with_an_ear(name, &voice).await;
+        let line = Arc::clone(&phone.voice.sink);
+        let sent = line.total_bytes_written();
+
+        phone.mute(&call_id, true).await;
+        voice.says("Yes, it is hot.", 300);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let noise = phone.lasting_sound();
+        if turn {
+            voice
+                .send
+                .send(json!({"type": "input_audio_buffer.speech_started"}))
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        phone.mute(&call_id, false).await;
+        let unmuted = Instant::now();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            line.total_bytes_written(),
+            sent,
+            "{name}: in doubt at first"
+        );
+
+        until("the caller hears the answer", || {
+            line.total_bytes_written() > sent
+        })
+        .await;
+        assert!(
+            unmuted.elapsed() < at_most + Duration::from_secs(1),
+            "{name}: {:?}",
+            unmuted.elapsed()
+        );
+        until("the answer is over", || !conversation.is_agent_speaking()).await;
+        assert!(!noise.is_finished(), "the noise went on all the time");
+        noise.abort();
+        assert!(
+            about(line.total_bytes_written() - sent, 300),
+            "{name}: the whole answer: {}",
+            line.total_bytes_written() - sent
+        );
+        assert_eq!(
+            phone.agent_lines(&call_id).last().unwrap(),
+            "Yes, it is hot."
+        );
+    }
 }
 
 /// The service starts its next reply while the one before still plays, as after a look at something: the mute lets the
