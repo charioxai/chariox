@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffectEvent, useLayoutEffect, type RefObject } from "react"
+import { afterPicture } from "./after-picture.js"
 
 export interface EdgeSwipeDragTargets {
   readonly home: HTMLElement | null
@@ -79,20 +80,26 @@ export function useEdgeSwipe(
       if (dock) delete dock.dataset.homeDragging
     }
 
-    /** The Dock and the input bar start for the Desk with the finger's lift, next to the leaving window. They must not wait for the
-     * page to draw the Desk without a window, which takes longer than the way out. Their places are those of the Desk's own rules; the
-     * window stays out until that Desk is there. */
+    /** The Dock and the input bar start for the Desk right after the leaving window's first picture: working the Dock out would hold
+     * that picture up. They must not wait for the page to draw the Desk without a window, which takes longer than the way out. Their
+     * places are those of the Desk's own rules; the window stays out until that Desk is there. */
     const arrive = ({ home, frame, controls, dock, prompt }: { readonly home: HTMLElement | null; readonly frame: HTMLElement; readonly controls: HTMLElement | null; readonly dock: HTMLElement | null; readonly prompt: HTMLElement | null }) => {
       const shell = dock?.parentElement
       if (!shell || !prompt) return
-      dock.style.transform = "none"
-      dock.style.opacity = "1"
-      prompt.style.transform = "var(--prompt-desk-place)"
-      const observer = new shell.ownerDocument.defaultView!.MutationObserver(() => { if (!shell.dataset.phoneWindow) arrived?.() })
+      const view = shell.ownerDocument.defaultView!
+      const callOff = afterPicture(view, () => {
+        // Out of content-visibility:hidden here, so that the Desk without a window does not have to wait for it.
+        dock.dataset.homeDragging = "true"
+        dock.style.transform = "none"
+        dock.style.opacity = "1"
+        prompt.style.transform = "var(--prompt-desk-place)"
+      })
+      const observer = new view.MutationObserver(() => { if (!shell.dataset.phoneWindow) arrived?.() })
       observer.observe(shell, { attributes: true, attributeFilter: ["data-phone-window"] })
       const timer = setTimeout(() => arrived?.(), ARRIVE_LIMIT_MS)
       arrived = () => {
         arrived = null
+        callOff()
         observer.disconnect()
         clearTimeout(timer)
         for (const part of [dock, prompt]) part.style.removeProperty("transform")
@@ -227,9 +234,6 @@ export function useEdgeSwipe(
         frame.addEventListener("transitionend", onEnd)
         settleCleanup = () => frame.removeEventListener("transitionend", onEnd)
         if (committed) {
-          // Pre-warm hidden phone dock out of content-visibility:hidden during the committed exit transition
-          // (keeping touchstart free of dock style recalc while avoiding a thaw stall at returnToDesk).
-          if (dock) dock.dataset.homeDragging = "true"
           arrive(active)
           settleTimer = setTimeout(done, EXIT_MS + 25)
           frame.style.transition = `transform ${EXIT_MS}ms ${EASE_OUT}, opacity ${EXIT_MS}ms ease-out`

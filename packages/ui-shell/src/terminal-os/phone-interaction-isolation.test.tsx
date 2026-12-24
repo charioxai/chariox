@@ -3796,13 +3796,15 @@ test("1394 Wave 53: useEdgeSwipe pre-warms hidden phone Dock only on committed e
 
   const home = document.createElement("div")
   const frame = document.createElement("div")
-  const dock = document.createElement("aside")
+  const dock = document.createElement("aside"), prompt = document.createElement("div"), shell = document.createElement("div")
+  shell.dataset.phoneWindow = "true"
+  shell.append(dock, prompt)
   let deskCalls = 0
   Object.defineProperty(frame, "offsetHeight", { configurable: true, get: () => 800 })
 
   function Harness() {
     const edgeRef = useRef<HTMLDivElement>(null)
-    useEdgeSwipe(edgeRef, "bottom", () => { deskCalls += 1 }, () => ({ home, frame, dock }))
+    useEdgeSwipe(edgeRef, "bottom", () => { deskCalls += 1; delete shell.dataset.phoneWindow }, () => ({ home, frame, dock, prompt }))
     return <div ref={edgeRef} className="edge-bottom" />
   }
 
@@ -3828,17 +3830,25 @@ test("1394 Wave 53: useEdgeSwipe pre-warms hidden phone Dock only on committed e
   Object.defineProperty(springEnd, "propertyName", { value: "transform" })
   frame.dispatchEvent(springEnd)
 
-  // Committed upward swipe pre-warms dock during the exit animation and clears once settled.
+  // Committed upward swipe pre-warms dock during the exit animation, after the window's first picture, and clears once the Desk is there.
+  const frames = { requestAnimationFrame: window.requestAnimationFrame, cancelAnimationFrame: window.cancelAnimationFrame }
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  Object.assign(window, { requestAnimationFrame: (run: () => void) => setTimeout(run, 16), cancelAnimationFrame: clearTimeout })
+  t.after(() => { Object.assign(window, frames); t.mock.timers.reset() })
   fireTouch("touchstart", 900, 82)
   fireTouch("touchmove", 820, 82)
   assert.equal(dock.dataset.homeDragging, undefined, "dock stays hidden until swipe commits")
   fireTouch("touchend", 820, 82)
+  assert.equal(dock.dataset.homeDragging, undefined, "the window's first picture does not wait for the dock")
+  t.mock.timers.tick(16)
+  t.mock.timers.tick(0)
   assert.equal(dock.dataset.homeDragging, "true", "committed exit must pre-warm hidden dock out of content-visibility:hidden")
   assert.equal(deskCalls, 0)
   const exitEnd = new window.Event("transitionend", { bubbles: true })
   Object.defineProperty(exitEnd, "propertyName", { value: "transform" })
   frame.dispatchEvent(exitEnd)
-  assert.equal(dock.dataset.homeDragging, undefined, "settle must clear dock pre-warm attribute")
+  await new Promise<void>(resolve => queueMicrotask(resolve))
+  assert.equal(dock.dataset.homeDragging, undefined, "the Desk that is there clears the dock pre-warm attribute")
   assert.equal(deskCalls, 1, "committed exit settle must invoke return-to-desk")
 })
 
