@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useLayoutEffect, useRef, useState } from "react"
 import { clientStorageChoiceKey, type ClientStorage } from "@chariox/terminal-domain"
+import { isPhoneKeyboardActive, isPhoneKeyboardVisible, subscribePhoneKeyboardVisible } from "../kernel-browser/phone-keyboard-sink.js"
 import { useCompact } from "./use-compact.js"
 import { reportUiError } from "./ui-error.js"
 
@@ -93,9 +94,19 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     // so prompt focus/blur never triggers a full-DOM style recalculation.
     const dock = shell.querySelector<HTMLElement>(":scope > .dock")
     const homeEdge = shell.parentElement?.querySelector<HTMLElement>(":scope > .phone-home-edge") ?? null
-    if (dock) dock.dataset.phoneTyping = "true"
-    if (homeEdge) homeEdge.dataset.phoneTyping = "true"
+    // Hide the dock and home bar on prompt focus only while the keyboard is open; once the in-app keyboard closes, keep both reachable (row 2249).
+    const syncTypingChrome = () => {
+      const keyboardOpen = !isPhoneKeyboardActive() || isPhoneKeyboardVisible()
+      for (const node of [dock, homeEdge]) {
+        if (!node) continue
+        if (keyboardOpen) node.dataset.phoneTyping = "true"
+        else delete node.dataset.phoneTyping
+      }
+    }
+    syncTypingChrome()
+    const stopKeyboardVisible = subscribePhoneKeyboardVisible(syncTypingChrome)
     if (!viewport) return () => {
+      stopKeyboardVisible()
       if (dock) delete dock.dataset.phoneTyping
       if (homeEdge) delete homeEdge.dataset.phoneTyping
     }
@@ -118,6 +129,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     viewport.addEventListener("scroll", onViewport, { passive: true })
     view.addEventListener("resize", onViewResize)
     return () => {
+      stopKeyboardVisible()
       if (dock) delete dock.dataset.phoneTyping
       if (homeEdge) delete homeEdge.dataset.phoneTyping
       viewport.removeEventListener("resize", onViewport)

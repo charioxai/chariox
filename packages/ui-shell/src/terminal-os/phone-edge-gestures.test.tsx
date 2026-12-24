@@ -691,6 +691,18 @@ test("row 2249: home bar stays visible when Terminal keeps focus with keyboard c
   assert.equal(doc.activeElement, search, "search input still holds focus after keyboard closes")
   assert.equal(edge.dataset.fieldFocused, undefined, "home bar returns when keyboard closes even while search input stays focused")
 
+  // Prompt bar textarea: dismissing the in-app keyboard while the prompt keeps focus must clear data-phone-typing on .phone-home-edge too.
+  const promptField = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => { promptField.focus() })
+  assert.equal(edge.dataset.phoneTyping, "true", "home bar hides while in-app keyboard is open for prompt")
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+  })
+  assert.equal(doc.activeElement, promptField, "prompt textarea still holds focus after Escape")
+  assert.equal(edge.dataset.fieldFocused, undefined, "home bar clears fieldFocused after prompt keyboard closes")
+  assert.equal(edge.dataset.phoneTyping, undefined, "home bar clears phoneTyping after prompt keyboard closes")
+  assert.equal(doc.querySelector<HTMLElement>(".shell > .dock")?.dataset.phoneTyping, undefined, "dock clears phoneTyping after prompt keyboard closes")
+
   assert.equal(doc.querySelector(".shell")!.getAttribute("data-phone-window"), "true")
   await act(async () => {
     doc.dispatchEvent(new doc.defaultView!.Event("chariox:phone-home"))
