@@ -314,6 +314,8 @@ struct ConversationState {
     open_words: Vec<String>,
     /// The live voice's caller has the turn, or their words are still being recognized.
     turn_open: bool,
+    /// A `hang_up` of the agent waits for the caller: what they say now is for it, also when the live voice answers.
+    hanging_up: bool,
     /// The agent's `hang_up` came back once with the caller's words: the next one ends the call.
     hang_up_came_back: bool,
     /// The person told the agent something and it has not said anything since: it may have been to end the call.
@@ -834,7 +836,8 @@ impl AgentConversation {
     pub(super) async fn say_goodbye(&self, farewell: Option<&str>) -> Option<String> {
         let farewell = farewell.map(str::trim).filter(|text| !text.is_empty());
         let asks = {
-            let state = self.lock();
+            let mut state = self.lock();
+            state.hanging_up = true;
             !(state.hang_up_came_back || state.person_steered)
         };
         let _given_up = GoodbyeEnds {
@@ -1071,6 +1074,7 @@ impl Drop for GoodbyeEnds<'_> {
     fn drop(&mut self) {
         let mut state = self.conversation.lock();
         state.goodbye = None;
+        state.hanging_up = false;
         // The kernel's own last words, once the agent cannot go on, stay.
         if state.goodbye_over || state.ended.is_some() || state.agent_failed.is_some() {
             return;
@@ -1223,7 +1227,9 @@ impl AgentConversation {
         let text = crate::secret_redaction::redact_secrets(text.trim()).into_owned();
         if !text.is_empty() {
             let mut state = self.lock();
-            state.open_words.clear();
+            if !state.hanging_up {
+                state.open_words.clear();
+            }
             state.voice_lines.push(text);
             state.voice_owes_since = None;
             state.answer_said = true;
