@@ -6542,6 +6542,20 @@ async fn row_1936_a_fresh_agent_goes_on_with_a_guests_turn_as_the_guests() {
     use crate::session::PromptWriter;
     for guest in [false, true] {
         let f = fixture(&format!("fresh-agent-for-a-guest-{guest}"), true).await;
+        // The fresh agent starts with the same provider: the one that a test kernel has.
+        f.app
+            .lock()
+            .await
+            .agents_mut()
+            .set_agent_runtime_profile_with_account_profile(
+                &f.agent,
+                "dev-stub",
+                None,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap();
         let owned = &f.runtime.owned;
         let session = || owned.session_store.get_session(&f.room).unwrap();
         let task = f.begin(&f.prompt_id);
