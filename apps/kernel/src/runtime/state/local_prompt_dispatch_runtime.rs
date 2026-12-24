@@ -342,7 +342,18 @@ impl KernelRuntimeState {
                 }
             }
             let result = result.map(|acceptance| acceptance != PromptDispatchAcceptance::Dropped);
-            self.record_agent_event_dispatch_result(dispatch, &result)?;
+            if let Err(error) = self.record_agent_event_dispatch_result(dispatch, &result) {
+                let sent = dispatch.steering
+                    && receipt_policy.tells_unsent()
+                    && !super::structured_prompt_dispatch::steer_was_not_sent(&result);
+                return Err(if sent {
+                    DaemonError::ProviderPromptSteerUnconfirmed {
+                        provider_run_id: dispatch.provider_run_id.clone(),
+                    }
+                } else {
+                    error
+                });
+            }
             result
         }
     }
@@ -1063,6 +1074,7 @@ impl KernelRuntimeState {
             // while an attempt only waits: until then it stays queued, whatever happens.
             let write_started = std::sync::atomic::AtomicBool::new(false);
             let from_queue = receipt_policy == SteerReceipt::AwaitedFromQueue;
+            let tells_unsent = receipt_policy.tells_unsent();
             let before_prompt_write = || {
                 if from_queue {
                     owned.hold_local_queued_prompt_steer(dispatch, true)?;
@@ -1071,7 +1083,7 @@ impl KernelRuntimeState {
                 Ok(())
             };
             let may_have_arrived =
-                || !from_queue || write_started.load(std::sync::atomic::Ordering::Relaxed);
+                || !tells_unsent || write_started.load(std::sync::atomic::Ordering::Relaxed);
             let unconfirmed = || DaemonError::ProviderPromptSteerUnconfirmed {
                 provider_run_id: dispatch.provider_run_id.clone(),
             };
@@ -1080,7 +1092,7 @@ impl KernelRuntimeState {
                 tokio::time::Instant::now() + prompt_timer(crate::provider::CLAUDE_START_BUDGET);
             loop {
                 if self.is_shutting_down() {
-                    if from_queue && may_have_arrived() {
+                    if tells_unsent && may_have_arrived() {
                         return Err(unconfirmed());
                     }
                     return Ok(PromptDispatchAcceptance::Dropped);
@@ -1092,7 +1104,7 @@ impl KernelRuntimeState {
                     .await;
                 // Text typed by an earlier attempt stays typed, whatever fails after it. The
                 // attempt that starts the write fails only when nothing went out.
-                let typed_before = from_queue && may_have_arrived();
+                let typed_before = tells_unsent && may_have_arrived();
                 let attempt = self
                     .with_app_side_effect(|app| {
                         match owned.ensure_prompt_dispatch_matches_active_prompt(dispatch) {
@@ -1182,7 +1194,7 @@ impl KernelRuntimeState {
                                 true,
                             ))
                             .await;
-                            if pumped.is_err() && from_queue && may_have_arrived() {
+                            if pumped.is_err() && tells_unsent && may_have_arrived() {
                                 return Err(unconfirmed());
                             }
                             pumped?;
@@ -1216,7 +1228,7 @@ impl KernelRuntimeState {
                             )
                         {
                             // Claude may still take what is written: it is not sent again.
-                            if from_queue && may_have_arrived() {
+                            if tells_unsent && may_have_arrived() {
                                 return Err(unconfirmed());
                             }
                             return Err(prompt_ack_timeout_error(
@@ -1299,7 +1311,7 @@ impl KernelRuntimeState {
                     message: error.to_string(),
                 })??,
                 // The blocked write may still go through: this message is not sent again.
-                Err(_) if receipt_policy == SteerReceipt::AwaitedFromQueue => {
+                Err(_) if receipt_policy.tells_unsent() => {
                     return Err(DaemonError::ProviderPromptSteerUnconfirmed { provider_run_id });
                 }
                 Err(_) => {
@@ -2316,14 +2328,19 @@ impl KernelRuntimeState {
             let permit = provider_runtime_lanes
                 .acquire(&dispatch.provider_run_id)
                 .await;
+            let receipt = if dispatch.steering {
+                SteerReceipt::AwaitedForInstruction
+            } else {
+                SteerReceipt::Awaited
+            };
             let sent = state
-                .enqueue_prompt_dispatch_with_acceptance(&dispatch)
+                .enqueue_prompt_dispatch_with_receipt(&dispatch, receipt)
                 .await;
             if dispatch.steering {
-                if matches!(
-                    sent,
-                    Ok(false) | Err(DaemonError::ProviderPromptSteerRejected { .. })
-                ) {
+                if super::structured_prompt_dispatch::steer_was_not_sent(&sent) {
+                    if let Err(error) = &sent {
+                        tracing::info!(%error, steer_id = dispatch.prompt_id, "instruction not sent into the running turn; it becomes the next one");
+                    }
                     drop(permit);
                     state.submit_refused_steer(dispatch).await;
                     return;
@@ -2338,9 +2355,10 @@ impl KernelRuntimeState {
         });
     }
 
-    /// Row 1788: the turn this instruction was to join is over, and nobody waits for the answer
-    /// to it. It runs as the agent's next turn, as a person's refused steer does. It was allowed
-    /// when it was given, so the kernel submits it even if the giver's own turn is over by now.
+    /// Row 1788: the turn this instruction was to join did not take it (it is over, runs with
+    /// sudo, or the provider refused), and nobody waits for the answer to it. It runs as the
+    /// agent's next turn, as a person's refused steer does. It was allowed when it was given, so
+    /// the kernel submits it even if the giver's own turn is over by now.
     fn submit_refused_steer(
         &self,
         dispatch: crate::app::KernelPromptDispatch,
@@ -2365,7 +2383,11 @@ impl KernelRuntimeState {
             let giver = self.delegated_prompt_parent().unwrap_or_default();
             // Sent by the kernel too: the send checks once more who gives it.
             let kernel = self.as_kernel();
-            let mut submission = match kernel.submit_prepared_prompt(prepared()).await {
+            let submitted = match self.outside_right_withdrawn() {
+                Some(error) => Err(error),
+                None => kernel.submit_prepared_prompt(prepared()).await,
+            };
+            let mut submission = match submitted {
                 Ok(submission) => {
                     self.reconcile_delegated_prompt(giver, &prepared());
                     submission
