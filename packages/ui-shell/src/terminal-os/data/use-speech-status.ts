@@ -1,14 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useRef, useState } from "react"
-import type { DictationStatus, KernelId } from "@chariox/terminal-domain"
-import type { VoiceStatus } from "@chariox/terminal-domain/voice"
+import type { KernelId } from "@chariox/terminal-domain"
 import { reportUiError } from "../ui-error.js"
 import { pollDone, pollWhileVisible } from "../visible-poll.js"
 
 // Neither speech service has a settings feed. Keep the selected machine current
 // while Voice is open, including changes made from another client.
-export function useSpeechStatus<T extends DictationStatus | VoiceStatus>(
+export function useSpeechStatus<T extends { readonly model?: { readonly state: string } }>(
   source: { status(kernelId: KernelId): Promise<T> },
   kernelId: KernelId,
   operation: "dictation.status" | "voice.status",
@@ -26,7 +25,7 @@ export function useSpeechStatus<T extends DictationStatus | VoiceStatus>(
       try {
         const next = await source.status(kernelId)
         if (current !== generation.current) return pollDone
-        intervalMs = next.model.state === "downloading" ? 500 : 1000
+        intervalMs = next.model?.state === "downloading" ? 500 : 1000
         setStatus(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next)
         setUnreadable(false)
       } catch (error) {

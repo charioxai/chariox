@@ -15,6 +15,7 @@ const marks: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   Provider: { "data-call-agent-provider": "" },
   Model: { "data-call-agent-model": "" },
   Account: { "data-call-agent-account": "" },
+  "Agent voice in calls": { "data-call-agent-voice": "" },
   "Prompt for": { "data-call-agent-prompt-target": "" },
   Dictation: { "data-dictation-service": "" },
   "Dictation languages": { "data-dictation-languages": "" },

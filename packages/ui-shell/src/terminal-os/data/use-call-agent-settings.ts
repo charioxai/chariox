@@ -42,6 +42,8 @@ export interface CallAgentSettingsModel {
   readonly providers: readonly CallAgentOption[]
   readonly modelsFor: (provider: string) => readonly CallAgentOption[]
   readonly accountsFor: (provider: string) => readonly CallAgentOption[]
+  /** How many calls run now; a change means that a call began or ended. */
+  readonly openCalls?: number | undefined
   readonly busy: boolean
   readonly error: string | null
   readonly clearError: () => void
@@ -208,6 +210,7 @@ export function useCallAgentSettings(
     providers,
     modelsFor,
     accountsFor,
+    openCalls: status?.open_calls.length ?? 0,
     busy: saveAction.busy,
     error,
     clearError: () => setError(null),
