@@ -15,6 +15,7 @@ use zbus::Connection;
 const MODEM_MANAGER: &str = "/org/freedesktop/ModemManager1";
 const MODEM: &str = "org.freedesktop.ModemManager1.Modem";
 const MODEM_3GPP: &str = "org.freedesktop.ModemManager1.Modem.Modem3gpp";
+const MODEM_SILENCE: &str = "ModemManager did not answer in time. Try again.";
 const MODEM_MANAGER_ERROR: &str = "org.freedesktop.ModemManager1.Error.";
 const NETWORK_MANAGER: &str = "org.freedesktop.NetworkManager";
 const NETWORK_MANAGER_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -1002,7 +1003,21 @@ fn service_refused(error: zbus::Error, service: &str, own_errors: &str) -> Daemo
     }
 }
 
+/// ModemManager runs and leaves a question open.
+pub(super) fn modem_silence() -> DaemonError {
+    failure("mobile_unavailable", MODEM_SILENCE.to_owned())
+}
+
+pub(super) fn modem_was_silent(error: &DaemonError) -> bool {
+    matches!(error, DaemonError::MachineRequest { message, .. } if message == MODEM_SILENCE)
+}
+
 fn modem_refused(error: zbus::Error) -> DaemonError {
+    if timed_out(&error)
+        || refusal_name(&error).as_deref() == Some("org.freedesktop.DBus.Error.NoReply")
+    {
+        return modem_silence();
+    }
     service_refused(error, "ModemManager", MODEM_MANAGER_ERROR)
 }
 

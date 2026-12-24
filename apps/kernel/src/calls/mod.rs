@@ -251,6 +251,8 @@ pub struct CallService {
     /// The waits between the attempts to end a call that was perhaps accepted, and one attempt at a time.
     unaccepted_retry_delays: &'static [std::time::Duration],
     ending_unaccepted: tokio::sync::Mutex<()>,
+    /// Each search for the voice modem, and whether it got no list of modems.
+    modem_searches: tokio::sync::watch::Sender<bool>,
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
     /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
@@ -601,6 +603,7 @@ impl CallService {
             decline_timeout: DEFAULT_DECLINE_TIMEOUT,
             unaccepted_retry_delays: UNACCEPTED_RETRY_DELAYS,
             ending_unaccepted: tokio::sync::Mutex::new(()),
+            modem_searches: tokio::sync::watch::Sender::new(false),
             reconciling: tokio::sync::Mutex::new(()),
             audio_ops: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]

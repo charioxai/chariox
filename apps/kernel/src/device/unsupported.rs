@@ -45,6 +45,18 @@ pub(crate) fn same_phone_number(one: &str, other: &str) -> bool {
     phone_number::same_number(one, other)
 }
 
+/// No ModemManager here: nobody ever meets its silence.
+pub(crate) fn modem_silence() -> DaemonError {
+    DaemonError::MachineRequest {
+        code: "device_unsupported".to_owned(),
+        message: NEEDS_LINUX.to_owned(),
+    }
+}
+
+pub(crate) fn modem_was_silent(_error: &DaemonError) -> bool {
+    false
+}
+
 pub struct DeviceServices {
     connectivity_guard: connectivity_guard::ConnectivityGuard,
     lock: lock::LockController,

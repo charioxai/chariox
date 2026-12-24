@@ -364,13 +364,7 @@ impl MmcliModemBackend {
                 true,
             )
         })?
-        .map_err(|_| {
-            super::refuse(
-                "calls_modem_unavailable",
-                "Phone service is unavailable. Wait a moment, then try again.",
-                true,
-            )
-        })?;
+        .map_err(|_| modem_unavailable())?;
 
         if !output.status.success() {
             // The keypad displays the service's refusal. Never forward system diagnostics.
@@ -454,6 +448,14 @@ fn dial_failure(error: DaemonError) -> DaemonError {
     }
 }
 
+fn modem_unavailable() -> DaemonError {
+    super::refuse(
+        "calls_modem_unavailable",
+        "Phone service is unavailable. Wait a moment, then try again.",
+        true,
+    )
+}
+
 impl ModemBackend for MmcliModemBackend {
     fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>> {
         Box::pin(async move {
@@ -476,15 +478,24 @@ impl ModemBackend for MmcliModemBackend {
                     // ModemManager 1.22+ (`mmcli -J -m <id>`) omits the top-level `voice` object even on
                     // voice-capable modems (the OnePlus 6 does). Listing its calls succeeds exactly on a modem
                     // with voice, also when there are no calls and whatever the idle list prints.
-                    info.voice_capable = self
+                    let voice = self
                         .run_mmcli(vec![
                             "-J".to_string(),
                             "-m".to_string(),
                             modem_id,
                             "--voice-list-calls".to_string(),
                         ])
-                        .await
-                        .is_ok();
+                        .await;
+                    info.voice_capable = match voice {
+                        Ok(_) => true,
+                        // ModemManager is too busy to answer: that says nothing about the modem.
+                        Err(DaemonError::RelayTransport { code, .. })
+                            if code == "calls_modem_unavailable" =>
+                        {
+                            return Err(modem_unavailable());
+                        }
+                        Err(_) => false,
+                    };
                 }
                 modems.push(info);
             }
@@ -1377,6 +1388,7 @@ fn parse_created_call_id(stdout: &str) -> Result<String, DaemonError> {
 
 #[derive(Debug)]
 struct MockModemState {
+    unanswered_lists: u32,
     modems: Vec<ModemInfo>,
     calls: BTreeMap<(String, String), ModemCall>,
     next_call_id: u64,
@@ -1414,6 +1426,7 @@ impl MockModemBackend {
     pub fn with_modems(modems: Vec<ModemInfo>) -> Self {
         Self {
             state: Mutex::new(MockModemState {
+                unanswered_lists: 0,
                 modems,
                 calls: BTreeMap::new(),
                 next_call_id: 1,
@@ -1428,6 +1441,12 @@ impl MockModemBackend {
     #[cfg(test)]
     pub(super) fn simulate_service_state(&self, state: &str) {
         self.lock().modems[0].state = state.to_owned();
+    }
+
+    /// The next `count` requests for the modems get no answer.
+    #[cfg(test)]
+    pub fn simulate_unanswered_lists(&self, count: u32) {
+        self.lock().unanswered_lists = count;
     }
 
     /// ModemManager stopped or the modem is gone: its calls cannot be read any more.
@@ -1617,8 +1636,15 @@ impl MockModemBackend {
 
 impl ModemBackend for MockModemBackend {
     fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>> {
-        let modems = self.lock().modems.clone();
-        Box::pin(async move { Ok(modems) })
+        let mut state = self.lock();
+        let listed = match state.unanswered_lists.checked_sub(1) {
+            Some(left) => {
+                state.unanswered_lists = left;
+                Err(modem_unavailable())
+            }
+            None => Ok(state.modems.clone()),
+        };
+        Box::pin(async move { listed })
     }
 
     fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {

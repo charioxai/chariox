@@ -10,7 +10,9 @@ use crate::calls::{
     ModemBackend, ModemCall, ModemCallDirection, ModemCallState, ModemFuture, ModemInfo,
 };
 use crate::error::DaemonError;
-use crate::messages::sms_backend::{ModemSmsItem, ModemSmsStatus, SmsBackend, SmsFuture};
+use crate::messages::sms_backend::{
+    ModemSmsItem, ModemSmsStatus, SmsBackend, SmsFuture, SmsSignal,
+};
 use serde_json::json;
 
 /// What a telephony event means for the calls service.
@@ -275,9 +277,7 @@ impl SmsBackend for SocketSmsBackend {
         })
     }
 
-    fn subscribe_incoming(
-        &self,
-    ) -> SmsFuture<'_, Option<tokio::sync::mpsc::Receiver<ModemSmsItem>>> {
+    fn subscribe(&self) -> SmsFuture<'_, Option<tokio::sync::mpsc::Receiver<SmsSignal>>> {
         let client = self.client.clone();
         Box::pin(async move {
             let events = tokio::task::spawn_blocking(move || client.subscribe())
@@ -293,13 +293,15 @@ impl SmsBackend for SocketSmsBackend {
                 .name("device-pack-sms".into())
                 .spawn(move || {
                     for event in events {
-                        if event.event != sms::EVENT_RECEIVED {
-                            continue;
-                        }
-                        let Ok(message) = serde_json::from_value::<sms::Message>(event.data) else {
-                            continue;
+                        let signal = match event.event.as_str() {
+                            sms::EVENT_MODEM => SmsSignal::Modem,
+                            sms::EVENT_RECEIVED => match serde_json::from_value(event.data) {
+                                Ok(message) => SmsSignal::Received(sms_item(message)),
+                                Err(_) => continue,
+                            },
+                            _ => continue,
                         };
-                        if tx.blocking_send(sms_item(message)).is_err() {
+                        if tx.blocking_send(signal).is_err() {
                             return;
                         }
                     }

@@ -38,6 +38,14 @@ impl std::fmt::Debug for ModemSmsItem {
     }
 }
 
+/// What a followed modem says by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmsSignal {
+    Received(ModemSmsItem),
+    /// The modem came, went or changed its state: its status and its waiting texts count again.
+    Modem,
+}
+
 pub trait SmsBackend: Send + Sync {
     /// Non-blocking hint for whether this backend is known to have cellular SMS hardware.
     fn sms_capable_hint(&self) -> bool {
@@ -47,7 +55,9 @@ pub trait SmsBackend: Send + Sync {
     fn list_received(&self) -> SmsFuture<'_, Vec<ModemSmsItem>>;
     fn send_sms(&self, number: &str, text: &str) -> SmsFuture<'_, String>;
     fn delete_sms(&self, dbus_path: &str) -> SmsFuture<'_, ()>;
-    fn subscribe_incoming(&self) -> SmsFuture<'_, Option<mpsc::Receiver<ModemSmsItem>>>;
+    /// The signals of this machine's modem, also of one that is not there yet. `None` on a machine
+    /// that has nothing to follow. The stream ends when what it follows hangs up.
+    fn subscribe(&self) -> SmsFuture<'_, Option<mpsc::Receiver<SmsSignal>>>;
 }
 
 /// Non-modem fallback used on machines without ModemManager or on non-Linux hosts.
@@ -82,7 +92,7 @@ impl SmsBackend for UnsupportedSmsBackend {
         Box::pin(async { Ok(()) })
     }
 
-    fn subscribe_incoming(&self) -> SmsFuture<'_, Option<mpsc::Receiver<ModemSmsItem>>> {
+    fn subscribe(&self) -> SmsFuture<'_, Option<mpsc::Receiver<SmsSignal>>> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -102,7 +112,8 @@ struct MockSmsState {
     deleted_paths: Vec<String>,
     sent: Vec<(String, String, String)>,
     fail_next_send: Option<String>,
-    incoming_tx: Option<mpsc::Sender<ModemSmsItem>>,
+    signals_tx: Option<mpsc::Sender<SmsSignal>>,
+    silence: Option<std::time::Duration>,
 }
 
 impl MockSmsBackend {
@@ -128,6 +139,14 @@ impl MockSmsBackend {
             .fail_next_send = Some(reason.into());
     }
 
+    /// Leaves each question about the modem open, for this long or until the modem answers again.
+    pub fn set_silence(&self, silence: Option<std::time::Duration>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .silence = silence;
+    }
+
     pub fn push_incoming(&self, number: &str, text: &str, timestamp_ms: u64) -> ModemSmsItem {
         let mut guard = self
             .inner
@@ -143,8 +162,8 @@ impl MockSmsBackend {
             received: true,
         };
         guard.modem_slots.insert(path, item.clone());
-        if let Some(tx) = guard.incoming_tx.as_ref() {
-            let _ = tx.try_send(item.clone());
+        if let Some(tx) = guard.signals_tx.as_ref() {
+            let _ = tx.try_send(SmsSignal::Received(item.clone()));
         }
         item
     }
@@ -185,13 +204,27 @@ impl SmsBackend for MockSmsBackend {
     fn status(&self) -> SmsFuture<'_, ModemSmsStatus> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let guard = inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(ModemSmsStatus {
-                sms_capable: guard.sms_capable,
-                modem_name: guard.modem_name.clone(),
-            })
+            let asked = std::time::Instant::now();
+            loop {
+                {
+                    let guard = inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match guard.silence {
+                        None => {
+                            return Ok(ModemSmsStatus {
+                                sms_capable: guard.sms_capable,
+                                modem_name: guard.modem_name.clone(),
+                            })
+                        }
+                        Some(silence) if asked.elapsed() >= silence => {
+                            return Err(super::modem_silence())
+                        }
+                        Some(_) => {}
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
         })
     }
 
@@ -243,14 +276,14 @@ impl SmsBackend for MockSmsBackend {
         })
     }
 
-    fn subscribe_incoming(&self) -> SmsFuture<'_, Option<mpsc::Receiver<ModemSmsItem>>> {
+    fn subscribe(&self) -> SmsFuture<'_, Option<mpsc::Receiver<SmsSignal>>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             let (tx, rx) = mpsc::channel(64);
             inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .incoming_tx = Some(tx);
+                .signals_tx = Some(tx);
             Ok(Some(rx))
         })
     }
@@ -269,6 +302,9 @@ pub mod linux_dbus {
     const MODEM_MANAGER_SERVICE: &str = "org.freedesktop.ModemManager1";
     const MODEM_IFACE: &str = "org.freedesktop.ModemManager1.Modem";
     const MESSAGING_IFACE: &str = "org.freedesktop.ModemManager1.Modem.Messaging";
+    const SMS_IFACE: &str = "org.freedesktop.ModemManager1.Sms";
+    const OBJECT_MANAGER_IFACE: &str = "org.freedesktop.DBus.ObjectManager";
+    const MODEM_PATH_PREFIX: &str = "/org/freedesktop/ModemManager1/Modem/";
     const SMS_STATE_RECEIVED: u32 = 3;
     const DBUS_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -281,6 +317,8 @@ pub mod linux_dbus {
         default_path = "/org/freedesktop/ModemManager1"
     )]
     trait ModemObjects {
+        /// Asked again when ModemManager stops, which must not start it.
+        #[zbus(no_autostart)]
         fn get_managed_objects(&self) -> zbus::Result<ManagedObjects>;
     }
 
@@ -395,7 +433,9 @@ pub mod linux_dbus {
             let objects =
                 match tokio::time::timeout(DBUS_TIMEOUT, proxy.get_managed_objects()).await {
                     Ok(Ok(objects)) => objects,
-                    _ => return Ok(None),
+                    Ok(Err(error)) if !unanswered(&error) => return Ok(None),
+                    // A modem service that is busy starting has not said that there is no modem.
+                    _ => return Err(super::super::modem_silence()),
                 };
             for (path, ifaces) in objects {
                 if !ifaces.contains_key(MESSAGING_IFACE) {
@@ -463,12 +503,104 @@ pub mod linux_dbus {
         }
     }
 
+    /// Whether a call ended without an answer, unlike one the bus or ModemManager refused.
+    fn unanswered(error: &zbus::Error) -> bool {
+        match error {
+            zbus::Error::InputOutput(_) => true,
+            zbus::Error::MethodError(name, ..) => matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.NoReply"
+                    | "org.freedesktop.DBus.Error.Timeout"
+                    | "org.freedesktop.DBus.Error.TimedOut"
+                    | "org.freedesktop.DBus.Error.Disconnected"
+            ),
+            _ => false,
+        }
+    }
+
+    fn signals_from<'m>(
+        sender: &'static str,
+        interface: &'static str,
+    ) -> zbus::Result<zbus::match_rule::Builder<'m>> {
+        MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(sender)?
+            .interface(interface)
+    }
+
+    /// Every signal that a text is there or that the modem is not what it was. ModemManager's own
+    /// start and stop are among them, so the matches outlive a restart.
+    fn followed() -> zbus::Result<[MatchRule<'static>; 5]> {
+        let properties = "org.freedesktop.DBus.Properties";
+        Ok([
+            signals_from(MODEM_MANAGER_SERVICE, MESSAGING_IFACE)?
+                .member("Added")?
+                .build(),
+            // Added may arrive while a multipart SMS is still being assembled.
+            signals_from(MODEM_MANAGER_SERVICE, properties)?
+                .member("PropertiesChanged")?
+                .arg(0, SMS_IFACE)?
+                .build(),
+            signals_from(MODEM_MANAGER_SERVICE, MODEM_IFACE)?
+                .member("StateChanged")?
+                .build(),
+            signals_from(MODEM_MANAGER_SERVICE, OBJECT_MANAGER_IFACE)?.build(),
+            signals_from("org.freedesktop.DBus", "org.freedesktop.DBus")?
+                .member("NameOwnerChanged")?
+                .arg(0, MODEM_MANAGER_SERVICE)?
+                .build(),
+        ])
+    }
+
+    enum Told {
+        Text(OwnedObjectPath),
+        Modem,
+        Nothing,
+    }
+
+    fn told(message: &zbus::Message) -> Told {
+        let header = message.header();
+        let body = message.body();
+        match header.member().map(|member| member.as_str()) {
+            Some("Added") => match body.deserialize::<(OwnedObjectPath, bool)>() {
+                Ok((path, true)) => Told::Text(path),
+                _ => Told::Nothing,
+            },
+            Some("PropertiesChanged") => match header.path() {
+                Some(path) => Told::Text(OwnedObjectPath::from(path.clone())),
+                None => Told::Nothing,
+            },
+            // Texts, calls and data connections are objects too, and come and go all the time.
+            Some("InterfacesAdded") => {
+                type Added<'m> = (
+                    ObjectPath<'m>,
+                    HashMap<&'m str, HashMap<&'m str, Value<'m>>>,
+                );
+                match body.deserialize::<Added<'_>>() {
+                    Ok((path, _)) if !path.starts_with(MODEM_PATH_PREFIX) => Told::Nothing,
+                    _ => Told::Modem,
+                }
+            }
+            Some("InterfacesRemoved") => match body.deserialize::<(ObjectPath<'_>, Vec<&str>)>() {
+                Ok((path, _)) if !path.starts_with(MODEM_PATH_PREFIX) => Told::Nothing,
+                _ => Told::Modem,
+            },
+            _ => Told::Modem,
+        }
+    }
+
     fn parse_modem_timestamp_ms(raw: &str) -> Option<u64> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
         }
-        chrono::DateTime::parse_from_rfc3339(trimmed)
+        // ModemManager leaves the minutes out of an offset of whole hours (`+01`).
+        let clock = trimmed.split_once('T').map_or("", |(_, clock)| clock);
+        let whole_hours = clock
+            .rsplit_once(['+', '-'])
+            .is_some_and(|(_, offset)| offset.len() == 2);
+        let minutes = if whole_hours { ":00" } else { "" };
+        chrono::DateTime::parse_from_rfc3339(&format!("{trimmed}{minutes}"))
             .ok()
             .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
     }
@@ -669,59 +801,39 @@ pub mod linux_dbus {
             })
         }
 
-        fn subscribe_incoming(&self) -> SmsFuture<'_, Option<mpsc::Receiver<ModemSmsItem>>> {
+        fn subscribe(&self) -> SmsFuture<'_, Option<mpsc::Receiver<SmsSignal>>> {
             Box::pin(async {
                 // A full incoming stream must not block replies to SMS requests.
                 let Ok(bus) = self.connect_fresh().await else {
                     return Ok(None);
                 };
-                let Ok(rule) = MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .sender(MODEM_MANAGER_SERVICE)
-                    .and_then(|b| b.interface(MESSAGING_IFACE))
-                    .and_then(|b| b.member("Added"))
-                    .map(|b| b.build())
-                else {
+                let Ok(rules) = followed() else {
                     return Ok(None);
                 };
-                let Ok(added) = MessageStream::for_match_rule(rule, &bus, Some(64)).await else {
-                    return Ok(None);
-                };
-                // Added may arrive while a multipart SMS is still being assembled.
-                // Subscribe before the startup scan so buffered partials also complete.
-                let Ok(rule) = MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .sender(MODEM_MANAGER_SERVICE)
-                    .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
-                    .and_then(|b| b.member("PropertiesChanged"))
-                    .and_then(|b| b.arg(0, "org.freedesktop.ModemManager1.Sms"))
-                    .map(|b| b.build())
-                else {
-                    return Ok(None);
-                };
-                let Ok(changed) = MessageStream::for_match_rule(rule, &bus, Some(64)).await else {
-                    return Ok(None);
-                };
-                let mut stream = futures_util::stream::select(added, changed);
+                // Subscribe before the startup scan so buffered partials also complete, and a modem
+                // that gets ready meanwhile is not missed.
+                let mut streams = Vec::with_capacity(rules.len());
+                for rule in rules {
+                    let Ok(stream) = MessageStream::for_match_rule(rule, &bus, Some(64)).await
+                    else {
+                        return Ok(None);
+                    };
+                    streams.push(stream);
+                }
+                let mut stream = futures_util::stream::select_all(streams);
                 let (tx, rx) = mpsc::channel(64);
                 tokio::spawn(async move {
                     while let Some(Ok(message)) = stream.next().await {
-                        let header = message.header();
-                        let path = if header.member().is_some_and(|m| m.as_str() == "Added") {
-                            let Ok((path, true)): Result<(OwnedObjectPath, bool), _> =
-                                message.body().deserialize()
-                            else {
-                                continue;
-                            };
-                            path
-                        } else {
-                            let Some(path) = header.path() else { continue };
-                            OwnedObjectPath::from(path.clone())
+                        let signal = match told(&message) {
+                            Told::Text(path) => match Self::read_sms_item(&bus, path).await {
+                                Some(item) => SmsSignal::Received(item),
+                                None => continue,
+                            },
+                            Told::Modem => SmsSignal::Modem,
+                            Told::Nothing => continue,
                         };
-                        if let Some(item) = Self::read_sms_item(&bus, path).await {
-                            if tx.send(item).await.is_err() {
-                                break;
-                            }
+                        if tx.send(signal).await.is_err() {
+                            break;
                         }
                     }
                 });

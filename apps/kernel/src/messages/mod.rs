@@ -18,9 +18,9 @@ use crate::local::{
 };
 use crate::session::unix_epoch_ms;
 use normalize::{normalize_e164, normalize_inbound_peer, thread_id_for_peer};
-use sms_backend::{ModemSmsItem, SmsBackend};
+use sms_backend::{ModemSmsItem, ModemSmsStatus, SmsBackend, SmsSignal};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
@@ -51,6 +51,33 @@ pub(crate) struct ApprovedSend {
 
 const APPROVED_SENDS_KEPT: usize = 256;
 
+pub(crate) fn modem_silence() -> DaemonError {
+    refuse(
+        "messages_modem_timeout",
+        "The phone's modem did not answer. Try again in a moment.",
+        true,
+    )
+}
+
+/// The modem's program runs and did not answer in time, so nothing is known.
+pub(crate) fn modem_was_silent(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::MachineRequest { code, .. } | DaemonError::RelayTransport { code, .. }
+            if code == "messages_modem_timeout"
+    )
+}
+
+/// Whether the modem does texts, as the newest reading of it says.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ModemAnswer {
+    sms_capable: bool,
+    read: u64,
+    /// A question since then got no answer. The next answer is news to whoever asked it, also when
+    /// it says the same.
+    pub(crate) silent: bool,
+}
+
 pub struct MessagesService {
     backend: Arc<dyn SmsBackend>,
     store: Arc<DurableKernelStateStore>,
@@ -58,7 +85,8 @@ pub struct MessagesService {
     approved_sends: Mutex<VecDeque<(String, Arc<ApprovedSend>)>>,
     /// The /sudo window each text sent through another kernel left under, by its command.
     forwarded_windows: Mutex<VecDeque<(String, String)>>,
-    sms_capable: AtomicBool,
+    modem_answer: watch::Sender<ModemAnswer>,
+    modem_reads: AtomicU64,
     revision_tx: watch::Sender<u64>,
     incoming_tx: broadcast::Sender<IncomingSmsEvent>,
 }
@@ -74,7 +102,12 @@ impl MessagesService {
             notice_lock: Mutex::new(()),
             approved_sends: Mutex::new(VecDeque::new()),
             forwarded_windows: Mutex::new(VecDeque::new()),
-            sms_capable: AtomicBool::new(initial_capable),
+            modem_answer: watch::Sender::new(ModemAnswer {
+                sms_capable: initial_capable,
+                read: 0,
+                silent: false,
+            }),
+            modem_reads: AtomicU64::new(0),
             revision_tx,
             incoming_tx,
         }
@@ -146,7 +179,7 @@ impl MessagesService {
 
     /// Last known cellular SMS hardware capability (non-blocking, used to gate agent tool specs).
     pub fn sms_capable_cached(&self) -> bool {
-        self.sms_capable.load(Ordering::Relaxed)
+        self.modem_answer.borrow().sms_capable
     }
 
     pub fn current_revision(&self) -> u64 {
@@ -170,11 +203,55 @@ impl MessagesService {
         next
     }
 
-    pub async fn status(&self, owner_user_id: &str) -> Result<MessagesStatus, DaemonError> {
-        let modem = self.backend.status().await?;
-        if self.sms_capable.swap(modem.sms_capable, Ordering::Relaxed) != modem.sms_capable {
+    /// Moves each time a reading of the modem says another thing than the one before, when the modem
+    /// stops answering, and when it answers again.
+    pub(crate) fn modem_answers(&self) -> watch::Receiver<ModemAnswer> {
+        self.modem_answer.subscribe()
+    }
+
+    /// Also after a newer answer: whoever asked this one did not hear that.
+    pub(crate) fn modem_did_not_answer(&self) {
+        self.modem_answer
+            .send_if_modified(|answer| !std::mem::replace(&mut answer.silent, true));
+    }
+
+    /// Whether the modem is silent and its follower runs, which asks it again after a pause.
+    pub(crate) fn modem_is_asked_again(&self) -> bool {
+        self.modem_answer.receiver_count() > 0 && self.modem_answer.borrow().silent
+    }
+
+    /// Asks the modem. Whoever asks, a changed answer is a change for every client and agent.
+    pub(crate) async fn read_modem(&self) -> Result<ModemSmsStatus, DaemonError> {
+        let read = self.modem_reads.fetch_add(1, Ordering::Relaxed) + 1;
+        let modem = match self.backend.status().await {
+            Ok(modem) => modem,
+            Err(error) => {
+                if modem_was_silent(&error) {
+                    self.modem_did_not_answer();
+                }
+                return Err(error);
+            }
+        };
+        let mut changed = false;
+        self.modem_answer.send_if_modified(|answer| {
+            // A slow reading that began before the newest one says nothing about now.
+            if read < answer.read {
+                return false;
+            }
+            answer.read = read;
+            changed =
+                std::mem::replace(&mut answer.sms_capable, modem.sms_capable) != modem.sms_capable;
+            std::mem::replace(&mut answer.silent, false) || changed
+        });
+        if changed {
+            self.bump_revision();
             crate::transport::mcp_server::catalog_changed();
         }
+        Ok(modem)
+    }
+
+    pub async fn status(&self, owner_user_id: &str) -> Result<MessagesStatus, DaemonError> {
+        let modem = self.read_modem().await?;
         let unread_count = self.store.sms_unread_count(owner_user_id)?;
         let rules = self.store.sms_rules(owner_user_id)?;
         Ok(MessagesStatus {
@@ -374,18 +451,15 @@ impl MessagesService {
         }
         let (peer, can_reply) = normalize_inbound_peer(&item.number)
             .map_err(|reason| refuse("messages_invalid_sender", reason, false))?;
-        // ModemManager reuses object paths after a restart, even across directions.
-        if self.store.has_received_sms(
-            owner_user_id,
-            &item.dbus_path,
-            &peer,
-            item.timestamp_ms,
-            &item.text,
-        )? {
+        let thread_id = thread_id_for_peer(owner_user_id, &peer);
+        // ModemManager numbers its texts anew at each start: a path says nothing about a text.
+        if self
+            .store
+            .has_received_sms(owner_user_id, &thread_id, item.timestamp_ms, &item.text)?
+        {
             let _ = self.backend.delete_sms(&item.dbus_path).await;
             return Ok(None);
         }
-        let thread_id = thread_id_for_peer(owner_user_id, &peer);
         let message_id = format!("sms-{}", Uuid::new_v4().simple());
 
         // Step 1: Durable SQLite commit FIRST.
@@ -465,16 +539,10 @@ impl MessagesService {
         Ok(events)
     }
 
-    pub async fn subscribe_modem_incoming(
+    pub async fn subscribe_modem(
         &self,
-    ) -> Result<Option<tokio::sync::mpsc::Receiver<ModemSmsItem>>, DaemonError> {
-        let rx = self.backend.subscribe_incoming().await?;
-        // D-Bus accepts a match rule even when ModemManager has no SMS modem.
-        let modem = self.backend.status().await?;
-        if self.sms_capable.swap(modem.sms_capable, Ordering::Relaxed) != modem.sms_capable {
-            crate::transport::mcp_server::catalog_changed();
-        }
-        Ok(rx)
+    ) -> Result<Option<tokio::sync::mpsc::Receiver<SmsSignal>>, DaemonError> {
+        self.backend.subscribe().await
     }
 
     /// Resolves `to`, either an E.164 phone number or an existing `thread_id`, to the peer and
