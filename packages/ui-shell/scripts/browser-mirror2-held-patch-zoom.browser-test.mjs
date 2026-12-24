@@ -4,6 +4,7 @@
 // and scroll tracking (composited patches), and <video> with
 // object-fit: scale-down promotes to a root patch so downscaled streams fill the element box.
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -33,7 +34,9 @@ test('MP-08/MP-10 Row 1449: held patches track html zoom, clip, and scroll; scal
   const page = await browser.newPage({ viewport: { width: 900, height: 700 }, deviceScaleFactor: 1 })
   await page.route('**/*', route => route.request().url() === 'https://viewer.invalid/'
     ? route.fulfill({ contentType: 'text/html', body: '<!doctype html><iframe id="mirror" style="width:860px;height:660px;border:0"></iframe>' })
-    : route.abort())
+    : /^https:\/\/viewer\.invalid\/(decoder-worker|video-sink)\.mjs$/.test(route.request().url())
+      ? readFile(src(`../../../apps/browser-display${new URL(route.request().url()).pathname}`)).then(body => route.fulfill({ contentType: 'text/javascript', body }))
+      : route.abort())
   await page.goto('https://viewer.invalid/')
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
 
@@ -112,7 +115,7 @@ test('MP-08/MP-10 Row 1449: held patches track html zoom, clip, and scroll; scal
     `
     const video = doc.getElementById('v')
     // The screen's pixels: the page's green video under its half black layer.
-    const picture = () => { const c = document.createElement('canvas'); c.width = 200; c.height = 120; const x = c.getContext('2d'); x.fillStyle = 'rgb(26,100,45)'; x.fillRect(0, 0, 200, 120); x.fillStyle = 'rgb(20,20,100)'; x.fillRect(0, 80, 200, 40); return c }
+    const picture = window.picture = () => { const c = document.createElement('canvas'); c.width = 200; c.height = 120; const x = c.getContext('2d'); x.fillStyle = 'rgb(26,100,45)'; x.fillRect(0, 0, 200, 120); x.fillStyle = 'rgb(20,20,100)'; x.fillRect(0, 80, 200, 40); return c }
     window.openVideo = async () => {
       const surface = await Surf.openMirror2RegionSurface(doc.getElementById('v'), [200, 120], document, () => () => {}, undefined, false)
       const failure = surface.failed.catch(error => error)
@@ -133,7 +136,7 @@ test('MP-08/MP-10 Row 1449: held patches track html zoom, clip, and scroll; scal
     return { live: video.readyState, reopen: (await first.failure).localSurfaceReopen, held: doc.querySelectorAll('[data-chariox-region-held]').length }
   })
   assert.deepEqual(case2, { live: 4, reopen: true, held: 0 })
-  const edge = async name => { near(await colorAt(100, 50), half, name); near(await colorAt(100, 77), half, `${name}: above the edge at row 80`); near(await colorAt(100, 83), below, `${name}: below it`) }
+  const edge = async (name, top = half, bottom = below) => { near(await colorAt(100, 50), top, name); near(await colorAt(100, 77), top, `${name}: above the edge at row 80`); near(await colorAt(100, 83), bottom, `${name}: below it`) }
   await edge('the cut-out part stands at its place, its layer drawn once')
   near(await colorAt(30, 70), title, 'the title above the video stays above it')
   near(await colorAt(100, 110), ground, 'the parent clips it')
@@ -162,6 +165,47 @@ test('MP-08/MP-10 Row 1449: held patches track html zoom, clip, and scroll; scal
     return { stands, gone: video.srcObject === null, filter: getComputedStyle(video).filter }
   })
   assert.deepEqual(alone, { stands: true, gone: true, filter: 'none' }, 'nobody reopened it: the picture goes after the hold time')
+
+  // A real first picture: an encoded key frame that the decode worker writes to the video. The canvas stays empty then.
+  const encoded = await page.evaluate(async () => {
+    const { WorkerVideoDecoder } = await import('https://viewer.invalid/decoder-worker.mjs'), { VideoSink } = await import('https://viewer.invalid/video-sink.mjs')
+    const old = document.getElementById('mirror').contentDocument.getElementById('v'), video = old.cloneNode()
+    old.replaceWith(video)
+    const g = window.clipped, { surface, failure } = await window.openVideo()
+    const cut = document.createElement('canvas'); cut.width = g.width; cut.height = g.height
+    cut.getContext('2d').drawImage(window.picture(), -g.x, -g.y)
+    const packet = await new Promise((resolve, reject) => {
+      const encoder = new VideoEncoder({ output: chunk => { const bytes = new Uint8Array(chunk.byteLength); chunk.copyTo(bytes); resolve(bytes) }, error: reject })
+      encoder.configure({ codec: 'vp8', width: g.width, height: g.height, bitrate: 4_000_000 })
+      const frame = new VideoFrame(cut, { timestamp: 0 }); encoder.encode(frame, { keyFrame: true }); frame.close(); void encoder.flush()
+    })
+    surface.canvas.width = g.width; surface.canvas.height = g.height
+    const decoder = new WorkerVideoDecoder(), sink = new VideoSink(surface.canvas, () => {}, { sinkFactory: surface.sinkFactory })
+    sink.setup(decoder)
+    const result = await decoder.decode({ codec: 'vp8', key: true, sequence: 1, width: g.width, height: g.height, css_width: g.width, css_height: g.height }, packet, 0, true, true)
+    const drawn = await sink.commit(result), pixel = surface.canvas.getContext('2d').getImageData(100, 30, 1, 1).data[3]
+    surface.present(surface.canvas, { ...g, scale: 1, layered: true }, { sequence: 1, stream: 1, writtenAt: drawn.writtenAt, mediaTimestamp: drawn.mediaTimestamp })
+    const reopen = (await failure).localSurfaceReopen
+    const last = await decoder.lastSinkFrame(), seen = document.createElement('canvas').getContext('2d'); seen.drawImage(last, 0, 0); last.close()
+    const at = y => [...seen.getImageData(100, y, 1, 1).data.slice(0, 3)]
+    sink.close(); decoder.close()
+    await new Promise(r => setTimeout(r, 100))
+    return { sent: { image: result.image, pixel, reopen }, above: at(30), below: at(70) }
+  })
+  assert.deepEqual(encoded.sent, { image: null, pixel: 0, reopen: true }, 'the worker keeps its picture, the canvas is empty')
+  // The encoder changes the colours a little: what the worker decoded is the measure.
+  await edge('the picture that only the video has', encoded.above, encoded.below)
+
+  // Without a picture nothing is held and no filter lies on the kernel's still behind the video.
+  const empty = await page.evaluate(async () => {
+    const old = document.getElementById('mirror').contentDocument.getElementById('v'), video = old.cloneNode()
+    old.replaceWith(video)
+    const { surface, failure } = await window.openVideo(), source = document.createElement('canvas')
+    source.width = window.clipped.width; source.height = window.clipped.height
+    surface.present(source, { ...window.clipped, scale: 1, layered: true }, { sequence: 1, stream: 1, writtenAt: performance.now() })
+    return { reopen: (await failure).localSurfaceReopen, held: video.srcObject !== null, filter: getComputedStyle(video).filter }
+  })
+  assert.deepEqual(empty, { reopen: true, held: false, filter: 'none' })
 
   // Case 3: object-fit: scale-down promotes <video> to root patch, while object-fit: contain stays direct.
   const case3 = await page.evaluate(() => {

@@ -460,7 +460,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   // The patch tracks the element's current on-screen rect in the root document (it scrolls with it); its own rect
   // corrects whatever offset the containing block adds. Avoid forcing synchronous layout on every video frame:
   // re-place only on initial mount, geometry change, scroll, or element resize.
-  let placed = false, validPlacement = false, clip: Mirror2RegionGeometry | undefined, placeDirty = true, lastClipKey = '', lastPlaceKey = '', lastPlacedAt = 0, heldPicture: HTMLCanvasElement | undefined
+  let placed = false, validPlacement = false, clip: Mirror2RegionGeometry | undefined, placeDirty = true, lastClipKey = '', lastPlaceKey = '', lastPlacedAt = 0, heldPicture: HTMLCanvasElement | undefined, reopening = false
   let lastSource: HTMLCanvasElement | undefined, paintHasFrame = false, lastVideoFrame: VideoFrame | undefined
   let lastSnapshot: ((context: CanvasRenderingContext2D) => boolean | void) | undefined, lastWidth = 0, lastHeight = 0, lastOffsetX = 0, lastOffsetY = 0
   let watchingPlacement = false
@@ -663,12 +663,29 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       syncImageRendering(presentation?.exact ?? (presentation?.writtenAt === undefined && presentation?.videoFrame === undefined), g.scale)
       if (workerTrack) {
         if (!overlay && !fitsUnclippedVideo(g, width, height)) {
-          // The picture of the cut-out part at its place in the whole video, until the surface that opens now shows the same.
-          const picture = owner.createElement('canvas'), context = picture.getContext('2d')
-          picture.width = Math.ceil(width * g.scale); picture.height = Math.ceil(height * g.scale)
-          context?.drawImage(source, g.x * g.scale, g.y * g.scale)
-          clippedVideo.add(element); if (context) { heldPicture = picture; applyLayers(g.layered) }; close()
-          rejectFailure(Object.assign(Error('clipped video requires offset surface'), { localSurfaceReopen: true }))
+          if (reopening) return
+          reopening = true
+          clippedVideo.add(element)
+          const reopen = (image?: CanvasImageSource) => {
+            if (closed) return
+            // The picture of the cut-out part at its place in the whole video, until the surface that opens now shows the same.
+            const picture = owner.createElement('canvas'), context = image && picture.getContext('2d')
+            if (context) {
+              picture.width = Math.ceil(width * g.scale); picture.height = Math.ceil(height * g.scale)
+              context.drawImage(image!, g.x * g.scale, g.y * g.scale, source.width, source.height)
+              heldPicture = picture; applyLayers(g.layered)
+            }
+            close()
+            rejectFailure(Object.assign(Error('clipped video requires offset surface'), { localSurfaceReopen: true }))
+          }
+          // The decode worker writes a video picture to the video alone: the canvas is empty, and the video has it a moment later.
+          if (presentation?.writtenAt === undefined) reopen(source)
+          else if (video.readyState >= 2 || !video.requestVideoFrameCallback) reopen(video.readyState >= 2 ? video : undefined)
+          else {
+            const shown = () => { clearTimeout(timer); reopen(video.readyState >= 2 ? video : undefined) }
+            const timer = setTimeout(shown, 100)
+            video.requestVideoFrameCallback(shown)
+          }
           return
         }
         paintHasFrame = false
