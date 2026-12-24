@@ -2356,8 +2356,14 @@ mod receipt_reconciliation {
             .await
             .expect("fake relay listener should bind");
         let relay_url = format!("ws://{}", listener.local_addr().unwrap());
-        let fixture =
-            make_receipt_reconciliation_fixture(&relay_url, &format!("same-run-{restart}")).await;
+        // B stays open and nobody answers for its worker, so the home asks until its program ends.
+        let home = crate::test_support::HomeProgram::start();
+        let fixture = home
+            .run(make_receipt_reconciliation_fixture(
+                &relay_url,
+                &format!("same-run-{restart}"),
+            ))
+            .await;
         let config = fixture.app.lock().await.config().clone();
         let session_id = fixture.session_id.clone();
         let agent_id = fixture.agent_id.clone();
@@ -2385,9 +2391,8 @@ mod receipt_reconciliation {
             .expect("home agent should be leased");
         let unbinding = fail_worker_run_unbinding(&fixture.runtime, &agent_id);
         let terminal_event = fail_terminal_event(&fixture.runtime, &prompt_id);
-        let _ = fixture
-            .runtime
-            .settle_remote_prompt_receipt(
+        let _ = home
+            .run(fixture.runtime.settle_remote_prompt_receipt(
                 &session_id,
                 &agent_id,
                 super::super::super::remote_prompt_lifecycle_runtime::RemotePromptReceipt {
@@ -2398,7 +2403,7 @@ mod receipt_reconciliation {
                     diagnostic: None,
                 },
                 None,
-            )
+            ))
             .await;
         assert!(
             owned
@@ -2424,11 +2429,13 @@ mod receipt_reconciliation {
                 None,
             )
             .expect("the successor is dispatching");
-        fixture
-            .runtime
-            .finish_remote_prompt_dispatch(successor, Ok(worker_run.to_string()))
-            .await
-            .expect("the worker's acknowledgement of B on A's run should settle");
+        home.run(
+            fixture
+                .runtime
+                .finish_remote_prompt_dispatch(successor, Ok(worker_run.to_string())),
+        )
+        .await
+        .expect("the worker's acknowledgement of B on A's run should settle");
         unbinding
             .execute_batch("DROP TRIGGER fail_worker_run_unbinding;")
             .expect("fault trigger should drop");
@@ -2450,7 +2457,7 @@ mod receipt_reconciliation {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         if restart {
-            drop(fixture);
+            drop((home, fixture));
             let restarted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 loop {
                     match crate::test_support::bootstrap_authenticated_app(config.clone()) {

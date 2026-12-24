@@ -3,6 +3,7 @@
 use super::remote_agents::wait_for_home_remote_prompt_receipt;
 use super::support::*;
 use crate::session::PromptSubmissionOutcome;
+use crate::test_support::HomeProgram;
 use crate::transport::relay_peer::{LeasedPromptReceipt, LeasedPromptReceiptPhase};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Instant;
@@ -462,41 +463,6 @@ fn attach_window(app: &mut DaemonApp, session_id: &str) -> String {
         .expect("the person attaches again")
         .id()
         .to_string()
-}
-
-/// What the home's program runs on. A program that ends takes its background work with it, and so
-/// does this.
-struct HomeProgram(Option<tokio::runtime::Runtime>);
-
-impl HomeProgram {
-    fn start() -> Self {
-        Self(Some(
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .thread_stack_size(32 * 1024 * 1024)
-                .build()
-                .expect("the home's runtime should build"),
-        ))
-    }
-
-    /// Everything `work` starts belongs to the home.
-    async fn run<F: std::future::Future>(&self, work: F) -> F::Output {
-        let runtime = self.0.as_ref().expect("the home should be running");
-        let mut work = std::pin::pin!(work);
-        std::future::poll_fn(|context| {
-            let _home = runtime.enter();
-            work.as_mut().poll(context)
-        })
-        .await
-    }
-}
-
-impl Drop for HomeProgram {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
-        }
-    }
 }
 
 /// A home kernel with one agent leased from a scripted worker, joined by a real relay.

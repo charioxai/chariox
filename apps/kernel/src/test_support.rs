@@ -16,6 +16,7 @@ mod codex_executable;
 #[cfg(unix)]
 mod detached_job;
 mod environment;
+mod home_program;
 pub(crate) mod localhost_tls;
 #[cfg(unix)]
 pub(crate) use claude_executable::TestClaudeExecutable;
@@ -23,6 +24,7 @@ pub(crate) use claude_executable::TestClaudeExecutable;
 pub(crate) use codex_executable::TestCodexExecutable;
 #[cfg(unix)]
 pub(crate) use detached_job::{detached_job, detached_sleeper_running, process_alive, session_job};
+pub(crate) use home_program::HomeProgram;
 #[cfg(unix)]
 mod pre_exec_child;
 mod provider_retirement;
