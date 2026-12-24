@@ -70,6 +70,7 @@ export class MirrorService {
     if(command.font_absent!==undefined&&(command.font_absent!==true||command.font_requirements!==true))throw new Error('MP-11: mirror font negotiation');
     if(command.viewport_first!==undefined&&(command.viewport_first!==true||command.wire!==2))throw new Error('MP-08: mirror viewport-first negotiation');
     if(command.visited_links!==undefined&&(command.visited_links!==true||command.wire!==2))throw new Error('MP-08: mirror visited-links negotiation');
+    if(command.child_splice!==undefined&&(command.child_splice!==true||command.wire!==2))throw new Error('MP-08: mirror child-list negotiation');
     if(command.layout_delta!==undefined&&(command.layout_delta!==true||command.wire!==2))throw new Error('MP-08: mirror layout-delta negotiation');
     if(command.inline_initial_packet!==undefined&&(command.inline_initial_packet!==true||command.wire!==2))throw new Error('MP-08: mirror inline-initial-packet negotiation');
     if(command.known_sheets!==undefined&&(command.wire!==2||!Array.isArray(command.known_sheets)||command.known_sheets.length>128||command.known_sheets.some(d=>typeof d!=='string'||!/^[a-f0-9]{24}$/.test(d))))throw new Error('MP-11: invalid mirror sheet dictionary');
@@ -106,7 +107,7 @@ export class MirrorService {
       };
       await current();
       const releaseRender=await this.host.browser.inputCapture.hold(connection,sessionId,{knownVisible:command._known_visible===true||tab.target_id===this.host.activeTarget});
-      try{const initialDocument=await current();this.streams.set(subscription_id,this.v2.stream({id:subscription_id,scope,audience,tab_id:tab.tab_id,expires:Date.now()+lifetime,policy:null,releaseRender,initialDocument,density:command.device_scale_factor,fontRequirements:command.font_requirements===true,fontAbsent:command.font_absent===true,viewportFirst:command.viewport_first===true,visitedLinks:command.visited_links===true,layoutDelta:command.layout_delta===true,navigationPreview:command.navigation_preview===true&&featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY')}));}
+      try{const initialDocument=await current();this.streams.set(subscription_id,this.v2.stream({id:subscription_id,scope,audience,tab_id:tab.tab_id,expires:Date.now()+lifetime,policy:null,releaseRender,initialDocument,density:command.device_scale_factor,fontRequirements:command.font_requirements===true,fontAbsent:command.font_absent===true,viewportFirst:command.viewport_first===true,visitedLinks:command.visited_links===true,layoutDelta:command.layout_delta===true,childSplice:command.child_splice===true,navigationPreview:command.navigation_preview===true&&featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY')}));}
 
       catch(error){await releaseRender().catch(()=>{});throw error;}
       const stream=this.streams.get(subscription_id);
@@ -127,7 +128,7 @@ export class MirrorService {
         }
       }
       if(this.streams.get(subscription_id)!==stream)throw new UserDomainRefusal('stale_reference','mirror_retired');
-      return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale,wire:2,...(command.font_requirements===true?{font_requirements:true}:{}),...(command.font_absent===true?{font_absent:true}:{}),...(command.viewport_first===true?{viewport_first:true}:{}),...(command.visited_links===true?{visited_links:true}:{}),...(command.layout_delta===true?{layout_delta:true}:{}),...(initial_packet?{initial_packet}:{})};}
+      return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale,wire:2,...(command.font_requirements===true?{font_requirements:true}:{}),...(command.font_absent===true?{font_absent:true}:{}),...(command.viewport_first===true?{viewport_first:true}:{}),...(command.visited_links===true?{visited_links:true}:{}),...(command.layout_delta===true?{layout_delta:true}:{}),...(command.child_splice===true?{child_splice:true}:{}),...(initial_packet?{initial_packet}:{})};}
     this.streams.set(subscription_id,{scope,audience,tab_id:tab.tab_id,sequence:0,epochs:[],previous:null,resources:new Map(),cache:new Map(),hasher:new MirrorTreeHasher(),fallback:new Set(),expires:Date.now()+lifetime,policy:null});
     return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale};
     } catch(error) {await this.host.releaseLayout?.(tab.tab_id,subscription_id);throw error;}

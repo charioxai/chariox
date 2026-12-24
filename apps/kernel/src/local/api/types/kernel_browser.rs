@@ -90,6 +90,10 @@ pub enum KernelBrowserCommand {
         /// layout reset (needs `wire: 2`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         layout_delta: Option<bool>,
+        /// Protocol 1092: a changed list of children travels as the changed stretch: `children` holds the new ones and
+        /// `splice` says what they replace in the parent's last list (needs `wire: 2`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_splice: Option<bool>,
         /// Protocol 560/168: the person's display in CSS px; the Tab lays out at this size.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         layout_width: Option<u32>,
@@ -530,6 +534,8 @@ pub struct KernelBrowserOpenMirror {
     pub visited_links: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_delta: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_splice: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

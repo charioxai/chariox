@@ -25,11 +25,12 @@ import type { Mirror2RegionSend, Mirror2RegionSlot } from './browser-mirror2-reg
 import { Mirror2Wheel } from './browser-mirror2-wheel.js'
 import { WheelScrollAccumulator } from '../screenshot/wheel-scroll.js'
 import { Mirror2Navigation, documentModeOf, pressesMirrorLink, writeDocumentMode, type Mirror2HistorySave } from './browser-mirror2-navigation.js'
-import { browserLayoutDeltaProtocolVersion, webFeatureMinimumProtocolVersion } from '@chariox/kernel-transport/web-feature-protocol'
+import { browserChildSpliceProtocolVersion, browserLayoutDeltaProtocolVersion, webFeatureMinimumProtocolVersion } from '@chariox/kernel-transport/web-feature-protocol'
 import { notePageFrame, notePageSite, pageOfFrame, staysOnSite } from './mirror-input-page.js'
 import { Mirror2InputStale, aimOf, reaim, staleMirrorInput, type Aim } from './browser-mirror2-reaim.js'
 import type { HeldAction, NodeLocator, Pin } from './mirror-typing-hold.js'
 import { findNode, locateNode } from './mirror-locator.js'
+import { resolveMirror2ChildLists } from './browser-mirror2-child-lists.js'
 import type { Mirror2Action, Mirror2ContextMenuInfo, Mirror2ContextMenuRequest, Mirror2Form, Mirror2Op, Mirror2Packet, Mirror2Record, Mirror2Resource, Mirror2State, Mirror2Tile, Mirror2WirePacket } from './browser-mirror2-types.js'
 export * from './browser-mirror2-types.js'
 export { mirror2SandboxCsp, validateMirror2Packet, decodeMirror2Packet } from './browser-mirror2-security.js'
@@ -378,6 +379,7 @@ export class BrowserMirror2Renderer {
   /** Row 662: invoked when a right-click was not consumed by the page's own contextmenu handler. */
   onContextMenu?: (request: Mirror2ContextMenuRequest) => void
   private selectionWithheld: { selection: Mirror2Packet['selection']; key: string } | undefined // a packet's selection withheld while inputs or focus hold were active
+  private childLists: Map<string, readonly string[]> = new Map() // row 2007: the last long lists of children, as the machine remembers them
   private resetSerial = 0 // local only: IDs and cached focus never cross a snapshot
   private queue: Array<{ serial: number; resetSerial: number; action: Mirror2Input; epoch: { sequence: number; document_id: string }; aim?: Aim; region?: Mirror2RegionSend; localEchoId?: string; onReply?: (reply: unknown) => void; pickedHoldId?: string; optionHoldId?: string; checkedEchoIds?: string[] }> = []
   private localEcho: { id: string; baseValue: string; baseStart: number | null; baseEnd: number | null; expectedValue: string; expectedCaret: number; count: number; pending: number; superseded?: boolean; deadline?: number; timer: ReturnType<typeof setTimeout> | undefined } | null = null
@@ -3540,8 +3542,9 @@ export class BrowserMirror2Renderer {
     const mark = (stage: string): void => { if (wire.reset) this.timed(stage, phase); phase = performance.now() }
     if (this.disposed || !this.doc) throw Error('mirror unavailable')
     if (!wire.reset && (wire.base_sequence !== this.sequence || wire.document_id !== this.documentId)) throw Error('mirror lost base')
-    const packet = resolveMirror2Sheets(wire, this.sheets, this.sheetCache.texts)
+    const childLists = new Map(this.childLists), packet = resolveMirror2ChildLists(resolveMirror2Sheets(wire, this.sheets, this.sheetCache.texts), childLists)
     validateMirror2Packet(packet, this.records, this.visitedLinks)
+    this.childLists = childLists
     if (!packet.reset && this.editableCaretDoc) this.flushEditableCaret()
     mark('apply_validate')
     const fontFailureKey = JSON.stringify(packet.font_failures ?? [])
@@ -4144,7 +4147,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   const initSheets = renderer.knownSheets?.() ?? [], initFonts = renderer.knownFonts?.() ?? []
   const preattached = preattachedSubscription && typeof preattachedSubscription.subscription_id === 'string' && preattachedSubscription.subscription_id.length > 0 && preattachedSubscription.tab_id === binding.tab_id && preattachedSubscription.generation === binding.generation ? preattachedSubscription : undefined
   if (retentionToken && transport.protocolVersion >= 1024 && !preattached) retention?.pin(retentionToken, initSheets, initFonts)
-  const subscribe = { op: 'mirror_subscribe', ...binding, wire: 2, font_requirements:true, ...(transport.protocolVersion >= 567 ? {font_absent:true} : {}), ...(transport.protocolVersion >= webFeatureMinimumProtocolVersion ? {viewport_first:true, visited_links:true} : {}), ...(transport.protocolVersion >= browserLayoutDeltaProtocolVersion ? {layout_delta:true} : {}), ...(transport.protocolVersion >= 1024 ? { inline_initial_packet: true, ...(initSheets.length ? { known_sheets: initSheets } : {}), ...(initFonts.length ? { known_fonts: initFonts } : {}) } : {}), ...(handlers.preparing ? {navigation_preview:true} : {}) }
+  const subscribe = { op: 'mirror_subscribe', ...binding, wire: 2, font_requirements:true, ...(transport.protocolVersion >= 567 ? {font_absent:true} : {}), ...(transport.protocolVersion >= webFeatureMinimumProtocolVersion ? {viewport_first:true, visited_links:true} : {}), ...(transport.protocolVersion >= browserLayoutDeltaProtocolVersion ? {layout_delta:true} : {}), ...(transport.protocolVersion >= browserChildSpliceProtocolVersion ? {child_splice:true} : {}), ...(transport.protocolVersion >= 1024 ? { inline_initial_packet: true, ...(initSheets.length ? { known_sheets: initSheets } : {}), ...(initFonts.length ? { known_fonts: initFonts } : {}) } : {}), ...(handlers.preparing ? {navigation_preview:true} : {}) }
   const subscribePromise = preattached ? Promise.resolve(preattached) : request(subscribe)
   subscribePromise.catch(() => {})
   const readyPromise = renderer.ready()

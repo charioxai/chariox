@@ -19,7 +19,8 @@ export type Mirror2Record = {
 export type Mirror2Deferred = [number, number, number, number, number | null, number, number]
 export type Mirror2Op =
   /** `continued`: a later part of the first build, not something the page added since. */
-  | { op: 'children'; id: string; children: string[]; nodes: Mirror2Record[]; continued?: boolean }
+  /** `splice` (`child_splice`): `children` holds only what replaces [first, removed] of the parent's last list. */
+  | { op: 'children'; id: string; children: string[]; nodes: Mirror2Record[]; continued?: boolean; splice?: [number, number] }
   | { op: 'attr'; id: string; name: string; value: string | null }
   | { op: 'text'; id: string; text: string }
   | { op: 'css'; id: string; css: string; css_ref?: string }
