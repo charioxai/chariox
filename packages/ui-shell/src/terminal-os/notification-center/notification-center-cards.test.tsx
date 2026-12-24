@@ -10,6 +10,7 @@ import { renderCenterInteractionCard } from "./center-interaction-card.js"
 import { NoticeRow } from "./notice-row.js"
 import { notificationCenterStyles } from "./notification-center-styles.js"
 import { OriginBadge } from "./origin-badge.js"
+import { ScrollableMessage } from "./scrollable-message.js"
 
 const kernel: OutlineKernel = {
   id: "k1" as never,
@@ -186,4 +187,112 @@ test("row 1817: Notification Center cards have uniform height, internal scroll, 
   )
   assert.equal(interactionCard.querySelector("[data-origin-room]")?.textContent, "Deploy Room")
   assert.equal(interactionCard.querySelector("[data-origin-machine]")?.textContent?.trim(), "Workstation")
+})
+
+test("row 1817: scrollable cards show a persistent scroll indicator even when a blank line stands at the edge, hide it on short cards and at the bottom, fade top when scrolled, and keep Room unshrunk across full header width", async t => {
+  // 1) Thin right-edge scroll bar element shown while more content lies below (independent of OS overlay scrollbars or blank lines at the edge)
+  assert.match(
+    notificationCenterStyles,
+    /\.center-card-message\[data-overflow-bottom="true"\]\s*>\s*\.center-card-scroll-rail\s*\{\s*display:\s*block;/,
+    "overflowing card messages must display the thin scroll rail while more text lies below",
+  )
+  assert.match(
+    notificationCenterStyles,
+    /\.center-card-scroll-thumb\s*\{[^}]*height:\s*var\(--scroll-thumb-h/,
+    "scroll rail thumb must reflect scroll proportion and position",
+  )
+  // 2) Card head second line spans full width under the time and shrinks the machine before the Room
+  assert.match(
+    notificationCenterStyles,
+    /\.center-card-top:has\(\.center-origin-badge\)\s+\.center-origin-context\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/,
+    "card head second line must span full width under the timestamp",
+  )
+  assert.match(
+    notificationCenterStyles,
+    /\.center-origin-room\s*\{[^}]*flex:\s*0\s+0\s+auto/,
+    "Room label must not shrink before the machine name",
+  )
+  // 3) Symmetric top fade when scrolled
+  assert.match(
+    notificationCenterStyles,
+    /\.center-card-message\[data-overflow-top="true"\]\s*\{[^}]*mask-image:/,
+    "scrolled card messages must fade at the top edge as well as the bottom",
+  )
+  assert.match(
+    notificationCenterStyles,
+    /\.center-card-message\[data-overflow-top="true"\]\[data-overflow-bottom="true"\]\s*\{[^}]*mask-image:/,
+    "mid-scrolled card messages must fade both top and bottom edges",
+  )
+
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  await act(async () => {
+    root.render(
+      <>
+        <ScrollableMessage contentKey="long-with-blank-line-at-edge">
+          <span className="center-card-note">{"First paragraph ending cleanly.\n\n\nSecond paragraph below the cut with the real cause and next steps."}</span>
+        </ScrollableMessage>
+        <ScrollableMessage contentKey="short-body">
+          <span className="center-card-note">Short status line.</span>
+        </ScrollableMessage>
+      </>,
+    )
+  })
+
+  const [longBox, shortBox] = [...host.querySelectorAll<HTMLElement>(".center-card-message")]
+  assert.ok(longBox && shortBox, "both scrollable message containers render")
+  assert.ok(longBox.querySelector("[data-scroll-indicator] .center-card-scroll-thumb"), "scroll indicator rail and thumb render inside ScrollableMessage")
+
+  // Short card: no overflow -> no scroll indicator sizing or data-overflow-bottom
+  Object.defineProperty(shortBox, "clientHeight", { configurable: true, value: 80 })
+  Object.defineProperty(shortBox, "scrollHeight", { configurable: true, value: 40 })
+  const ScrollEvent = longBox.ownerDocument.defaultView!.Event
+  await act(async () => {
+    shortBox.dispatchEvent(new ScrollEvent("scroll"))
+  })
+  assert.equal(shortBox.dataset.scrollable, undefined, "short card must not mark data-scrollable")
+  assert.equal(shortBox.dataset.overflowBottom, undefined, "short card must not show scroll indicator")
+  assert.equal(shortBox.style.getPropertyValue("--scroll-rail-h"), "", "short card must not size scroll rail")
+
+  // Long card whose cut falls on an empty line: must show the scroll indicator while more lies below
+  Object.defineProperty(longBox, "clientHeight", { configurable: true, value: 80 })
+  Object.defineProperty(longBox, "scrollHeight", { configurable: true, value: 320 })
+
+  // At top: scrollable + overflowBottom + sized rail/thumb, no overflowTop
+  longBox.scrollTop = 0
+  await act(async () => {
+    longBox.dispatchEvent(new ScrollEvent("scroll"))
+  })
+  assert.equal(longBox.dataset.scrollable, "true", "overflowing message must carry data-scrollable='true'")
+  assert.equal(longBox.dataset.overflowBottom, "true", "unscrolled overflowing message must show scroll indicator even over blank lines")
+  assert.equal(longBox.dataset.overflowTop, undefined, "unscrolled message must not fade at top")
+  assert.equal(longBox.style.getPropertyValue("--scroll-rail-h"), "80px", "scroll rail height matches visible box height")
+  assert.equal(longBox.style.getPropertyValue("--scroll-thumb-h"), "20px", "scroll thumb height reflects viewport/content ratio")
+  assert.equal(longBox.style.getPropertyValue("--scroll-thumb-y"), "0px", "scroll thumb starts at top")
+
+  // Mid-scroll: scrollable + both top and bottom fade + thumb advances
+  longBox.scrollTop = 120
+  await act(async () => {
+    longBox.dispatchEvent(new ScrollEvent("scroll"))
+  })
+  assert.equal(longBox.dataset.scrollable, "true", "mid-scrolled message stays data-scrollable='true'")
+  assert.equal(longBox.dataset.overflowTop, "true", "mid-scrolled message must set data-overflow-top='true'")
+  assert.equal(longBox.dataset.overflowBottom, "true", "mid-scrolled message must keep scroll indicator while more remains")
+  assert.equal(longBox.style.getPropertyValue("--scroll-thumb-y"), "30px", "scroll thumb tracks scroll position")
+
+  // At bottom: scroll indicator disappears when the end is reached; top fade stays
+  longBox.scrollTop = 240
+  await act(async () => {
+    longBox.dispatchEvent(new ScrollEvent("scroll"))
+  })
+  assert.equal(longBox.dataset.scrollable, "true", "bottom-scrolled message keeps data-scrollable='true'")
+  assert.equal(longBox.dataset.overflowTop, "true", "bottom-scrolled message must fade at top")
+  assert.equal(longBox.dataset.overflowBottom, undefined, "scroll indicator must disappear when bottom is reached")
+  assert.equal(longBox.style.getPropertyValue("--scroll-rail-h"), "", "scroll rail clears at bottom")
 })
