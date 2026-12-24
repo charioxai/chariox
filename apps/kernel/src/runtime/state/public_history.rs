@@ -569,7 +569,9 @@ impl KernelRuntimeState {
                 // open the turn that holds it, on that agent.
                 let hit = match args.turn_ref.as_deref() {
                     Some(reference) => state.owned.operational_history_store
-                        .read_public_history_locked(room.owner_user_id(), room.id(), reference)?,
+                        .read_public_history_locked(room.owner_user_id(), room.id(), reference)?
+                        // Another room was opened for the named agent only.
+                        .filter(|hit| !elsewhere || args.agent_ref.as_deref() == Some(hit.agent_id.as_str())),
                     None => None,
                 };
                 let target = crate::runtime::room_tool_admission::resolve_agent(
@@ -582,6 +584,7 @@ impl KernelRuntimeState {
                     args.turns_back.unwrap_or(0), args.limit.unwrap_or(200),
                 )?;
                 let mut events = turn.events;
+                // Of another room the answer, and below why the turn failed; not what was asked.
                 if elsewhere {
                     events.retain(|event| event.kind == HistoryEventKind::ProviderOutput);
                 }
