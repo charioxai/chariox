@@ -13,6 +13,12 @@ fn voice_notices(rig: &Rig) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+/// The watchdog looks every second. The timer needs the runtime, so it is made inside the task.
+fn let_the_watchdog_look(rig: &Rig) {
+    rig.harness
+        .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(2500)).await });
+}
+
 #[test]
 fn row_1965_a_chosen_live_voice_without_its_key_tells_the_person_once() {
     crate::test_support::isolated_env_test!();
@@ -31,8 +37,7 @@ fn row_1965_a_chosen_live_voice_without_its_key_tells_the_person_once() {
     let call = agent_on_a_call(&rig, "+12025550185");
     rig.until("the notice", || !voice_notices(&rig).is_empty());
     // The watchdog looks again every second and must not repeat it.
-    rig.harness
-        .block_on_test_task(tokio::time::sleep(Duration::from_millis(2500)));
+    let_the_watchdog_look(&rig);
     let notices = voice_notices(&rig);
     assert_eq!(notices.len(), 1, "{notices:?}");
     let (title, body) = &notices[0];
@@ -54,8 +59,7 @@ fn row_1965_a_chosen_live_voice_without_its_key_tells_the_person_once() {
         call_id: call.call_id,
         instruction: "Take a message.".into(),
     });
-    rig.harness
-        .block_on_test_task(tokio::time::sleep(Duration::from_millis(2500)));
+    let_the_watchdog_look(&rig);
     assert_eq!(voice_notices(&rig), notices);
 }
 
@@ -64,7 +68,6 @@ fn row_1965_a_person_who_never_set_up_a_live_voice_is_not_told_on_every_call() {
     crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-1965-never");
     agent_on_a_call(&rig, "+12025550186");
-    rig.harness
-        .block_on_test_task(tokio::time::sleep(Duration::from_millis(2500)));
+    let_the_watchdog_look(&rig);
     assert!(voice_notices(&rig).is_empty(), "{:?}", voice_notices(&rig));
 }
