@@ -33,6 +33,7 @@ function setupPhoneDom(width = 390, height = 844) {
     url: "https://chariox.test/",
   })
   const origRect = dom.window.HTMLElement.prototype.getBoundingClientRect
+  for (const [side, size] of [["offsetWidth", width], ["offsetHeight", height]] as const) Object.defineProperty(dom.window.HTMLElement.prototype, side, { configurable: true, value: size })
   dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({
     x: 0, y: 0, left: 0, top: 0, right: width, bottom: height,
     width, height,
