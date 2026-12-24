@@ -26,7 +26,8 @@ export function fakeElementTiming(t: TestContext, view: Window & typeof globalTh
     paint: () => {
       const fresh = [...view.document.querySelectorAll("[elementtiming]")].filter(element => !seen.has(element)).map(element => {
         seen.add(element)
-        return { identifier: element.getAttribute("elementtiming"), renderTime: view.performance.now() } as unknown as PerformanceEntry
+        // As in the browser, an entry names its element only while that is on the page.
+        return { identifier: element.getAttribute("elementtiming"), renderTime: view.performance.now(), get element() { return element.isConnected ? element : null } } as unknown as PerformanceEntry
       })
       if (fresh.length === 0) return
       shown.push(...fresh)
