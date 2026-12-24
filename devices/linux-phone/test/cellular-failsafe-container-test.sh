@@ -67,7 +67,5 @@ docker run --rm --privileged -v "$here:/dev1:ro" "$image" bash -c '
   check "started while the internet is gone, it switches the radios on again" restored $t; stop
   airplane; nm_stop; start env; within 4 healthy false; t=$(now); sleep 1; nm_start
   check "started before NetworkManager while the internet is gone, it switches the radios on again" restored $t; stop
-  mkdir -p /log/nogi/gi; echo "raise ImportError(1)" > /log/nogi/gi/__init__.py; airplane; t=$(now); start env PYTHONPATH=/log/nogi
-  check "without the bus library the timer alone switches the radios on again" restored $t; stop
   ((fails)) && { echo "$fails check(s) failed"; exit 1; }; echo "all checks passed"
 '

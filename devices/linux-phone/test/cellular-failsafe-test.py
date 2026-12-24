@@ -119,20 +119,9 @@ class ConnectivityWatchTest(unittest.TestCase):
         self.assertEqual(watch._glib.timers, [])
 
     def test_the_watched_value_needs_no_program(self):
-        system = mod.NmFailsafeSystem(watch=FakeWatch("full"))
+        system = mod.NmFailsafeSystem(FakeWatch("full"))
         system._run = lambda *argv, **_: self.fail(f"started {argv}")
         self.assertTrue(system.observe().healthy)
-
-    def test_without_the_bus_library_the_timer_alone_is_used(self):
-        saved = sys.modules.get("gi")
-        self.addCleanup(lambda: sys.modules.pop("gi") if saved is None else sys.modules.__setitem__("gi", saved))
-        sys.modules["gi"] = None
-        with self.assertLogs(level=logging.WARNING):
-            self.assertIsNone(mod.watch_connectivity())
-        system, slept = mod.NmFailsafeSystem(), []
-        system.sleep = slept.append
-        system.wait(Snap(True, "full", "unknown", "unknown"))
-        self.assertEqual(slept, [mod.POLL_SECS])
 
 
 class CellularFailsafeTest(unittest.TestCase):
@@ -209,19 +198,6 @@ class CellularFailsafeTest(unittest.TestCase):
             ["wwan_and_modem", "wifi_on", "wait_gsm", ("mobile_up", "Mobile data", True)],
         )
 
-    def test_healthy_connectivity_skips_curl_and_radio_forks(self):
-        log_file = tempfile.NamedTemporaryFile(mode="w+", delete=False)
-        log_file.close()
-        self.addCleanup(lambda: os.path.exists(log_file.name) and os.unlink(log_file.name))
-        self._fake_bins({
-            "nmcli": f'echo "nmcli $*" >> {log_file.name}; printf "full\\n"',
-            "curl": f'echo "curl $*" >> {log_file.name}; exit 0',
-        })
-        seen = mod.NmFailsafeSystem().observe()
-        self.assertTrue(seen.healthy)
-        logged = pathlib.Path(log_file.name).read_text().splitlines()
-        self.assertEqual(logged, ["nmcli networking connectivity"])
-
     def test_nm_failsafe_system_enables_wwan_modem_and_retries_mobile_up(self):
         log_file = tempfile.NamedTemporaryFile(mode="w+", delete=False)
         log_file.close()
@@ -244,7 +220,7 @@ exit 0
 """,
             "mmcli": f'echo "mmcli $*" >> {log_file.name}; exit 0',
         })
-        nm = mod.NmFailsafeSystem()
+        nm = mod.NmFailsafeSystem(FakeWatch("limited"))
         self.assertTrue(nm.bring_up_mobile("Mobile data", ensure_autoconnect=True))
         lines = pathlib.Path(log_file.name).read_text().splitlines()
         self.assertIn("nmcli connection modify id Mobile data connection.autoconnect yes", lines)

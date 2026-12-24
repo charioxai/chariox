@@ -229,21 +229,13 @@ class ConnectivityWatch:
             self._glib.source_remove(timer)
 
 
-def watch_connectivity() -> Optional[ConnectivityWatch]:
-    try:
-        return ConnectivityWatch()
-    except Exception as exc:  # no PyGObject or no system bus: the timer alone still restores the radios
-        logging.warning("cellular-failsafe: cannot listen to NetworkManager (%s); asking every %ds", exc, POLL_SECS)
-        return None
-
-
 class NmFailsafeSystem:
     def __init__(
         self,
+        watch: ConnectivityWatch,
         *,
         site_url: str = SITE_URL,
         clock: Callable[[], float] = time.monotonic,
-        watch: Optional[ConnectivityWatch] = None,
     ) -> None:
         self.site_url = site_url
         self.clock = clock
@@ -257,19 +249,8 @@ class NmFailsafeSystem:
         except Exception as exc:
             return subprocess.CompletedProcess(argv, 1, "", str(exc))
 
-    def connectivity(self) -> str:
-        if self.watch is not None:
-            return self.watch.current()
-        return self._run("nmcli", "networking", "connectivity").stdout.strip().lower() or "unknown"
-
-    def wait(self, seen: Snapshot) -> None:
-        if self.watch is not None:
-            self.watch.wait(seen.connectivity)
-        else:
-            self.sleep(POLL_SECS)
-
     def observe(self) -> Snapshot:
-        conn_word = self.connectivity()
+        conn_word = self.watch.current()
         if conn_word == "full":
             return Snapshot(healthy=True, connectivity="full", wifi_radio="unknown", wwan_radio="unknown")
         http = self._run("curl", "-fsS", "--max-time", "8", "-o", "/dev/null", "-w", "%{http_code}", self.site_url, timeout=12)
@@ -331,10 +312,10 @@ class NmFailsafeSystem:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.info("cellular-failsafe: watching (auto-restore wwan+modem+wifi after %ds outage)", FAILSAFE_SECS)
-    system = NmFailsafeSystem(watch=watch_connectivity())
-    failsafe = Failsafe(system)
+    watch = ConnectivityWatch()
+    failsafe = Failsafe(NmFailsafeSystem(watch))
     while True:
-        system.wait(failsafe.tick())
+        watch.wait(failsafe.tick().connectivity)
 
 
 if __name__ == "__main__":
