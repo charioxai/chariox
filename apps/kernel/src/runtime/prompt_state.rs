@@ -4428,6 +4428,19 @@ pub(crate) struct WroteInTurn {
     at_ms: u64,
 }
 
+impl WroteInTurn {
+    /// Whether the mark stays when the delivery ended so (`Ok`: whether the message is in the turn). In doubt the turn
+    /// gets no words of a call: the person's mark goes unless the message may be there, a guest's only when it surely
+    /// is not.
+    pub(crate) fn stays(&self, delivered: Result<bool, &DaemonError>) -> bool {
+        match (delivered, self.writer) {
+            (Ok(arrived), _) => arrived,
+            (Err(error), crate::session::PromptWriter::Person) => error.steer_may_have_arrived(),
+            (Err(error), crate::session::PromptWriter::Guest) => !error.steer_was_refused(),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "prompt_state/dispatch_intent_tests.rs"]
 mod dispatch_intent_tests;

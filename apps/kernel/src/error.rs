@@ -656,6 +656,17 @@ impl DaemonError {
         )
     }
 
+    /// The message is certainly not in the running turn: the provider or the other machine refused it.
+    pub(crate) fn steer_was_refused(&self) -> bool {
+        match self {
+            Self::ProviderPromptSteerRejected { .. } | Self::OpenCodeSteerConflict => true,
+            Self::RelayTransport { code, .. } => {
+                matches!(code.as_str(), "no_active_prompt" | "prompt_steer_rejected")
+            }
+            _ => false,
+        }
+    }
+
     /// True when a worker reports that the prompt it was asked to settle is no
     /// longer active. Prefer the stable relay code; retain text compatibility
     /// for older peers that did not project a typed refusal.

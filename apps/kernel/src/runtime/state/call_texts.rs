@@ -293,6 +293,19 @@ impl KernelRuntimeState {
         )
     }
 
+    /// How the delivery of their message ended: one that is not in the turn changes nothing there.
+    pub(crate) fn note_how_it_ended(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        wrote: Option<crate::runtime::prompt_state::WroteInTurn>,
+        delivered: Result<bool, &DaemonError>,
+    ) {
+        if wrote.as_ref().is_some_and(|wrote| !wrote.stays(delivered)) {
+            self.note_it_did_not_arrive(session_id, agent_id, wrote);
+        }
+    }
+
     /// Their message did not arrive in that turn: it changes nothing there.
     pub(crate) fn note_it_did_not_arrive(
         &self,

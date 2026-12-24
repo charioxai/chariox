@@ -571,10 +571,10 @@ impl KernelRuntimeState {
         }
         let from_a_guests_agent = self.sends_for_a_guest(session, sender);
         let comes_into_the_turn = || {
-            if from_a_guests_agent {
-                let guest = crate::session::PromptWriter::Guest;
-                let _ = self.note_someone_writes(session.id(), target.id(), Ok((guest, None)));
-            }
+            let guest = crate::session::PromptWriter::Guest;
+            from_a_guests_agent
+                .then(|| self.note_someone_writes(session.id(), target.id(), Ok((guest, None))))
+                .flatten()
         };
         if from_a_guests_agent {
             let guest = crate::session::PromptWriter::Guest;
@@ -591,8 +591,15 @@ impl KernelRuntimeState {
             {
                 return Ok(agent_message_failure(refusal));
             }
-            comes_into_the_turn();
-            self.enqueue_prompt_dispatch(&dispatch).await?;
+            let wrote = comes_into_the_turn();
+            let sent = self.enqueue_prompt_dispatch(&dispatch).await;
+            self.note_how_it_ended(
+                session.id(),
+                target.id(),
+                wrote,
+                sent.as_ref().map(|()| true),
+            );
+            sent?;
             let mut sequence = None;
             if let Some(active_prompt_id) = dispatch.target_active_prompt_id.as_deref() {
                 match self.owned.append_steering_prompt_history(
@@ -662,13 +669,15 @@ impl KernelRuntimeState {
         {
             return Ok(agent_message_failure(refusal));
         }
-        if target.remote_execution().is_some() {
-            comes_into_the_turn();
-        }
-        if let Some(provider_run_id) = self
+        let wrote = target
+            .remote_execution()
+            .and_then(|_| comes_into_the_turn());
+        let steered = self
             .steer_remote_agent_message(session.id(), &prompt, None, false)
-            .await?
-        {
+            .await;
+        let arrived = steered.as_ref().map(Option::is_some);
+        self.note_how_it_ended(session.id(), target.id(), wrote, arrived);
+        if let Some(provider_run_id) = steered? {
             let result = crate::transport::runtime_tools::RuntimeToolResult {
                 ok: true,
                 payload: serde_json::json!({
