@@ -111,6 +111,15 @@ jobs:
         run: |
           CHARIOX_GLIBC_FLOOR=${{ matrix.glibc_floor }} bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
           echo "CHARIOX_NATIVE_DISPLAY_INCLUDE=$RUNNER_TEMP/display-codecs/include" >> "$GITHUB_ENV"
+      # Compiling the kernel for release needs more than the runner's 16 GB of memory.
+      - name: Free disk space and add swap for the kernel build
+        if: startsWith(matrix.platform, 'linux-')
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /chariox-swap
+          sudo chmod 600 /chariox-swap
+          sudo mkswap /chariox-swap
+          sudo swapon /chariox-swap
       - name: Build the kernel, relay and helpers
         env:
           CHARIOX_RELEASE_VERSION: ${{ env.VERSION }}
@@ -202,8 +211,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - name: Free the disk space the image build needs
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      # Compiling the kernel for release needs more than the runner's 16 GB of memory.
+      - name: Free disk space and add swap for the image build
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /chariox-swap
+          sudo chmod 600 /chariox-swap
+          sudo mkswap /chariox-swap
+          sudo swapon /chariox-swap
       - name: Build the slice image from the slice sources the bundles carry
         run: |
           node scripts/release-bundle.mjs slice-context --source-commit "$COMMIT" --output "$RUNNER_TEMP/slice-build-context"
