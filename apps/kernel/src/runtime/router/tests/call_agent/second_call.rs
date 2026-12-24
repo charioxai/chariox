@@ -108,6 +108,24 @@ fn a_second_call_the_policy_gives_the_agent_waits_with_its_card_up() {
     rig.until("no card", || rig.card("incoming_call").is_none());
 }
 
+/// On 18 December some calls were followed by another short turn of the agent, right behind the one for the call.
+#[test]
+fn a_second_call_also_waits_for_a_turn_right_behind_the_one_of_the_call_before() {
+    crate::test_support::isolated_env_test!();
+    let rig = just_off_a_call();
+    rig.ring("+12025550166");
+    rig.answer_card("incoming_call", "agent_answers");
+    assert_the_waiting_card(&rig);
+    // From here the turn it is in counts as one for something else.
+    let state = rig.harness.runtime_state();
+    state.calls().set_call_turn("an-earlier-turn");
+    wait(&rig, Duration::from_millis(700));
+    assert_still_rings_untouched(&rig);
+    assert_the_waiting_card(&rig);
+    end_the_agents_turn(&rig);
+    assert_the_agent_answers(&rig, "+12025550166");
+}
+
 #[test]
 fn a_second_call_goes_back_to_the_person_when_the_turn_does_not_end() {
     crate::test_support::isolated_env_test!();

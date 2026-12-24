@@ -1238,6 +1238,22 @@ impl CallService {
             .and_then(|call| call.requester.clone())
     }
 
+    pub fn set_call_turn(&self, prompt_id: &str) {
+        *self
+            .call_turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(prompt_id.to_owned());
+    }
+
+    /// Whether this prompt is the call agent's latest turn for a call, not other work.
+    pub fn is_call_turn(&self, prompt_id: &str) -> bool {
+        self.call_turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_deref()
+            == Some(prompt_id)
+    }
+
     /// Whether an agent is on a call now (one agent call at a time).
     pub fn agent_on_call(&self) -> bool {
         self.agent_calls

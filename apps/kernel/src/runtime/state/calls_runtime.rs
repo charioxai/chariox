@@ -62,6 +62,11 @@ const RINGING_CARD_CLIENT: &str = "ringing card";
 /// Bounded wait for EDS Contacts lookup so a cold or stalled bus never delays pickup by the agent.
 const CONTACTS_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
 
+/// How long a ringing call waits for the call agent to finish its turn for the call before. The agent still writes its
+/// summary then: on 35 real calls that turn ended within 7 s of the voice in 30, after 9.6 s in one and after 27 to 47 s
+/// in four. The person can take or decline the call all the time.
+const CALL_BEFORE_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// Human-readable peer label for notifications: `"Name (number)"`, `"Name"`, `"number"`, or `"an unknown caller"`.
 pub(super) fn call_peer_label(call: &CallSnapshot) -> String {
     let contact = call
@@ -551,6 +556,15 @@ impl KernelRuntimeState {
                 call_id,
                 handler: CallHandlerChoice::Agent { instruction },
             } => {
+                if self.call_agent_finishes_call_before()
+                    && calls.begin_agent_wait(&call_id).is_some()
+                    && !self.wait_for_call_before(&call_id).await
+                {
+                    return Err(call_error(
+                        "call_not_ringing",
+                        "This call is no longer ringing.",
+                    ));
+                }
                 let peer = calls.open_call(&call_id).and_then(|call| call.number);
                 let context = self.resolve_call_context(peer.as_deref()).await;
                 let binding = if instruction.trim().is_empty() {
@@ -912,21 +926,9 @@ impl KernelRuntimeState {
             return CallAgentNow::refused(CALL_AGENT_NAME.into(), CALL_AGENT_GONE);
         };
         let name = agent.alias().unwrap_or(CALL_AGENT_NAME).to_string();
-        let working = || {
-            self.owned
-                .session_store
-                .get_session(&bound.session_id)
-                .ok()
-                .and_then(|session| {
-                    self.owned
-                        .prompt_state_owner
-                        .active_prompt_for_agent(&session, &bound.agent_id)
-                })
-                .is_some()
-        };
         if self.owned.calls.agent_on_call() {
             CallAgentNow::refused(name, CALL_AGENT_ON_CALL)
-        } else if working() {
+        } else if self.call_agent_turn(&bound).is_some() {
             CallAgentNow::refused(name, CALL_AGENT_WORKING)
         } else {
             CallAgentNow {
@@ -935,6 +937,53 @@ impl KernelRuntimeState {
                 refusal: None,
             }
         }
+    }
+
+    /// The turn the call agent is in now.
+    fn call_agent_turn(
+        &self,
+        bound: &crate::calls::CallAgentRef,
+    ) -> Option<crate::session::PromptQueueItem> {
+        let session = self
+            .owned
+            .session_store
+            .get_session(&bound.session_id)
+            .ok()?;
+        self.owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &bound.agent_id)
+    }
+
+    /// Whether the call agent is only finishing its turn for a call that is over.
+    fn call_agent_finishes_call_before(&self) -> bool {
+        let calls = &self.owned.calls;
+        !calls.agent_on_call()
+            && calls
+                .call_agent_ref()
+                .and_then(|bound| self.call_agent_turn(&bound))
+                .is_some_and(|turn| calls.is_call_turn(turn.id()))
+    }
+
+    /// Lets the call agent finish its turn for the call before while this one still rings; false when somebody else
+    /// took the call meanwhile. The two turns never overlap: the first one's late `chariox.call.hang_up` would end
+    /// the new caller's call.
+    async fn wait_for_call_before(&self, call_id: &str) -> bool {
+        let calls = &self.owned.calls;
+        let finished = async {
+            // At least one look later: the ringing call is stored and shown before anything answers it.
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                // A turn that starts right behind the call's own one is waited for in the same time.
+                let in_a_turn = calls
+                    .call_agent_ref()
+                    .is_some_and(|bound| self.call_agent_turn(&bound).is_some());
+                if calls.agent_on_call() || !in_a_turn || !calls.agent_waits(call_id) {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(CALL_BEFORE_WAIT, finished).await;
+        calls.end_agent_wait(call_id)
     }
 
     async fn fetch_call_contacts(&self) -> Vec<crate::local::ContactSummary> {
@@ -1382,6 +1431,10 @@ impl KernelRuntimeState {
                 refresh_projection: true,
             })
             .await?;
+        // A prompt that starts at once runs under a new id.
+        let (crate::session::PromptSubmissionOutcome::Started { prompt }
+        | crate::session::PromptSubmissionOutcome::Queued { prompt }) = &submission.outcome;
+        self.owned.calls.set_call_turn(prompt.id());
         if let (
             crate::session::PromptSubmissionOutcome::Started { prompt },
             Some(runtime_dispatch),
@@ -1581,6 +1634,12 @@ impl KernelRuntimeState {
         let copy = |key: &str, values: &[(&str, &str)]| card_copy(CALL_CARD_TYPE, key, values);
         let config = self.owned.config_projection.snapshot();
         let card = crate::local::CallCard::new(call, &config);
+        let agent_waits = self.owned.calls.agent_waits(&call.call_id);
+        let message = match failed {
+            Some(failed) => failed,
+            None if agent_waits => "agent_finishes_call",
+            None => "message",
+        };
         let interaction = RuntimeInteraction::for_kernel_operation(
             card_id(&call.call_id),
             format!(
@@ -1588,7 +1647,7 @@ impl KernelRuntimeState {
                 config.daemon_id
             ),
             card.title(CALL_CARD_TYPE),
-            copy(failed.unwrap_or("message"), &[]),
+            copy(message, &[]),
             vec![
                 RuntimeInteractionChoice::new(
                     "answer",
@@ -1625,6 +1684,9 @@ impl KernelRuntimeState {
         let owner = self.owned.config_projection.local_owner_user_id();
         tokio::spawn(async move {
             let mut interaction = interaction;
+            if agent_waits {
+                interaction = interaction.without_choice("agent_answers");
+            }
             // An agent that cannot reach its service is not offered; the card says why.
             if state.owned.device.mobile_data_cut().await {
                 interaction = interaction.without_choice("agent_answers");
@@ -1678,6 +1740,14 @@ impl KernelRuntimeState {
                 }
                 Some("decline") => calls.decline(&call_id, actor).await,
                 Some("agent_answers") => {
+                    if let Some(ringing) = state.answer_after_call_before(
+                        &call_id,
+                        resolution.reply.as_deref(),
+                        actor.clone(),
+                    ) {
+                        log_card_closed(&call_id, "agent_waits");
+                        return state.publish_calls(vec![ringing]).await;
+                    }
                     state
                         .agent_answers_incoming(&call_id, resolution.reply.as_deref(), actor)
                         .await
@@ -1687,6 +1757,7 @@ impl KernelRuntimeState {
                     let reason = match resolution.reply.as_deref() {
                         Some("answered_elsewhere") => "answered_elsewhere",
                         Some("declined") => "declined",
+                        Some("agent_unavailable") => "agent_unavailable",
                         _ => "call_ended",
                     };
                     return log_card_closed(&call_id, reason);
@@ -1744,13 +1815,29 @@ impl KernelRuntimeState {
         actor: CallActor,
     ) -> Result<CallSnapshot, DaemonError> {
         let unavailable = |reason: &str| {
+            let calls = &self.owned.calls;
+            let turn = calls
+                .call_agent_ref()
+                .and_then(|bound| self.call_agent_turn(&bound));
             crate::logging::warn_with_fields(
                 "calls.card",
                 "the assigned agent could not take the incoming call",
-                serde_json::json!({ "call_id": call_id, "card_id": card_id(call_id) }),
+                serde_json::json!({
+                    "call_id": call_id,
+                    "card_id": card_id(call_id),
+                    // The other reasons can name an account.
+                    "reason": match reason {
+                        CALL_AGENT_ON_CALL => "on_call",
+                        CALL_AGENT_WORKING => "working",
+                        _ => "not_ready",
+                    },
+                    "turn_for_ms": turn.as_ref().map(|turn| {
+                        crate::session::unix_epoch_ms().saturating_sub(turn.created_at_ms())
+                    }),
+                    "turn_is_for_a_call": turn.is_some_and(|turn| calls.is_call_turn(turn.id())),
+                }),
             );
-            self.owned
-                .calls
+            calls
                 .mark_agent_unavailable(call_id, reason)
                 .ok_or_else(|| call_error("call_not_ringing", "This call is no longer ringing."))
         };
@@ -1811,6 +1898,70 @@ impl KernelRuntimeState {
         }
     }
 
+    /// While the call agent finishes the call before, this call rings on with its card, and the person can still take
+    /// or decline it. Gives the call to publish, or none when the agent need not wait.
+    fn answer_after_call_before(
+        &self,
+        call_id: &str,
+        reply: Option<&str>,
+        actor: CallActor,
+    ) -> Option<CallSnapshot> {
+        if !self.call_agent_finishes_call_before() {
+            return None;
+        }
+        let ringing = self.owned.calls.begin_agent_wait(call_id)?;
+        let (state, call_id, reply) = (self.clone(), call_id.to_owned(), reply.map(str::to_owned));
+        tokio::spawn(async move {
+            if !state.wait_for_call_before(&call_id).await {
+                return;
+            }
+            let close_card = || {
+                let _ = state.owned.settle_card_condition_met(
+                    ACCESS_INTERACTION_SCOPE,
+                    &card_id(&call_id),
+                    "agent_unavailable".into(),
+                );
+            };
+            match state
+                .agent_answers_incoming(&call_id, reply.as_deref(), actor)
+                .await
+            {
+                Ok(call) => {
+                    if call.state == CallState::RingingIn {
+                        // The card comes again with all its choices.
+                        close_card();
+                    }
+                    state.publish_calls(vec![call]).await;
+                }
+                // The person or the caller was faster.
+                Err(DaemonError::RelayTransport { code, .. })
+                    if matches!(
+                        code.as_str(),
+                        "call_busy" | "call_not_ringing" | "call_not_found"
+                    ) => {}
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "calls.card",
+                        "the assigned agent could not answer after its call before",
+                        serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+                    );
+                    close_card();
+                    state.reconcile_calls(ModemSignal::Calls).await;
+                    if let Some(call) = state
+                        .owned
+                        .calls
+                        .open_call(&call_id)
+                        .filter(|call| call.state == CallState::RingingIn)
+                    {
+                        state.ring_after(&call, Some("action_failed"));
+                        state.owned.calls.changes().record_change();
+                    }
+                }
+            }
+        });
+        Some(ringing)
+    }
+
     /// Brings the calls in line with ModemManager after one of its signals.
     pub(crate) async fn reconcile_calls(&self, signal: ModemSignal) {
         // While no voice modem is watched (ModemManager or the SIM was not ready at start), every signal looks again:
@@ -1826,6 +1977,13 @@ impl KernelRuntimeState {
             Ok((mut changed, approved)) => {
                 for ringing in approved {
                     let id = &ringing.call_id;
+                    // Not in this loop: it also has to see the caller give up.
+                    if let Some(ringing) =
+                        self.answer_after_call_before(id, None, CallActor::Policy)
+                    {
+                        changed.push(ringing);
+                        continue;
+                    }
                     match self
                         .agent_answers_incoming(id, None, CallActor::Policy)
                         .await

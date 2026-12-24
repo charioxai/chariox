@@ -32,6 +32,9 @@ pub(super) struct TrackedCall {
     pub(super) contact_lookup_attempted: bool,
     /// The phone's own page has said that it drew the ringing screen; later reports of this call are repeats.
     pub(super) screen_drawn: bool,
+    /// The call rings on until the call agent has finished its turn for the call before. Any action on this call ends
+    /// the wait: whoever acts first has it.
+    pub(super) agent_waits: bool,
 }
 
 /// What a `Place` request led to.
@@ -202,9 +205,34 @@ impl CallService {
         let tracked = state
             .calls
             .get_mut(call_id)
-            .filter(|tracked| tracked.snapshot.state == CallState::RingingIn)?;
+            .filter(|tracked| tracked.snapshot.state == CallState::RingingIn && !tracked.acting)?;
         tracked.snapshot.agent_unavailable = Some(reason.to_string());
         Some(tracked.snapshot.clone())
+    }
+
+    /// The ringing call now waits for the call agent; none when it does not ring or somebody acts on it already.
+    pub fn begin_agent_wait(&self, call_id: &str) -> Option<CallSnapshot> {
+        let mut state = self.lock();
+        let tracked = state
+            .calls
+            .get_mut(call_id)
+            .filter(|tracked| tracked.snapshot.state == CallState::RingingIn && !tracked.acting)?;
+        tracked.agent_waits = true;
+        Some(tracked.snapshot.clone())
+    }
+
+    pub fn agent_waits(&self, call_id: &str) -> bool {
+        self.lock().calls.get(call_id).is_some_and(|tracked| {
+            tracked.agent_waits && tracked.snapshot.state == CallState::RingingIn
+        })
+    }
+
+    /// Ends the wait; false when the person or the caller was faster.
+    pub fn end_agent_wait(&self, call_id: &str) -> bool {
+        self.lock().calls.get_mut(call_id).is_some_and(|tracked| {
+            std::mem::take(&mut tracked.agent_waits)
+                && tracked.snapshot.state == CallState::RingingIn
+        })
     }
 
     /// The modem identity of an open call, for the card's operation id.
@@ -320,6 +348,7 @@ impl CallService {
                                 routing: false,
                                 contact_lookup_attempted: false,
                                 screen_drawn: false,
+                                agent_waits: false,
                             },
                         );
                     }
@@ -344,6 +373,7 @@ impl CallService {
                                 routing: false,
                                 contact_lookup_attempted: false,
                                 screen_drawn: false,
+                                agent_waits: false,
                             },
                         );
                     }
@@ -505,6 +535,7 @@ impl CallService {
                 routing: false,
                 contact_lookup_attempted: false,
                 screen_drawn: false,
+                agent_waits: false,
             },
         );
         snapshot
@@ -566,6 +597,7 @@ impl CallService {
         }
         ready(&tracked.snapshot)?;
         tracked.acting = true;
+        tracked.agent_waits = false;
         Ok(tracked.clone())
     }
 
@@ -1118,6 +1150,7 @@ impl CallService {
                 routing: false,
                 contact_lookup_attempted,
                 screen_drawn: false,
+                agent_waits: false,
             },
         );
         (snapshot, false)

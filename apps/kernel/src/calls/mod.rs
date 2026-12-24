@@ -220,6 +220,8 @@ pub struct CallService {
     unpublished: Mutex<Vec<crate::local::CallSnapshot>>,
     /// The agent calls, by kernel call id; an ended one stays until its agent has left its summary.
     agent_calls: Mutex<BTreeMap<String, agent_book::AgentCall>>,
+    /// The prompt of the call agent's latest turn for a call. That turn runs on a little after the call.
+    call_turn: Mutex<Option<String>>,
     /// Factory opening capture/playback streams for remote call audio (row 1052).
     remote_audio_factory: Arc<dyn remote_audio::RemoteAudioFactory>,
     /// Exclusive active remote call audio sessions, keyed by kernel call id (row 1052).
@@ -545,6 +547,7 @@ impl CallService {
                 start_retry_backoffs: live_voice::default_start_retry_backoffs(),
             },
             agent_calls: Mutex::new(BTreeMap::new()),
+            call_turn: Mutex::new(None),
             remote_audio_factory,
             remote_audio: Mutex::new(BTreeMap::new()),
             pending_remote_card: Mutex::new(BTreeMap::new()),
