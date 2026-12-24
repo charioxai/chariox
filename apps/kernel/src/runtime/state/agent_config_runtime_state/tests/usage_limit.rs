@@ -135,8 +135,9 @@ async fn team_on(
                         crate::attachment::ClientCapabilityLevel::FullTerminal,
                     ),
                 )?;
+                // A prompt's id is its task's too, so no two lanes share one.
                 let mut prompt = crate::session::PromptQueueItem::new(
-                    "stopped-prompt",
+                    format!("stopped-prompt-{index}"),
                     attachment.id(),
                     &agent_for_prompt,
                     "review this change",
