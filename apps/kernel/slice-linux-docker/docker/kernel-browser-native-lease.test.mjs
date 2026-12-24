@@ -166,12 +166,12 @@ test('L3 only sustained motion is offered a lease; a lease end starts the count 
  try{
   let sequence=0,offered=0;
   const frame=async()=>{const f=await defaults.frame(source(offer(granted),true,true),'d',sequence++);if(f[directLease])offered++;return f;};
-  for(let n=0;n<29;n++){clock+=16;await frame();}
-  assert.equal(offered,0,'29 consecutive frames are not yet sustained motion (a typed key, a scroll notch)');
-  clock+=16;await frame();assert.equal(offered,1,'the 30th consecutive frame is');
+  for(let n=0;n<11;n++){clock+=16;await frame();}
+  assert.equal(offered,0,'11 consecutive frames are not yet sustained motion (a typed key, a scroll notch)');
+  clock+=16;await frame();assert.equal(offered,1,'the 12th consecutive frame is');
   clock+=500;await frame();assert.equal(offered,1,'a pause restarts the count');
-  for(let n=0;n<29;n++){clock+=16;await frame();}
-  assert.equal(offered,2,'30 consecutive frames after the pause');
+  for(let n=0;n<11;n++){clock+=16;await frame();}
+  assert.equal(offered,2,'12 consecutive frames after the pause');
   defaults.adoptLease(0);defaults.leased=true;
   defaults.adoptLease(sequence);clock+=16;await frame();assert.equal(offered,2,'the end of a lease restarts the count');
  }finally{await defaults.close()}

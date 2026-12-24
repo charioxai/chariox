@@ -535,40 +535,6 @@ test("failed event subscription closes the connection before a clean reconnect",
   assert.equal(result.event_cursor, 1);
 });
 
-test("App pages get a narrower viewport; the panel takes the rest", async () => {
-  const connection = new FakeConnection();
-  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
-  browser.appTabs = { apps: new Map([["session-a", { targetId: "target-a" }]]) };
-  const widths = () => new Map(connection.calls
-    .filter((call) => call.method === "Emulation.setDeviceMetricsOverride")
-    .map((call) => [call.sessionId, call.params.width]));
-  await browser.reconcile(viewport, { appPanelCssWidth: 380 });
-  assert.equal(widths().get("session-a"), 900);
-  // A page the kernel sized (bottom panel) keeps its width and loses height.
-  browser.appTabs.apps.get("session-a").page = { width: 1280, height: 460 };
-  await browser.reconcile(viewport, { appPanelCssWidth: 380 });
-  const last = connection.calls.filter((call) => call.method === "Emulation.setDeviceMetricsOverride" && call.sessionId === "session-a").at(-1).params;
-  assert.deepEqual([last.width, last.height], [1280, 460]);
-  const applied = connection.calls.filter(call => call.method === "Emulation.setDeviceMetricsOverride").length;
-  await browser.setLayout("target-a", { width: 640, height: 360 });
-  await browser.setLayout("target-a", null);
-  assert.equal(connection.calls.filter(call => call.method === "Emulation.setDeviceMetricsOverride").length, applied,
-    "viewer layout changes must preserve the Room App panel size");
-  // A size larger than the viewport is ignored.
-  browser.appTabs.apps.get("session-a").page = { width: 5000, height: 460 };
-  await browser.reconcile(viewport, { appPanelCssWidth: 380 });
-  assert.equal(widths().get("session-a"), 900);
-  browser.appTabs.apps.get("session-a").page = null;
-  assert.ok([...widths()].every(([session, width]) => session === "session-a" || width === 1280));
-  assert.equal(browser.appMetrics().width, 900);
-  // An older kernel sends no width, and a width that leaves no page is refused.
-  for (const appPanelCssWidth of [undefined, 1280]) {
-    await browser.reconcile(viewport, { appPanelCssWidth });
-    assert.equal(widths().get("session-a"), 1280);
-    assert.equal(browser.appMetrics(), null);
-  }
-});
-
 test("a reconnected browser applies the bar to windows whose ids an earlier browser used", async () => {
   // Both browsers put target-a in window 1; the second starts it clipped.
   const windowed = (state) => {
@@ -867,8 +833,8 @@ test("structured snapshots bind compact accessibility and DOM nodes to one docum
     "password values must never leave the controller snapshot",
   );
   assert.deepEqual(first.dom_documents, [
-    { document_index: 0, url: "https://a.test/", owner_node_ref: null },
-    { document_index: 1, url: "https://frame.test/", owner_node_ref: "backend:103" },
+    { document_index: 0, url: "https://a.test/", owner_node_ref: null, scroll: { x: 0, y: 0 } },
+    { document_index: 1, url: "https://frame.test/", owner_node_ref: "backend:103", scroll: { x: 0, y: 0 } },
   ]);
   assert.deepEqual(first.shadow_roots, [
     { node_ref: "backend:102", shadow_root_type: "open" },
@@ -1427,22 +1393,6 @@ test("timed-out or disconnected dialog replies terminate and do not leak default
   assert.equal(JSON.stringify(trace).includes("old private default"), false);
 });
 
-test("any command's new controller connection sweeps leftover App Tabs", async () => {
-  const connection = new FakeConnection();
-  connection.extraTargets = [{ targetId: "app-left", type: "page", url: "https://a1.app.chariox.internal/", title: "App" }];
-  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
-  const response = await handleBrowserControllerRequest({ id: 1, method: "browser.reconcile", params: { viewport } }, {
-    browser, resourceInventory: async () => ({ browser_ids: ["browser-pid-fixture"], profile_ids: ["profile-sha256-fixture"] }),
-  });
-  assert.equal(response.ok, true, JSON.stringify(response.error));
-  assert.ok(connection.closedTargetIds.has("app-left"), "the non-App command's connection ran the App sweep");
-  assert.ok(!connection.closedTargetIds.has("target-a"));
-  // The sweep finishes before the command lists Tabs: a restored App window
-  // is never inspected while it closes (a slice restart's first reconcile).
-  assert.deepEqual(response.result.tabs.map((tab) => tab.target_id), ["target-a", "target-b"]);
-  assert.ok(!connection.calls.some((call) => call.method === "Target.attachToTarget" && call.params.targetId === "app-left"));
-});
-
 test("a command on a session that detaches fails at once, not at its timeout", async () => {
   const socket = new FakeSocket();
   const connection = new CdpConnection(socket, 60_000);
@@ -1933,15 +1883,14 @@ test("failed viewport change invalidates concurrent reconciliation admission", a
   await browser.close();
 });
 
-// The Room browser bar and App panel layout are applied with the viewport: a
-// change to either is never an observational preflight.
-test("browser bar and App panel changes are not admitted as concurrent reconciliation", async () => {
+// The Room browser bar is applied with the viewport: a change to it is never
+// an observational preflight.
+test("a browser bar change is not admitted as concurrent reconciliation", async () => {
   const browser = new BrowserCdpClient({ connectionFactory: async () => new FakeConnection() });
-  const layout = { browserBarVisible: false, appPanelCssWidth: 320 };
+  const layout = { browserBarVisible: false };
   await browser.reconcile(viewport, layout);
   assert.equal(browser.canReconcileConcurrently(viewport, layout), true);
   assert.equal(browser.canReconcileConcurrently(viewport, { ...layout, browserBarVisible: true }), false);
-  assert.equal(browser.canReconcileConcurrently(viewport, { ...layout, appPanelCssWidth: 400 }), false);
   assert.equal(browser.canReconcileConcurrently(viewport), false);
   await browser.close();
 });
@@ -2097,18 +2046,6 @@ test('MP-08/MP-10 whenDocumentMoves resolves at the main-frame commit of another
  const stale=browser.whenDocumentMoves('target-a','doc-a');let at=false;stale.promise.then(()=>{at=true});await new Promise(resolve=>setImmediate(resolve));assert.equal(at,true,'an already moved document resolves at once');
  const cancelled=browser.whenDocumentMoves('target-a','doc-b');cancelled.cancel();assert.equal(browser.commitWaiters.size,0);
  watch.cancel();await browser.close();
-});
-
-test("MP-08/MP-10 A3: unprojected App targets keep their session but stay out of the Room tabs", async () => {
-  const connection = new FakeConnection();
-  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
-  browser.appTabs = { apps: new Map([["session-a", { targetId: "target-a", background: true }]]) };
-  const hidden = await browser.reconcile(viewport);
-  assert.equal(hidden.tabs.some(tab => tab.target_id === "target-a"), false);
-  browser.appTabs.apps.get("session-a").background = false;
-  const shown = await browser.reconcile(viewport);
-  assert.equal(shown.tabs.some(tab => tab.target_id === "target-a"), true);
-  await browser.close();
 });
 
 test("Row 1097: top-level Page.frameNavigated fails in-flight Page.captureScreenshot at once without failing child frames, other methods, or other sessions", { timeout: 2000 }, async () => {

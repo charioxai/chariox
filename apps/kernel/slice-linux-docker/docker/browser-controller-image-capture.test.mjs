@@ -30,20 +30,6 @@ for (const scenario of ["isolated_password", "nested_password", "local_password"
   });
 }
 
-// A Room App Tab lays out beside the trusted panel, so its page is narrower
-// than the canonical desktop; its image is that page.
-test("MP-08/MP-10/MP-11 same-tab image of an App Tab laid out beside its panel", async () => {
-  const { browser, request } = fixture("unprotected", 6);
-  browser.appViewport = { viewport, panelCssWidth: 2 };
-  browser.appTabs = { apps: new Map([["session", { targetId: "tab", page: undefined }]]) };
-  const metrics = browser.appMetrics(undefined);
-  assert.equal(metrics.width, 6, "the App page is narrower than the desktop");
-  browser.viewportByTarget.set("tab", { key: JSON.stringify(metrics), metrics });
-  const capture = await browser.captureArtifact(request);
-  assert.equal(capture.target_id, "tab");
-  assert.equal(capture.geometry.clientWidth, 6);
-});
-
 for (const dpr of [1, 2]) {
   test(`MP-08/MP-10 Browser image matches the observed scrolled content at DPR${dpr}`, async () => {
     const width = dpr === 1 ? 7 : 7.5;

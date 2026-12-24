@@ -28,13 +28,12 @@ test('MP-11 a parked Tab display whose binding retired ends the pump',async()=>{
  );
 });
 test('MP-08/MP-11 only the observing viewer parks its own Tab display',async()=>{
- const {KernelBrowserHost}=await import('./kernel-browser-host.mjs');const {DisplaySessions}=await import('./kernel-display-resumption.mjs');
+ const {KernelBrowserHost}=await import('./kernel-browser-host.mjs');
  const previous=process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;process.env.CHARIOX_KERNEL_BROWSER_DISPLAY='1';
  try{
-  const host=Object.create(KernelBrowserHost.prototype),{stream,parks}=parkedStream();stream.park(false);
+  const host=new KernelBrowserHost('/nonexistent',{chromium:{},browserFactory:()=>null}),{stream,parks}=parkedStream();stream.park(false);
   Object.assign(stream,{subscription_id:'d',observed_by:'viewer',tabDisplay:true,expires:Date.now()+1000});
-  Object.assign(host,{generation:1,protection:{values:[]},streams:new Map(),displays:new Map([['d',stream]]),armDisplayExpiry(){},start:async()=>{}});
-  host.displaySessions=new DisplaySessions(host);
+  Object.assign(host,{generation:1,protection:{values:[]},displays:new Map([['d',stream]]),armDisplayExpiry(){},start:async()=>{}});
   const park=(command)=>host.requestNow({op:'display_park',subscription_id:'d',generation:1,observed_by:'viewer',parked:true,...command});
   assert.deepEqual(await park({}),{generation:1,parked:true});assert.equal(stream.parked,true);
   assert.deepEqual(await park({parked:false}),{generation:1,parked:false});
@@ -46,15 +45,15 @@ test('MP-08/MP-11 only the observing viewer parks its own Tab display',async()=>
  }finally{if(previous===undefined)delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY=previous;}
 });
 test('MP-08/MP-11 an unwatched display parks every 20 s for minutes and keeps its host binding; silence ends it at 60 s',async t=>{
- const {KernelBrowserHost}=await import('./kernel-browser-host.mjs');const {DisplaySessions}=await import('./kernel-display-resumption.mjs');
+ const {KernelBrowserHost}=await import('./kernel-browser-host.mjs');
  const previous=process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;process.env.CHARIOX_KERNEL_BROWSER_DISPLAY='1';
  t.mock.timers.enable({apis:['setTimeout','Date']});
  try{
-  const host=Object.create(KernelBrowserHost.prototype),{stream,parks}=parkedStream();stream.park(false);
+  const host=new KernelBrowserHost('/nonexistent',{chromium:{},browserFactory:()=>null}),{stream,parks}=parkedStream();stream.park(false);
   const closed=[];stream.close=async()=>{closed.push(stream.subscription_id)};
   Object.assign(stream,{subscription_id:'d',observed_by:'viewer',tabDisplay:true,expires:Date.now()+60_000});
-  Object.assign(host,{generation:1,protection:{values:[]},streams:new Map(),displays:new Map([['d',stream]]),compositors:new Map(),displayTeardowns:new Set(),chromium:{},start:async()=>{}});
-  host.displaySessions=new DisplaySessions(host);host.armDisplayExpiry(stream);
+  Object.assign(host,{generation:1,protection:{values:[]},displays:new Map([['d',stream]]),start:async()=>{}});
+  host.armDisplayExpiry(stream);
   const park=()=>host.requestNow({op:'display_park',subscription_id:'d',generation:1,observed_by:'viewer',parked:true,watch:true});
   for(let i=0;i<15;i++){t.mock.timers.tick(20_000);await park();await Promise.resolve();}
   assert.equal(host.displays.has('d'),true,'five minutes of parks keep the host display');assert.deepEqual(closed,[]);
