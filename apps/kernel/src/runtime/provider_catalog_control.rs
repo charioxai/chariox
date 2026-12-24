@@ -778,4 +778,390 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn row2336_unlock_starts_no_provider_and_concurrent_picker_opens_share_one_start() {
+        use std::os::unix::fs::PermissionsExt;
+
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestTempDir::new("row2336-catalog-refresh");
+        let bin = root.path().join("opencode");
+        let log = root.path().join("starts.log");
+        let model_file = root.path().join("model.txt");
+        let state_root = root.path().join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        std::fs::write(&model_file, "model-v1").unwrap();
+
+        let write_standin = |tag: &str| {
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import http.server, json, os, sys, time
+# {tag}
+LOG = {log:?}
+MODEL_FILE = {model_file:?}
+args = sys.argv[1:]
+if "--version" in args:
+    with open(LOG, "a") as f: f.write("version\n")
+    print("opencode v2.6.7")
+    sys.exit(0)
+if "serve" in args:
+    with open(LOG, "a") as f: f.write("serve\n")
+    time.sleep(0.25)
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            model = open(MODEL_FILE).read().strip()
+            if self.path == "/api/info":
+                body = {{"version": "2.6.7", "pid": os.getpid()}}
+            elif self.path == "/api/provider":
+                body = {{"data": [{{"id": "opencode", "name": "OpenCode"}}]}}
+            elif self.path == "/api/model":
+                body = {{"data": [{{"id": model, "modelID": model, "providerID": "opencode", "name": model, "status": "active", "enabled": True, "variants": []}}]}}
+            elif self.path == "/api/model/default":
+                body = {{"data": {{"id": model, "modelID": model, "providerID": "opencode", "name": model, "status": "active", "enabled": True, "variants": []}}}}
+            else:
+                self.send_response(404); self.end_headers(); return
+            raw = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    print(f"server listening on http://127.0.0.1:{{port}}", flush=True)
+    srv.serve_forever()
+sys.exit(0)
+"#,
+                tag = tag,
+                log = log.display().to_string(),
+                model_file = model_file.display().to_string(),
+            );
+            std::fs::write(&bin, script).unwrap();
+            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).unwrap();
+        };
+        write_standin("rev-1");
+
+        struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl RestoreEnv {
+            fn set(vars: &[(&'static str, String)]) -> Self {
+                let mut saved = Vec::with_capacity(vars.len());
+                for (key, value) in vars {
+                    saved.push((*key, std::env::var_os(key)));
+                    std::env::set_var(key, value);
+                }
+                Self(saved)
+            }
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (key, previous) in self.0.drain(..) {
+                    match previous {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let _env = RestoreEnv::set(&[
+            ("CHARIOX_OPENCODE_BIN", bin.display().to_string()),
+            ("CHARIOX_HOME", state_root.display().to_string()),
+            (
+                "CHARIOX_CLAUDE_BIN",
+                root.path().join("no-claude").display().to_string(),
+            ),
+            (
+                "CHARIOX_CODEX_BIN",
+                root.path().join("no-codex").display().to_string(),
+            ),
+        ]);
+
+        let registry = crate::account_profile::ProviderAccountProfileRegistry::open(
+            state_root.join("profiles.json"),
+        )
+        .unwrap();
+        let owner = format!("row2336-owner-{}", rand::random::<u64>());
+        let profile = registry
+            .create_managed(&owner, "opencode", "Catalog")
+            .unwrap();
+        registry
+            .set_default(&owner, "opencode", &profile.profile_id)
+            .unwrap();
+        let profile_id = profile.profile_id.clone();
+
+        struct Cleanup {
+            owner: String,
+            profile_id: String,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::provider::invalidate_opencode_account_endpoint(
+                    &self.owner,
+                    &self.profile_id,
+                );
+            }
+        }
+        let _cleanup = Cleanup {
+            owner: owner.clone(),
+            profile_id: profile_id.clone(),
+        };
+
+        let daemon_config = crate::config::DaemonConfig::for_tests();
+        let cache_root = daemon_config.private_runtime_state_root();
+        let config = DaemonConfigProjectionStore::new(daemon_config);
+        let projection = ProviderCatalogProjectionStore::default();
+
+        let broad = crate::local::GetProviderCatalogRequest::default();
+        let opencode_only = crate::local::GetProviderCatalogRequest {
+            provider: Some("opencode".into()),
+            ..Default::default()
+        };
+        let explicit_account = crate::local::GetProviderCatalogRequest {
+            provider: Some("opencode".into()),
+            account_profiles: BTreeMap::from([("opencode".into(), profile_id.clone())]),
+            ..Default::default()
+        };
+
+        let models_in = |catalog: &crate::provider::OpenCodeProviderCatalog| -> Vec<String> {
+            catalog
+                .all
+                .iter()
+                .flat_map(|p| p.models.keys().cloned())
+                .collect()
+        };
+        let read_starts = || -> (usize, usize) {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            (
+                text.lines().filter(|l| *l == "serve").count(),
+                text.lines().filter(|l| *l == "version").count(),
+            )
+        };
+        let reset_log = || {
+            let _ = std::fs::write(&log, "");
+        };
+
+        // Seed all three scopes once with model-v1.
+        let mut known_revisions = Vec::new();
+        for scope in [&broad, &opencode_only, &explicit_account] {
+            let resp = execute_provider_catalog_request(
+                &projection,
+                &config,
+                &registry,
+                &owner,
+                LocalDaemonRequest::GetClientCatalogSnapshot(
+                    crate::local::GetClientCatalogSnapshotRequest {
+                        scope: scope.clone(),
+                        known: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+            let LocalDaemonResponse::ClientCatalogSnapshot { snapshot } = resp else {
+                panic!("snapshot expected");
+            };
+            let cat = snapshot.provider_catalog.expect("initial catalog");
+            assert!(
+                models_in(&cat).iter().any(|m| m == "model-v1"),
+                "seeded catalog must contain model-v1: {:?}",
+                models_in(&cat)
+            );
+            known_revisions.push(snapshot.revisions);
+        }
+
+        // Case (a): unlock / returning page with an old list starts 0 provider programs.
+        crate::provider::invalidate_opencode_account_endpoint(&owner, &profile_id);
+        projection.age_all_for_test(std::time::Duration::from_secs(25 * 3600));
+        crate::provider::expire_opencode_catalog_cache_for_test(&cache_root, &owner, &profile_id);
+        std::fs::write(&model_file, "model-v2").unwrap();
+        reset_log();
+
+        let seq_before_unlock = projection.change_sequence();
+        let unlock_reads = [&broad, &opencode_only, &explicit_account]
+            .into_iter()
+            .zip(known_revisions.iter().cloned())
+            .map(|(scope, known)| {
+                execute_provider_catalog_request(
+                    &projection,
+                    &config,
+                    &registry,
+                    &owner,
+                    LocalDaemonRequest::GetClientCatalogSnapshot(
+                        crate::local::GetClientCatalogSnapshotRequest {
+                            scope: scope.clone(),
+                            known: Some(known),
+                        },
+                    ),
+                )
+            });
+        for res in futures_util::future::join_all(unlock_reads).await {
+            assert!(res.is_ok(), "unlock snapshot must succeed: {res:?}");
+        }
+        let unlock_started_refresh = projection.any_refresh_in_flight();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            projection.wait_for_refreshes_to_finish(),
+        )
+        .await
+        .expect("case (a): any background refresh started by unlock must finish");
+        let (unlock_serves, unlock_versions) = read_starts();
+        assert!(
+            !unlock_started_refresh
+                && unlock_serves == 0
+                && projection.change_sequence() == seq_before_unlock,
+            "case (a): unlock with an old list must start 0 provider servers and 0 background refreshes (refresh_started={unlock_started_refresh}, serves={unlock_serves}, versions={unlock_versions})"
+        );
+
+        // Case (b): opening the model picker from several windows/scopes at once starts
+        // exactly 1 provider server per account, shows the old list at once, and replaces it.
+        reset_log();
+        let seq_before = projection.change_sequence();
+        let picker_scopes = [
+            broad.clone(),
+            broad.clone(),
+            opencode_only.clone(),
+            explicit_account.clone(),
+        ];
+        let picker_started = Instant::now();
+        let picker_reads = picker_scopes.iter().map(|scope| {
+            execute_get_provider_catalog_request(
+                &projection,
+                &config,
+                &registry,
+                &owner,
+                scope.clone(),
+            )
+        });
+        let picker_results = futures_util::future::join_all(picker_reads).await;
+        assert!(
+            picker_started.elapsed() < std::time::Duration::from_millis(200),
+            "case (b): old list must show at once while refresh runs"
+        );
+        for res in picker_results {
+            let LocalDaemonResponse::ProviderCatalog { catalog } = res.unwrap() else {
+                panic!("catalog expected");
+            };
+            assert!(
+                models_in(&catalog).iter().any(|m| m == "model-v1"),
+                "case (b): immediate answer must be old model-v1: {:?}",
+                models_in(&catalog)
+            );
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            projection.wait_for_change_after(seq_before),
+        )
+        .await
+        .expect("case (b): refreshed catalog change notification");
+        // Let all coalesced background refreshes finish writing their scopes.
+        let wait_done = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < wait_done {
+            let all_fresh = [&broad, &opencode_only, &explicit_account].iter().all(|s| {
+                let k = provider_catalog_cache_key(&owner, s);
+                let rev = provider_catalog_revision(&registry, s);
+                projection
+                    .get_scoped_for_revision(&k, PROVIDER_CATALOG_CACHE_TTL, &rev)
+                    .is_some_and(|c| models_in(&c).iter().any(|m| m == "model-v2"))
+            });
+            if all_fresh {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let (picker_serves, _) = read_starts();
+        assert_eq!(
+            picker_serves, 1,
+            "case (b): concurrent model picker opens across windows/scopes must start exactly 1 opencode server per account (got {picker_serves})"
+        );
+        for scope in [&broad, &opencode_only, &explicit_account] {
+            let resp = execute_get_provider_catalog_request(
+                &projection,
+                &config,
+                &registry,
+                &owner,
+                scope.clone(),
+            )
+            .await
+            .unwrap();
+            let LocalDaemonResponse::ProviderCatalog { catalog } = resp else {
+                panic!("catalog expected");
+            };
+            assert!(
+                models_in(&catalog).iter().any(|m| m == "model-v2"),
+                "case (b): refreshed catalog must replace old list with model-v2: {:?}",
+                models_in(&catalog)
+            );
+        }
+
+        // Case (c): after sign-in/sign-out and after a new provider binary version,
+        // the next look at the list is right.
+        crate::provider::invalidate_opencode_account_endpoint(&owner, &profile_id);
+        std::fs::write(&model_file, "model-v3").unwrap();
+        registry
+            .update_observation(
+                &owner,
+                "opencode",
+                &profile_id,
+                crate::account_profile::ProviderAccountAuthState::Authenticated,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        projection.invalidate();
+        let resp = execute_provider_catalog_request(
+            &projection,
+            &config,
+            &registry,
+            &owner,
+            LocalDaemonRequest::GetClientCatalogSnapshot(
+                crate::local::GetClientCatalogSnapshotRequest {
+                    scope: opencode_only.clone(),
+                    known: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let LocalDaemonResponse::ClientCatalogSnapshot { snapshot } = resp else {
+            panic!("snapshot expected");
+        };
+        assert!(
+            models_in(&snapshot.provider_catalog.expect("catalog"))
+                .iter()
+                .any(|m| m == "model-v3"),
+            "case (c): sign-in must return updated model-v3"
+        );
+
+        crate::provider::invalidate_opencode_account_endpoint(&owner, &profile_id);
+        std::fs::write(&model_file, "model-v4").unwrap();
+        write_standin("rev-2-longer-binary-content");
+        let resp = execute_provider_catalog_request(
+            &projection,
+            &config,
+            &registry,
+            &owner,
+            LocalDaemonRequest::GetClientCatalogSnapshot(
+                crate::local::GetClientCatalogSnapshotRequest {
+                    scope: opencode_only.clone(),
+                    known: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let LocalDaemonResponse::ClientCatalogSnapshot { snapshot } = resp else {
+            panic!("snapshot expected");
+        };
+        assert!(
+            models_in(&snapshot.provider_catalog.expect("catalog"))
+                .iter()
+                .any(|m| m == "model-v4"),
+            "case (c): new provider program version must return updated model-v4"
+        );
+    }
 }

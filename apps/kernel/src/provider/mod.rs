@@ -224,6 +224,8 @@ pub(crate) use mcp_proxy::{
     dispatch_provider_mcp_proxy_request, dispatch_provider_mcp_proxy_request_with_environment,
     shutdown_provider_mcp_proxy_session,
 };
+#[cfg(test)]
+pub(crate) use opencode::expire_opencode_catalog_cache_for_test;
 pub(crate) use opencode::window::{
     ask_opencode_server, REQUEST_LIMIT as OPENCODE_WINDOW_REQUEST_LIMIT,
 };

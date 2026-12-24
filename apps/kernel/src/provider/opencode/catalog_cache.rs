@@ -318,6 +318,37 @@ fn persist_json(path: &Path, payload: &[u8]) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn expire_opencode_catalog_cache_for_test(
+    state_root: &Path,
+    owner_user_id: &str,
+    account_profile: &str,
+) {
+    let mem_key = (
+        state_root.to_path_buf(),
+        owner_user_id.to_string(),
+        account_profile.to_string(),
+    );
+    let past = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    {
+        let mut state = lock_cache();
+        if let Some(entry) = state.catalog.get_mut(&mem_key) {
+            entry.expires_at = past;
+        }
+    }
+    let disk_path = catalog_disk_path(state_root, owner_user_id, account_profile);
+    if let Ok(bytes) = std::fs::read(&disk_path) {
+        if let Ok(mut entry) = serde_json::from_slice::<DiskCatalogEntry>(&bytes) {
+            entry.cached_at_unix_ms = 1;
+            if let Ok(payload) = serde_json::to_vec(&entry) {
+                let _ = crate::config::write_private_file(&disk_path, &payload);
+            }
+        }
+    }
+}
+
 /// Returns the cached OpenCode model catalog when the executable revision,
 /// account environment, auth/config file stamps, and TTL all match; otherwise
 /// runs `fetch` and caches any non-empty successful catalog in memory and on disk.

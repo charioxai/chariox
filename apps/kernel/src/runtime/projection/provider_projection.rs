@@ -523,6 +523,8 @@ pub(crate) struct ProviderCatalogProjectionStore {
     /// failure back. Joining and finishing take this lock, so a failure is kept exactly when
     /// an agent joined before the discovery ended.
     refresh_in_progress: Arc<StdMutex<BTreeMap<String, FailureKept>>>,
+    #[cfg(test)]
+    refresh_finished: Arc<tokio::sync::Notify>,
     generation: Arc<std::sync::atomic::AtomicU64>,
     /// How the last completed discovery of a scope failed, until one succeeds: a caller that
     /// never waits for discovery is told why instead of being told to wait again.
@@ -534,12 +536,27 @@ pub(crate) struct ProviderCatalogProjectionStore {
 #[derive(Clone)]
 struct CachedProviderCatalogProjection {
     cached_at: Instant,
+    #[cfg(test)]
+    aged_by: Duration,
     generation: u64,
     executable_revision: Option<String>,
     catalog: OpenCodeProviderCatalog,
     /// The kernel's own warm-up copy: it answers from memory but is never fresh,
     /// so the first client read revalidates it.
     provisional: bool,
+}
+
+impl CachedProviderCatalogProjection {
+    fn age(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.cached_at.elapsed().saturating_add(self.aged_by)
+        }
+        #[cfg(not(test))]
+        {
+            self.cached_at.elapsed()
+        }
+    }
 }
 
 impl ProviderCatalogProjectionStore {
@@ -602,7 +619,7 @@ impl ProviderCatalogProjectionStore {
         }
         if !cached.provisional
             && cached.generation == self.invalidation_generation()
-            && cached.cached_at.elapsed() < ttl
+            && cached.age() < ttl
         {
             Some(cached.catalog)
         } else {
@@ -655,6 +672,8 @@ impl ProviderCatalogProjectionStore {
                 cache_key.to_string(),
                 CachedProviderCatalogProjection {
                     cached_at: Instant::now(),
+                    #[cfg(test)]
+                    aged_by: Duration::ZERO,
                     generation: self.invalidation_generation(),
                     executable_revision: None,
                     catalog,
@@ -665,6 +684,39 @@ impl ProviderCatalogProjectionStore {
         };
         if changed {
             self.changed();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_all_for_test(&self, age: Duration) {
+        let mut catalogs = self
+            .catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in catalogs.values_mut() {
+            entry.aged_by = entry.aged_by.saturating_add(age);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn any_refresh_in_flight(&self) -> bool {
+        !self
+            .refresh_in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_refreshes_to_finish(&self) {
+        loop {
+            let notified = self.refresh_finished.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.any_refresh_in_flight() {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -797,6 +849,8 @@ impl ProviderCatalogProjectionStore {
             cache_key.to_string(),
             CachedProviderCatalogProjection {
                 cached_at: Instant::now(),
+                #[cfg(test)]
+                aged_by: Duration::ZERO,
                 generation,
                 executable_revision,
                 catalog,
@@ -870,6 +924,8 @@ impl ProviderCatalogProjectionStore {
             cache_key.to_string(),
             CachedProviderCatalogProjection {
                 cached_at: Instant::now(),
+                #[cfg(test)]
+                aged_by: Duration::ZERO,
                 generation,
                 executable_revision,
                 catalog,
@@ -912,6 +968,8 @@ impl ProviderCatalogProjectionStore {
             cache_key.to_string(),
             CachedProviderCatalogProjection {
                 cached_at: Instant::now(),
+                #[cfg(test)]
+                aged_by: Duration::ZERO,
                 generation,
                 executable_revision,
                 catalog,
@@ -935,6 +993,8 @@ impl ProviderCatalogProjectionStore {
             self.record_load_failure(cache_key, error, generation);
         }
         drop(running);
+        #[cfg(test)]
+        self.refresh_finished.notify_waiters();
         // A change during discovery needs one fresh attempt after this gate
         // opens. Ordinary completion/failure never creates a polling loop.
         if generation != self.invalidation_generation() {
