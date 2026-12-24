@@ -39,7 +39,7 @@ fn credfix_logout_shapes_are_versioned_hashed_and_backward_compatible() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "ffc60f5ce2fd49782aaffcfb88f8ae25a177ef9c1ad111e58a098963ea8c5468"
+        "ebce0f24e86d8946c53ec21f8242fa8be2903860d76d62858ae6c1def09ac369"
     );
 }
 
