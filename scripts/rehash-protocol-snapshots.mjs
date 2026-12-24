@@ -399,6 +399,8 @@ function failedTests(output) {
 }
 
 function main() {
+  const extra = process.argv.slice(2)
+  if (extra.length) { console.error(`protocol:rehash: takes no arguments (got ${extra.join(' ')}); it compiles the kernel tests and rewrites their pinned hashes`); process.exit(2) }
   let pins
   try { pins = parseHashPins(readFileSync(new URL(HASH_PINS_PATH, repositoryRoot), 'utf8')) } catch (failure) {
     console.error(`protocol:rehash: ${HASH_PINS_PATH}: cannot validate the known baseline (${failure.code ?? failure.message}); restore valid pins before running pnpm protocol:rehash`)
