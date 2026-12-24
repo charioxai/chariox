@@ -1017,9 +1017,30 @@ impl PromptStateOwner {
     pub(crate) fn submit_prepared_prompt_with_queue_policy(
         &self,
         session: &RuntimeSession,
+        prompt: PromptQueueItem,
+        force_queue: bool,
+        allow_queue: bool,
+    ) -> Result<PromptSubmissionOutcome, DaemonError> {
+        self.submit_prepared_prompt_inner(session, prompt, force_queue, allow_queue, false)
+    }
+
+    /// The prompt whose start was stopped becomes the turn that Stop ends (row 1527). No provider
+    /// runs it, so what was queued behind it during the start does not hold it back.
+    pub(crate) fn submit_prompt_of_stopped_start(
+        &self,
+        session: &RuntimeSession,
+        prompt: PromptQueueItem,
+    ) -> Result<PromptSubmissionOutcome, DaemonError> {
+        self.submit_prepared_prompt_inner(session, prompt, false, false, true)
+    }
+
+    fn submit_prepared_prompt_inner(
+        &self,
+        session: &RuntimeSession,
         mut prompt: PromptQueueItem,
         force_queue: bool,
         allow_queue: bool,
+        stopped_start: bool,
     ) -> Result<PromptSubmissionOutcome, DaemonError> {
         let agent_id = prompt.target_agent_id().to_string();
         let mut owner =
@@ -1057,11 +1078,16 @@ impl PromptStateOwner {
             .queued_prompts
             .iter()
             .find_map(PromptQueueItem::launch_wait)
-            .filter(|_| !backlog_parked)
+            .filter(|_| !backlog_parked && !stopped_start)
         {
             prompt.set_launch_wait(Some(reason.to_owned()));
         }
-        if self.admission_starts(&mut owner, session, &prompt, force_queue) {
+        let starts = if stopped_start {
+            state.active_prompt.is_none() && !self.holds_ended_turn(session.id(), &agent_id)
+        } else {
+            self.admission_starts(&mut owner, session, &prompt, force_queue)
+        };
+        if starts {
             let state = owner.ensure_agent_state(session, &agent_id);
             prompt.set_durable_initially_queued(false);
             prompt.set_durable_delivery(
@@ -1074,6 +1100,13 @@ impl PromptStateOwner {
             state.bind_sudo_work();
             Ok(PromptSubmissionOutcome::Started { prompt })
         } else {
+            if stopped_start {
+                return Err(DaemonError::LocalTransport {
+                    operation: "submit prompt",
+                    message: "It was stopped before its agent was ready, and another message runs there now."
+                        .into(),
+                });
+            }
             if !allow_queue {
                 return Err(DaemonError::LocalTransport {
                     operation: "send agent message",

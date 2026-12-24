@@ -991,9 +991,9 @@ impl RuntimeProviderRun {
 
     pub(super) fn note_start_stopped(
         &mut self,
-        by: crate::durable_state::agent_lifecycle::CancelInitiator,
+        by: Option<crate::durable_state::agent_lifecycle::CancelInitiator>,
     ) {
-        self.start_stopped_by = Some(by);
+        self.start_stopped_by = by;
     }
 
     pub(super) fn preserve_unwritten_prompt(&mut self, prompt_id: &str) {

@@ -852,6 +852,7 @@ impl KernelRuntimeState {
                             .get_agent(prepared.prompt.target_agent_id())
                             .is_ok_and(|agent| agent.remote_execution().is_none())
                 });
+            let mut stopped_start = None;
             let awaiting_vault = if launch_wait.is_some() {
                 prepared.prompt.set_launch_wait(launch_wait);
                 false
@@ -887,7 +888,9 @@ impl KernelRuntimeState {
                         true
                     }
                     refreshed => {
-                        refreshed?;
+                        if let Some(PromptProviderStart::Stopped(by)) = refreshed? {
+                            stopped_start = Some(by);
+                        }
                         false
                     }
                 }
@@ -903,6 +906,9 @@ impl KernelRuntimeState {
             // Boxed: keeps the outer submission future small on deep call stacks.
             let submission = Box::pin(async {
                 authorize()?;
+                if let Some(stopped_by) = stopped_start {
+                    return self.settle_prompt_of_stopped_start(&prepared, stopped_by);
+                }
                 if awaiting_vault {
                     return self.queue_prompt_for_vault_unlock(&prepared).await;
                 }
@@ -1039,30 +1045,12 @@ impl KernelRuntimeState {
                                 return self.queue_prompt_for_vault_unlock(&prepared).await;
                             }
                             started => {
-                                let started = started?;
-                                let run_id = started.provider_run_id().to_string();
-                                if let Err(error) =
-                                    self.finish_prompt_provider_start(started).await
+                                if let PromptProviderStart::Stopped(stopped_by) =
+                                    self.finish_prompt_provider_start(started?).await?
                                 {
-                                    let Some(stopped_by) = self.start_stopped_by(&run_id) else {
-                                        return Err(error);
-                                    };
                                     authorize()?;
-                                    let mut submission =
-                                        owned.admit_prompt_of_stopped_start(&prepared)?;
-                                    if let crate::session::PromptSubmissionOutcome::Started {
-                                        prompt,
-                                    } = &submission.outcome
-                                    {
-                                        submission.session = self
-                                            .end_turn_of_stopped_start(
-                                                &session_id,
-                                                &target_agent_id,
-                                                prompt.id(),
-                                                stopped_by,
-                                            )?;
-                                    }
-                                    return Ok(submission);
+                                    return self
+                                        .settle_prompt_of_stopped_start(&prepared, stopped_by);
                                 }
                             }
                         }

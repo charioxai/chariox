@@ -195,18 +195,14 @@ impl KernelRuntimeState {
                         }
                         Err(error) => return Err(error),
                     };
-                    let starting_run_id = started.provider_run_id().to_string();
-                    let mut provider_run_id = match self.finish_prompt_provider_start(started).await
-                    {
-                        Ok(provider_run_id) => provider_run_id,
-                        Err(error) => {
-                            let Some(by) = self.start_stopped_by(&starting_run_id) else {
-                                return Err(error);
-                            };
-                            stopped_head = Some((queued.id().to_string(), by));
-                            return Ok(None);
-                        }
-                    };
+                    let mut provider_run_id =
+                        match self.finish_prompt_provider_start(started).await? {
+                            PromptProviderStart::Live(provider_run_id) => provider_run_id,
+                            PromptProviderStart::Stopped(by) => {
+                                stopped_head = Some((queued.id().to_string(), by));
+                                return Ok(None);
+                            }
+                        };
                     if fresh_context {
                         provider_run_id = self
                             .with_app_side_effect(|app| {
@@ -282,40 +278,10 @@ impl KernelRuntimeState {
             drop(promotion);
             // A Stop during the start ends this prompt's turn; the prompts behind it still run.
             if let Some((queue_id, stopped_by)) = stopped_head {
-                let ended = self
-                    .owned
-                    .activate_queued_prompt_of_stopped_start(session_id, agent_id, &queue_id)
-                    .and_then(|prompt| {
-                        let Some(prompt) = prompt else {
-                            return Ok(false);
-                        };
-                        match self.end_local_turn_without_provider(
-                            session_id,
-                            agent_id,
-                            prompt.id(),
-                            stopped_by,
-                        ) {
-                            Ok(_) | Err(DaemonError::NoActivePrompt { .. }) => {}
-                            Err(error) => return Err(error),
-                        }
-                        self.owned.session_snapshot(session_id)?;
-                        Ok(true)
-                    });
-                match ended {
+                match self.settle_queued_prompt_of_stopped_start(
+                    session_id, agent_id, &queue_id, stopped_by,
+                ) {
                     Ok(true) => continue,
-                    // It left the queue with its cancelled task; the next one gets its turn.
-                    Ok(false)
-                        if self.owned.session_store.get_session(session_id).is_ok_and(
-                            |session| {
-                                self.owned
-                                    .prompt_state_owner
-                                    .peek_next_queued_prompt(&session, agent_id)
-                                    .is_some_and(|head| head.id() != queue_id)
-                            },
-                        ) =>
-                    {
-                        continue
-                    }
                     Ok(false) => return None,
                     Err(error) => {
                         self.owned.record_notice(

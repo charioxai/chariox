@@ -572,8 +572,19 @@ impl ProviderProcessServiceStore {
         run_id: &str,
         by: crate::durable_state::agent_lifecycle::CancelInitiator,
     ) -> Result<(), DaemonError> {
-        self.write().get_run_mut(run_id)?.note_start_stopped(by);
+        self.write()
+            .get_run_mut(run_id)?
+            .note_start_stopped(Some(by));
         Ok(())
+    }
+
+    /// The Stop could not end the starting run: it may still go live and carry a turn.
+    pub(crate) fn forget_start_stopped(&self, run_id: &str) {
+        if let Ok(run) = self.write().get_run_mut(run_id) {
+            if run.state() != super::super::ProviderRunState::Ended {
+                run.note_start_stopped(None);
+            }
+        }
     }
 
     pub(crate) fn retire_run_before_prompt_write(

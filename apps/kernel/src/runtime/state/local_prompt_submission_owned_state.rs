@@ -60,7 +60,7 @@ impl KernelRuntimeOwnedState {
         let _admission = self.begin_managed_activity_admission()?;
         let outcome = self
             .prompt_state_owner
-            .submit_prepared_prompt_with_queue_policy(&session, prompt, false, false)?;
+            .submit_prompt_of_stopped_start(&session, prompt)?;
         if let crate::session::PromptSubmissionOutcome::Started { prompt } = &outcome {
             let started_at_ms = crate::session::unix_epoch_ms();
             let agent_id = prompt.target_agent_id();

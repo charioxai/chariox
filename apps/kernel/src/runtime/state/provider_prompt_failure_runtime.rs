@@ -537,16 +537,19 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .held_ended_turn(session_id, &agent_id)
             .is_some();
-        let queued_prompt_pending = !held_ended
-            && owned
+        let queue_head = if held_ended {
+            None
+        } else {
+            owned
                 .prompt_state_owner
                 .peek_next_queued_prompt(&owned.session_store.get_session(session_id)?, &agent_id)
-                .is_some();
+        };
+        let queued_prompt_pending = queue_head.is_some();
         if !held_ended {
             self.retire_stale_local_run_after_turn_end(session_id, &agent_id)
                 .await;
         }
-        if queued_prompt_pending {
+        if let Some(queue_head) = queue_head {
             let session_for_retry = session_id.to_owned();
             let agent_for_retry = agent_id.clone();
             let started_next = match async {
@@ -556,7 +559,23 @@ impl KernelRuntimeState {
                         app.start_prompt_provider_run_for_agent(&session, &agent)
                     })
                     .await?;
-                self.finish_prompt_provider_start(started).await?;
+                if let PromptProviderStart::Stopped(stopped_by) =
+                    self.finish_prompt_provider_start(started).await?
+                {
+                    // The Stop ends this prompt; the ones behind it start by themselves.
+                    if self.settle_queued_prompt_of_stopped_start(
+                        &session_for_retry,
+                        &agent_for_retry,
+                        queue_head.id(),
+                        stopped_by,
+                    )? {
+                        self.spawn_idle_local_prompt_queue_promotion(
+                            &session_for_retry,
+                            &agent_for_retry,
+                        )?;
+                    }
+                    return Ok(None);
+                }
                 self.retry_process_retirement(move |app| {
                     app.advance_next_queued_prompt(&session_for_retry, &agent_for_retry)
                 })

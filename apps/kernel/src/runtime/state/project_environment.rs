@@ -611,13 +611,13 @@ impl KernelRuntimeState {
     }
 
     // Idle prompt admission refreshes through normal activation; `vault_use` is how long it waits
-    // on the Vault unlock card (see `with_project_prompt_environment`).
+    // on the Vault unlock card (see `with_project_prompt_environment`). `None`: nothing to start.
     pub(super) async fn refresh_project_prompt_provider(
         &self,
         session_id: &str,
         agent_id: &str,
         vault_use: &'static str,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<Option<PromptProviderStart>, DaemonError> {
         let session = self.owned.session_store.get_session(session_id)?;
         let agent = self.owned.agent_store.get_agent(agent_id)?;
         if agent.remote_execution().is_some()
@@ -631,27 +631,27 @@ impl KernelRuntimeState {
             || self.owned.prompt_state_owner
                 .peek_next_queued_prompt(&session, agent_id).is_some()
         {
-            return Ok(());
+            return Ok(None);
         }
         let Some(run) = self
             .owned
             .provider_store
             .get_run_for_agent(session_id, agent_id)
         else {
-            return Ok(());
+            return Ok(None);
         };
         if !self
             .owned
             .project_prompt_provider_requires_resolution(&session, &run)
         {
-            return Ok(());
+            return Ok(None);
         }
         let started = self
             .with_project_prompt_environment(session_id, agent_id, vault_use, |app| {
                 app.start_prompt_provider_run_for_agent(session_id, agent_id)
             })
             .await?;
-        self.finish_prompt_provider_start(started).await.map(|_| ())
+        self.finish_prompt_provider_start(started).await.map(Some)
     }
 
     // Keep an Always-policy unlock alive through resolution, replacement and queue activation;

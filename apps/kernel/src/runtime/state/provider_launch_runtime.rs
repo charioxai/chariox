@@ -7,6 +7,13 @@ pub(crate) enum ProviderLaunchStartOutcome {
     Started(crate::app::StartedProviderLaunch, u64),
 }
 
+/// How the start of a run for a prompt came out.
+pub(crate) enum PromptProviderStart {
+    Live(String),
+    /// A Stop ended it: the prompt it was started for ends as a stopped turn.
+    Stopped(crate::durable_state::agent_lifecycle::CancelInitiator),
+}
+
 impl KernelRuntimeState {
     pub(crate) async fn launch_provider_for_remote_lease_detached(
         &self,
@@ -577,8 +584,23 @@ impl KernelRuntimeState {
 
     /// Runs the provider handshake of a run started for a turn without the app, so a provider
     /// slow to answer holds back only that turn, then takes the run live under the app. It goes
-    /// on by itself when its caller goes away: a started run never stays Starting.
+    /// on by itself when its caller goes away: a started run never stays Starting. A Stop that ends
+    /// the start is no failure: the caller ends the prompt it started the run for (row 1527).
     pub(super) async fn finish_prompt_provider_start(
+        &self,
+        started: crate::app::PromptProviderRun,
+    ) -> Result<PromptProviderStart, DaemonError> {
+        let run_id = started.provider_run_id().to_string();
+        match self.await_prompt_provider_start(started).await {
+            Ok(provider_run_id) => Ok(PromptProviderStart::Live(provider_run_id)),
+            Err(error) => self
+                .start_stopped_by(&run_id)
+                .map(PromptProviderStart::Stopped)
+                .ok_or(error),
+        }
+    }
+
+    async fn await_prompt_provider_start(
         &self,
         started: crate::app::PromptProviderRun,
     ) -> Result<String, DaemonError> {
@@ -632,6 +654,58 @@ impl KernelRuntimeState {
             .get_run(run_id)
             .ok()?
             .start_stopped_by()
+    }
+
+    /// The prompt that was to run on a stopped start stays in the conversation as a stopped turn.
+    pub(super) fn settle_prompt_of_stopped_start(
+        &self,
+        prepared: &crate::app::KernelPreparedPromptSubmission,
+        stopped_by: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) -> Result<crate::app::KernelPromptSubmission, DaemonError> {
+        let mut submission = self.owned.admit_prompt_of_stopped_start(prepared)?;
+        if let crate::session::PromptSubmissionOutcome::Started { prompt } = &submission.outcome {
+            submission.session = self.end_turn_of_stopped_start(
+                &prepared.session_id,
+                prompt.target_agent_id(),
+                prompt.id(),
+                stopped_by,
+            )?;
+        }
+        Ok(submission)
+    }
+
+    /// The same for the queued prompt `queue_id`. Whether the queue has another prompt to go on
+    /// with, which is the caller's part: `false` when `queue_id` still heads it.
+    pub(super) fn settle_queued_prompt_of_stopped_start(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        queue_id: &str,
+        stopped_by: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) -> Result<bool, DaemonError> {
+        if let Some(prompt) = self
+            .owned
+            .activate_queued_prompt_of_stopped_start(session_id, agent_id, queue_id)?
+        {
+            match self.end_local_turn_without_provider(
+                session_id,
+                agent_id,
+                prompt.id(),
+                stopped_by,
+            ) {
+                Ok(_) | Err(DaemonError::NoActivePrompt { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            self.owned.session_snapshot(session_id)?;
+            return Ok(true);
+        }
+        // It left the queue with its cancelled task, or another turn runs.
+        let session = self.owned.session_store.get_session(session_id)?;
+        Ok(self
+            .owned
+            .prompt_state_owner
+            .peek_next_queued_prompt(&session, agent_id)
+            .is_some_and(|head| head.id() != queue_id))
     }
 
     /// The turn of a prompt whose agent was stopped before its start was through (row 1527) ends
@@ -721,7 +795,10 @@ impl KernelRuntimeState {
             }
             app.providers()
                 .note_start_stopped(&expected_run_id, stopped_by)?;
-            app.end_agent_provider_run(&session_id, &agent_id)?;
+            if let Err(error) = app.end_agent_provider_run(&session_id, &agent_id) {
+                app.providers().forget_start_stopped(&expected_run_id);
+                return Err(error);
+            }
             Ok(true)
         })
         .await
