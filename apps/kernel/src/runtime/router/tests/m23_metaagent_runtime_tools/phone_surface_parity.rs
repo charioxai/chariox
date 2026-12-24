@@ -901,6 +901,83 @@ async fn row_1936_a_kernel_request_of_an_agent_from_a_guests_turn_counts_as_the_
     }
 }
 
+/// The same with elevated rights, also for an agent that works on a machine of another account: its run is not among the
+/// runs of this kernel. When it is not known which agent it was, it counts as a guest's.
+#[tokio::test]
+async fn row_1936_an_elevated_request_from_a_guests_turn_counts_as_the_guests() {
+    use crate::session::PromptWriter;
+    for (guest, on_a_worker) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("guest {guest}, on a worker {on_a_worker}");
+        let room = setup_room(&format!("r1936-elevated-{guest}-{on_a_worker}"));
+        let state = room.router.runtime_state();
+        starts_a_turn(&room, None, "Good morning.").await;
+        let run = {
+            let app = room.app.lock().await;
+            let here = app
+                .providers()
+                .get_run_for_agent(&room.session_id, &room.agent_id);
+            let here = here.unwrap().id().to_string();
+            if on_a_worker {
+                let binding = crate::agent::RemoteAgentBinding {
+                    worker_kernel_id: "worker-kernel-1".into(),
+                    worker_machine_id: "worker-machine-1".into(),
+                    execution_lease_id: "lease-1".into(),
+                    leased_agent_id: "leased-agent-1".into(),
+                    active_worker_provider_run_id: Some("run-there".into()),
+                    relay_url: None,
+                    relay_token: None,
+                    relay_peer_protocol_version: None,
+                    worker_worktree_id: None,
+                };
+                app.agents_mut()
+                    .bind_remote_execution(&room.agent_id, binding)
+                    .unwrap();
+                crate::provider::projected_leased_provider_run_id("leased-agent-1", "run-there")
+            } else {
+                here
+            }
+        };
+        if guest {
+            state
+                .note_someone_writes(
+                    &room.session_id,
+                    &room.agent_id,
+                    Ok((PromptWriter::Guest, None)),
+                )
+                .expect("the turn runs");
+        }
+
+        let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: room.session_id.clone(),
+            attachment_id: attach(&room, None).await,
+            target_agent_id: None,
+            prompt: "Find out what Mia said.".into(),
+            attachments: Vec::new(),
+        });
+        // As the kernel builds a request of an elevated turn.
+        let mut command = crate::runtime::command::KernelCommand::from_local_request(
+            "asks-elevated",
+            None,
+            Some("sudo:1".into()),
+            &request,
+        );
+        command.caller = command
+            .caller
+            .clone()
+            .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
+        command.caller.caller_id = "sudo:1".into();
+        command.provider_run_id = Some(run);
+        assert!(command.is_sudo_command(), "{what}");
+        assert_eq!(state.is_sent_for_a_guest(&command), guest, "{what}");
+
+        command.provider_run_id = Some("leased:leased-agent-1:run-before".into());
+        assert!(
+            state.is_sent_for_a_guest(&command),
+            "{what}: an agent that is not known"
+        );
+    }
+}
+
 /// Row 1936: a guest who may write to the owner's agent hears nothing of the owner's calls, however they write.
 #[tokio::test]
 async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
