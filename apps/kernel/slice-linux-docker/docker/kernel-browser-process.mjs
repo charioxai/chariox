@@ -248,6 +248,7 @@ export class HostChromium {
         platformPolicy(process.platform).videoDecodeArguments(environment), identity, ownedDesktop, platformPolicy(process.platform).disableFeatures());
       this.policy = (this.browserUser || process.platform === "linux" && linux.policyNamespaceAvailable()) ? "managed" : "unavailable";
       if (process.platform === "linux" && this.appStorageRoot && this.policy !== "managed") throw new Error("MP-11: browser isolation unavailable; run Chariox browser Setup to enable private namespaces");
+      if (this.policy === "managed") linux.requirePivotRoot();
       // Root's mount construction must never write through a browser-writable
       // parent. Chromium only receives the separate owned /tmp bind afterwards.
       if(this.browserUser)this.namespaceRoot=await mkdtemp(path.join(this.root,'browser-namespace-'));

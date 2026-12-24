@@ -84,6 +84,11 @@ export function policyNamespaceAvailable(run = spawnSync, launcher = namespaceLa
   const probe = run(launcher, ["--user", "--map-root-user", "--mount", "--", "/bin/true"], { stdio: "ignore", timeout: 5000 });
   return probe.status === 0;
 }
+// The launch script needs it; without it the browser would end before it starts, with no reason given.
+export function requirePivotRoot(access = accessSync) {
+  for (const file of ["/usr/sbin/pivot_root", "/usr/bin/pivot_root"]) try { access(file, constants.X_OK); return; } catch { /* the other place */ }
+  throw browserUserFailure("pivot");
+}
 export function policyLaunch(layer, temporary, binary, args, uid = process.getuid(), gid = process.getgid(), launcher = namespaceLauncher(), storage) {
   requireStorageRoot(storage);
   requireMountPath(layer, "policy layer", { forbidOverlayDelimiters: true });

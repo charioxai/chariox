@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {ensureBrowserAccount,LinuxBrowserUser,browserUserFailure} from './linux-browser-user.mjs';
-import {rootPolicyLaunch,requireRootPolicyNamespace,launchEnvironment} from './kernel-browser-linux.mjs';
+import {rootPolicyLaunch,requireRootPolicyNamespace,requirePivotRoot,launchEnvironment} from './kernel-browser-linux.mjs';
 import {hostErrorLabel,hostFailureMessage} from './kernel-browser-error-label.mjs';
 
 test('MP-08 root provisions a locked system account and tolerates another kernel winning creation',async()=>{
@@ -235,4 +235,14 @@ test('row 61 U5 a legacy record-less dir of an ended kernel is reclaimed once id
   assert.deepEqual(result.removed,[nodePath.basename(ended)]);
   assert.deepEqual((await readdir(base)).filter(name=>name.startsWith('.')),[]);
  }finally{await rm(top,{recursive:true,force:true});}
+});
+
+// Row 2089: without pivot_root the browser ended before it started, and nothing said why.
+test('a missing pivot_root is named before the browser starts',()=>{
+ const only=present=>file=>{if(file!==present)throw Object.assign(new Error('missing'),{code:'ENOENT'})};
+ assert.throws(()=>requirePivotRoot(only('')),error=>{
+  assert.equal(error.code,'browser_user_unavailable');assert.match(error.message,/pivot_root/);assert.match(error.message,/util-linux-extra/);
+  assert.equal(hostFailureMessage(error),error.message);return true;
+ });
+ for(const file of ['/usr/sbin/pivot_root','/usr/bin/pivot_root'])assert.doesNotThrow(()=>requirePivotRoot(only(file)));
 });

@@ -25,6 +25,9 @@ probe_libraries() {
   local cache; cache=$("$ldconfig" -p 2>/dev/null) || return 1
   for name in "${chromium_sonames[@]}"; do grep -qF -- "$name" <<<"$cache" || return 1; done
 }
+# The browser's private root is made with pivot_root. Ubuntu 26.04 moved it from util-linux
+# into util-linux-extra, which a lean image leaves out.
+probe_pivot_root() { [[ -x $root/usr/sbin/pivot_root || -x $root/usr/bin/pivot_root ]]; }
 probe_system_browser() {
   (( ! require_system_browser )) && return 0
   for candidate in "${system_browsers[@]}"; do [[ -x "$root$candidate" ]] && return 0; done
@@ -42,13 +45,15 @@ resolve_system_browser_package() {
     printf 'chromium\n'
   fi
 }
-if probe && probe_libraries && probe_system_browser; then
+if probe && probe_libraries && probe_pivot_root && probe_system_browser; then
   printf '[chariox-install] unchanged system browser dependencies\n'
   exit 0
 fi
 if [[ ! -x "$apt" ]]; then
   if (( require_system_browser )) && ! probe_system_browser; then
     printf '[chariox-install] system Chromium missing: install chromium (/usr/bin/chromium, /usr/bin/chromium-browser, or /usr/bin/google-chrome) and browser dependencies, then re-run Setup\n' >&2
+  elif probe && probe_libraries; then
+    printf '[chariox-install] pivot_root is missing: install the package that has it (util-linux, on newer systems util-linux-extra), then re-run Setup\n' >&2
   else
     printf '[chariox-install] browser dependencies missing: install Python Xlib and Pillow for /usr/bin/python3, %s and the Chromium libraries %s, then re-run Setup\n' "${desktop[*]}" "${chromium_packages[*]}" >&2
   fi
@@ -63,10 +68,13 @@ extra_packages=()
 if (( require_system_browser )) && ! probe_system_browser; then
   extra_packages+=("$(resolve_system_browser_package)")
 fi
+if ! probe_pivot_root && "$aptcache" show util-linux-extra >/dev/null 2>&1; then extra_packages+=(util-linux-extra); fi
 DEBIAN_FRONTEND=noninteractive "$apt" install -y --no-install-recommends python3-xlib python3-pil python3-gi python3-pyatspi at-spi2-core xvfb openbox bubblewrap dbus-daemon x11-xkb-utils "${libraries[@]}" "${extra_packages[@]}"
-probe && probe_libraries && probe_system_browser || {
+probe && probe_libraries && probe_pivot_root && probe_system_browser || {
   if (( require_system_browser )) && ! probe_system_browser; then
     printf '[chariox-install] system Chromium still missing after installation (expected /usr/bin/chromium, /usr/bin/chromium-browser, or /usr/bin/google-chrome)\n' >&2
+  elif probe && probe_libraries; then
+    printf '[chariox-install] pivot_root is still missing after installation: install the package that has it, then re-run Setup\n' >&2
   else
     printf '[chariox-install] browser dependencies still missing after installation\n' >&2
   fi

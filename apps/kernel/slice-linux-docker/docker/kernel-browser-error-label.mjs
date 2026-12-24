@@ -5,6 +5,7 @@ export const browserUserMessages = Object.freeze({
  ownershipCapability: 'MP-08: browser confinement could not prepare its private account directory. The root kernel service lacks effective CAP_CHOWN. Ask the host operator to check the service configuration or use a dedicated lab machine',
  host: 'MP-08: Linux denied browser confinement. Ask the host operator to check AppArmor, user namespace policy and the kernel service capabilities, then retry',
  probe: 'MP-08: the browser namespace probe did not complete successfully. Ask the host operator to check the service configuration and the Bubblewrap and util-linux installation, then retry',
+ pivot: 'MP-08: the browser cannot start because the program pivot_root is missing on this machine. Install the package that has it (util-linux, on Ubuntu 26.04 util-linux-extra), then retry',
  launcher: 'MP-08: the browser namespace launcher is unavailable. Install util-linux or repair the Chariox host installation, then retry',
 });
 /** A Computer screen without H.264 is encoded by the Python video library; the person can act on either half of this. */
