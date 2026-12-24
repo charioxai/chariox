@@ -6,7 +6,7 @@ import { readLiveness, readUsageLimit } from "@chariox/terminal-domain"
 import type { AgentTree, AgentTreeNode, AgentTreeNodeState } from "./sub-agent-tree.js"
 
 const states: readonly AgentTreeNodeState[] = ["starting", "running", "waiting", "idle", "ended", "error", "time_limit_ended", "unreachable"]
-const outcomes: readonly NonNullable<AgentTreeNode["outcome"]>[] = ["completed", "cancelled", "interrupted_by_restart", "overloaded", "usage_limit", "sign_in_required", "provider_crashed", "model_refused", "network", "other", "unknown"]
+const outcomes: readonly NonNullable<AgentTreeNode["outcome"]>[] = ["completed", "cancelled", "interrupted_by_restart", "overloaded", "usage_limit", "sign_in_required", "provider_crashed", "model_refused", "network", "stream_ended", "other", "unknown"]
 
 const record = (value: unknown): Record<string, unknown> | null => typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null
 const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0

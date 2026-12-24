@@ -191,18 +191,16 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
             .as_ref()
             .and_then(|termination| termination.failure.clone())
             .unwrap_or_else(|| crate::provider::TurnOutcome::classify(run.adapter_key(), message));
-        if failure.is_error() {
-            let tool_reason = provider_termination
+        if provider_termination.is_some() || failure.is_error() {
+            let reason = provider_termination
                 .as_ref()
-                .map(|termination| termination.reason.as_str())
-                .unwrap_or_else(|| failure.reason.as_str());
-            super::provider_output_fanout::ProviderOutputFanout::new(self.app)
-                .fail_pending_tools_with_reason(
-                    &self.prompt_activity,
-                    session_id,
-                    provider_run_id,
-                    tool_reason,
-                );
+                .map_or(&failure.reason, |termination| &termination.reason);
+            super::provider_output_fanout::ProviderOutputFanout::new(self.app).fail_pending_tools(
+                &self.prompt_activity,
+                session_id,
+                provider_run_id,
+                reason,
+            );
         }
         let diagnosed = self
             .provider_store

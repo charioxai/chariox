@@ -2,9 +2,20 @@ use super::*;
 use crate::provider::{ProviderPromptChunk, ProviderPromptSignalBatch, ProviderRunTermination};
 use crate::terminal::TerminalOutputKind;
 
+/// How the turn with an unfinished tool comes to its end.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    MemoryLimit,
+    OutsideEnd,
+    /// A failure that says nothing about how the provider run ended.
+    ErrorWithoutTermination,
+    /// The turn stays open while the person signs in again.
+    SignInRecovery,
+}
+
 // MP-08 / MP-09 / MP-10 / MP-11: exercise the common failure entry after the
 // provider's invocation has already reached a client and durable history.
-async fn process_end_settles_tools(provider: &str, memory_limit: bool, large_output: bool) {
+async fn process_end_settles_tools(provider: &str, end: End, large_output: bool) {
     let worktree = crate::test_support::TestWorktree::new("process-tool-settlement");
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
@@ -37,6 +48,9 @@ async fn process_end_settles_tools(provider: &str, memory_limit: bool, large_out
         Vec::new(),
     )
     .unwrap();
+    if end == End::SignInRecovery {
+        run_on_expired_claude_account(&mut app, session.id(), &agent, run.id());
+    }
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
     let tool = if provider == "claude" {
@@ -87,18 +101,33 @@ async fn process_end_settles_tools(provider: &str, memory_limit: bool, large_out
         assert!(tail.ends_with("latest-diagnostic-tail"));
         assert!(!tail.contains("old-leading-output"));
     }
-    let termination = if memory_limit {
-        ProviderRunTermination::memory_limit(33554432, crate::session::unix_epoch_ms())
-    } else {
-        ProviderRunTermination::outside_end(crate::session::unix_epoch_ms())
+    let now = crate::session::unix_epoch_ms();
+    let termination = match end {
+        End::MemoryLimit => Some(ProviderRunTermination::memory_limit(33554432, now)),
+        End::OutsideEnd => Some(ProviderRunTermination::outside_end(now)),
+        End::ErrorWithoutTermination => None,
+        End::SignInRecovery => Some(ProviderRunTermination::explicit_provider_error(
+            "claude",
+            "API Error: 401 refresh_token_expired",
+            now,
+        )),
     };
+    let message = termination
+        .as_ref()
+        .map_or("the provider is overloaded", |termination| {
+            termination.reason.as_str()
+        });
+    let reason = termination.as_ref().map_or_else(
+        || crate::provider::TurnOutcome::classify("dev-stub", message).reason,
+        |termination| termination.reason.clone(),
+    );
     runtime
         .fail_owned_provider_prompt_with_termination(
             session.id(),
             run.id(),
-            &termination.reason,
+            message,
             true,
-            Some(termination.clone()),
+            termination.clone(),
         )
         .await
         .unwrap();
@@ -120,7 +149,7 @@ async fn process_end_settles_tools(provider: &str, memory_limit: bool, large_out
     assert_eq!(payload["id"], "pending");
     assert_eq!(payload["tool"], tool);
     assert_eq!(payload["status"], "error");
-    assert_eq!(payload["error"], termination.reason);
+    assert_eq!(payload["error"], reason);
     assert_eq!(
         payload["output"], live_payload["output"],
         "failure must retain the displayed tail"
@@ -136,15 +165,14 @@ async fn process_end_settles_tools(provider: &str, memory_limit: bool, large_out
         entries
             .iter()
             .any(|entry| entry.merge_key.as_deref() == Some("merge-pending")
-                && entry.text.contains(&termination.reason)),
+                && entry.text.contains(&reason)),
         "the terminal update must survive reconnect"
     );
     if large_output {
         let failure = entries
             .iter()
             .find(|entry| {
-                entry.merge_key.as_deref() == Some("merge-pending")
-                    && entry.text.contains(&termination.reason)
+                entry.merge_key.as_deref() == Some("merge-pending") && entry.text.contains(&reason)
             })
             .expect("failure snapshot must be durable");
         let persisted: serde_json::Value = serde_json::from_str(&failure.text).unwrap();
@@ -153,40 +181,100 @@ async fn process_end_settles_tools(provider: &str, memory_limit: bool, large_out
             "replay must retain the displayed tail"
         );
     }
-    assert!(runtime
+    let session = runtime
         .owned
         .session_store
         .get_session(session.id())
-        .unwrap()
-        .active_prompt_for_agent(agent.id())
-        .is_none());
+        .unwrap();
+    let signing_in = end == End::SignInRecovery;
+    assert_eq!(
+        session.active_prompt_for_agent(agent.id()).is_some(),
+        signing_in,
+        "only a sign-in keeps the turn open"
+    );
+    assert_eq!(
+        session.active_interaction_for_agent(agent.id()).is_some(),
+        signing_in,
+        "only a sign-in asks the person"
+    );
+}
+
+/// Put the running turn on a Claude account whose sign-in can be renewed only by the person.
+fn run_on_expired_claude_account(
+    app: &mut DaemonApp,
+    session_id: &str,
+    agent: &crate::agent::AgentInstance,
+    run_id: &str,
+) {
+    let owner = crate::account_profile::provider_account_authority_owner_user_id(
+        app.config(),
+        agent.owner_user_id(),
+    );
+    let account = app
+        .provider_account_profile_registry()
+        .create_managed(&owner, "claude", "Primary")
+        .unwrap();
+    let request = crate::provider::LaunchProviderRequest::new(
+        session_id,
+        "claude",
+        "claude",
+        &account.profile_id,
+        "claude-sonnet-4-6",
+    )
+    .with_agent_id(agent.id());
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        run_id,
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "test-claude".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("test-claude-runtime".into()),
+        },
+    );
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.update_provider_run_projection(run);
 }
 
 #[tokio::test]
 async fn process_end_settles_tools_cases() {
     {
         eprintln!("case: claude_memory_limit_settles_pending_tool");
-        process_end_settles_tools("claude", true, false).await;
+        process_end_settles_tools("claude", End::MemoryLimit, false).await;
     }
     {
         eprintln!("case: claude_outside_end_settles_pending_tool");
-        process_end_settles_tools("claude", false, false).await;
+        process_end_settles_tools("claude", End::OutsideEnd, false).await;
     }
     {
         eprintln!("case: codex_memory_limit_settles_pending_tool");
-        process_end_settles_tools("codex", true, false).await;
+        process_end_settles_tools("codex", End::MemoryLimit, false).await;
     }
     {
         eprintln!("case: codex_outside_end_settles_pending_tool");
-        process_end_settles_tools("codex", false, false).await;
+        process_end_settles_tools("codex", End::OutsideEnd, false).await;
     }
     {
         eprintln!("case: process_tool_settlement_keeps_live_tail_after_memory_limit");
-        process_end_settles_tools("codex", true, true).await;
+        process_end_settles_tools("codex", End::MemoryLimit, true).await;
     }
     {
         eprintln!("case: process_tool_settlement_keeps_live_tail_after_outside_end");
-        process_end_settles_tools("claude", false, true).await;
+        process_end_settles_tools("claude", End::OutsideEnd, true).await;
+    }
+    {
+        eprintln!("case: error_without_termination_settles_pending_tool");
+        process_end_settles_tools("codex", End::ErrorWithoutTermination, false).await;
+    }
+    {
+        eprintln!("case: sign_in_recovery_settles_pending_tool");
+        process_end_settles_tools("claude", End::SignInRecovery, false).await;
     }
 }
 

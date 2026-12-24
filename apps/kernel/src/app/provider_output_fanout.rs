@@ -81,21 +81,6 @@ impl ProviderOutputFanout {
         activity: &crate::app::PromptActivityStore,
         session_id: &str,
         provider_run_id: &str,
-        termination: &crate::provider::ProviderRunTermination,
-    ) {
-        self.fail_pending_tools_with_reason(
-            activity,
-            session_id,
-            provider_run_id,
-            &termination.reason,
-        );
-    }
-
-    pub(crate) fn fail_pending_tools_with_reason(
-        &self,
-        activity: &crate::app::PromptActivityStore,
-        session_id: &str,
-        provider_run_id: &str,
         reason: &str,
     ) {
         let recipients = self

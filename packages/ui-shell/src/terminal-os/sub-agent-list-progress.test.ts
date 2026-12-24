@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { AgentTree } from "./sub-agent-tree.js"
 import { subAgentRows } from "./sub-agent-list.js"
+import { readAgentTree } from "./sub-agent-tree-reader.js"
 
 test("row 1314: starting sub-agent with activity-only liveness reads running rather than starting", () => {
   const now = 1_700_000_000_000
@@ -25,4 +26,20 @@ test("row 1314: starting sub-agent with activity-only liveness reads running rat
   const [row] = subAgentRows(tree, now)
   assert.equal(row?.word, "running")
   assert.equal(row?.status, "running")
+})
+
+test("row 1509: a sub-agent whose provider fell silent says so when the machine gives no reason", () => {
+  const tree = readAgentTree({
+    AgentTree: {
+      tree: {
+        root: "root",
+        rev: 1,
+        totals: { live: 0, running: 0, needs_user: 0 },
+        nodes: [{ agent_id: "silent", provider: "opencode", state: "idle", depth: 1, created_at_ms: 1, outcome: "stream_ended" }],
+      },
+    },
+  }, "root")
+
+  assert.equal(tree.nodes[0]?.outcome, "stream_ended")
+  assert.match(JSON.stringify(subAgentRows(tree, 2)), /The provider stopped responding\./)
 })

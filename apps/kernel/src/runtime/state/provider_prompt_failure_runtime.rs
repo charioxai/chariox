@@ -141,7 +141,6 @@ impl KernelRuntimeState {
             );
         }
         let message = stopped_reason.as_deref().unwrap_or(message);
-        self.flush_provider_history(provider_run_id).await?;
         // The settled turn always says why it failed. A failure without
         // termination evidence, such as a rejected dispatch, is typed from its
         // text but never becomes evidence of how the provider run ended. Login
@@ -157,6 +156,15 @@ impl KernelRuntimeState {
                 crate::provider::TurnOutcome::classify(provider_run.adapter_key(), &message)
             });
         failure.reason = owned.scrub_room_provider_diagnostic(session_id, failure.reason);
+        if provider_termination.is_some() || failure.is_error() {
+            // Settle tools before sign-in recovery or failure clears activity, and before a
+            // queued turn is promoted. A failure needs no termination to end its tools.
+            let reason = provider_termination
+                .as_ref()
+                .map_or(&failure.reason, |termination| &termination.reason);
+            owned.record_failed_provider_tools(session_id, provider_run_id, &agent_id, reason);
+        }
+        self.flush_provider_history(provider_run_id).await?;
         if self
             .try_provider_auth_recovery(&provider_run, message, failure.clone(), expected_prompt_id)
             .await?
@@ -164,20 +172,6 @@ impl KernelRuntimeState {
             return Ok(true);
         }
         let safe_message = failure.notice();
-        if failure.is_error() {
-            // Settle any in-progress tools before failure clears activity or promotes a queued turn,
-            // even when a provider stall settles without a separate ProviderRunTermination (Row 1509).
-            let tool_reason = provider_termination
-                .as_ref()
-                .map(|termination| termination.reason.as_str())
-                .unwrap_or(&safe_message);
-            owned.record_failed_provider_tools_with_reason(
-                session_id,
-                provider_run_id,
-                &agent_id,
-                tool_reason,
-            );
-        }
         let resume_notice = self.usage_limit_resume_notice(&agent_id, &active_prompt, &failure);
         let failed_attempt = FailedProviderAttempt {
             provider_run: &provider_run,

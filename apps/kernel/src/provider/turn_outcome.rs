@@ -635,7 +635,7 @@ fn is_opencode_local_server_stall(adapter_key: &str, normalized: &str) -> bool {
 fn is_provider_stall_text(normalized: &str) -> bool {
     [
         "resource temporarily unavailable",
-        "os error 11",
+        "(os error 11)",
         "would block",
         "timed out",
         "etimedout",
@@ -993,6 +993,7 @@ mod tests {
             "timed out waiting for OpenCode MCP server `files` to become connected",
             "required MCP servers failed to initialize: files: timed out handshaking with MCP server",
             "OpenCode returned HTTP 500",
+            "Connection refused (os error 111)",
         ] {
             assert!(!is_unresponsive_provider_error(&protocol(message)), "{message}");
         }
