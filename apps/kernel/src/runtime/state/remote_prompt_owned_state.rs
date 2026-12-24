@@ -12,6 +12,8 @@ pub(super) enum RemotePromptDispatchSettlement {
     Rejected(Box<crate::durable_state::remote_prompt_settlements::RemotePromptSettlement>),
     Superseded,
     BindingChanged(crate::session::PromptQueueItem),
+    /// Refused while the person's Stop was ending it: nothing is committed, Stop ends the turn.
+    Stopping,
 }
 
 impl KernelRuntimeOwnedState {
@@ -65,6 +67,7 @@ impl KernelRuntimeOwnedState {
         let session = sessions.get_session(&dispatch.session_id)?;
         let mut binding_changed = None;
         let mut rejected = None;
+        let mut stopping = false;
         let settled = self
             .prompt_state_owner
             .settle_active_remote_dispatch_if_matches(
@@ -73,6 +76,13 @@ impl KernelRuntimeOwnedState {
                 &dispatch.prompt_id,
                 delivery,
                 |previous, previous_queue, active, queued| {
+                    // A failed turn holds the agent's queue, a stopped one lets it go on.
+                    if rejection.is_some()
+                        && previous.status() == crate::session::PromptStatus::Cancelling
+                    {
+                        stopping = true;
+                        return Ok(false);
+                    }
                     // Lock order: activity -> session -> prompt owner -> agent.
                     // No projection/history helper may reenter prompt ownership here.
                     let mut agents = self.agent_store.write();
@@ -182,6 +192,7 @@ impl KernelRuntimeOwnedState {
             }
             (Some(prompt), None, _) => RemotePromptDispatchSettlement::Settled(prompt),
             (None, _, Some(prompt)) => RemotePromptDispatchSettlement::BindingChanged(prompt),
+            (None, _, None) if stopping => RemotePromptDispatchSettlement::Stopping,
             (None, _, None) => RemotePromptDispatchSettlement::Superseded,
         })
     }
@@ -688,6 +699,7 @@ impl KernelRuntimeOwnedState {
         Ok(settlement)
     }
 
+    #[cfg(test)]
     pub(super) fn begin_remote_prompt_cancellation(
         &self,
         session_id: &str,
@@ -831,14 +843,27 @@ impl KernelRuntimeOwnedState {
         }))
     }
 
+    /// Ends the running prompt, or only `expected` if it names one: another prompt that runs by
+    /// now is `NoActivePrompt`, and goes on. A named prompt ends although the window that sent
+    /// it is gone.
     pub(super) fn finalize_remote_prompt_cancellation_after_worker_settled(
         &self,
         session_id: &str,
         target_agent_id: &str,
         attachment_id: &str,
+        expected: Option<&str>,
     ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
-        let started =
-            self.begin_remote_prompt_cancellation(session_id, target_agent_id, attachment_id)?;
+        let started = self
+            .begin_remote_prompt_cancellation_inner(
+                session_id,
+                target_agent_id,
+                attachment_id,
+                expected,
+                false,
+            )?
+            .ok_or_else(|| DaemonError::NoActivePrompt {
+                session_id: session_id.to_string(),
+            })?;
         self.cancel_settled_remote_prompt_task(
             session_id,
             target_agent_id,
@@ -3175,6 +3200,7 @@ mod tests {
                 &session_id,
                 &agent_id,
                 &attachment_id,
+                None,
             )
             .expect("settled worker cancellation should finalize at home");
 

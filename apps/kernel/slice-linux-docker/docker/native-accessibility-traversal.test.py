@@ -1,7 +1,9 @@
 """MP-08 / MP-10 / MP-11: fair, bounded native protection coverage."""
 import importlib.util
+import os
 import pathlib
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import patch
@@ -88,7 +90,7 @@ class TraversalTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('native_accessibility', pathlib.Path(__file__).with_name('native-accessibility.py'))
         self.driver = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.driver)
-        self.driver.alive = lambda process: True
+        self.process_is_alive, self.driver.alive = self.driver.alive, lambda process: True
 
     def tearDown(self):
         for name, module in self.saved.items():
@@ -106,6 +108,15 @@ class TraversalTest(unittest.TestCase):
         request={'processes':[{'pid':200,'started':'1'}],'browser_pid':200,'window':[100,80,300,200],
                  'css_width':280//dpr,'css_height':140//dpr,'dpr':dpr}
         return request,page
+
+    def test_a_process_whose_name_is_not_utf8_counts_as_alive(self):
+        with tempfile.NamedTemporaryFile() as stat:
+            stat.write(b'42 (a) \xff) S ' + b'1 ' * 18 + b'987654 0')
+            stat.flush()
+            with patch.object(self.driver, 'open', lambda path, **options: open(stat.name, **options), create=True):
+                # Its owner is still read from the machine, so the process is this test itself.
+                self.assertTrue(self.process_is_alive({'pid': os.getpid(), 'started': '987654'}))
+                self.assertFalse(self.process_is_alive({'pid': os.getpid(), 'started': '987655'}))
 
     def test_room_browser_measured_document_rect_keeps_actual_origin_at_both_densities(self):
         for dpr in (1,2):

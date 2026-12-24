@@ -42,10 +42,11 @@ impl KernelRuntimeState {
                 RemotePromptDispatchSettlement::Settled(prompt)
                     if prompt.status() == crate::session::PromptStatus::Cancelling =>
                 {
-                    self.finalize_remote_prompt_cancellation_and_advance(
+                    self.finalize_expected_remote_prompt_cancellation_and_advance(
                         &dispatch.session_id,
                         &dispatch.agent_id,
                         prompt.source_attachment_id(),
+                        Some(prompt.id()),
                     )?;
                 }
                 RemotePromptDispatchSettlement::Settled(_) => {
@@ -58,6 +59,7 @@ impl KernelRuntimeState {
                     let _ = self.owned.session_snapshot(&dispatch.session_id)?;
                 }
                 RemotePromptDispatchSettlement::Superseded
+                | RemotePromptDispatchSettlement::Stopping
                 | RemotePromptDispatchSettlement::Rejected(_) => {}
                 RemotePromptDispatchSettlement::BindingChanged(_) => {
                     return Err(DaemonError::LocalTransport {
@@ -116,6 +118,14 @@ impl KernelRuntimeState {
                 self.end_rejected_remote_dispatch(&dispatch, &settlement)
                     .await;
                 // The refusal stays this dispatch's result.
+                return result.map(|_| ());
+            }
+            (RemotePromptDispatchSettlement::Stopping, result) => {
+                self.end_stopped_remote_prompt(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &dispatch.prompt_id,
+                )?;
                 return result.map(|_| ());
             }
             (RemotePromptDispatchSettlement::Settled(_), Err(error)) => return Err(error),
@@ -320,6 +330,12 @@ pub(super) fn remote_dispatch_failure_outcome(
                 == super::remote_prompt_worker_submission_runtime::UNAVAILABLE_SLICE_OPERATION =>
         {
             return crate::provider::TurnOutcome::new(TurnOutcomeKind::Other, false, message);
+        }
+        DaemonError::LocalTransport { operation, message }
+            if *operation
+                == super::remote_prompt_stop_runtime::EARLIER_RUN_NOT_STOPPED_OPERATION =>
+        {
+            return crate::provider::TurnOutcome::new(TurnOutcomeKind::Network, true, message);
         }
         DaemonError::RemotePromptRejected { reason } => *reason,
         DaemonError::RelayTransport { code, .. } => match code.as_str() {

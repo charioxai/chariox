@@ -134,6 +134,8 @@ class UploadOwnershipTests(unittest.TestCase):
             bad_stat = Path(temporary) / "stat"
             bad_stat.write_text("42 (truncated")
             self.assertIsNone(store.parse_proc_stat_fields(bad_stat))
+            bad_stat.write_bytes(b"42 (a) \xff) S 7 8 9")
+            self.assertEqual(store.parse_proc_stat_fields(bad_stat), ["S", "7", "8", "9"])
             root = Path(temporary).resolve() / "uploads"
             with self.assertRaisesRegex(RuntimeError, "invalid upload store request"):
                 store.transact(root, "not-a-dict")

@@ -298,6 +298,7 @@ async fn a_leased_agents_deadline_cancels_its_running_turn_on_its_worker() {
             session.id(),
             child.id(),
             attachment.id(),
+            None,
         )
         .unwrap();
     runtime.tick_agent_deadlines(deadline_ms + 2).await.unwrap();

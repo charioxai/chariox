@@ -12,10 +12,22 @@ from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))
-from owned_process_signals import OwnedProcesses
+from owned_process_signals import OwnedProcesses, process_snapshot
 
 
 class RuntimeSignalTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'linux', 'process names come from /proc')
+    def test_snapshot_reads_past_a_process_name_that_is_not_utf8(self):
+        # The kernel cuts a name after 15 bytes, also in the middle of a character, and a program may set any bytes.
+        rename = "import sys;open('/proc/self/comm','wb').write(b'a) \\xff');print('named',flush=True);sys.stdin.read()"
+        child = subprocess.Popen([sys.executable, '-c', rename], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline(), 'named\n')
+            self.assertIn(b'\xff', pathlib.Path(f'/proc/{child.pid}/comm').read_bytes())
+            self.assertIn(child.pid, [row['pid'] for row in process_snapshot()])
+        finally:
+            child.communicate()
+
     def test_disappearing_record_is_already_removed(self):
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / 'owner.json'

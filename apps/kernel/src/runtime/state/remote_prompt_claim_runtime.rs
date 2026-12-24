@@ -13,10 +13,34 @@ pub(super) struct RemotePromptRecoveryClaimEntry {
     generation: u64,
     active_prompt_id: Option<String>,
     pending_dispatches: std::collections::VecDeque<crate::app::KernelRemotePromptDispatch>,
+    /// Rung when the home ends the claimed turn itself, so the claim's owner stops waiting for it.
+    ended: Arc<tokio::sync::Notify>,
 }
 
 pub(super) type RemotePromptRecoveryClaimStore =
     Arc<std::sync::Mutex<BTreeMap<(String, String), RemotePromptRecoveryClaimEntry>>>;
+
+pub(super) fn remote_prompt_ended_signal(
+    claims: &RemotePromptRecoveryClaimStore,
+    session_id: &str,
+    agent_id: &str,
+) -> Option<Arc<tokio::sync::Notify>> {
+    claims
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(session_id.to_string(), agent_id.to_string()))
+        .map(|entry| Arc::clone(&entry.ended))
+}
+
+pub(super) fn note_remote_prompt_ended(
+    claims: &RemotePromptRecoveryClaimStore,
+    session_id: &str,
+    agent_id: &str,
+) {
+    if let Some(ended) = remote_prompt_ended_signal(claims, session_id, agent_id) {
+        ended.notify_one();
+    }
+}
 
 // Projection drains retain their generation-only domain; recovery claims also own dispatch intent.
 pub(super) type RemotePromptProjectionDrainClaimStore =
@@ -279,6 +303,9 @@ impl KernelRuntimeState {
                 .is_some_and(|prompt| prompt.status() == crate::session::PromptStatus::Cancelling)
         {
             let prompt = active_prompt.as_ref().expect("checked above");
+            // The stop the person pressed before the restart ends the turn, whatever its worker
+            // answers and whatever is stored about its delivery.
+            self.end_stopped_remote_prompt_after_grace(session_id, agent_id, prompt.id());
             match prompt.durable_delivery_phase() {
                 Some(crate::session::DurablePromptDeliveryPhase::Accepted)
                     if delivery_phase
@@ -290,6 +317,7 @@ impl KernelRuntimeState {
                         session_id,
                         agent_id,
                         prompt.source_attachment_id(),
+                        Some(prompt.id()),
                     )?;
                     return Ok(true);
                 }
@@ -319,13 +347,22 @@ impl KernelRuntimeState {
                 }
                 Some(crate::session::DurablePromptDeliveryPhase::Dispatching) => {}
                 Some(crate::session::DurablePromptDeliveryPhase::Accepted) => {
-                    // Conflicting persisted phase evidence cannot prove the worker was untouched.
-                    // Keep cancellation held rather than settling or replaying this prompt.
+                    // Conflicting persisted phase evidence cannot prove the worker was untouched:
+                    // never replay this prompt, and have the worker asked to stop it.
+                    if let Some(binding) = agent.remote_execution() {
+                        self.open_worker_stop_obligation(
+                            session_id,
+                            agent_id,
+                            binding,
+                            prompt.id(),
+                            "",
+                        )?;
+                    }
                     return Ok(true);
                 }
                 None => {
                     // Older or incomplete state has no proof tying this cancellation to a worker
-                    // run. Keep the same prompt held; never redispatch or cancel a lease by guess.
+                    // run: never redispatch it. The worker is asked about exactly this prompt.
                     return Ok(true);
                 }
             }
@@ -824,10 +861,11 @@ impl KernelRuntimeState {
                 && prompt.durable_delivery_phase()
                     == Some(crate::session::DurablePromptDeliveryPhase::Accepted)
         }) {
-            self.finalize_remote_prompt_cancellation_and_advance(
+            self.finalize_expected_remote_prompt_cancellation_and_advance(
                 session_id,
                 agent_id,
                 prompt.source_attachment_id(),
+                Some(prompt.id()),
             )?;
             return Ok(false);
         }
@@ -1147,10 +1185,11 @@ impl KernelRuntimeState {
             if prompt.durable_delivery_phase()
                 == Some(crate::session::DurablePromptDeliveryPhase::Accepted)
             {
-                self.finalize_remote_prompt_cancellation_and_advance(
+                self.finalize_expected_remote_prompt_cancellation_and_advance(
                     session_id,
                     agent_id,
                     prompt.source_attachment_id(),
+                    Some(prompt.id()),
                 )?;
             }
             return Ok(None);
@@ -1334,8 +1373,22 @@ impl KernelRuntimeState {
         let mut attempt = 0_u32;
         loop {
             attempt = attempt.saturating_add(1);
-            tokio::time::sleep(remote_prompt_recovery_delay(attempt)).await;
-            match self.reconcile_remote_prompt_worker_receipt(dispatch).await {
+            let ask = async {
+                tokio::time::sleep(remote_prompt_recovery_delay(attempt)).await;
+                self.reconcile_remote_prompt_worker_receipt(dispatch).await
+            };
+            // Stop ends the turn at home; the next message must not wait for this answer.
+            let receipt = tokio::select! {
+                receipt = ask => receipt,
+                () = self.remote_prompt_ended(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &dispatch.prompt_id,
+                ) => Err(DaemonError::NoActivePrompt {
+                    session_id: dispatch.session_id.clone(),
+                }),
+            };
+            match receipt {
                 Ok(provider_run_id) => {
                     match self
                         .finish_remote_prompt_dispatch(dispatch.clone(), Ok(provider_run_id))
