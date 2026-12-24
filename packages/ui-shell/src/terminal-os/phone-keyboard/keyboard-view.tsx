@@ -1028,11 +1028,10 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     if (!hit) return
     const key = hit.key
 
-    try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* jsdom */ }
-    setPressedVisual(key.id)
-
     const view = event.currentTarget.ownerDocument.defaultView
     const kbdBottom = rootRef.current?.getBoundingClientRect().bottom || (gridRect ? gridRect.top + gridRect.height : 0)
+    try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* jsdom */ }
+    setPressedVisual(key.id)
     const state = {
       pointerId: event.pointerId,
       key,
@@ -1166,7 +1165,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
 
     const upward = p.startY - event.clientY
     const dx = Math.abs(event.clientX - p.startX)
-    if (p.didSwipeUp || (upward >= HOME_SWIPE_COMMIT_PX && upward > dx * HOME_SWIPE_RATIO)) {
+    if (p.didSwipeUp || (upward >= SWIPE_UP_CANCEL_PX && upward > dx * HOME_SWIPE_RATIO)) {
       if (p.startedAtBottom && upward >= HOME_SWIPE_COMMIT_PX && upward > dx * HOME_SWIPE_RATIO) {
         dispatchPhoneHome()
       }

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import "../test-dom.js"
 import assert from "node:assert/strict"
@@ -157,4 +158,12 @@ test("row 2249: swiping up from the bottom of the keyboard in Terminal goes home
   assert.deepEqual(typed, [], "bottom-padding home swipe types nothing")
   assert.equal(homeEvents, 2, "bottom-padding upward swipe requests home")
   assert.equal(kbd.hidden, true)
+
+  // A fast 30 px upward flick without intermediate pointermove still cancels typing at the same 24 px threshold.
+  await act(async () => { textarea.focus() })
+  assert.equal(kbd.hidden, false)
+  await fire(grid, "pointerdown", 180, 865)
+  await fire(grid, "pointerup", 182, 835)
+  assert.deepEqual(typed, [], "fast 30 px upward flick without pointermove cancels typing")
+  assert.equal(homeEvents, 2, "short 30 px flick cancels typing without triggering home")
 })
