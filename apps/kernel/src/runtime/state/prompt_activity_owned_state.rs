@@ -289,6 +289,16 @@ impl KernelRuntimeOwnedState {
                     continue;
                 }
             }
+            // Row 1788: who steered was told of the refusal and still has the message. Sent from
+            // the queue, it can already run as the next turn under the same id: this result is
+            // not that turn's and must not end it.
+            if matches!(
+                &finished.result,
+                Err(DaemonError::ProviderPromptSteerRejected { .. }
+                    | DaemonError::OpenCodeSteerConflict)
+            ) {
+                continue;
+            }
             if let Err(error) = &finished.result {
                 if self
                     .provider_store
