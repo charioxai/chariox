@@ -161,6 +161,30 @@ impl Desk {
         );
     }
 
+    /// A row the history observer takes from the provider's own transcript while `turn` runs.
+    fn imported(
+        &self,
+        kind: crate::history::SessionHistoryEntryKind,
+        turn: &str,
+        item: &str,
+        text: &str,
+    ) {
+        self.write(
+            SessionHistoryEntry::external_provider_observed(
+                &self.session,
+                Some(&self.run),
+                &self.agent,
+                kind,
+                text,
+                "claude",
+                "thread",
+                Some(item.into()),
+                None,
+            ),
+            turn,
+        );
+    }
+
     /// The turn of `prompt` as the agent writes it: a thought, a tool call, then `text`.
     fn turn(&self, prompt: &str, text: &str) {
         self.message(
@@ -206,6 +230,28 @@ impl Desk {
                 now: crate::session::unix_epoch_ms(),
             })
             .unwrap();
+    }
+
+    /// Other work fills the agent's queue, up to its limit.
+    fn fill_queue(&self, agent: &str) {
+        let prompts = &self.runtime.owned.prompt_state_owner;
+        let session = self.runtime.owned.session_snapshot(&self.session).unwrap();
+        for number in 0..=crate::runtime::prompt_state::PROMPT_QUEUE_LIMIT {
+            let other = crate::session::PromptQueueItem::new(
+                format!("other-{number}"),
+                "attachment-other",
+                agent,
+                "other work",
+                crate::session::PromptStatus::Queued,
+            );
+            if prompts
+                .submit_prepared_prompt(&session, other, true)
+                .is_err()
+            {
+                return;
+            }
+        }
+        panic!("the queue has a limit");
     }
 
     fn settle(&self, prompt: &str) {
@@ -415,6 +461,121 @@ async fn an_answer_that_comes_late_still_reaches_its_visitor() {
         page.turns[0].finished_at_ms >= Some(begun + 20),
         "the time worked lasts until the last piece of the answer"
     );
+}
+
+#[tokio::test]
+async fn an_answer_imported_again_into_a_later_turn_stays_with_its_own_sender() {
+    use crate::history::SessionHistoryEntryKind::ProviderOutput;
+    let desk = Desk::open(AgentTriggerBusyPolicy::Queue).await;
+    desk.turn(&desk.owner_prompt, "OWNER-ANSWER");
+    // Two programs: they share the trigger's agent, whoever else has one of their own.
+    let (adas, _, ada) = desk.send(None, "ada-one").await;
+    let (bens, _, ben) = desk.send(None, "ben-one").await;
+    desk.begin(&adas);
+    desk.turn(&adas, "ADA-ANSWER");
+    desk.settle(&adas);
+    desk.begin(&bens);
+    desk.message(format!("prompt:{bens}"), &bens, "ben-one");
+    let own = format!("claude:{}:message:msg_3:text:0:assistant", desk.run);
+    desk.output(TerminalOutputKind::ProviderOutput, &bens, &own, "For ");
+    // Claude's transcript names the same answers by ids of its own.
+    for (item, text) in [
+        ("6f1c0d9e-0001-4c51-9d5e-000000000001", "OWNER-ANSWER"),
+        ("assistant-msg_2-0", "ADA-ANSWER"),
+        ("assistant-msg_3-0", "For Ben."),
+    ] {
+        desk.imported(ProviderOutput, &bens, item, text);
+    }
+    desk.output(TerminalOutputKind::ProviderOutput, &bens, &own, "Ben.");
+    desk.settle(&bens);
+    assert_eq!(
+        texts(&desk.page(Some(&ben), None).await),
+        [answered("ben-one", &["For Ben."])]
+    );
+    assert_eq!(
+        desk.reply(&ben, &bens).await.unwrap(),
+        AgentTriggerReply::Completed {
+            text: "For Ben.".into()
+        }
+    );
+    assert_eq!(
+        texts(&desk.page(Some(&ada), None).await),
+        [answered("ada-one", &["ADA-ANSWER"])]
+    );
+}
+
+#[tokio::test]
+async fn an_answer_goes_on_for_its_visitor_after_the_kernel_restarted() {
+    use crate::history::SessionHistoryEntryKind::UserPrompt;
+    let desk = Desk::open(AgentTriggerBusyPolicy::Queue).await;
+    let ada = desk.visitor(None);
+    let (request, ..) = desk.send(Some(&ada), "ada-one").await;
+    desk.begin(&request);
+    desk.turn(&request, "Room 12 ");
+    for life in 1..=2 {
+        desk.imported(
+            UserPrompt,
+            &request,
+            &format!("recovery-{life}"),
+            &format!(
+                "[Chariox recovery operation chariox-recovery:{request}:{life}] Continue the active task."
+            ),
+        );
+    }
+    let answer = |key: &str, text: &str| {
+        desk.output(TerminalOutputKind::ProviderOutput, &request, key, text);
+    };
+    answer("answer-resumed", "is free.");
+    // What somebody typed into the provider's own window is a turn of its own.
+    desk.imported(
+        UserPrompt,
+        &request,
+        "typed",
+        "OWNER-TYPED what does room 9 cost?",
+    );
+    answer("answer-typed", "OWNER-ANSWER room 9");
+    desk.settle(&request);
+    let page = desk.page(Some(&ada), None).await;
+    assert_eq!(
+        texts(&page),
+        [answered("ada-one", &["Room 12 ", "is free."])]
+    );
+    assert_eq!(
+        desk.reply(&ada, &request).await.unwrap(),
+        AgentTriggerReply::Completed {
+            text: "Room 12 is free.".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_message_the_queue_refuses_is_no_request_of_the_visitor() {
+    let desk = Desk::open(AgentTriggerBusyPolicy::Queue).await;
+    let ada = desk.visitor(None);
+    desk.send(Some(&ada), "ada-taken").await;
+    desk.fill_queue(&desk.agent);
+    let refused = desk
+        .runtime
+        .invoke_agent_trigger(
+            InvokeAgentTriggerRequest {
+                session_id: desk.session.clone(),
+                trigger_id: desk.trigger.clone(),
+                input: serde_json::json!({ "prompt": "ada-refused" }),
+                http: None,
+                visitor: Some(ada.clone()),
+            },
+            "local",
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("overloaded"), "{refused}");
+    let page = desk.page(Some(&ada), None).await;
+    let asked: Vec<_> = page
+        .turns
+        .iter()
+        .map(|turn| &turn.input["prompt"])
+        .collect();
+    assert_eq!(asked, ["ada-taken"]);
 }
 
 #[tokio::test]
