@@ -90,16 +90,44 @@ impl KernelRuntimeState {
             let agent_for_launch = attempt.agent_id.to_owned();
             let prompt_for_launch = active_prompt.clone();
             let tried_for_launch = tried.clone();
-            let launched = self
-                .retry_process_retirement(move |app| {
-                    app.launch_turn_substitute_run(
-                        &session_for_launch,
-                        &agent_for_launch,
-                        &prompt_for_launch,
-                        tried_for_launch.clone(),
+            let launched = async {
+                let (started, fresh_context) = self
+                    .retry_process_retirement(move |app| {
+                        app.start_turn_substitute_run(
+                            &session_for_launch,
+                            &agent_for_launch,
+                            &prompt_for_launch,
+                            tried_for_launch.clone(),
+                        )
+                    })
+                    .await?;
+                let provider_run_id = self.finish_prompt_provider_start(started).await?;
+                self.with_app_side_effect(|app| {
+                    app.bind_turn_substitute_run(
+                        session_id,
+                        attempt.agent_id,
+                        active_prompt,
+                        fresh_context,
+                        provider_run_id,
                     )
                 })
-                .await;
+                .await
+            }
+            .await;
+            // The start can take minutes, and the person can stop the turn meanwhile.
+            let session = self.owned.session_store.get_session(session_id)?;
+            match self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, attempt.agent_id)
+                .filter(|current| current.id() == active_prompt.id())
+            {
+                None => return Ok(SubstituteRerun::Started),
+                Some(current) if current.status() == crate::session::PromptStatus::Cancelling => {
+                    return Ok(SubstituteRerun::Exhausted)
+                }
+                Some(_) => {}
+            }
             let error = match launched {
                 Ok(provider_run_id) => {
                     // The failed attempt's turn tracking ends here; the turn

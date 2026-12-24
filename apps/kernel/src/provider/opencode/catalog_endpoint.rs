@@ -171,6 +171,11 @@ pub(crate) fn ensure_opencode_account_endpoint(
                 )
                 .with_owner_user_id(&owner_user_id)
                 .with_provider_account_env(environment);
+                let notes = super::settings_folder::hold_settings_folders(
+                    &request.provider_account_env,
+                    None,
+                    super::settings_folder::noted_folders_path(),
+                );
                 let launch = super::plan_opencode_catalog_launch(&request)?;
                 let explicit_endpoint = launch.structured_endpoint.clone();
                 let startup = OpenCodeCatalogStartup {
@@ -220,6 +225,7 @@ pub(crate) fn ensure_opencode_account_endpoint(
                         Some(capture_announced_opencode_endpoint(&mut endpoint.child));
                 }
                 endpoint.opencode_startup = Some(startup);
+                endpoint.opencode_notes = Some(notes);
                 Ok(endpoint)
             },
         )

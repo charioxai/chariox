@@ -20,6 +20,7 @@ pub(super) struct ManagedAccountEndpoint {
     pending_login: std::sync::Weak<()>,
     last_used: Instant,
     pub opencode_startup: Option<super::opencode::OpenCodeCatalogStartup>,
+    pub opencode_notes: Option<super::opencode::SettingsFolderNotes>,
     pub announced_endpoint: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 }
 
@@ -49,6 +50,7 @@ impl ManagedAccountEndpoint {
             pending_login: Default::default(),
             last_used: Instant::now(),
             opencode_startup: None,
+            opencode_notes: None,
             announced_endpoint: None,
         })
     }

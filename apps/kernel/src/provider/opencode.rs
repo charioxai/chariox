@@ -31,8 +31,10 @@ pub(crate) use discovery::{
     apply_opencode_discovery_environment, isolate_opencode_discovery_configuration,
     OpenCodeDiscoveryConfigDirectory,
 };
+pub use settings_folder::take_back_left_opencode_notes;
 pub(crate) use settings_folder::{
-    opencode_install_pending, opencode_install_running, opencode_tools_lack_their_package,
+    hold_opencode_settings_folders, opencode_install_pending, opencode_install_running,
+    opencode_tools_name_their_missing_package, SettingsFolderNotes,
 };
 
 const OPENCODE_ENV_OVERRIDE: &str = "CHARIOX_OPENCODE_BIN";
@@ -163,10 +165,6 @@ fn plan_opencode_request_with_port(
     let base_url = (port > 0).then(|| format!("http://127.0.0.1:{port}"));
     let mut environment = runtime_mcp_env(Some(request))?;
     environment.extend(request.provider_account_env.clone());
-    settings_folder::settle_settings_folders(
-        &request.provider_account_env,
-        request.working_directory.as_deref(),
-    );
     request
         .provider_cli_env
         .apply_to_process_env(&mut environment, request.working_directory.as_deref());

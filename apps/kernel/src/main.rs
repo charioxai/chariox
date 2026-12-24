@@ -386,6 +386,7 @@ async fn async_main(
             None
         }
     };
+    chariox_kernel::provider::take_back_left_opencode_notes();
     let bootstrap_started = Instant::now();
     let app = DaemonApp::bootstrap(config)?;
     chariox_kernel::logging::info_with_fields(

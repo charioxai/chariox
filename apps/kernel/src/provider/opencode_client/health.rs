@@ -11,6 +11,7 @@ use super::OpenCodeClient;
 /// 200 s were measured on a fast machine.
 const INSTALL_LIMIT: Duration = Duration::from_secs(15 * 60);
 const INSTALL_STARTS_WITHIN: Duration = Duration::from_secs(20);
+const TOOLS_LOAD_WITHIN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize)]
 struct OpenCodeHealth {
@@ -62,6 +63,15 @@ impl OpenCodeClient {
             std::thread::sleep(Duration::from_secs(1));
         }
         Ok(())
+    }
+
+    /// OpenCode answers this question by loading the person's own tools, as it does for a message.
+    /// It works without a plugin that does not load, but not without a tool.
+    pub(crate) fn tools_fail_to_load(&self) -> bool {
+        matches!(
+            self.send_request_once("GET", "/experimental/tool/ids", None, TOOLS_LOAD_WITHIN),
+            Ok((500, _))
+        )
     }
 
     /// MP-08 / MP-10 / MP-11: /global/health identifies the running official server.

@@ -91,12 +91,7 @@ pub(crate) fn initialize_opencode_runtime(
             || crate::provider::opencode_install_running(run),
         )?;
     }
-    if crate::provider::opencode_tools_lack_their_package(run) {
-        return Err(DaemonError::LocalTransport {
-            operation: "start OpenCode",
-            message: "OpenCode could not install the package that your own OpenCode tools or plugins need. Check this machine's internet connection, then send the message again.".into(),
-        });
-    }
+    refuse_tools_without_their_package(run, &client)?;
     ensure_configured_mcp_servers_connected(run, &client)?;
 
     let selection = resolve_initial_selection(run, &client)?;
@@ -814,6 +809,22 @@ fn resolve_initial_selection(
     Ok(OpenCodeRunSelection { model, variant })
 }
 
+/// With such a tool OpenCode answers no message. A start that ends here tries the install again.
+fn refuse_tools_without_their_package(
+    run: &RuntimeProviderRun,
+    client: &OpenCodeClient,
+) -> Result<(), DaemonError> {
+    if crate::provider::opencode_tools_name_their_missing_package(run)
+        && client.tools_fail_to_load()
+    {
+        return Err(DaemonError::LocalTransport {
+            operation: "start OpenCode",
+            message: "OpenCode could not install the package that your own OpenCode tools need. Check this machine's internet connection, then send the message again.".into(),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -836,6 +847,66 @@ mod tests {
         AgentEndpointMode, LaunchProviderRequest, OpenCodeEventSubscription, ProviderLaunchResult,
         RuntimeProviderRun,
     };
+
+    /// Offline, a tool that imports only a type works in OpenCode, one that needs the package
+    /// does not: OpenCode answers its tool list with 200 or 500.
+    #[test]
+    fn only_a_tool_opencode_cannot_load_ends_the_start() {
+        let root = crate::test_support::TestTempDir::new("opencode-tool-without-package");
+        let tools = root.path().join("opencode/tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(
+            tools.join("own.ts"),
+            r#"import type { ToolDefinition } from "@opencode-ai/plugin""#,
+        )
+        .unwrap();
+        let run = RuntimeProviderRun::new(
+            "run",
+            &LaunchProviderRequest::new("s", "opencode", "opencode", "default", "m"),
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "opencode".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: BTreeMap::from([(
+                    "XDG_CONFIG_HOME".into(),
+                    root.path().display().to_string(),
+                )]),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        let refused = |status: &'static str| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let size = stream.read(&mut request).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+                )
+                .unwrap();
+                String::from_utf8_lossy(&request[..size]).into_owned()
+            });
+            let client = super::OpenCodeClient::new("run", &url).unwrap();
+            let result = super::refuse_tools_without_their_package(&run, &client);
+            assert!(server
+                .join()
+                .unwrap()
+                .starts_with("GET /experimental/tool/ids "));
+            result.map_err(|error| error.to_string())
+        };
+        assert_eq!(refused("200 OK"), Ok(()));
+        let sentence = refused("500 Internal Server Error").unwrap_err();
+        assert!(
+            sentence.contains("could not install the package"),
+            "{sentence}"
+        );
+    }
 
     fn message(provider_id: &str, model_id: &str, variant: &str) -> OpenCodeMessage {
         serde_json::from_value(json!({

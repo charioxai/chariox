@@ -4,13 +4,16 @@
 //! the kernel ends a silent server sooner, so the install never ended and the next start began
 //! it again. Only the tools and plugins a person keeps in a folder need the package.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 const PACKAGE: &str = "@opencode-ai/plugin";
 const LOCK_FILE: &str = "package-lock.json";
 const LOCK_IS_LEFT_BEHIND: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+static NOTE_CHANGES: Mutex<()> = Mutex::new(());
 const TOOL_FOLDERS: [&str; 4] = ["plugin", "plugins", "tool", "tools"];
 /// What OpenCode reads to see that nothing has to be installed. The name says who wrote it.
 const NOTHING_TO_INSTALL: &str = r#"{
@@ -20,21 +23,130 @@ const NOTHING_TO_INSTALL: &str = r#"{
 }
 "#;
 
-/// Before a start: notes in each folder that holds no tools or plugins that nothing has to be
-/// installed, and takes the note back once there are some. A folder that cannot be prepared does
-/// not stop the start: OpenCode then does what it does by itself.
-pub(super) fn settle_settings_folders(
-    environment: &BTreeMap<String, String>,
-    working_directory: Option<&Path>,
-) {
-    for folder in settings_folders(environment, working_directory) {
-        if let Err(error) = settle(&folder) {
-            crate::logging::warn_with_fields(
-                "daemon.provider.opencode",
-                "could not prepare the OpenCode settings folder",
-                serde_json::json!({ "folder": folder, "error": error.to_string() }),
+/// The notes one OpenCode server relies on: it reads them again whenever it loads its settings.
+/// They leave with the last server that uses the folder, so that an OpenCode started outside
+/// Chariox finds the person's folder as it was. The file lock counts the servers, also those of
+/// other kernels, and ends with a kernel that crashes.
+#[derive(Debug)]
+pub(crate) struct SettingsFolderNotes {
+    held: Vec<(PathBuf, File)>,
+    list: PathBuf,
+}
+
+impl Drop for SettingsFolderNotes {
+    fn drop(&mut self) {
+        let _changes = NOTE_CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        for (folder, note) in self.held.drain(..) {
+            let taken_back = fs2::FileExt::unlock(&note).and_then(|()| take_back(&folder));
+            warn_unless_ok(
+                &folder,
+                taken_back.and_then(|gone| {
+                    if gone {
+                        list_note(&self.list, &folder, false)
+                    } else {
+                        Ok(())
+                    }
+                }),
             );
         }
+    }
+}
+
+/// Before a server starts: notes in each folder that holds no tools or plugins that nothing has
+/// to be installed, and takes the note back once there are some. A folder that cannot be prepared
+/// does not stop the start: OpenCode then does what it does by itself.
+pub(super) fn hold_settings_folders(
+    environment: &BTreeMap<String, String>,
+    working_directory: Option<&Path>,
+    list: PathBuf,
+) -> SettingsFolderNotes {
+    let _changes = NOTE_CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut held = Vec::new();
+    for folder in settings_folders(environment, working_directory) {
+        match hold(&folder, &list) {
+            Ok(Some(note)) => held.push((folder, note)),
+            Ok(None) => {}
+            Err(error) => warn_unless_ok(&folder, Err(error)),
+        }
+    }
+    SettingsFolderNotes { held, list }
+}
+
+/// [`hold_settings_folders`] for the process of `run`, which starts with `environment`.
+pub(crate) fn hold_opencode_settings_folders(
+    run: &crate::provider::RuntimeProviderRun,
+    environment: &BTreeMap<String, String>,
+) -> Option<SettingsFolderNotes> {
+    (run.adapter_key() == "opencode").then(|| {
+        if run.read_only_discovery() {
+            hold_settings_folders(environment, None, noted_folders_path())
+        } else {
+            hold_settings_folders(
+                &crate::provider::provider_account_environment_on_kernel(run),
+                run.working_directory().map(PathBuf::as_path),
+                noted_folders_path(),
+            )
+        }
+    })
+}
+
+/// When the kernel starts: takes back the notes a kernel that ended without its clean-up left.
+pub fn take_back_left_opencode_notes() {
+    take_back_listed(&noted_folders_path());
+}
+
+fn take_back_listed(list: &Path) {
+    let _changes = NOTE_CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+    for folder in listed_folders(list) {
+        warn_unless_ok(
+            &folder,
+            take_back(&folder).and_then(|gone| {
+                if gone {
+                    list_note(list, &folder, false)
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+}
+
+pub(super) fn noted_folders_path() -> PathBuf {
+    crate::config::default_state_dir().join("opencode-noted-folders.json")
+}
+
+fn listed_folders(list: &Path) -> BTreeSet<PathBuf> {
+    std::fs::read(list)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn list_note(list: &Path, folder: &Path, noted: bool) -> io::Result<()> {
+    let mut folders = listed_folders(list);
+    let changed = if noted {
+        folders.insert(folder.to_path_buf())
+    } else {
+        folders.remove(folder)
+    };
+    if !changed {
+        return Ok(());
+    }
+    if let Some(parent) = list.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let next = list.with_extension("next");
+    std::fs::write(&next, serde_json::to_vec(&folders)?)?;
+    std::fs::rename(next, list)
+}
+
+fn warn_unless_ok(folder: &Path, result: io::Result<()>) {
+    if let Err(error) = result {
+        crate::logging::warn_with_fields(
+            "daemon.provider.opencode",
+            "could not prepare or restore the OpenCode settings folder",
+            serde_json::json!({ "folder": folder, "error": error.to_string() }),
+        );
     }
 }
 
@@ -68,10 +180,12 @@ fn holds_lock(locks: &Path) -> bool {
     })
 }
 
-/// Whether a tool or plugin of this run names the package that is not there. OpenCode answers no
-/// message then; without such a file it works, also when the install failed.
-pub(crate) fn opencode_tools_lack_their_package(run: &crate::provider::RuntimeProviderRun) -> bool {
-    pending_folders_of(run).any(|folder| tools_lack_package(&folder))
+/// Whether a tool of this run names the package that is not there. That can be a type or a
+/// comment, which OpenCode does not need: only OpenCode knows whether the tool loads.
+pub(crate) fn opencode_tools_name_their_missing_package(
+    run: &crate::provider::RuntimeProviderRun,
+) -> bool {
+    pending_folders_of(run).any(|folder| tools_name_missing_package(&folder))
 }
 
 fn pending_folders_of(run: &crate::provider::RuntimeProviderRun) -> impl Iterator<Item = PathBuf> {
@@ -89,19 +203,20 @@ fn pending_folders_of(run: &crate::provider::RuntimeProviderRun) -> impl Iterato
 /// OpenCode installs nothing into a folder it cannot write to.
 fn lacks_package(folder: &Path) -> bool {
     needs_package(folder).unwrap_or(false)
-        && !installed(folder)
+        // A note from before the person added a tool is no install.
+        && (is_noted(folder).unwrap_or(false) || !installed(folder))
         && !folder
             .metadata()
             .is_ok_and(|folder| folder.permissions().readonly())
 }
 
-fn tools_lack_package(folder: &Path) -> bool {
+fn tools_name_missing_package(folder: &Path) -> bool {
     // A tool also finds the package in a folder above its own.
     let found = folder
         .ancestors()
         .any(|folder| folder.join("node_modules").join(PACKAGE).is_dir());
     !found
-        && TOOL_FOLDERS
+        && ["tool", "tools"]
             .iter()
             .filter_map(|name| std::fs::read_dir(folder.join(name)).ok())
             .flatten()
@@ -166,22 +281,71 @@ fn settings_folders(
     folders
 }
 
-fn settle(folder: &Path) -> io::Result<()> {
+fn is_noted(folder: &Path) -> io::Result<bool> {
+    match std::fs::read_to_string(folder.join(LOCK_FILE)) {
+        // Any other text is a real install, or a file of the person's own.
+        Ok(text) => Ok(text == NOTHING_TO_INSTALL),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The locked note of a folder in which nothing has to be installed.
+fn hold(folder: &Path, list: &Path) -> io::Result<Option<File>> {
     let lock = folder.join(LOCK_FILE);
-    let noted = match std::fs::read_to_string(&lock) {
-        Ok(text) if text == NOTHING_TO_INSTALL => true,
-        // A real install, or a file of the person's own.
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
-    };
-    match (needs_package(folder)?, noted) {
-        (true, true) => std::fs::remove_file(&lock),
-        (false, false) => {
-            std::fs::create_dir_all(folder.join("node_modules"))?;
-            std::fs::write(&lock, NOTHING_TO_INSTALL)
+    if needs_package(folder)? {
+        if is_noted(folder)? {
+            std::fs::remove_file(&lock)?;
         }
-        (true, false) | (false, true) => Ok(()),
+        return Ok(None);
+    }
+    // Another kernel can take its note back between two of these steps.
+    for _ in 0..3 {
+        if !is_noted(folder)? {
+            if lock.try_exists()? {
+                return Ok(None);
+            }
+            list_note(list, folder, true)?;
+            std::fs::create_dir_all(folder.join("node_modules"))?;
+            std::fs::write(&lock, NOTHING_TO_INSTALL)?;
+        }
+        let note = File::open(&lock)?;
+        fs2::FileExt::lock_shared(&note)?;
+        if is_noted(folder)? {
+            return Ok(Some(note));
+        }
+    }
+    Err(io::Error::other(
+        "another program keeps changing the folder",
+    ))
+}
+
+/// Whether the note is gone: it stays while a server uses it.
+fn take_back(folder: &Path) -> io::Result<bool> {
+    if !is_noted(folder)? {
+        return Ok(true);
+    }
+    let lock = folder.join(LOCK_FILE);
+    let note = File::open(&lock)?;
+    if let Err(error) = fs2::FileExt::try_lock_exclusive(&note) {
+        return if error.kind() == fs2::lock_contended_error().kind() {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    std::fs::remove_file(&lock)?;
+    // Only the empty folder that came with the note goes.
+    match std::fs::remove_dir(folder.join("node_modules")) {
+        Err(error)
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Err(error)
+        }
+        _ => Ok(true),
     }
 }
 
@@ -276,7 +440,8 @@ mod tests {
         ]
         .map(|folder| root.join(folder));
 
-        settle_settings_folders(&environment, Some(&work));
+        let hold = || hold_settings_folders(&environment, Some(&work), root.join("state/list"));
+        let _before_the_tool = hold();
         for folder in &folders {
             assert!(noted(folder) && installed(folder), "{}", folder.display());
         }
@@ -285,10 +450,14 @@ mod tests {
         let changed = &folders[0];
         std::fs::create_dir(changed.join("tools")).unwrap();
         std::fs::write(changed.join("tools/build.ts"), "export {}").unwrap();
-        settle_settings_folders(&environment, Some(&work));
+        assert!(
+            install_pending(&environment, Some(&work)),
+            "the note of the running server is no install"
+        );
+        let _with_the_tool = hold();
         assert!(!changed.join(LOCK_FILE).exists() && !installed(changed));
         assert!(
-            !tools_lack_package(changed),
+            !tools_name_missing_package(changed),
             "this tool works without the package"
         );
         std::fs::write(
@@ -296,10 +465,13 @@ mod tests {
             r#"import { tool } from "@opencode-ai/plugin""#,
         )
         .unwrap();
-        assert!(tools_lack_package(changed));
+        assert!(tools_name_missing_package(changed));
         let above = root.join("config/node_modules").join(PACKAGE);
         std::fs::create_dir_all(&above).unwrap();
-        assert!(!tools_lack_package(changed), "found in a folder above");
+        assert!(
+            !tools_name_missing_package(changed),
+            "found in a folder above"
+        );
         std::fs::remove_dir(&above).unwrap();
         assert!(install_pending(&environment, Some(&work)));
         assert!(noted(&folders[1]));
@@ -309,8 +481,46 @@ mod tests {
             r#"{"plugin":["./own.ts"]}"#,
         )
         .unwrap();
-        settle_settings_folders(&environment, Some(&work));
+        let _with_the_plugin = hold();
         assert!(!folders[1].join(LOCK_FILE).exists());
+    }
+
+    #[test]
+    fn a_folder_is_as_before_once_no_server_uses_it() {
+        let root = TestTempDir::new("opencode-settings-folder-left");
+        let list = root.path().join("state/list");
+        let environment = environment(root.path());
+        let folder = root.path().join("config/opencode");
+        let files = |folder: &Path| std::fs::read_dir(folder).unwrap().count();
+        let hold = || hold_settings_folders(&environment, None, list.clone());
+
+        let (first, second) = (hold(), hold());
+        assert!(noted(&folder));
+        assert!(listed_folders(&list).contains(&folder));
+        drop(first);
+        assert!(noted(&folder), "the second server still runs");
+        take_back_listed(&list);
+        assert!(noted(&folder), "a kernel that starts beside it");
+        drop(second);
+        assert_eq!(files(&folder), 0);
+        assert!(listed_folders(&list).is_empty());
+
+        // The kernel ended without its clean-up: the system drops its file locks.
+        let mut crashed = hold();
+        crashed.held.clear();
+        drop(crashed);
+        assert!(noted(&folder));
+        take_back_listed(&list);
+        assert_eq!(files(&folder), 0);
+        assert!(listed_folders(&list).is_empty());
+
+        // What the person or OpenCode put there meanwhile stays.
+        let running = hold();
+        std::fs::write(folder.join(LOCK_FILE), r#"{"packages":{}}"#).unwrap();
+        std::fs::create_dir(folder.join("node_modules/own")).unwrap();
+        drop(running);
+        assert_eq!(files(&folder), 2);
+        assert!(folder.join("node_modules/own").is_dir());
     }
 
     #[test]
@@ -328,8 +538,9 @@ mod tests {
         )
         .unwrap();
 
-        settle(&own_lock).unwrap();
-        settle(&declared).unwrap();
+        let list = root.path().join("list");
+        assert!(hold(&own_lock, &list).unwrap().is_none());
+        assert!(hold(&declared, &list).unwrap().is_none());
 
         assert_eq!(
             std::fs::read_to_string(own_lock.join(LOCK_FILE)).unwrap(),

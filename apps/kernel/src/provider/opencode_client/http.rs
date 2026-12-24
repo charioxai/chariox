@@ -169,7 +169,7 @@ impl OpenCodeClient {
         }
     }
 
-    fn send_request_once(
+    pub(super) fn send_request_once(
         &self,
         method: &'static str,
         path: &str,
@@ -210,7 +210,7 @@ impl OpenCodeClient {
 }
 
 #[derive(Debug)]
-struct OpenCodeHttpFailure {
+pub(super) struct OpenCodeHttpFailure {
     message: String,
     io_kind: Option<ErrorKind>,
 }

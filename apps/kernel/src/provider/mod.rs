@@ -224,13 +224,17 @@ pub(crate) use mcp_proxy::{
 pub(crate) use opencode::OPENCODE_CATALOG_START;
 pub(crate) use opencode::{
     apply_opencode_discovery_environment, ensure_opencode_account_endpoint,
-    get_cached_opencode_skills, invalidate_opencode_account_endpoint,
-    isolate_opencode_discovery_configuration, load_or_fetch_opencode_catalog,
-    opencode_cache_profile_generation, opencode_install_pending, opencode_install_running,
-    opencode_tools_lack_their_package, shutdown_opencode_account_endpoints,
-    store_cached_opencode_skills, CachedOpenCodeSkills, OpenCodeDiscoveryConfigDirectory,
+    get_cached_opencode_skills, hold_opencode_settings_folders,
+    invalidate_opencode_account_endpoint, isolate_opencode_discovery_configuration,
+    load_or_fetch_opencode_catalog, opencode_cache_profile_generation, opencode_install_pending,
+    opencode_install_running, opencode_tools_name_their_missing_package,
+    shutdown_opencode_account_endpoints, store_cached_opencode_skills, CachedOpenCodeSkills,
+    OpenCodeDiscoveryConfigDirectory, SettingsFolderNotes,
 };
-pub use opencode::{opencode_catalog_endpoint, plan_opencode_launch, resolve_opencode_executable};
+pub use opencode::{
+    opencode_catalog_endpoint, plan_opencode_launch, resolve_opencode_executable,
+    take_back_left_opencode_notes,
+};
 #[cfg(test)]
 pub(crate) use opencode_client::fake_server::{FakeOpenCodeServer, PromptReply};
 pub(crate) use opencode_client::opencode_listing_is_stale;

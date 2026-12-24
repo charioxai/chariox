@@ -1271,6 +1271,61 @@ async fn sudo_cached_mcp_catalog_and_owner_authority() {
         .is_ok_and(|result| result.ok));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sudo_waiting_for_its_provider_leaves_the_app_to_other_agents() {
+    let f = fixture();
+    let agent_id = f.request.target_agent_id.clone().unwrap();
+    f.app
+        .lock()
+        .await
+        .end_agent_provider_run(&f.request.session_id, &agent_id)
+        .unwrap();
+    let hold = crate::provider::ProviderInitializationHold::install(
+        &agent_id,
+        std::time::Duration::from_secs(5),
+    );
+    let (state, request) = (f.state.clone(), f.request.clone());
+    let task = tokio::spawn(async move {
+        state
+            .submit_sudo_prompt(request, "local", "sudo-terminal")
+            .await
+    });
+    let prompt = popup(&f.state).await;
+    f.state
+        .answer_terminal_runtime_interaction(
+            &prompt.session_id,
+            &prompt.interaction_id,
+            "approve",
+            None,
+            Some("local"),
+            Some(&ApprovalPasskey::new(PASSKEY)),
+            None,
+            Some(KernelConnectionClass::Terminal),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        f.state
+            .another_agent_starts_during(&hold, &f.request.session_id)
+            .await
+    );
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        LocalDaemonResponse::PromptSubmitted {
+            outcome: PromptSubmissionOutcome::Started { .. },
+            ..
+        }
+    ));
+    f.state
+        .revoke_sudo(
+            Some("local"),
+            Some(&prompt.interaction_id),
+            "fixture_cleanup",
+        )
+        .unwrap();
+}
+
 #[tokio::test]
 async fn sudo_fresh_popup_starts_one_separate_turn_through_normal_admission() {
     let f = fixture();

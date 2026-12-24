@@ -614,6 +614,38 @@ impl KernelRuntimeState {
         .unwrap_or_else(|error| Err(handshake_failed(error)))
     }
 
+    /// Whether another agent of the Room gets its provider while the handshake `hold` holds is
+    /// still waiting, as during OpenCode's install. Ends the hold.
+    #[cfg(test)]
+    pub(super) async fn another_agent_starts_during(
+        &self,
+        hold: &crate::provider::ProviderInitializationHold,
+        session_id: &str,
+    ) -> bool {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !hold.entered() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first agent's start should reach its handshake");
+        let started = self
+            .with_app_side_effect(|app| {
+                let other = crate::app::KernelSessionService::new(app).spawn_agent(
+                    crate::agent::CreateAgentRequest::new(session_id, "dev-stub"),
+                )?;
+                app.start_prompt_provider_run_for_agent(session_id, other.id())
+            })
+            .await
+            .expect("the second agent's provider should start");
+        self.finish_prompt_provider_start(started)
+            .await
+            .expect("the second agent's provider should be ready");
+        let during = hold.holding();
+        hold.release();
+        during
+    }
+
     /// Runs on a blocking thread; refused once the kernel stops (see the store's).
     pub(crate) fn initialize_provider_runtime_binding(
         &self,

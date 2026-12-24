@@ -407,19 +407,22 @@ impl KernelRuntimeState {
         // usable until admission installs the exact prompt and run identity.
         // A leased agent launches on its worker through the leased dispatch.
         if !leased {
-            self.with_app_side_effect(|app| {
-                if !self
-                    .owned
-                    .sudo_turns
-                    .lock()
-                    .expect("access state poisoned")
-                    .contains_key(&entry.entry_id)
-                {
-                    return Err(error("queued sudo was revoked"));
-                }
-                app.ensure_prompt_provider_run_for_agent(&entry.session_id, &entry.agent_id)
-            })
-            .await?;
+            let started = self
+                .with_app_side_effect(|app| {
+                    if !self
+                        .owned
+                        .sudo_turns
+                        .lock()
+                        .expect("access state poisoned")
+                        .contains_key(&entry.entry_id)
+                    {
+                        return Err(error("queued sudo was revoked"));
+                    }
+                    app.start_prompt_provider_run_for_agent(&entry.session_id, &entry.agent_id)
+                })
+                .await?;
+            self.while_sudo_queued(entry, self.finish_prompt_provider_start(started))
+                .await??;
         }
         let mut relaunch_deadline = None;
         // MP-08/MP-10/MP-11: the catalog budget counts only idle refresh

@@ -53,11 +53,12 @@ impl KernelRuntimeState {
         } else {
             let session_id = session_id.to_string();
             let agent_id = agent_id.to_string();
-            let provider_run_id = self
+            let started = self
                 .with_app_side_effect(move |app| {
-                    app.ensure_prompt_provider_run_for_agent(&session_id, &agent_id)
+                    app.start_prompt_provider_run_for_agent(&session_id, &agent_id)
                 })
                 .await?;
+            let provider_run_id = self.finish_prompt_provider_start(started).await?;
             self.owned.provider_store.get_run(&provider_run_id)?
         };
         Ok((agent, provider_run))
@@ -261,6 +262,43 @@ mod tests {
             "expected busy rejection, got {error}"
         );
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_utility_waiting_for_its_provider_leaves_the_app_to_other_agents() {
+        let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+        let workspace = std::env::current_dir().unwrap().display().to_string();
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(
+                crate::session::CreateSessionRequest::new(&workspace, &workspace)
+                    .with_agent_defaults(crate::session::SessionAgentDefaults::new("dev-stub")),
+            )
+            .unwrap();
+        let runtime = owned_runtime_state(&Arc::new(Mutex::new(app))).await;
+        let hold = crate::provider::ProviderInitializationHold::install(
+            agent.id(),
+            std::time::Duration::from_secs(5),
+        );
+        let utility = tokio::spawn({
+            let (runtime, session, agent) = (
+                runtime.clone(),
+                session.id().to_string(),
+                agent.id().to_string(),
+            );
+            async move {
+                runtime
+                    .agent_utility_provider_run(&session, &agent, "test")
+                    .await
+            }
+        });
+
+        assert!(
+            runtime
+                .another_agent_starts_during(&hold, session.id())
+                .await
+        );
+        let (_, run) = utility.await.unwrap().unwrap();
+        assert_eq!(run.state(), crate::provider::ProviderRunState::Running);
+    }
+
     #[tokio::test]
     async fn brief_utility_obeys_the_remaining_deadline() {
         use crate::provider::{

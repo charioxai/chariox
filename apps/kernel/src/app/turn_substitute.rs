@@ -3,7 +3,7 @@
 //! agent's configured profile.
 
 use crate::agent::{AgentInstance, AgentSubstituteProfile};
-use crate::app::DaemonApp;
+use crate::app::{DaemonApp, PromptProviderRun};
 use crate::error::DaemonError;
 use crate::provider::{ProviderResumeState, TurnSubstitute};
 use crate::session::PromptQueueItem;
@@ -13,7 +13,7 @@ use crate::session::PromptQueueItem;
 mod admission_tests;
 
 /// The substitute profile a provider launch for one agent uses while
-/// `DaemonApp::launch_turn_substitute_run` holds the app.
+/// `DaemonApp::start_turn_substitute_run` holds the app.
 pub(crate) struct TurnSubstituteLaunch {
     agent_id: String,
     turn: TurnSubstitute,
@@ -24,17 +24,18 @@ pub(crate) struct TurnSubstituteLaunch {
 }
 
 impl DaemonApp {
-    /// Launches the agent's provider for the active `prompt` on the last of
+    /// Starts the agent's provider for the active `prompt` on the last of
     /// the substitutes `tried` in this turn, through the same workflow-aware
-    /// launch path as its first attempt. The stored agent profile never
-    /// changes.
-    pub(crate) fn launch_turn_substitute_run(
+    /// launch path as its first attempt, without the provider handshake. The
+    /// stored agent profile never changes. Also says whether it starts with
+    /// fresh context: [`Self::bind_turn_substitute_run`] follows once it is live.
+    pub(crate) fn start_turn_substitute_run(
         &mut self,
         session_id: &str,
         agent_id: &str,
         prompt: &PromptQueueItem,
         tried: Vec<AgentSubstituteProfile>,
-    ) -> Result<String, DaemonError> {
+    ) -> Result<(PromptProviderRun, bool), DaemonError> {
         let profile = tried
             .last()
             .cloned()
@@ -51,15 +52,35 @@ impl DaemonApp {
             profile,
             resume_state: ProviderResumeState::default(),
         });
-        let launched = if prompt.workflow_run_id().is_some() {
-            crate::app::workflow_runtime::ensure_workflow_provider_run_for_prompt_from_runtime(
+        let started = if prompt.workflow_run_id().is_some() {
+            crate::app::workflow_runtime::start_workflow_provider_run_for_prompt_from_runtime(
                 self, session_id, agent_id, prompt,
             )
         } else {
-            self.ensure_prompt_provider_run_for_agent(session_id, agent_id)
+            self.start_prompt_provider_run_for_agent(session_id, agent_id)
+                .map(|run| (run, false))
         };
         self.turn_substitute_launch = None;
-        let provider_run_id = launched?;
+        started
+    }
+
+    /// Gives the live substitute run what the failed run of the turn held.
+    pub(crate) fn bind_turn_substitute_run(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &PromptQueueItem,
+        fresh_context: bool,
+        provider_run_id: String,
+    ) -> Result<String, DaemonError> {
+        let provider_run_id = crate::app::workflow_runtime::bind_workflow_prompt_provider_run(
+            self,
+            session_id,
+            agent_id,
+            prompt,
+            fresh_context,
+            provider_run_id,
+        )?;
         // The workflow node keeps its worktree claim; it now belongs to the
         // substitute run that settles the node.
         if let (Some(workflow_run_id), Some(workflow_node_run_id)) =
