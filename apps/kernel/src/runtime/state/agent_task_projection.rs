@@ -21,11 +21,11 @@ pub(super) fn artifact_progress_task(
 /// A short last message ("Done.") is shown with the messages before it, back to this much text.
 const ANSWER_CONTEXT_CHARS: usize = 1_024;
 
-/// How an agent that was told of an answer reads the rest of it: history reads stay in the
-/// answering agent's own room, so a reader in another room or on another machine asks it.
+/// How an agent that was told of an answer reads the rest of it, also from another room of the
+/// owner. History stays on the answering agent's machine, so a reader on another one asks it.
 fn answer_rest(task: &AgentTaskExecution) -> String {
     format!(
-        "Read the whole answer with chariox.history.turn (agent_ref: {}, turn_ref: {}); if that agent is in another room or on another machine, ask it for the rest with chariox.send_agent_message.",
+        "Read the whole answer with chariox.history.turn (agent_ref: {}, turn_ref: {}); if that agent is on another machine, ask it for the rest with chariox.send_agent_message.",
         task.agent_id, task.prompt_id,
     )
 }

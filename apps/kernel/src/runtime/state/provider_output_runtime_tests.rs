@@ -153,6 +153,7 @@ mod agent_memory_limit;
 mod agent_peek;
 mod agent_tree_state;
 mod agent_wake_sources;
+mod answer_other_room;
 mod app_quiet_tool_guard;
 mod approval_lifetime;
 mod background_hold;

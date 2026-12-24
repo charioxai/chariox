@@ -82,7 +82,7 @@ pub(crate) fn room_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
             return Some(spec);
         }
         if spec.name == "chariox.history.turn" {
-            spec.description = "Read a room peer's sanitized public turn events. Private reasoning, hidden context and unknown legacy provenance are excluded.".into();
+            spec.description = "Read a peer's public turn events; in another room only the answer of an agent you started or asked (exact agent_ref, turn_ref). No private reasoning or hidden context.".into();
             return Some(spec);
         }
         spec.description = if spec.name == "chariox.room.run_command" {

@@ -1300,7 +1300,10 @@ MP-08 / MP-10 / MP-11 G08: legacy recall tools (`chariox.search_recall`,
 `scope` values `current_session` and `all`; the argument shape is unchanged.
 Both values resolve to the caller's own session, including under `/sudo`; any
 other `session_id` is denied before lookup. The room history tools
-(`chariox.history.search`, `chariox.history.read`) follow the same rule. An agent
+(`chariox.history.search`, `chariox.history.read`) follow the same rule.
+`chariox.history.turn` also reads the answer, and nothing else, of one turn in another room of the
+same owner: the caller names the exact `agent_ref` (agent id) and `turn_ref`, and either is above
+that agent or was told that turn's answer in its inbox. A guest's turn reads no other room. An agent
 in a live `/sudo` window reads another session through `chariox_kernel_request`
 with the typed recall request, which needs the owner's per-operation scope
 approval and is audited.

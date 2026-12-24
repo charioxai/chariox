@@ -85,6 +85,7 @@ pub(in crate::durable_state) use supervision::HANDING_OVER_REASON;
 mod sweep_set_retirement_tests;
 #[cfg(test)]
 mod tests;
+mod told_answers;
 mod transition_log;
 mod transitions;
 mod types;
