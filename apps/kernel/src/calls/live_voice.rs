@@ -672,8 +672,9 @@ pub async fn run_live_voice(
                     }
                     // Flush the first due frames immediately on burst start rather than waiting up
                     // to 20 ms for the next pacer tick (row 1334).
-                    if !reply.begun && outbound.len() >= VAD_FRAME_BYTES {
-                        if !write_due_playback(
+                    if !reply.begun
+                        && outbound.len() >= VAD_FRAME_BYTES
+                        && !write_due_playback(
                             &mut outbound,
                             &mut pacer,
                             sink.as_ref(),
@@ -686,7 +687,6 @@ pub async fn run_live_voice(
                             last_downlink_in_hz,
                         ) {
                             break 'voice None;
-                        }
                     }
                 }
                 Ok(DuplexAction::StopPlayback) => {
