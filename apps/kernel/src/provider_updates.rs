@@ -126,13 +126,14 @@ impl ServingKernel {
         self
     }
 
-    /// Moves what a kernel before this one kept in the home of a protected slice.
-    pub(crate) fn move_records_out_of_slice_home(&self) -> Result<(), DaemonError> {
+    /// Removes the records a kernel before this one kept in the home of a protected slice. The
+    /// next check writes new ones; a release that was skipped is offered once more.
+    pub(crate) fn remove_records_in_slice_home(&self) -> Result<(), DaemonError> {
         let in_home = MachineRecords::new(&self.home);
         if self.records.dir() == in_home.dir() {
             return Ok(());
         }
-        self.records.take_over(&in_home)
+        in_home.remove()
     }
 
     pub(crate) fn records_dir(&self) -> PathBuf {

@@ -92,7 +92,7 @@ impl CommandRouter {
 
     fn start_records_watcher(&self) -> Option<RecordsWatcher> {
         let kernel = self.serving_kernel().ok()?;
-        if let Err(error) = kernel.move_records_out_of_slice_home() {
+        if let Err(error) = kernel.remove_records_in_slice_home() {
             crate::logging::warn_with_fields(
                 "daemon.provider_updates",
                 "older provider update records stay in the slice's home; it cannot be backed up",

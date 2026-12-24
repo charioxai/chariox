@@ -562,7 +562,7 @@ fn a_kernel_in_a_protected_slice_keeps_its_records_out_of_the_home() {
 }
 
 #[test]
-fn records_an_older_kernel_left_in_a_protected_slices_home_move_with_their_skipped_release() {
+fn records_an_older_kernel_left_in_a_protected_slices_home_are_removed() {
     crate::test_support::isolated_env_test!();
     let (home, in_home, records) = protected_slice();
     // The kernel before this one kept them in the home.
@@ -585,14 +585,12 @@ fn records_an_older_kernel_left_in_a_protected_slices_home_move_with_their_skipp
     let harness = LocalRouterTestHarness::new();
     started_until(&harness, || !in_home.exists());
     assert!(!in_home.exists(), "the slice cannot be backed up");
-    let moved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&records).unwrap()).unwrap();
-    let moved = &moved["installs"][codex_id.as_str().unwrap()];
-    assert_eq!(moved["skipped_version"], "0.177.1");
-    assert_eq!(moved["latest_version"], "0.177.1");
-    // Clients keep the row with the higher revision.
-    let revision = |records: &serde_json::Value| records["revision"].as_u64().unwrap();
-    assert!(revision(moved) > revision(&left["installs"][codex_id.as_str().unwrap()]));
+    let rows = list(&harness);
+    assert!(records.exists());
+    // A client that is still open keeps the row with the higher revision.
+    let revision = |row: &serde_json::Value| row["revision"].as_u64().unwrap();
+    let left = &left["installs"][codex_id.as_str().unwrap()];
+    assert!(revision(component(&rows, "codex")) > revision(left));
 }
 
 #[test]

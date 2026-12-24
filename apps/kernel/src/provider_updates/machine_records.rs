@@ -29,7 +29,8 @@ pub(super) struct InstallRecord {
     pub(super) applying: Option<Applying>,
     /// Why the last update did not install its release, until the installed version changes.
     pub(super) failure: Option<String>,
-    /// Rises with every change of this record, so clients keep the newest across kernels.
+    /// Rises with every change of this record, so clients keep the newest across kernels. A new
+    /// record starts at the current time: above every revision of one that was here before.
     pub(super) revision: u64,
 }
 
@@ -87,29 +88,21 @@ impl MachineRecords {
         self.home.join(RECORDS_DIR)
     }
 
-    /// Moves the records an earlier kernel kept in `old` here, under both locks: a skipped
-    /// release stays skipped and a running update stays known. Takes away only the records and
-    /// their lock, and the folder once it is empty; whatever else is in it stays.
-    pub(super) fn take_over(&self, old: &Self) -> Result<(), DaemonError> {
-        let is_file = |file: &str| {
-            std::fs::symlink_metadata(old.home.join(file)).is_ok_and(|entry| entry.is_file())
-        };
-        if is_file(RECORDS_FILE) || is_file(LOCK_FILE) {
-            let _old_lock = old.lock()?;
-            if is_file(RECORDS_FILE) {
-                let left = old.read();
-                self.update(|records| {
-                    for (install_id, record) in left {
-                        records.entry(install_id).or_insert(record);
-                    }
-                })?;
-                remove_file(&old.home.join(RECORDS_FILE))?;
-            }
-            if is_file(LOCK_FILE) {
-                remove_file(&old.home.join(LOCK_FILE))?;
+    /// Removes these records and their lock, and the folder once it is empty; whatever else is
+    /// in it stays.
+    pub(super) fn remove(&self) -> Result<(), DaemonError> {
+        let left: Vec<_> = [RECORDS_FILE, LOCK_FILE]
+            .map(|file| self.home.join(file))
+            .into_iter()
+            .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_file()))
+            .collect();
+        if !left.is_empty() {
+            let _lock = self.lock()?;
+            for path in left {
+                remove_file(&path)?;
             }
         }
-        match std::fs::remove_dir(old.dir()) {
+        match std::fs::remove_dir(self.dir()) {
             Err(error)
                 if !matches!(
                     error.kind(),
@@ -142,7 +135,9 @@ impl MachineRecords {
                 continue;
             }
             changed = true;
-            record.revision = previous.map_or(record.revision, |previous| previous.revision) + 1;
+            record.revision = previous.map_or_else(crate::session::unix_epoch_ms, |previous| {
+                previous.revision + 1
+            });
         }
         if changed {
             let bytes = serde_json::to_vec_pretty(&RecordsFile {
