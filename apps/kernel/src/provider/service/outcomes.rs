@@ -1,4 +1,24 @@
+use crate::provider::run_actor::RunStop;
 use crate::provider::RuntimeProviderRun;
+
+/// Runs marked ended whose programs were told to stop. `finish` waits for the programs, so a
+/// shared service is released before it.
+#[must_use = "the programs are only stopped for sure once `finish` returned"]
+pub(crate) struct EndingRuns<T> {
+    pub(super) outcome: T,
+    pub(super) stops: Vec<RunStop>,
+}
+
+impl<T> EndingRuns<T> {
+    pub(crate) fn finish(self) -> T {
+        for stop in self.stops {
+            let run_id = stop.provider_run_id().to_string();
+            stop.wait();
+            crate::provider::mcp_proxy::shutdown_provider_mcp_proxy_run(&run_id);
+        }
+        self.outcome
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProviderRunLivenessReconciliation {

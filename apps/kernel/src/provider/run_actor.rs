@@ -9,6 +9,7 @@ use tokio::sync::{mpsc as tokio_mpsc, Notify, Semaphore};
 
 pub(in crate::provider) mod assessment;
 mod command_enqueue;
+pub(in crate::provider) use command_enqueue::RunStop;
 mod command_execution;
 #[cfg(test)]
 pub(crate) use command_execution::codex_accounting_runs_for_test;
@@ -81,6 +82,8 @@ pub(crate) struct ProviderRunActorMailbox {
     output_publications: finished_jobs::OutputPublications,
     closed_output_admission: Arc<Mutex<BTreeSet<String>>>,
     completion_signal: ProviderRunActorCompletionSignal,
+    /// Ended runs whose program is still being stopped.
+    stopping_runs: Arc<Mutex<BTreeSet<String>>>,
     output_ready_signal: super::output_ready::ProviderOutputReadySignal,
     output_poll_delays: Arc<Mutex<BTreeMap<String, Duration>>>,
     #[cfg(test)]
@@ -125,6 +128,7 @@ impl Default for ProviderRunActorMailbox {
             finished_aborts: Arc::new(Mutex::new(Vec::new())),
             finished_selection_syncs: Arc::new(Mutex::new(Vec::new())),
             completion_signal: ProviderRunActorCompletionSignal::default(),
+            stopping_runs: Default::default(),
             output_ready_signal: Default::default(),
             output_poll_delays: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]

@@ -2,7 +2,7 @@ use crate::error::DaemonError;
 use crate::provider::AgentEndpointAdapter;
 
 use super::{
-    LaunchProviderRequest, ProviderProcessService, ProviderRunEndedOutcome,
+    EndingRuns, LaunchProviderRequest, ProviderProcessService, ProviderRunEndedOutcome,
     ProviderRunLivenessReconciliation, ProviderRunParkedOutcome, ProviderRunResumedOutcome,
     ProviderRunStartedOutcome, ProviderRunState, ProviderSessionRunsTerminatedOutcome,
     RuntimeProviderRun,
@@ -282,8 +282,16 @@ impl ProviderProcessService {
         &mut self,
         session_id: &str,
         run_id: &str,
-    ) -> Result<ProviderRunEndedOutcome, DaemonError> {
+    ) -> Result<EndingRuns<ProviderRunEndedOutcome>, DaemonError> {
         self.end_run_provider_only(session_id, run_id, crate::provider::RunEnding::Ended)
+    }
+
+    pub(super) fn agent_has_a_stopping_program(&self, session_id: &str, agent_id: &str) -> bool {
+        self.runs.values().any(|run| {
+            run.session_id() == session_id
+                && run.agent_instance_id() == Some(agent_id)
+                && self.run_actor_mailbox.is_stopping(run.id())
+        })
     }
 
     fn end_run_provider_only(
@@ -291,7 +299,7 @@ impl ProviderProcessService {
         session_id: &str,
         run_id: &str,
         ending: crate::provider::RunEnding,
-    ) -> Result<ProviderRunEndedOutcome, DaemonError> {
+    ) -> Result<EndingRuns<ProviderRunEndedOutcome>, DaemonError> {
         let run_snapshot = self.get_run(run_id)?;
 
         if run_snapshot.session_id() != session_id {
@@ -304,7 +312,10 @@ impl ProviderProcessService {
         if run_snapshot.state() == ProviderRunState::Ended {
             self.clear_runtime(run_id);
             super::super::mcp_proxy::shutdown_provider_mcp_proxy_run(run_id);
-            return Ok(ProviderRunEndedOutcome { run: run_snapshot });
+            return Ok(EndingRuns {
+                outcome: ProviderRunEndedOutcome { run: run_snapshot },
+                stops: Vec::new(),
+            });
         }
 
         let adapter = self.adapter_for(run_snapshot.adapter_key())?;
@@ -314,11 +325,14 @@ impl ProviderProcessService {
         run.mark_ended();
         let run = run.clone();
 
-        self.run_actor_mailbox
+        let stop = self
+            .run_actor_mailbox
             .spawn_terminate(run_id.to_string(), run.clone(), ending);
-        super::super::mcp_proxy::shutdown_provider_mcp_proxy_run(run_id);
 
-        Ok(ProviderRunEndedOutcome { run })
+        Ok(EndingRuns {
+            outcome: ProviderRunEndedOutcome { run },
+            stops: vec![stop],
+        })
     }
 
     pub(crate) fn bind_turn_substitute_to_admitted_prompt(
@@ -572,7 +586,7 @@ impl ProviderProcessService {
         &mut self,
         session_id: &str,
         ending: crate::provider::RunEnding,
-    ) -> Result<ProviderSessionRunsTerminatedOutcome, DaemonError> {
+    ) -> Result<EndingRuns<ProviderSessionRunsTerminatedOutcome>, DaemonError> {
         *self
             .session_retirement_epochs
             .entry(session_id.to_string())
@@ -585,14 +599,19 @@ impl ProviderProcessService {
             .collect();
 
         let mut terminated_runs = Vec::with_capacity(run_ids.len());
+        let mut stops = Vec::with_capacity(run_ids.len());
 
         for run_id in run_ids {
-            let outcome = self.end_run_provider_only(session_id, &run_id, ending)?;
-            terminated_runs.push(outcome);
+            let ending_run = self.end_run_provider_only(session_id, &run_id, ending)?;
+            terminated_runs.push(ending_run.outcome);
+            stops.extend(ending_run.stops);
         }
 
-        Ok(ProviderSessionRunsTerminatedOutcome {
-            runs: terminated_runs,
+        Ok(EndingRuns {
+            outcome: ProviderSessionRunsTerminatedOutcome {
+                runs: terminated_runs,
+            },
+            stops,
         })
     }
 

@@ -68,6 +68,8 @@ pub(super) enum ProviderRunActorCommand {
         ending: super::RunEnding,
         completion: mpsc::Sender<()>,
         publication: super::OutputPublicationClaim,
+        /// Dropped once the stop is over.
+        stopping: super::command_enqueue::StoppingRun,
     },
     SyncSelection {
         provider_run_id: String,
@@ -212,6 +214,7 @@ impl ProviderRunWorkerDeps {
                 ending,
                 completion,
                 publication,
+                stopping,
             } => {
                 if let Err(error) = execute_terminate_command(&self.runtime_registry, run, ending) {
                     crate::logging::error_with_fields(
@@ -251,6 +254,7 @@ impl ProviderRunWorkerDeps {
                 }
                 self.runtime_registry
                     .clear_runtime_state(&provider_run_id, true);
+                drop(stopping);
                 let _ = completion.send(());
                 return true;
             }

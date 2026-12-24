@@ -521,7 +521,8 @@ fn provider_only_terminate_run_returns_outcome_without_session_mutation() {
 
     let outcome = providers
         .terminate_run_provider_only(session.id(), run.id())
-        .expect("provider-only termination should succeed");
+        .expect("provider-only termination should succeed")
+        .finish();
 
     assert_eq!(outcome.run().id(), run.id());
     assert_eq!(outcome.run().state(), ProviderRunState::Ended);
@@ -535,7 +536,8 @@ fn provider_only_terminate_run_returns_outcome_without_session_mutation() {
 
     let outcome = providers
         .terminate_run_provider_only(session.id(), run.id())
-        .expect("already-ended provider-only termination should succeed");
+        .expect("already-ended provider-only termination should succeed")
+        .finish();
     assert_eq!(outcome.run().id(), run.id());
     assert_eq!(outcome.run().state(), ProviderRunState::Ended);
 }
@@ -561,7 +563,8 @@ fn provider_only_terminate_session_runs_returns_outcomes_without_session_mutatio
 
     let outcome = providers
         .terminate_session_runs_provider_only(session.id(), crate::provider::RunEnding::Ended)
-        .expect("provider-only session termination should succeed");
+        .expect("provider-only session termination should succeed")
+        .finish();
 
     let terminated_run_ids = outcome
         .runs()

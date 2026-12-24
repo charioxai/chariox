@@ -225,6 +225,31 @@ impl ProviderProcessServiceStore {
         }
     }
 
+    /// An agent has one program at a time: a new one starts only once the last one, whose run is
+    /// already marked ended, has really stopped.
+    fn wait_for_the_last_program_of(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        let _watch = crate::runtime::stall_watchdog::watch("provider.spawn", "wait_last_program");
+        // A program that hangs is given up after about 25 s.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while self
+            .read()
+            .agent_has_a_stopping_program(session_id, agent_id)
+        {
+            if std::time::Instant::now() >= deadline {
+                return Err(DaemonError::LocalTransport {
+                    operation: "start_provider_run",
+                    message: "the agent's last program has not stopped yet; retry".into(),
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
     fn current_live_launch_snapshot(
         &self,
         expected: &RuntimeProviderRun,
@@ -392,6 +417,9 @@ impl ProviderProcessServiceStore {
             store: self.clone(),
             key: agent.as_ref().map(|agent| (session.clone(), agent.clone())),
         };
+        if let Some(agent) = &agent {
+            self.wait_for_the_last_program_of(&session, agent)?;
+        }
         // Neither STORE nor an admission registry spans planning or connect.
         let outcome = ProviderProcessService::prepare_run_provider_only(registry, run_id, request)?;
         let _session_spawn = self.acquire_spawn_permit(&format!("session:{session}"))?;
@@ -480,7 +508,11 @@ impl ProviderProcessServiceStore {
         run_id: &str,
     ) -> Result<ProviderRunEndedOutcome, DaemonError> {
         let _spawn = self.acquire_spawn_permit(run_id)?;
-        self.write().terminate_run_provider_only(session_id, run_id)
+        // The lock ends with this statement: a program that hangs holds up nobody else.
+        let ending = self
+            .write()
+            .terminate_run_provider_only(session_id, run_id)?;
+        Ok(ending.finish())
     }
 
     pub(crate) fn retire_run_before_prompt_write(
@@ -491,11 +523,14 @@ impl ProviderProcessServiceStore {
     ) -> Result<RuntimeProviderRun, DaemonError> {
         let _spawn = self.acquire_spawn_permit(run_id)?;
         let mut service = self.write();
-        service.terminate_run_provider_only(session_id, run_id)?;
+        let ending = service.terminate_run_provider_only(session_id, run_id)?;
         service
             .get_run_mut(run_id)?
             .preserve_unwritten_prompt(prompt_id);
-        service.get_run(run_id)
+        let run = service.get_run(run_id)?;
+        drop(service);
+        ending.finish();
+        Ok(run)
     }
 
     pub(crate) fn run_ids_for_session(&self, session_id: &str) -> Vec<String> {
@@ -795,8 +830,10 @@ impl ProviderProcessServiceStore {
             .iter()
             .map(|id| self.acquire_spawn_permit(id))
             .collect::<Result<Vec<_>, _>>()?;
-        self.write()
-            .terminate_session_runs_provider_only(session_id, ending)
+        let ending = self
+            .write()
+            .terminate_session_runs_provider_only(session_id, ending)?;
+        Ok(ending.finish())
     }
 
     pub fn initialize_runtime(&self, run: &RuntimeProviderRun) -> Result<(), DaemonError> {
@@ -1599,6 +1636,139 @@ mod spawn_lock_tests {
             })
             .unwrap()
             .is_none());
+    }
+
+    /// Timers, prompts and the clients of every room read the provider service: a program that
+    /// does not answer must not keep it from them while its run ends.
+    #[test]
+    fn a_hanging_program_does_not_hold_the_provider_service_while_its_run_ends() {
+        crate::test_support::isolated_env_test!();
+        type End = fn(&ProviderProcessServiceStore, &str);
+        let ways: [(&str, End); 3] = [
+            ("one run", |store, id| {
+                store.terminate_run_provider_only("s", id).unwrap();
+            }),
+            ("every run of a room", |store, _| {
+                store
+                    .terminate_session_runs_provider_only("s", crate::provider::RunEnding::Ended)
+                    .unwrap();
+            }),
+            ("a run before its prompt was written", |store, id| {
+                store
+                    .retire_run_before_prompt_write("s", id, "prompt")
+                    .unwrap();
+            }),
+        ];
+        for (way, end) in ways {
+            let store = ProviderProcessServiceStore::new(ProviderProcessService::new());
+            let id = store
+                .start_run_provider_only(
+                    LaunchProviderRequest::new("s", "dev-stub", "stub", "default", "test")
+                        .with_agent_id("a"),
+                )
+                .unwrap()
+                .into_run()
+                .id()
+                .to_string();
+            let mailbox = store.read().run_actor_mailbox.clone();
+            mailbox.wait_for_terminate_like_production_in_tests();
+            let hanging = mailbox.hang_program_for_test(&id);
+            let (ending, ended_id) = (store.clone(), id.clone());
+            let ended = std::thread::spawn(move || end(&ending, &ended_id));
+            let (seen, seeing) = mpsc::channel();
+            let querying = store.clone();
+            let query = std::thread::spawn(move || {
+                while querying.get_run(&id).unwrap().state()
+                    != crate::provider::ProviderRunState::Ended
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                seen.send(()).unwrap();
+            });
+            let answered = seeing.recv_timeout(Duration::from_secs(2));
+            let still_waiting = !ended.is_finished();
+            drop(hanging);
+            ended.join().unwrap();
+            query.join().unwrap();
+            assert!(
+                answered.is_ok(),
+                "{way}: the provider service must answer while the program is waited for"
+            );
+            assert!(still_waiting, "{way}: the end must wait for the program");
+        }
+    }
+
+    /// The run is marked ended while its program may still live. Until it is gone the agent gets
+    /// no second program and the first one no new message; every other agent goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agents_next_program_waits_until_its_last_one_is_gone() {
+        crate::test_support::isolated_env_test!();
+        fn start(
+            store: &ProviderProcessServiceStore,
+            agent: &str,
+        ) -> Result<RuntimeProviderRun, DaemonError> {
+            let request = LaunchProviderRequest::new("s", "dev-stub", "stub", "default", "test")
+                .with_agent_id(agent);
+            Ok(store.start_run_provider_only(request)?.into_run())
+        }
+        type End = fn(&ProviderProcessServiceStore, &str);
+        let ways: [(&str, End); 2] = [
+            ("removed or replaced", |store, id| {
+                store.terminate_run_provider_only("s", id).unwrap();
+            }),
+            ("retired before its prompt", |store, id| {
+                store
+                    .retire_run_before_prompt_write("s", id, "prompt")
+                    .unwrap();
+            }),
+        ];
+        for (way, end) in ways {
+            let store = ProviderProcessServiceStore::new(ProviderProcessService::new());
+            let first = start(&store, "a").unwrap();
+            let mailbox = store.run_actor_mailbox();
+            mailbox.wait_for_terminate_like_production_in_tests();
+            let hanging = mailbox.hang_program_for_test(first.id());
+            let (ending, id) = (store.clone(), first.id().to_string());
+            let ended = std::thread::spawn(move || end(&ending, &id));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !mailbox.is_stopping(first.id()) {
+                assert!(std::time::Instant::now() < deadline, "{way}: no stop began");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            let (starting, (started, next)) = (store.clone(), mpsc::channel());
+            let start_next = std::thread::spawn(move || started.send(start(&starting, "a")));
+            let refused = mailbox.spawn_submit(
+                "s".into(),
+                first.id().into(),
+                "a".into(),
+                "late".into(),
+                first.clone(),
+                crate::prompt_assembly::PromptEnvelope::new(
+                    "late",
+                    "",
+                    Vec::new(),
+                    Default::default(),
+                ),
+            );
+            let other = start(&store, "b");
+            let early = next.recv_timeout(Duration::from_millis(300));
+            drop(hanging);
+            ended.join().unwrap();
+            start_next.join().unwrap().unwrap();
+
+            assert!(
+                refused.is_err(),
+                "{way}: the stopping program took a message"
+            );
+            assert!(other.is_ok(), "{way}: another agent had to wait");
+            assert!(
+                early.is_err(),
+                "{way}: a second program started beside the first"
+            );
+            let second = next.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_ne!(second.id(), first.id());
+        }
     }
 
     #[test]
