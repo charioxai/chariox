@@ -7,6 +7,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
+import { subscribeStoredDraftsAdded } from "./data/prompt-draft-events.js"
 import { CloudAccount } from "./settings-cloud-account.js"
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
@@ -129,8 +130,11 @@ test("each account is approved on its own line, then everything is brought toget
   assert.ok(join().disabled, "the account in use approves too")
   await approve("now")
   assert.ok(!join().disabled, "the other one can stay behind")
+  let readAgain = 0
+  t.after(subscribeStoredDraftsAdded(() => { readAgain++ }))
   await press("join-accounts")
   await settle()
+  assert.equal(readAgain, 1, "the page reads the drafts that came along")
   assert.deepEqual(joins.at(-3), { action: "approve", account: "now" })
   assert.deepEqual(joins.at(-2), { action: "join", accounts: ["a"] })
   assert.equal(dialog()!.querySelector('[role="status"]')!.textContent, "The approved accounts are together now. One App was put aside, with everything stored in it.")
@@ -166,8 +170,8 @@ test("two accounts with something in one App: the person says whose goes on, and
   const choice = dialog()!.querySelector<HTMLElement>('[data-choose-app="mail"]')!
   assert.equal(choice.querySelector("legend")!.textContent, "Whose Mail goes on?")
   assert.deepEqual([...choice.querySelectorAll("label")].map(label => label.textContent!.trim()), ["now@example.test", "earlier@example.test"])
-  assert.match(choice.textContent!, /The other one is put aside: it stays stored on this device, but is not shown\./)
-  assert.match(dialog()!.querySelector("[data-join-limits]")!.textContent!, /up to 16 drafts and 24 Desks/)
+  assert.match(choice.textContent!, /The other one is put aside: it stays stored on this device, but is not shown, and its connected accounts and permissions end\./)
+  assert.match(dialog()!.querySelector("[data-join-limits]")!.textContent!, /the one of the account you use now stays; if it has text rules, so does its rule for all other numbers\. One account keeps up to 16 drafts\. The Desks on this page stay as they are\./)
   assert.ok(join().disabled, "nothing is chosen for the person")
   await act(async () => { choice.querySelector<HTMLInputElement>('input[value="a"]')!.click() })
   assert.ok(!join().disabled)

@@ -493,13 +493,13 @@ async fn owner_scope_isolates_state_across_restart_and_owner_change() {
             snap,
             LocalDaemonResponse::LocalUiStateSnapshot {
                 revision: 1,
-                state: Some(state),
+                state: Some(state.clone()),
             }
         );
     }
     // Re-pair to a different owner -> new owner never sees previous owner's Desk/drafts.
     config.cloud_relay = Some(signed_in(&daemon_id, "new-owner-user"));
-    let new_owner_router = router(config);
+    let new_owner_router = router(config.clone());
     let snap = read_as(
         &new_owner_router,
         Some("new-owner-user"),
@@ -515,4 +515,35 @@ async fn owner_scope_isolates_state_across_restart_and_owner_change() {
             state: None,
         }
     );
+    // Row 1900: what the new owner saves takes nothing from the first one, who still finds it.
+    let theirs = sample_state(&daemon_id, "typed by the new owner");
+    save_as(
+        &new_owner_router,
+        Some("new-owner-user"),
+        KernelCommandSource::LocalIpc,
+        KernelCallerKind::LocalClient,
+        0,
+        theirs.clone(),
+    )
+    .await
+    .unwrap();
+    for (user, state) in [("first-owner-user", state), ("new-owner-user", theirs)] {
+        config.cloud_relay = Some(signed_in(&daemon_id, user));
+        let found = read_as(
+            &router(config.clone()),
+            Some(user),
+            KernelCommandSource::LocalIpc,
+            KernelCallerKind::LocalClient,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            found,
+            LocalDaemonResponse::LocalUiStateSnapshot {
+                revision: 1,
+                state: Some(state),
+            },
+            "{user}"
+        );
+    }
 }

@@ -7,7 +7,8 @@ import { ShellLink } from "./shell-link.js"
 import { useStore } from "./use-store.js"
 import type { AccountJoinApp, AccountJoinLine } from "@chariox/kernel-client/account-join"
 import { appsToChoose, hasThings, isApproved, isDecided, type LocalUiAccountJoin, type LocalUiAccountJoinState } from "@chariox/ui-web-platform/local-ui-account-join"
-import { memo } from "react"
+import { memo, useEffect } from "react"
+import { announceStoredDraftsAdded } from "./data/prompt-draft-events.js"
 
 type Things = Pick<AccountJoinLine, "rooms" | "agents" | "texts" | "apps">
 
@@ -51,6 +52,8 @@ function resultText({ result, view }: LocalUiAccountJoinState): string {
 export const NotShownHere = memo(function NotShownHere({ joining }: { readonly joining: LocalUiAccountJoin }) {
   const state = useStore(joining.state)
   const others = state.view?.current ? state.view.others.filter(hasThings) : []
+  // The page stays open over the join: what was not sent under the other accounts shows without a reload.
+  useEffect(() => { if (state.result) announceStoredDraftsAdded() }, [state.result])
   return <>
     {state.result && !state.open ? <p role="status">{resultText(state)}</p> : null}
     {others.length > 0 ? <>
@@ -79,7 +82,7 @@ const JoinDialog = memo(function JoinDialog({ joining, state }: { readonly joini
           </ul>
           {approved.length > 0 ? <p>You are bringing along {thingsText(approved)}.{isApproved(current) ? "" : " Approve the account you use now, too."}</p> : null}
           {apps.map(app => <AppChoice key={app.app} joining={joining} state={state} app={app} nameOf={nameOf} />)}
-          {approved.length > 0 ? <small className="settings-account-hint" data-join-limits>Unsent drafts, Desks and text rules come along. Where two accounts have a draft in the same place or a rule for the same number, the one of the account you use now stays. One account keeps up to 16 drafts and 24 Desks.</small> : null}
+          {approved.length > 0 ? <small className="settings-account-hint" data-join-limits>Unsent drafts and text rules come along. Where two accounts have a draft in the same place or a rule for the same number, the one of the account you use now stays; if it has text rules, so does its rule for all other numbers. One account keeps up to 16 drafts. The Desks on this page stay as they are.</small> : null}
           {state.problem ? <p role="alert">Nothing was changed: {state.problem}</p> : null}
           {state.joining ? <div className="settings-account-waiting" role="status"><span className="agent-dot working" aria-hidden="true" /><div className="settings-account-waiting-text"><p>Bringing everything together…</p><small className="settings-account-hint">Chariox restarts once. This page continues by itself.</small></div></div> : null}
         </>}
@@ -120,7 +123,7 @@ const AppChoice = memo(function AppChoice({ joining, state, app, nameOf }: { rea
       {app.accounts.map(account => <label key={account}>
         <input type="radio" name={`account-join-${app.app}`} value={account} checked={state.choices[app.app] === account} onChange={() => joining.choose(app.app, account)} /> {nameOf(account)}
       </label>)}
-      <small className="settings-account-hint">Several accounts have something stored in {app.name}. The other one is put aside: it stays stored on this device, but is not shown.</small>
+      <small className="settings-account-hint">Several accounts have something stored in {app.name}. The other one is put aside: it stays stored on this device, but is not shown, and its connected accounts and permissions end.</small>
     </fieldset>
   )
 })

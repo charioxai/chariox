@@ -5,7 +5,8 @@ use crate::durable_state::local_ui_state::desks_scope;
 use crate::durable_state::StoredSmsRecord;
 use crate::local::{
     LocalUiDesk, LocalUiPromptDraft, LocalUiStatePayload, MessagesAgentRef, MessagesRules,
-    SmsContactRule, SmsDeliveryState, SmsDirection, SmsSenderKind, LOCAL_UI_STATE_MAX_DRAFTS,
+    SmsAutoReplyMode, SmsContactRule, SmsDeliveryState, SmsDirection, SmsRule, SmsSenderKind,
+    LOCAL_UI_STATE_MAX_DRAFTS,
 };
 use crate::messages::normalize::thread_id_for_peer;
 use crate::session::CollaborationLevel;
@@ -550,7 +551,17 @@ fn row1900_drafts_desks_and_text_rules_of_every_account_are_put_together() {
         .unwrap();
     let theirs = vec![rule("+1", "other"), rule("+2", "first")];
     store
-        .set_sms_rules(FIRST, rules(theirs, Some("agent-first")), 1)
+        .set_sms_rules(
+            FIRST,
+            MessagesRules {
+                default_rule: SmsRule {
+                    mode: SmsAutoReplyMode::AutoReply,
+                    instruction: "other".into(),
+                },
+                ..rules(theirs, Some("agent-first"))
+            },
+            1,
+        )
         .unwrap();
     store
         .set_sms_rules(
@@ -591,6 +602,7 @@ fn row1900_drafts_desks_and_text_rules_of_every_account_are_put_together() {
             rule("+3", "second")
         ]
     );
+    assert_eq!(kept.default_rule, SmsRule::default(), "no reply by itself");
     assert_eq!(kept.default_agent.unwrap().agent_id, "agent-first");
     for account in [FIRST, SECOND] {
         let left = store.read_local_ui_state(&desks_scope(account)).unwrap();

@@ -37,9 +37,9 @@ pub(crate) fn desks_scope(owner: &str) -> String {
 }
 
 /// Hands the desks and drafts of `old` to `new`. A person has one set: their own stays
-/// when there are two, and the other goes as on every save, so nobody who signs in later
-/// gets it. When accounts of one person are `joined` nothing goes: what their own set does
-/// not have is added to it, and the answer counts the drafts and desks beyond the limits.
+/// when there are two, and the other goes, so nobody who signs in later gets it. When
+/// accounts of one person are `joined` nothing goes: what their own set does not have is
+/// added to it, and the answer counts the drafts and desks beyond the limits.
 /// Also finds sets that an earlier version kept under `paired:realm:account:user`.
 pub(super) fn enroll_owner_in(
     tx: &rusqlite::Transaction<'_>,
@@ -84,7 +84,8 @@ pub(super) fn enroll_owner_in(
 }
 
 /// Adds the desks and drafts of `others` to `kept`, whose own win under the same id. The
-/// revision goes up, so a page that still shows the old set reads again before it saves.
+/// revision goes up, so a page that still shows the old set takes over what came before it
+/// saves.
 fn put_together(
     tx: &rusqlite::Transaction<'_>,
     kept: &str,
@@ -272,12 +273,8 @@ fn save_in_transaction(
     let next_revision = current_revision
         .checked_add(1)
         .ok_or_else(|| LocalUiStateSaveError::Storage("revision overflow".into()))?;
-    // Discard any prior owner/pairing scope rows on write so re-pairing never leaves stale bytes.
-    tx.execute(
-        "DELETE FROM local_ui_state WHERE owner_scope != ?1",
-        params![owner_scope],
-    )
-    .map_err(|error| LocalUiStateSaveError::Storage(error.to_string()))?;
+    // The sets of other accounts stay, as their Rooms and texts do: only the account itself
+    // is shown its own, and joining accounts brings them along.
     tx.execute(
         "INSERT INTO local_ui_state (owner_scope, revision, payload_json, updated_at_ms)
          VALUES (?1, ?2, ?3, ?4)

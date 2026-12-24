@@ -34,7 +34,7 @@ import { applyLocalUiDesks, type ShellState } from "@chariox/terminal-os-model"
 
 import { useStore } from "../use-store.js"
 import type { ShellSession } from "../use-shell-state.js"
-import { emitHydratedPromptDrafts, subscribePromptDraftChanges, type DraftChangeListener } from "./prompt-draft-events.js"
+import { emitHydratedPromptDrafts, subscribePromptDraftChanges, subscribeStoredDraftsAdded, type DraftChangeListener } from "./prompt-draft-events.js"
 
 function isEmptyDraft(draft: PromptDraft): boolean {
   return draft.text.length === 0 && draft.attachments.length === 0
@@ -207,6 +207,41 @@ export function useLocalUiContinuity({
       }
     }
 
+    /** Shows the kernel's drafts this page has no text for. True if one of them was cleared here and must still go there. */
+    const takeOverDrafts = (stored: LocalUiStatePayload): boolean => {
+      const importedDraftIds: string[] = []
+      let clearedHere = false
+      for (const draft of stored.drafts) {
+        if (!draftIdBelongsToKernel(draft.draft_id, kernelId)) continue
+        trackedDraftIdsRef.current.add(draft.draft_id)
+        if (clearedDraftIdsRef.current.has(draft.draft_id)) {
+          clearedHere = true
+          continue
+        }
+        if (!isEmptyDraft(readPromptDraft(storage, principal, draft.draft_id))) continue
+        const saved = savePromptDraft(storage, principal, draft.draft_id, {
+          text: draft.text,
+          attachments: draft.attachments.map(fromWireAttachment),
+        })
+        if (saved.saved) importedDraftIds.push(draft.draft_id)
+      }
+      emitHydratedPromptDrafts(principal, importedDraftIds)
+      return clearedHere
+    }
+
+    /** What the kernel has gained since this page read it, so the next save does not take it away. */
+    const readAgain = async (): Promise<boolean> => {
+      const response = await navigator.requestKernel(kernelId, readLocalUiStateRequest()).catch(() => null)
+      const latest = validSession() ? decodeLocalUiStateSnapshot(response) : null
+      if (!latest) return false
+      revisionRef.current = latest.revision
+      if (latest.state) {
+        lastSyncedJsonRef.current = JSON.stringify(latest.state)
+        if (takeOverDrafts(latest.state)) scheduleFlush(true)
+      }
+      return true
+    }
+
     const flush = async (): Promise<void> => {
       clearTimer()
       if (!validSession() || !hydratedRef.current) return
@@ -251,13 +286,8 @@ export function useLocalUiContinuity({
           } catch (error) {
             if (!validSession()) return
             if (errorCodeOf(error) === LOCAL_UI_STATE_CONFLICT && attempt === 1) {
-              const latestResponse = await navigator.requestKernel(kernelId, readLocalUiStateRequest()).catch(() => null)
+              if (await readAgain()) continue
               if (!validSession()) return
-              const latestSnapshot = decodeLocalUiStateSnapshot(latestResponse)
-              if (latestSnapshot) {
-                revisionRef.current = latestSnapshot.revision
-                continue
-              }
             }
             // Background persistence failures stay silent (UI Rule 1): browser storage keeps the local copy.
             break
@@ -304,6 +334,8 @@ export function useLocalUiContinuity({
     }
     const stopDraftChanges = subscribePromptDraftChanges(onDraftChanged, draftId => readPromptDraft(storage, principal, draftId))
 
+    const stopStoredDrafts = subscribeStoredDraftsAdded(() => { if (hydratedRef.current) void readAgain() })
+
     const onPageHide = () => { scheduleFlush(true) }
     const onVisibilityChange = () => {
       if (hostDocument?.visibilityState === "hidden") scheduleFlush(true)
@@ -328,24 +360,7 @@ export function useLocalUiContinuity({
             const remoteActive = snapshot.state.active_desk_id
             changeRef.current(current => applyLocalUiDesks(current, remoteDesks, remoteActive))
           }
-          const importedDraftIds: string[] = []
-          for (const draft of snapshot.state.drafts) {
-            if (!draftIdBelongsToKernel(draft.draft_id, kernelId)) continue
-            trackedDraftIdsRef.current.add(draft.draft_id)
-            if (clearedDraftIdsRef.current.has(draft.draft_id)) {
-              dirtyBeforeHydrateRef.current = true
-              continue
-            }
-            const localDraft = readPromptDraft(storage, principal, draft.draft_id)
-            if (isEmptyDraft(localDraft)) {
-              const saved = savePromptDraft(storage, principal, draft.draft_id, {
-                text: draft.text,
-                attachments: draft.attachments.map(fromWireAttachment),
-              })
-              if (saved.saved) importedDraftIds.push(draft.draft_id)
-            }
-          }
-          emitHydratedPromptDrafts(principal, importedDraftIds)
+          if (takeOverDrafts(snapshot.state)) dirtyBeforeHydrateRef.current = true
         }
         hydratedRef.current = true
         const currentState = stateRef.current
@@ -367,6 +382,7 @@ export function useLocalUiContinuity({
       active = false
       clearTimer()
       stopDraftChanges()
+      stopStoredDrafts()
       hostWindow?.removeEventListener("pagehide", onPageHide)
       hostDocument?.removeEventListener("visibilitychange", onVisibilityChange)
     }

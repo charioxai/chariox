@@ -28,7 +28,7 @@ import {
 } from "@chariox/terminal-os-model"
 
 import { useShellState } from "../use-shell-state.js"
-import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts, subscribePromptDraftChanges } from "./prompt-draft-events.js"
+import { announceStoredDraftsAdded, notifyPromptDraftChanged, subscribeHydratedPromptDrafts, subscribePromptDraftChanges } from "./prompt-draft-events.js"
 import { useLocalUiContinuity } from "./use-local-ui-continuity.js"
 import { memoryStorage } from "../shell-test-support.js"
 
@@ -263,6 +263,80 @@ test("Row 1439: CAS conflict re-reads latest kernel revision and persists newest
   assert.equal(kernel.revision, 5)
   assert.equal(kernel.state?.drafts[0]?.text, "newest local edit")
   view.unmount()
+})
+
+/** Row 1900: a page that stays open while the kernel's set gains drafts, as it does when accounts are joined. */
+async function openPage(kernel: FakeKernelContinuityStore, storage: ClientStorage) {
+  function Harness() {
+    const identity = useMemo(() => makeIdentity("person-a"), [])
+    const navigator = useMemo(() => ({ requestKernel: kernel.requestKernel }), [])
+    const session = useShellState(identity, storage, true)
+    useLocalUiContinuity({ kernelId: kernel.kernelId, identity, navigator, storage, session, debounceMs: 0 })
+    return null
+  }
+  const view = render(<Harness />)
+  await flushAsync()
+  const of = (agentId: string) => promptDraftId({ kind: "agent", agent: { kernelId: kernel.kernelId, sessionId: "room-1", agentId }, source: "explicit" })
+  const type = async (agentId: string, text: string) => {
+    savePromptDraft(storage, "person-a", of(agentId), { text, attachments: [] })
+    notifyPromptDraftChanged("person-a", of(agentId), { text, attachments: [] })
+    await flushAsync()
+  }
+  const gain = (drafts: Record<string, string>) => {
+    const known = kernel.state ?? { desks: [{ id: "desk-1" }], active_desk_id: "desk-1", drafts: [] }
+    kernel.state = { ...known, drafts: [...known.drafts, ...Object.entries(drafts).map(([agentId, text]) => ({ draft_id: of(agentId), text, attachments: [] }))] }
+    kernel.revision += 1
+  }
+  return {
+    view, type, gain,
+    shown: (agentId: string) => readPromptDraft(storage, "person-a", of(agentId)).text,
+    stored: () => Object.fromEntries((kernel.state?.drafts ?? []).map(draft => [JSON.parse(draft.draft_id).at(-1), draft.text])),
+  }
+}
+
+for (const [name, typedBefore] of [["a page that has saved drafts", true], ["a page that has saved nothing", false]] as const) {
+  test(`Row 1900: ${name} keeps the drafts the kernel gained while it stayed open`, async () => {
+    const kernel = new FakeKernelContinuityStore("phone-a")
+    const page = await openPage(kernel, memoryStorage())
+    if (typedBefore) await page.type("own", "my own text")
+    page.gain({ earlier: "typed with the earlier account" })
+    await page.type("another", "typed afterwards")
+    const all = { ...(typedBefore ? { own: "my own text" } : {}), earlier: "typed with the earlier account", another: "typed afterwards" }
+    assert.deepEqual(page.stored(), all)
+    assert.equal(page.shown("earlier"), "typed with the earlier account")
+    // Sent or emptied here, it goes from the kernel, too.
+    await page.type("earlier", "")
+    assert.ok(!("earlier" in page.stored()))
+    page.view.unmount()
+  })
+}
+
+test("Row 1900: a draft emptied here does not come back with the drafts the kernel gained", async () => {
+  const kernel = new FakeKernelContinuityStore("phone-a")
+  const page = await openPage(kernel, memoryStorage())
+  await page.type("own", "my own text")
+  page.gain({ earlier: "typed with the earlier account" })
+  await page.type("own", "")
+  assert.deepEqual(page.stored(), { earlier: "typed with the earlier account" })
+  assert.equal(page.shown("own"), "")
+  page.view.unmount()
+})
+
+test("Row 1900: after the join the drafts show without an edit, and a text typed here stays", async () => {
+  const kernel = new FakeKernelContinuityStore("phone-a")
+  const page = await openPage(kernel, memoryStorage())
+  await page.type("own", "my own text")
+  const hydrated: string[][] = []
+  const stop = subscribeHydratedPromptDrafts((_principal, ids) => { hydrated.push(ids.map(id => JSON.parse(id).at(-1))) })
+  page.gain({ earlier: "typed with the earlier account" })
+  announceStoredDraftsAdded()
+  await flushAsync()
+  stop()
+  assert.equal(page.shown("earlier"), "typed with the earlier account")
+  assert.equal(page.shown("own"), "my own text")
+  assert.deepEqual(hydrated, [["earlier"]], "the Prompt bar is told")
+  assert.equal(kernel.saves.length, 1, "reading saves nothing")
+  page.view.unmount()
 })
 
 test("Row 1439: non-desk shell mutations (such as switchShellMachine on boot) do not block Desk 2 hydration or overwrite kernel state", async () => {

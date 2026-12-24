@@ -32,3 +32,15 @@ export function emitHydratedPromptDrafts(principal: string, draftIds: readonly s
   if (draftIds.length === 0) return
   for (const listener of hydratedDraftsListeners) listener(principal, draftIds)
 }
+
+const storedDraftsListeners = new Set<() => void>()
+
+/** The kernel has more drafts than this page has read: other accounts' came along. */
+export function announceStoredDraftsAdded(): void {
+  for (const listener of storedDraftsListeners) listener()
+}
+
+export function subscribeStoredDraftsAdded(listener: () => void): () => void {
+  storedDraftsListeners.add(listener)
+  return () => { storedDraftsListeners.delete(listener) }
+}

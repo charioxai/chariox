@@ -341,7 +341,9 @@ pub(super) fn enroll_owner_in(
     Ok(moved)
 }
 
-/// Adds what the rules of `new` do not say from those of `old`, if both have some.
+/// Adds what the rules of `new` do not say from those of `old`, if both have some. The rule
+/// for all other numbers stays that of `new`: "off" is also what an unset one says, and
+/// nobody's texts may be answered by themselves only because accounts were joined.
 fn add_rules(tx: &Transaction<'_>, old: &str, new: &str) -> rusqlite::Result<()> {
     let unreadable =
         |error: serde_json::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
