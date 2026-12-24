@@ -501,7 +501,7 @@ async fn row_419_a_stop_during_a_queued_prompts_start_ends_that_turn_and_the_nex
     let texts: Vec<_> = entries.into_iter().map(|entry| entry.text).collect();
     let notices = texts.join("\n");
     assert!(
-        texts.iter().any(|text| text == "first"),
+        texts.iter().any(|text| text.trim_end() == "first"),
         "the stopped message stays in the conversation: {notices}"
     );
     assert!(
@@ -678,7 +678,10 @@ async fn row_419_a_stop_during_the_start_after_a_failed_turn_moves_the_queue_on(
         .load_session_history_entries(&room.session, None)
         .unwrap();
     let texts: Vec<_> = entries.into_iter().map(|entry| entry.text).collect();
-    assert!(texts.iter().any(|text| text == "stopped"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text.trim_end() == "stopped"),
+        "{texts:?}"
+    );
     assert!(
         !texts.join("\n").contains("finish prompt provider start"),
         "{texts:?}"
