@@ -1066,7 +1066,8 @@ export class KernelBrowserController {
     if (this.browserStopped) {
       const restored = await this.startRestoring()
       if (restored === "empty") { await this.open(); return }
-      if (restored === "unsettled" && this.binding === this.deps.bindingKey()) { this.homeOpened = false; this.homeRetry = true }
+      // Not where the machine cannot start it: Try again asks anew there, and a browser another screen starts gets one home page, not one per screen.
+      if (restored === "unsettled" && !this.cannotStart && this.binding === this.deps.bindingKey()) { this.homeOpened = false; this.homeRetry = true }
       this.publish(); return
     }
     await this.open()

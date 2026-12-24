@@ -66,3 +66,20 @@ test("row 2089: a second screen, which only reads, says the same and its Try aga
   assert.equal(controller.tabs.length, 1)
   assert.equal(controller.cannotStart, null)
 })
+
+test("row 2089: a screen that only waited opens no home page of its own once another screen started the browser", async () => {
+  let running = false, opened = 0
+  const client: UserAppKernelClient = { localDaemonProtocolVersion: 454, async send<T>(request: any) {
+    if (!running) throw failure(missing)
+    if (request.KernelBrowser.command.op === "open") opened++
+    return { KernelBrowser: { result: { generation: 1, tabs: [] } } } as T
+  } }
+  const controller = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/kernel" })
+  await controller.refreshWindowAccess(true)
+  await controller.openHome()
+  running = true // the other screen's Try again: started, its home page not there yet
+  await controller.refreshWindowAccess(true)
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(opened, 0)
+  assert.equal(controller.cannotStart, null)
+})
