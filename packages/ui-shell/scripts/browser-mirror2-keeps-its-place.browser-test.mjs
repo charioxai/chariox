@@ -117,6 +117,21 @@ test('a wheel scroll goes its whole way when something above changes under it', 
   await page.waitForTimeout(700)
   assert.equal(await page.evaluate(() => view.frame.contentWindow.scrollY), 1200)
 })
+// stripe: a number above that counts up for a moment left the page one pixel off.
+test('something above that grows and shrinks again under a scroll leaves no pixel over', async t => {
+  const page = await scrolling(t)
+  await page.evaluate(() => {
+    const { contentWindow: win, contentDocument: doc } = view.frame, ad = doc.getElementById('ad'), moves = window.moves = []
+    const height = value => { const from = win.scrollY; ad.style.height = value; doc.body.getBoundingClientRect(); requestAnimationFrame(() => moves.push(win.scrollY - from)) }
+    // The blocks at the top edge start at 994.4 and 1084.8 px, so Chrome counts 2.25 px once as three and once as two.
+    let step = 0
+    win.addEventListener('scroll', () => { if (step === 0) { step = 1; height('2.25px') } else if (step === 1 && win.scrollY > 1095) { step = 2; height('0') } })
+  })
+  await page.mouse.wheel(0, 120)
+  await page.waitForTimeout(700)
+  assert.equal(await page.evaluate(() => view.frame.contentWindow.scrollY), 1120)
+  assert.equal(await page.evaluate(() => moves.length), 2)
+})
 test('a late picture on a page at rest is no scroll of the viewer', async t => {
   const page = await scrolling(t)
   await page.mouse.wheel(0, 120)

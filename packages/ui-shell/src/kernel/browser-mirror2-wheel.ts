@@ -19,7 +19,7 @@ const notch = (delta: number): boolean => delta !== 0 && (delta % 120 === 0 || M
 
 type Axis = 'x' | 'y'
 // `at`: where the scroller stood after the glide's last write, as Chrome rounded it.
-type Glide = { el: Element; at: [number, number]; x: number; y: number; rx: number; ry: number; tau: number; last: number; end?: number; start?: number }
+type Glide = { el: Element; at: [number, number]; x: number; y: number; rx: number; ry: number; tau: number; last: number; end?: number; start?: number; grown: number; shrunk: number }
 
 const root = (el: Element): boolean => el === el.ownerDocument.scrollingElement || el === el.ownerDocument.documentElement || el === el.ownerDocument.body
 const view = (el: Element): Window => el.ownerDocument.defaultView!
@@ -154,12 +154,18 @@ export class Mirror2Wheel {
     return true
   }
   private displace(glide: Glide, dx: number, dy: number): void {
+    if (dy > 0) glide.grown += dy; else glide.shrunk -= dy
     const [mx, my] = limit(glide.el)
     glide.x = Math.min(mx, Math.max(0, glide.x + dx))
     glide.y = Math.min(my, Math.max(0, glide.y + dy))
     glide.rx = Math.min(mx, Math.max(0, glide.x + glide.rx)) - glide.x
     glide.ry = Math.min(my, Math.max(0, glide.y + glide.ry)) - glide.y
     glide.at = position(glide.el)
+  }
+  // Chrome keeps the place in whole pixels, so something above that grows and shrinks again can leave one over: the glide ends without it.
+  private dropRemainder(glide: Glide): void {
+    const over = glide.grown - glide.shrunk
+    if (glide.grown && glide.shrunk && Math.abs(over) <= 1) glide.y = Math.min(limit(glide.el)[1], Math.max(0, glide.y - over))
   }
   // 'scrolled': taken here (the caller prevents its default); 'native': the viewer's own wheel default
   // applies; 'page': nothing scrolls, so only the kernel's page can react (the caller forwards it).
@@ -179,7 +185,7 @@ export class Mirror2Wheel {
     let glide = this.glides.get(el)
     if (glide && !this.follows(glide)) { this.glides.delete(el); glide = undefined }
     const fresh = !glide
-    if (!glide) { const [x, y] = position(el); glide = { el, at: [x, y], x, y, rx: 0, ry: 0, tau: 0, last: now - 16 }; this.glides.set(el, glide) }
+    if (!glide) { const [x, y] = position(el); glide = { el, at: [x, y], x, y, rx: 0, ry: 0, tau: 0, last: now - 16, grown: 0, shrunk: 0 }; this.glides.set(el, glide) }
     // Spacing distinguishes a notch from a large frame-rate trackpad delta (classify raw delta before CSS zoom scaling).
     const interval = now - (this.steps.get(el) ?? -Infinity)
     const isNotch = interval > 32 && (notch(rawDx) || notch(rawDy))
@@ -241,6 +247,7 @@ export class Mirror2Wheel {
       if (!el.isConnected) continue
       if (!this.follows(glide)) continue // moved by something else: not ours to finish
       glide.x += glide.rx; glide.y += glide.ry
+      this.dropRemainder(glide)
       this.write(glide)
       moved.push(el)
     }
@@ -286,6 +293,7 @@ export class Mirror2Wheel {
     glide.last = now
     const mx = Math.abs(glide.rx * (1 - k)) < 0.5 ? glide.rx : glide.rx * k, my = Math.abs(glide.ry * (1 - k)) < 0.5 ? glide.ry : glide.ry * k
     glide.x += mx; glide.y += my; glide.rx -= mx; glide.ry -= my
+    if (!glide.rx && !glide.ry) this.dropRemainder(glide)
     this.write(glide)
     // Something else moved it (a boundary, layout, the page): continue from where it is.
     const [x, y] = glide.at
