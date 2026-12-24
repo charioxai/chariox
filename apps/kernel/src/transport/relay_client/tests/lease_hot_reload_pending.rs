@@ -267,7 +267,7 @@ fn ends_after_the_hot_reload(stored: Stored) -> (Vec<Option<String>>, Vec<String
                 &leased.id,
                 &run,
                 false,
-                true,
+                false,
                 acknowledged,
             )
             .expect("the home's drain is answered");
