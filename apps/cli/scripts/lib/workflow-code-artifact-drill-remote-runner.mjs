@@ -144,6 +144,8 @@ export async function startKernel(repo, bundle, timeoutMs, LocalIpcClient, reque
       CHARIOX_CODEX_PORT: String(port + 2001),
       CHARIOX_DAEMON_SOCKET: path.join(os.tmpdir(), runId + '.sock'),
       CHARIOX_DAEMON_ID: runId,
+      // The workflow runs on the kernel's own stand-in provider, which a kernel offers only when it is told to.
+      CHARIOX_PROVIDER_DEV_STUB: '1',
     },
     stdio: ['ignore', stdoutFd, stderrFd],
   })
