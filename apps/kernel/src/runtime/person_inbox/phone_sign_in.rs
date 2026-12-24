@@ -171,26 +171,7 @@ pub(crate) async fn set_inbox_card_state(
     if request.change == (InboxCardChange::SignOut {}) {
         return sign_out(runtime_state, request, caller).await;
     }
-    // The notice about a new device is for the person at a device that was there before: the device
-    // it tells about cannot take it away or say it was read.
-    if caller.let_in_by_phone() {
-        let asked = request.card_ids.len();
-        request
-            .card_ids
-            .retain(|card_id| told_by(card_id).is_none());
-        let only_these = asked > 0 && request.card_ids.is_empty();
-        // Looking at the Inbox marks what is in it. Only a wish to take the notice away is refused.
-        if only_these
-            && matches!(
-                request.change,
-                InboxCardChange::Dismiss {} | InboxCardChange::Snooze { .. }
-            )
-        {
-            return Err(refused(
-                "This notice stays until the person dismisses it on a device that was signed in before, or on their phone.",
-            ));
-        }
-    } else if caller.is_agent() {
+    if caller.is_agent() {
         return set_state_for_agent(runtime_state, request, caller);
     }
     let told = match request.change {

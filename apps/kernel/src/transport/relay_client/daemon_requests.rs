@@ -203,19 +203,6 @@ pub(super) async fn handle_prepared_daemon_request(
                 }) => Some(subscription_id.clone()),
                 _ => None,
             };
-            // Only another kernel's gateway speaks for an agent. A browser that a phone signed in
-            // must not hide its own name behind one (row 1926).
-            if request.on_behalf_of.is_some() && caller.let_in_by_phone() {
-                return RelayRequestOutcome {
-                    display_event: None,
-                    encrypted_response: None,
-                    error: Some(relay_error(
-                        "authorization_denied",
-                        "a browser that a phone signed in cannot act for an agent; send the request as the browser itself",
-                        false,
-                    )),
-                };
-            }
             // A gateway of another kernel is listed with the paired clients; once the owner
             // revoked it here, its key gets nothing, whether or not it names its origin.
             let origin = request.on_behalf_of.as_ref().map(|c| {

@@ -300,7 +300,7 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
         || matches!(request, LocalDaemonRequest::SubmitPrompts(prompts) if prompts.prompts.iter().any(|prompt| is_sudo_prompt(&prompt.prompt) || is_sudo_control(&prompt.prompt)))
 }
 
-pub(crate) fn sudo_arguments(prompt: &str) -> Option<&str> {
+fn sudo_arguments(prompt: &str) -> Option<&str> {
     prompt
         .trim_start()
         .strip_prefix("/sudo")

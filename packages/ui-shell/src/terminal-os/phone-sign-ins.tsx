@@ -165,7 +165,7 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
     <div className="phone-sign-ins" data-phone-sign-ins>
       <button type="button" className="button-secondary" data-action="phone-sign-in-device" onClick={() => { go({ at: "code" }); void look() }}>Sign in another device</button>
       {state?.permission === "on" ? (
-        <SettingsRow label="This phone may sign in other devices" detail="To turn it on again you need a browser where you signed in the normal way."
+        <SettingsRow label="This phone may sign in other devices" detail="To turn it on again, open Settings, Machines in a browser where you are signed in."
           action={<button type="button" className="button-secondary" data-action="phone-sign-ins-off" disabled={busy} onClick={() => void ask(async () => { await phone.disallow(); return null })}>Turn off</button>} />
       ) : null}
       {state && state.devices.length > 0 ? <>
@@ -257,7 +257,7 @@ const CodeStep = memo(function CodeStep({ state, unread, phoneName, busy, proble
     {title}
     <p>This phone may not sign in other devices yet.</p>
     <ol>
-      <li>Open Chariox in a browser where you signed in the normal way.</li>
+      <li>Open Chariox in a browser where you are signed in.</li>
       <li>Go to Settings, Machines, Signed in with your phone.</li>
       <li>Next to “{phoneName} may not sign in other devices”, press Allow.</li>
     </ol>

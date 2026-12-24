@@ -23,7 +23,7 @@ const ACQUISITION_SENT_EVENT: &str = "compute.acquisition_sent";
 /// holder above the requester (`agent answer`) or an agent of the same owner in another Room
 /// (`agent answer --room`). The requester and its own sub-agents never may: see
 /// `refuse_self_approval`.
-pub(crate) fn is_machine_acquisition_decision(id: &str) -> bool {
+pub(super) fn is_machine_acquisition_decision(id: &str) -> bool {
     id.starts_with(ACQUISITION_DECISION_PREFIX)
 }
 

@@ -115,6 +115,14 @@ impl Cloud {
             }
             "POST /v1/phone-sign-ins/end" => leaves(&body["signInId"], &mut self.open),
             "POST /v1/phone-sign-ins/notices/clear" => leaves(&body["id"], &mut self.open),
+            "POST /v1/kernel-enrollment-tickets" => (
+                200,
+                serde_json::json!({
+                    "ticket": format!("ket_{}", "a".repeat(43)), "ticket_id": "tk_1",
+                    "expires_at": (chrono::Utc::now() + chrono::Duration::minutes(9)).to_rfc3339(),
+                    "setup_install_url": "https://downloads.example.test/setup/install.sh",
+                }),
+            ),
             other => panic!("unexpected request {other}"),
         }
     }
@@ -381,7 +389,7 @@ async fn sign_out_on_the_card_ends_that_sign_in_and_only_then_closes_the_card() 
         .expect("the device is signed out, whoever did it");
 }
 
-/// The caller behind a browser that a phone let in, as the relay names it.
+/// The caller behind a browser that the person's phone signed in, as the relay names it.
 fn let_in_by_phone() -> crate::runtime::command::KernelCaller {
     let mut caller = crate::runtime::command::KernelCaller::for_source(
         &crate::runtime::command::KernelCommandSource::RelayClient,
@@ -401,8 +409,11 @@ fn an_agent() -> crate::runtime::command::KernelCaller {
     caller
 }
 
+/// The person signed this browser in, so it may do what each of their browsers may.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_new_device_cannot_take_the_notice_about_itself_away() {
+async fn a_browser_that_a_phone_signed_in_may_do_what_any_other_may() {
+    const CLEAR: &str = "POST /v1/phone-sign-ins/notices/clear";
+    const TICKET: &str = "POST /v1/kernel-enrollment-tickets";
     let machine = Machine::linked(&[("signed_in", "s1"), ("phone_allowed", "phone-1")]);
     machine.checks_in().await;
     let cards: Vec<_> = machine
@@ -411,56 +422,42 @@ async fn the_new_device_cannot_take_the_notice_about_itself_away() {
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    {
-        let caller = let_in_by_phone();
-        let snooze = InboxCardChange::Snooze {
-            until_ms: Some(u64::MAX / 4),
-        };
-        for change in [InboxCardChange::Dismiss {}, snooze] {
-            let request = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
-                card_ids: cards.clone(),
-                change: change.clone(),
-            });
-            let answer = machine.send_as(caller.clone(), request).await;
-            let told = answer.expect_err("refused").to_string();
-            assert!(told.contains("signed in before"), "{change:?}: {told}");
-        }
-        for change in [
-            InboxCardChange::Read { read: true },
-            InboxCardChange::Seen {},
-        ] {
-            let request = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
-                card_ids: cards.clone(),
-                change,
-            });
-            let LocalDaemonResponse::PersonInbox { cards, .. } =
-                machine.send_as(caller.clone(), request).await.unwrap()
-            else {
-                panic!("expected the Inbox")
-            };
-            for card in cards {
-                let PersonInboxCardBody::Notice(notice) = card.body else {
-                    panic!("expected a notice")
-                };
-                assert!(!notice.read, "looking there says nothing to the person");
-            }
-        }
-    }
-    machine.checks_in().await;
-    assert_eq!(machine.cards().await.len(), 2);
-    assert_eq!(machine.asked("POST /v1/phone-sign-ins/notices/clear"), 0);
 
-    // It may sign itself out.
-    let request = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
-        card_ids: cards
-            .iter()
-            .filter(|id| id.contains(":signed_in:"))
-            .cloned()
-            .collect(),
-        change: InboxCardChange::SignOut {},
+    let add_a_machine = LocalDaemonRequest::IssueOwnMachineEnrollment(
+        crate::local::IssueOwnMachineEnrollmentRequest {},
+    );
+    machine
+        .send_as(let_in_by_phone(), add_a_machine)
+        .await
+        .expect("it adds a machine");
+    assert_eq!(machine.asked(TICKET), 1);
+
+    let raise_the_limit =
+        LocalDaemonRequest::SetUserConfigValue(crate::local::SetUserConfigValueRequest {
+            path: "agents.offload_daily_cap_micros".into(),
+            value: "15000000".into(),
+        });
+    machine
+        .send_as(let_in_by_phone(), raise_the_limit)
+        .await
+        .expect("it raises a limit");
+
+    let dismiss = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+        card_ids: cards,
+        change: InboxCardChange::Dismiss {},
     });
-    machine.send_as(let_in_by_phone(), request).await.unwrap();
-    assert_eq!(machine.cards().await.len(), 1);
+    machine
+        .send_as(let_in_by_phone(), dismiss)
+        .await
+        .expect("it dismisses the notices, also the one about itself");
+    assert!(machine.cards().await.is_empty());
+    for _ in 0..100 {
+        if machine.asked(CLEAR) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(machine.cloud.lock().unwrap().open.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -543,19 +540,6 @@ async fn an_agent_dismisses_and_snoozes_the_notice_and_the_person_still_finds_it
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(machine.cloud.lock().unwrap().open.is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_device_let_in_by_a_phone_adds_no_machine_through_this_one() {
-    let machine = Machine::linked(&[]);
-    let request = LocalDaemonRequest::IssueOwnMachineEnrollment(
-        crate::local::IssueOwnMachineEnrollmentRequest {},
-    );
-    assert_eq!(
-        refusal_code(machine.send_as(let_in_by_phone(), request).await),
-        "normal_sign_in_needed"
-    );
-    assert_eq!(machine.asked(""), 0, "our Cloud was asked nothing");
 }
 
 #[tokio::test(flavor = "multi_thread")]

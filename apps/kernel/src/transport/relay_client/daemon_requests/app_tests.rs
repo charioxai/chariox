@@ -2424,9 +2424,9 @@ async fn a_forwarded_dismissal_of_a_sign_in_notice_names_the_agent() {
     );
 }
 
-/// Row 1926: the browser that the notice is about cannot pose as an agent to have it read.
+/// Row 1926: another kernel's gateway forwards for an agent that has no name.
 #[tokio::test]
-async fn a_browser_that_a_phone_signed_in_cannot_act_for_an_agent() {
+async fn a_dismissal_forwarded_without_a_name_is_an_agents() {
     let root = TestRoot::new();
     let app = crate::DaemonApp::bootstrap(root.config()).unwrap();
     let router =
@@ -2436,68 +2436,46 @@ async fn a_browser_that_a_phone_signed_in_cannot_act_for_an_agent() {
     let inbox = state.provider_account_authority_owner_user_id(&owner);
     let store = state.durable_state_store();
     let notice = sign_in_notice(&inbox);
-    let (card_id, body) = (notice.card_id.clone(), notice.body.clone());
+    let card_id = notice.card_id.clone();
     store.replace_person_notice(notice).unwrap();
     let receiver =
         relay_crypto::public_key_from_private_key_base64(&router.relay_private_key()).unwrap();
 
-    let send = |subject: &str, harness: &str, command_id: &str| {
-        let key = relay_crypto::generate_private_key_base64();
-        let payload = serde_json::json!({
-            "command_id": command_id,
-            "on_behalf_of": {
-                "origin_kernel": "invented",
-                "grant_id": "reach:x",
-                "harness": harness,
-            },
-            "request": {"SetInboxCardState": {
-                "card_ids": [card_id.clone()],
-                "change": {"dismiss": {}},
-            }},
-        });
-        let encrypted =
-            relay_crypto::encrypt_payload_for_peer(&key, &receiver, payload.to_string().as_bytes())
-                .unwrap();
-        let mut identity = caller(&owner);
-        identity.subject = subject.into();
-        let router = &router;
-        async move {
-            handle_daemon_request(
-                router,
-                &AtomicU64::new(1),
-                Some(identity),
-                encrypted,
-                &Arc::new(CommandResultCache::default()),
-                &Default::default(),
-                None,
-            )
-            .await
-            .error
-        }
-    };
-    let kept = || {
-        store
-            .person_inbox_state(&inbox, crate::session::unix_epoch_ms())
-            .unwrap()
-            .notices
-            .remove(0)
-    };
-
-    let agent = "Garden/planner (Chariox agent)";
-    let refused = send("phone-browser:sam:0123", agent, "forged").await;
-    assert_eq!(refused.expect("refused").code, "authorization_denied");
-    let after = kept();
-    assert!(!after.read && after.body == body, "{:?}", after.body);
-
-    // The same words from another kernel's gateway are an agent's, also one without a name.
-    let taken = send(
-        "gateway-of-another-machine",
-        " (Chariox agent)",
-        "forwarded",
+    let key = relay_crypto::generate_private_key_base64();
+    let payload = serde_json::json!({
+        "command_id": "forwarded",
+        "on_behalf_of": {
+            "origin_kernel": "invented",
+            "grant_id": "reach:x",
+            "harness": " (Chariox agent)",
+        },
+        "request": {"SetInboxCardState": {
+            "card_ids": [card_id],
+            "change": {"dismiss": {}},
+        }},
+    });
+    let encrypted =
+        relay_crypto::encrypt_payload_for_peer(&key, &receiver, payload.to_string().as_bytes())
+            .unwrap();
+    let mut identity = caller(&owner);
+    identity.subject = "gateway-of-another-machine".into();
+    let taken = handle_daemon_request(
+        &router,
+        &AtomicU64::new(1),
+        Some(identity),
+        encrypted,
+        &Arc::new(CommandResultCache::default()),
+        &Default::default(),
+        None,
     )
-    .await;
+    .await
+    .error;
     assert!(taken.is_none(), "{taken:?}");
-    let after = kept();
+    let after = store
+        .person_inbox_state(&inbox, crate::session::unix_epoch_ms())
+        .unwrap()
+        .notices
+        .remove(0);
     assert!(
         after.read
             && after
