@@ -15,6 +15,7 @@ import type { Watched } from "./watched.js"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import RoomBrowser from "../terminal-os/room-browser.js"
 import { ScreenBlankedContext, ScreenLockedContext } from "../terminal-os/screen-lock-context.js"
+import { browserStyles } from "../styles/screenshot.js"
 
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
@@ -32,6 +33,10 @@ function setupPhoneDom(width = 390, height = 844) {
     pretendToBeVisual: true,
     url: "https://chariox.test/",
   })
+  // The product's own rules: a tab behind the shown one is hidden by its style, and only a tab that is seen gets a stream.
+  const style = dom.window.document.createElement("style")
+  style.textContent = browserStyles
+  dom.window.document.head.appendChild(style)
   const origRect = dom.window.HTMLElement.prototype.getBoundingClientRect
   dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({
     x: 0, y: 0, left: 0, top: 0, right: width, bottom: height,
