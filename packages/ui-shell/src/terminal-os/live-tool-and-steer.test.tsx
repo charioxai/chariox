@@ -42,6 +42,23 @@ test("row 1477: live running tool during an open turn shows inside transcript wi
   assert.match(clock.textContent ?? "", /no output for 3\d s/, "33s silence note renders inside transcript clock")
 })
 
+test("row 1964: a question about a standing command stays in sight above the conversation", async t => {
+  const shell = await mount(t, {
+    beforeStart: ({ kernel }) => {
+      kernel.openTurn = { id: "turn-open", text: "Wait for the pipe" }
+      kernel.interactions = [{ id: "provider-stall-1", related_agent_id: "agent-1", surface: "pane_status", kind: "choice", level: "warning", title: "Command stands still", message: "agent-1 is waiting for a command that has not run for 10 minutes: cat pipe.", requested_at_ms: 1, choices: [{ id: "end_command", label: "End command" }, { id: "keep_waiting", label: "Keep waiting" }] }]
+    },
+  })
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await shell.openRoom()
+
+  const pane = shell.doc.querySelector("[data-room-pane='agent-1']")!, question = pane.querySelector("[data-operation-status='provider-stall-1']")!
+  assert.ok(question, "the pane asks")
+  assert.deepEqual([...question.querySelectorAll("button")].map(button => button.textContent), ["End command", "Keep waiting"])
+  assert.ok(!question.closest(".agent-terminal"), "it does not scroll away with the conversation")
+  assert.ok(question.compareDocumentPosition(pane.querySelector(".agent-terminal")!) & Node.DOCUMENT_POSITION_FOLLOWING, "it stands above the conversation")
+})
+
 test("row 1477: TurnClock and ActivityRow show live elapsed time and 33s no-output wait note for running tools", () => {
   const now = Date.now()
   const turn = { turn_id: "t-open", lifecycle: "open", started_at_ms: now - 40_000 } as unknown as SessionHistoryOutlineTurn
