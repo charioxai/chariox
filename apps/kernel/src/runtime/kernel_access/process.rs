@@ -155,7 +155,7 @@ pub(crate) fn descends_from(
     peer: &ProcessIdentity,
     ancestor: &ProcessIdentity,
 ) -> io::Result<bool> {
-    let mut links = Vec::new();
+    let mut links: Vec<(u32, u32, u64)> = Vec::new();
     let mut pid = peer.pid;
     let found = loop {
         let (parent, start) = match parent_and_start(pid) {
