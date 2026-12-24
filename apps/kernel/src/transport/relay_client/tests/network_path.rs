@@ -642,3 +642,68 @@ async fn a_relay_that_refuses_every_new_grant_is_retried_after_a_pause() {
     let _ = timeout(Duration::from_secs(5), connector).await;
     relay.abort();
 }
+
+/// Row 2074: a kernel without a relay rests until one is set, and then connects at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn row_2074_without_a_relay_the_connector_rests_until_one_is_set() {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _home = RelayTestHome::new();
+    let (_path_tx, path_rx) = watch::channel(on("127.0.0.1"));
+    let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let settings = app.config_projection_store();
+    let state = Arc::new(RwLock::new(RelayClientState::default()));
+    let mut changes = state.read().await.connection_changes();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let connector = tokio::spawn(run_daemon_relay_connector_with_network(
+        Arc::new(Mutex::new(app)),
+        Arc::clone(&state),
+        stop_rx,
+        path_rx,
+    ));
+    sleep(Duration::from_millis(1500)).await;
+    changes.borrow_and_update();
+    // Every pass without a relay forgets the peer keys it holds: one that stays saw no pass.
+    state
+        .write()
+        .await
+        .remember_peer_public_key("worker-1", "public-key-1");
+    sleep(Duration::from_millis(2500)).await;
+    let passed = state.read().await.peer_public_key("worker-1").is_none();
+    let told = changes.has_changed().unwrap();
+
+    let (relay_url, mut registered, relay) = silent_registering_relay().await;
+    let mut config = settings.snapshot();
+    config.relay_url = Some(relay_url);
+    config.relay_token = Some("synthetic-test-token".into());
+    settings.update(config);
+    let connected = timeout(Duration::from_secs(5), registered.recv()).await;
+    let _ = stop_tx.send(true);
+    let stopped = timeout(Duration::from_secs(5), connector).await;
+    relay.abort();
+    assert!(
+        matches!(connected, Ok(Some(()))),
+        "a relay that is set connects at once"
+    );
+    assert!(stopped.is_ok(), "the connector stops");
+    assert!(!passed, "nothing changed, yet the connector passed again");
+    assert!(!told, "the link was told although it stayed as it was");
+}
+
+/// Row 2074: a resting connector still stops at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn row_2074_a_resting_connector_stops_at_once() {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _home = RelayTestHome::new();
+    let (_path_tx, path_rx) = watch::channel(on("127.0.0.1"));
+    let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let connector = tokio::spawn(run_daemon_relay_connector_with_network(
+        Arc::new(Mutex::new(app)),
+        Arc::new(RwLock::new(RelayClientState::default())),
+        stop_rx,
+        path_rx,
+    ));
+    sleep(Duration::from_millis(1500)).await;
+    stop_tx.send(true).unwrap();
+    assert!(timeout(Duration::from_secs(1), connector).await.is_ok());
+}

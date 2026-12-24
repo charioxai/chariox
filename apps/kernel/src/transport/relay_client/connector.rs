@@ -209,6 +209,11 @@ fn grant_to_replace<'a>(
         .then_some(saved)
 }
 
+/// How soon a kernel whose Cloud profile gave no relay asks again.
+const CLOUD_RELAY_CONFIG_RETRY: Duration = Duration::from_secs(1);
+/// A kernel without a relay still ages the machines it remembers: minutes until one is offline.
+const IDLE_PASS_INTERVAL: Duration = Duration::from_secs(60);
+
 fn missing_relay_config_disposition(
     config: &crate::config::DaemonConfig,
 ) -> MissingRelayConfigDisposition {
@@ -862,6 +867,16 @@ async fn run_daemon_relay_connector_inner(
             shutdown.clone(),
         ));
     }
+    // Row 2074: without a relay there is nothing to do until the settings change.
+    let settings_changed = Arc::new(tokio::sync::Notify::new());
+    if static_relay.is_none() {
+        let changed = Arc::downgrade(&settings_changed);
+        router.observe_relay_config_updates(move |_| {
+            if let Some(changed) = changed.upgrade() {
+                changed.notify_one();
+            }
+        });
+    }
     let mut missing_relay_config_reported = false;
     let mut reconnect_attempt = 0_u32;
     let mut token_refresh_failures = 0_u32;
@@ -1047,7 +1062,12 @@ async fn run_daemon_relay_connector_inner(
                         } else {
                             super::connection_state::set_disconnected(&state).await;
                         }
-                        let wait = sleep(Duration::from_secs(1));
+                        let wait = sleep(match missing_relay_config_disposition(&config) {
+                            MissingRelayConfigDisposition::CloudUnavailable => {
+                                CLOUD_RELAY_CONFIG_RETRY
+                            }
+                            MissingRelayConfigDisposition::LocalIdle => IDLE_PASS_INTERVAL,
+                        });
                         tokio::pin!(wait);
                         tokio::select! {
                             changed = shutdown.changed() => {
@@ -1062,6 +1082,8 @@ async fn run_daemon_relay_connector_inner(
                                 }
                             }
                             _ = &mut wait => {}
+                            // A change made since this pass read the settings is kept for here.
+                            () = settings_changed.notified() => {}
                         }
                         continue;
                     }

@@ -191,7 +191,9 @@ impl RelayClientState {
             self.connected_since = None;
         }
         self.connected = connected;
-        self.connection_changes.send_replace(connected);
+        // Row 2074: told only when it changes. Whoever follows it writes files at each one.
+        self.connection_changes
+            .send_if_modified(|told| std::mem::replace(told, connected) != connected);
     }
 
     pub(crate) fn startup_probe_connection(&self) -> (u64, Option<tokio::time::Instant>) {
@@ -893,6 +895,27 @@ mod tests {
         state.write().await.set_connection(true);
         assert!(set_disconnected(&state).await);
         assert!(!set_disconnected(&state).await);
+    }
+
+    #[tokio::test]
+    async fn row_2074_the_connection_is_told_only_when_it_changes() {
+        let state = Arc::new(RwLock::new(RelayClientState::default()));
+        let mut changes = state.read().await.connection_changes();
+        let _ = set_disconnected(&state).await;
+        assert!(
+            !changes.has_changed().unwrap(),
+            "it was not connected before"
+        );
+        state.write().await.set_connection(true);
+        assert!(changes.has_changed().unwrap());
+        assert!(*changes.borrow_and_update());
+        state.write().await.set_connection(true);
+        assert!(!changes.has_changed().unwrap());
+        // A link that drops and returns before anyone looks is still told.
+        let _ = set_disconnected(&state).await;
+        state.write().await.set_connection(true);
+        assert!(changes.has_changed().unwrap());
+        assert!(*changes.borrow_and_update());
     }
 
     #[tokio::test]
