@@ -2,6 +2,8 @@
 //! the kernel restarts, and the start carries it out before anybody can connect. This
 //! table decides after a power cut: `ordered` starts from unchanged data, `moved` has
 //! only the searchable history and the schedules left to follow, the rest is over.
+mod app_files;
+
 use super::owner_enrollment::{failed, sql};
 use super::DurableKernelStateStore;
 use crate::error::DaemonError;
@@ -182,36 +184,11 @@ fn active_apps_in(
             .map_err(sql)?;
         for row in rows {
             let (app, mut active) = row.map_err(sql)?;
-            active.has_data |= has_files(database, &active.installation);
+            active.has_data |= app_files::hold_something(database, &app, &active.installation);
             found.entry(app).or_default().push(active);
         }
     }
     Ok(found)
-}
-
-/// Whether an App has written files of its own, as Mail and Calendar do. What cannot be
-/// read counts as data: then the person decides.
-fn has_files(database: &Path, installation: &str) -> bool {
-    use chariox_app_runtime::worker_process::wasm::storage;
-    fn any_in(folder: &Path) -> std::io::Result<bool> {
-        for entry in std::fs::read_dir(folder)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                if any_in(&entry.path())? {
-                    return Ok(true);
-                }
-            } else if !kind.is_file() || entry.metadata()?.len() > 0 {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-    let Ok(root) = storage::root(database) else {
-        return true;
-    };
-    let data = root.join(storage::installation(installation)).join("data");
-    any_in(&data).unwrap_or_else(|error| error.kind() != std::io::ErrorKind::NotFound)
 }
 
 fn with_data(active: &[ActiveApp]) -> BTreeSet<&str> {
