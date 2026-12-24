@@ -952,6 +952,36 @@ test('Row 342 a first-visit sheet parses in the keepalive blank page; quirks pag
  assert.equal(parsesInPage(),3,'no reserve: the page parses as before');
 });
 
+// Row 2285: YouTube on two slow cores. The reserve needed longer than the 5 s it was given, and the page did all of it again.
+const slowReserve=(takes,seen=[])=>{
+ const asked=[],browser={responseBodies:{async read(world,url){return Buffer.from(`.${url.split('/').pop().replace('.css','')}{color:red}`)}},async resolvePageTarget(){return {sessionId:'KS',connection:{async send(method,params,session,{timeoutMs}={}){
+  if(!(timeoutMs>=takes.ms))throw Object.assign(new Error('timed out'),{code:'browser_cdp_timeout'});
+  const sheets=JSON.parse(params.expression.slice(params.expression.lastIndexOf('})(')+3,-1));asked.push(...sheets.map(sheet=>sheet.text));await takes.until;
+  return {result:{value:sheets.map(sheet=>`/*reserve*/${sheet.text}`)}}}}}}};
+ const mirror=new Mirror2({host:{browser,keepaliveTarget:'K'}});mirror.evaluate=pageSheets(seen);
+ const world=()=>({connection:{async send(method){throw Error(`unexpected ${method}`)}},sessionId:'S',frame:{id:'F',url:'https://site.example/'},ref:'observer'});
+ return {mirror,asked,world,parsesInPage:()=>seen.filter(e=>!e.includes('.sheetKeys(')&&!e.includes('.usedSelectors(')).length};
+};
+test('Row 2285 a sheet the blank page is slow with is awaited there, not parsed again behind the page\'s own work',async()=>{
+ const {mirror,asked,world,parsesInPage}=slowReserve({ms:20_000});
+ assert.equal(await mirror.crossOriginSheet(world(),'https://cdn.example/a.css'),'/*reserve*/.a{color:red}');
+ assert.equal(parsesInPage(),0);assert.deepEqual(asked,['.a{color:red}']);
+});
+test('Row 2285 a delivery that ends before its sheets are parsed loses no work: the next one takes them, under way or done',async()=>{
+ let done;const {mirror,asked,world,parsesInPage}=slowReserve({ms:0,until:new Promise(resolve=>{done=resolve})});
+ const first=mirror.crossOriginSheet(world(),'https://cdn.example/a.css'); // its delivery is over; nobody waits for it any more
+ const second=mirror.crossOriginSheet(world(),'https://cdn.example/a.css'),other=mirror.crossOriginSheet(world(),'https://cdn.example/b.css');
+ await new Promise(resolve=>setTimeout(resolve,5));assert.deepEqual(asked.toSorted(),['.a{color:red}','.b{color:red}'],'the sheet under way is not asked for twice');
+ done();assert.equal(await second,'/*reserve*/.a{color:red}');assert.equal(await other,'/*reserve*/.b{color:red}');await first;
+ assert.equal(await mirror.crossOriginSheet(world(),'https://cdn.example/a.css'),'/*reserve*/.a{color:red}');
+ assert.equal(asked.length,2);assert.equal(parsesInPage(),0);assert.equal(mirror.asideSheets?.size,0,'nothing is left under way');
+});
+test('Row 2285 a sheet the blank page failed with is parsed in the page and asked for afresh next time',async()=>{
+ const {mirror,asked,world,parsesInPage}=slowReserve({ms:Infinity});
+ assert.equal(await mirror.crossOriginSheet(world(),'https://cdn.example/a.css'),'.a{color:red}');
+ assert.equal(parsesInPage(),1);assert.equal(asked.length,0);assert.equal(mirror.asideSheets?.size??0,0);
+});
+
 // Row 342 F3: the document's loaded stylesheets read alongside the snapshot, never across documents.
 test('Row 342 F3: prefetched stylesheet reads serve only their own document, and a missed one reads as before',async()=>{
  const bodies=new BrowserResponseBodies(),ev=(method,params)=>bodies.observe({sessionId:'S',method,params});

@@ -565,7 +565,7 @@ const MAX_MIRROR2_URL_LENGTH = 8192;
 const mirrorPacketUrl = url => typeof url === 'string' && url.length > 0 && url.length <= MAX_MIRROR2_URL_LENGTH ? url : undefined;
 
 export class Mirror2 {
-  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.fontSubsets = new FontSubsets(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
+  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.asideSheets = new Map(); this.fontSubsets = new FontSubsets(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
   // MP-08/MP-10/MP-11: older v2 viewers never receive an unknown operation.
   // `absent` (protocol 567) only reaches a viewer that asked for it: older viewers refuse unknown op fields.
   viewerOps(stream, ops) { return stream.fontRequirements === true ? stream.fontAbsent === true ? ops : ops.map(op => op.op === 'fonts' && op.absent ? { op: op.op, id: op.id, required: op.required } : op) : ops.filter(op => op.op !== 'fonts'); }
@@ -1728,13 +1728,25 @@ export class Mirror2 {
   // of behind the page's own work (GitHub: ~1.1 s of a 1.3 s stage was waiting for its main thread; the parse itself is ~0.2 s).
   // A bare about:blank is quirks mode: its document is rewritten once in standards mode, its URL stays about:blank, so it stays the
   // host's reserve. Null (the caller parses in the page as before) when there is no reserve, it became a user tab, or anything fails.
-  async parseAside(sources) {
+  // Row 2285: slow is not failed. The sheets of a page queue in the one reserve, and on a slow machine they took more than the 5 s that
+  // stood here: finished work was dropped and done again on the main thread of the page, which was busy already. A sheet stays under way
+  // for whoever asks for it next, and is kept for them when the delivery that asked first has ended.
+  async parseAside(parts) {
+    const fresh = parts.filter(({ key }) => !this.asideSheets.has(key));
+    if (fresh.length) {
+      const run = this.askReserve(fresh.map(({ text, open, close }) => ({ text, open, close })));
+      fresh.forEach(({ key }, n) => this.asideSheets.set(key, run.then(bodies => { this.asideSheets.delete(key); if (bodies) this.parsedSheets.put(key, bodies[n]); return bodies?.[n]; })));
+    }
+    const bodies = await Promise.all(parts.map(({ key }) => this.asideSheets.get(key)));
+    return bodies.every(body => typeof body === 'string') ? bodies : null;
+  }
+  async askReserve(sources) {
     const target = this.host.keepaliveTarget;
     if (!target || !this.host.browser?.resolvePageTarget) return null;
     try {
       const { connection, sessionId } = await this.host.browser.resolvePageTarget(target);
       const expression = `(sheets=>{if(location.href!=='about:blank')return null;if(document.compatMode!=='CSS1Compat'){document.open();document.write('<!doctype html><title></title>');document.close()}${SERIALIZER}return sheets.map(s=>{let body=parse(s.text);if(s.open)body=parse(s.open+body+s.close);return body})})(${JSON.stringify(sources)})`;
-      const reply = await connection.send('Runtime.evaluate', { expression, returnByValue: true }, sessionId, { timeoutMs: 5000 });
+      const reply = await connection.send('Runtime.evaluate', { expression, returnByValue: true }, sessionId, { timeoutMs: SNAPSHOT_MS });
       const bodies = reply?.exceptionDetails ? null : reply?.result?.value;
       return Array.isArray(bodies) && bodies.length === sources.length && bodies.every(body => typeof body === 'string') ? bodies : null;
     } catch { return null; }
@@ -2004,7 +2016,7 @@ export class Mirror2 {
     const misses = sheets.flatMap(({ text, open, close }, i) => bodies[i] === undefined ? [{ i, text, open, close }] : []);
     if (misses.length) {
       const sources = misses.map(({ text, open, close }) => ({ text, open, close }));
-      const parsed = (!world.quirks && await this.parseAside(sources)) || await this.evaluate(world, `(sheets=>{${SERIALIZER}return sheets.map(s=>{let body=parse(s.text);if(s.open)body=parse(s.open+body+s.close);return body})})(${JSON.stringify(sources)})`);
+      const parsed = (!world.quirks && await this.parseAside(misses.map(({ i, ...part }) => ({ key: keys[i], ...part })))) || await this.evaluate(world, `(sheets=>{${SERIALIZER}return sheets.map(s=>{let body=parse(s.text);if(s.open)body=parse(s.open+body+s.close);return body})})(${JSON.stringify(sources)})`);
       misses.forEach(({ i }, n) => { bodies[i] = parsed[n]; this.parsedSheets.put(keys[i], parsed[n]); });
     }
     // Sanitizing runs here on that text (the page's own sanitizer, shared verbatim), not in the page: only each part's url()
