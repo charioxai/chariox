@@ -4,7 +4,7 @@ use crate::terminal::TerminalOutputKind;
 
 /// How the turn with an unfinished tool comes to its end.
 #[derive(Clone, Copy, PartialEq)]
-enum End {
+enum TurnEnd {
     MemoryLimit,
     OutsideEnd,
     /// A failure that says nothing about how the provider run ended.
@@ -15,7 +15,7 @@ enum End {
 
 // MP-08 / MP-09 / MP-10 / MP-11: exercise the common failure entry after the
 // provider's invocation has already reached a client and durable history.
-async fn process_end_settles_tools(provider: &str, end: End, large_output: bool) {
+async fn process_end_settles_tools(provider: &str, end: TurnEnd, large_output: bool) {
     let worktree = crate::test_support::TestWorktree::new("process-tool-settlement");
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
@@ -48,7 +48,7 @@ async fn process_end_settles_tools(provider: &str, end: End, large_output: bool)
         Vec::new(),
     )
     .unwrap();
-    if end == End::SignInRecovery {
+    if end == TurnEnd::SignInRecovery {
         run_on_expired_claude_account(&mut app, session.id(), &agent, run.id());
     }
     let app = Arc::new(Mutex::new(app));
@@ -103,10 +103,10 @@ async fn process_end_settles_tools(provider: &str, end: End, large_output: bool)
     }
     let now = crate::session::unix_epoch_ms();
     let termination = match end {
-        End::MemoryLimit => Some(ProviderRunTermination::memory_limit(33554432, now)),
-        End::OutsideEnd => Some(ProviderRunTermination::outside_end(now)),
-        End::ErrorWithoutTermination => None,
-        End::SignInRecovery => Some(ProviderRunTermination::explicit_provider_error(
+        TurnEnd::MemoryLimit => Some(ProviderRunTermination::memory_limit(33554432, now)),
+        TurnEnd::OutsideEnd => Some(ProviderRunTermination::outside_end(now)),
+        TurnEnd::ErrorWithoutTermination => None,
+        TurnEnd::SignInRecovery => Some(ProviderRunTermination::explicit_provider_error(
             "claude",
             "API Error: 401 refresh_token_expired",
             now,
@@ -186,7 +186,7 @@ async fn process_end_settles_tools(provider: &str, end: End, large_output: bool)
         .session_store
         .get_session(session.id())
         .unwrap();
-    let signing_in = end == End::SignInRecovery;
+    let signing_in = end == TurnEnd::SignInRecovery;
     assert_eq!(
         session.active_prompt_for_agent(agent.id()).is_some(),
         signing_in,
@@ -246,35 +246,35 @@ fn run_on_expired_claude_account(
 async fn process_end_settles_tools_cases() {
     {
         eprintln!("case: claude_memory_limit_settles_pending_tool");
-        process_end_settles_tools("claude", End::MemoryLimit, false).await;
+        process_end_settles_tools("claude", TurnEnd::MemoryLimit, false).await;
     }
     {
         eprintln!("case: claude_outside_end_settles_pending_tool");
-        process_end_settles_tools("claude", End::OutsideEnd, false).await;
+        process_end_settles_tools("claude", TurnEnd::OutsideEnd, false).await;
     }
     {
         eprintln!("case: codex_memory_limit_settles_pending_tool");
-        process_end_settles_tools("codex", End::MemoryLimit, false).await;
+        process_end_settles_tools("codex", TurnEnd::MemoryLimit, false).await;
     }
     {
         eprintln!("case: codex_outside_end_settles_pending_tool");
-        process_end_settles_tools("codex", End::OutsideEnd, false).await;
+        process_end_settles_tools("codex", TurnEnd::OutsideEnd, false).await;
     }
     {
         eprintln!("case: process_tool_settlement_keeps_live_tail_after_memory_limit");
-        process_end_settles_tools("codex", End::MemoryLimit, true).await;
+        process_end_settles_tools("codex", TurnEnd::MemoryLimit, true).await;
     }
     {
         eprintln!("case: process_tool_settlement_keeps_live_tail_after_outside_end");
-        process_end_settles_tools("claude", End::OutsideEnd, true).await;
+        process_end_settles_tools("claude", TurnEnd::OutsideEnd, true).await;
     }
     {
         eprintln!("case: error_without_termination_settles_pending_tool");
-        process_end_settles_tools("codex", End::ErrorWithoutTermination, false).await;
+        process_end_settles_tools("codex", TurnEnd::ErrorWithoutTermination, false).await;
     }
     {
         eprintln!("case: sign_in_recovery_settles_pending_tool");
-        process_end_settles_tools("claude", End::SignInRecovery, false).await;
+        process_end_settles_tools("claude", TurnEnd::SignInRecovery, false).await;
     }
 }
 
