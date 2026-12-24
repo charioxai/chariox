@@ -160,11 +160,17 @@ export function useOutsidePressDismiss(
       press = null
       startedInside = false
       event.preventDefault()
-      event.stopImmediatePropagation()
+      event.stopPropagation()
       onDismissRef.current()
     }
 
     const onClick = (event: MouseEvent) => {
+      const target = toElement(doc, event.target)
+      if (event.detail === 0 && isInsideRef.current(target)) {
+        press = null
+        startedInside = false
+        return
+      }
       const origin = press
       const inside = startedInside
       press = null
@@ -179,7 +185,6 @@ export function useOutsidePressDismiss(
         onDismissRef.current()
         return
       }
-      const target = toElement(doc, event.target)
       if (!isInsideRef.current(target)) {
         onDismissRef.current()
       }
