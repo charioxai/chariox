@@ -11,9 +11,10 @@ test('MP-10 actual SIMD conversion survives the browser encoder adapter',{skip:!
   assert.equal(e.converter,null,'a full-video fallback cannot retain the previous stripe converter receipt');
  }finally{await e.close()}
 });
-// The encoder is not part of every FFmpeg build: without it this cannot be asked, and the test says so.
-const openh264=spawnSync(process.env.CHARIOX_BROWSER_DISPLAY_PYTHON||'python3',['-c',"import av;av.CodecContext.create('libopenh264','w')"]).status===0;
-test('MP-11 OpenH264 protected PNG fallback never silently chooses x264',{skip:openh264?false:'this FFmpeg has no libopenh264 encoder'},async()=>{
+// The encoder is not part of every FFmpeg build. Only that is a reason to skip: a missing Python or PyAV fails the test, and the
+// adapter needs no encoder in FFmpeg.
+const encoderMissing=()=>!process.env.CHARIOX_BROWSER_DISPLAY_OPENH264_ADAPTER&&spawnSync(process.env.CHARIOX_BROWSER_DISPLAY_PYTHON||'python3',['-c',"import av,sys\ntry: av.CodecContext.create('libopenh264','w')\nexcept av.codec.codec.UnknownCodecError: sys.exit(42)"]).status===42;
+test('MP-11 OpenH264 protected PNG fallback never silently chooses x264',{skip:encoderMissing()&&'this FFmpeg has no libopenh264 encoder'},async()=>{
  const before=process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER,software=process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE;
  process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER='libopenh264';process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE='1';
  const e=new PortableEncoder();
