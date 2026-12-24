@@ -54,6 +54,12 @@ pub(crate) fn sms_card_id(owner_user_id: &str, thread_id: &str) -> String {
 const SMS_NOTICE_PATTERN: &str = "sms:*";
 const PHONE_NOTICE_PATTERN: &str = "phone:*";
 const APP_NOTICE_PATTERN: &str = "app:*";
+
+/// Whether an event removes the notice of a conversation or puts another text into it: the one before is over for good.
+pub(super) fn changes_sms_notice(kind: &str, card_id: Option<&str>) -> bool {
+    [REPLACE_NOTICE, REMOVE_NOTICE].contains(&kind)
+        && card_id.is_some_and(|id| id.starts_with(SMS_NOTICE_PREFIX))
+}
 /// Seen notices leave after 24 hours; unseen notices leave after 7 days (row 1225 / plan 17.2).
 pub(crate) const SEEN_NOTICE_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 /// The kernel's existing retention for unseen notices and finished records (7 days).

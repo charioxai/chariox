@@ -787,6 +787,9 @@ mod tests {
         store
             .record_sms_message(message("two", "0002", "GONEWORDS single", 2_001))
             .unwrap();
+        store
+            .replace_person_notice(notice("0002", "GONEWORDS single"))
+            .unwrap();
         for event in store.load_events_after(0).unwrap() {
             let logged = event.payload.to_string();
             assert!(
@@ -801,11 +804,19 @@ mod tests {
             ("KEPTWORDS", "+15550002")
         );
 
+        // In the order of the product: the texts first, then what the notices said of them.
         store.delete_sms_message("owner", "two").unwrap();
+        store
+            .replace_person_notice(StoredNotice {
+                title: "Message from KEPTWORDS".into(),
+                link: None,
+                ..notice("0002", "KEPTWORDS")
+            })
+            .unwrap();
+        store.delete_sms_thread("owner", "0001").unwrap();
         store
             .remove_person_notice("owner", "sms:owner:0001")
             .unwrap();
-        store.delete_sms_thread("owner", "0001").unwrap();
 
         assert!(
             !holds(dir.path(), "GONEWORDS"),
@@ -829,7 +840,8 @@ mod tests {
         let notices = store
             .person_inbox_all_notices("owner", 1_900_000_000_001)
             .unwrap();
-        assert!(notices.is_empty(), "{notices:?}");
+        let left: Vec<_> = notices.iter().map(|left| left.body.as_deref()).collect();
+        assert_eq!(left, [Some("KEPTWORDS")]);
     }
 
     /// An older kernel wrote the texts into the log. The first start takes them out, also after a while on the older
