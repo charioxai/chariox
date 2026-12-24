@@ -445,6 +445,11 @@ export function recordBannerArrival(entry: InboxEntry, seen: Set<string>): void 
   seen.add(entry.key)
 }
 
+/** Puts a banner that came over an open card before those that wait, so that it keeps its place when they are let go. */
+export function bannerToFront(state: BannerQueueState, key: string): BannerQueueState {
+  return state.queue[0] === key || !state.queue.includes(key) ? state : { ...state, queue: [key, ...state.queue.filter(item => item !== key)] }
+}
+
 /** Hides a banner locally on this terminal without removing or marking the card in the center. */
 export function dismissBannerKey(state: BannerQueueState, key: string): BannerQueueState {
   if (!state.queue.includes(key)) return state

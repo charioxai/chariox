@@ -8,7 +8,7 @@ import type { KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { Icon } from "./icon.js"
-import { BANNER_AUTO_HIDE_MS, bannerContent, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, isUrgentBanner, newestBanner, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound } from "./notification-banner-state.js"
+import { BANNER_AUTO_HIDE_MS, bannerContent, bannerToFront, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, isUrgentBanner, newestBanner, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound } from "./notification-banner-state.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { notificationBannerStyles } from "./notification-banner-styles.js"
 
@@ -245,6 +245,8 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   const waits = held.filter(item => !card || !isInCard(card, item)), newest = newestBanner(waits)
   const done = held.filter(item => waits.includes(item) ? item !== newest : card?.open)
   useEffect(() => { for (const item of done) dismiss(item.key) }, [done.map(item => item.key).join("\n"), dismiss])
+  const overCard = holding && entry ? entry.key : null
+  useEffect(() => { if (overCard !== null) setQueue(previous => bannerToFront(previous, overCard)) }, [overCard])
   const opening = card && !card.open ? card.key : null
   useEffect(() => {
     if (opening === null) return

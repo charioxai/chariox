@@ -238,9 +238,14 @@ test("row 1912: a banner that stands when a card opens makes room and comes back
 test("row 1912: the warning that the machine runs out of power waits for no card", async t => {
   const page = await cardAndBanners(t)
   await page.show([request("one")], [entry("one")])
-  await page.show([request("one")], [entry("one"), notice("mail", 10), notice("battery", 5, "device:battery_low")])
+  await page.show([request("one")], [entry("one"), notice("mail", 10)])
+  await page.show([request("one")], [entry("one"), notice("mail", 10), notice("battery", 20, "device:battery_low")])
   assert.ok(page.card())
   assert.deepEqual([page.titles(), page.seen], [["Notice battery"], ["Notice battery"]])
+  await page.escape()
+  assert.deepEqual([page.titles(), page.seen], [["Notice battery"], ["Notice battery"]], "what waited does not take its place when the card is closed")
+  await page.close()
+  assert.deepEqual(page.titles(), ["Notice mail"])
 })
 
 test("row 1912: on the desktop a request keeps its banner beside its card", async t => {
