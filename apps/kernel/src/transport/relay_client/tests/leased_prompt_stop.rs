@@ -1028,15 +1028,19 @@ impl StopWorld {
             .any(|entry| entry.text.contains(text))
     }
 
-    /// The person has the agent open and sees everything it has said so far.
-    async fn person_sees_the_agent(&self) {
-        let session = self
-            .app
-            .lock()
-            .await
-            .sessions()
-            .get_session(&self.session_id)
-            .unwrap();
+    /// The person has the agent open and sees that its turn was stopped. That line is a new one
+    /// for them, and it is written some time after the turn's end.
+    async fn person_sees_the_stopped_turn(&self) {
+        let start = Instant::now();
+        while !self.home_shows("Stopped. Its provider turn ended").await {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no line says that the turn was stopped: {:?}",
+                self.rows().await
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        let session = self.session().await;
         self.router
             .runtime_state()
             .acknowledge_agent_output_seen(
@@ -1046,6 +1050,38 @@ impl StopWorld {
             )
             .await
             .expect("the output should be marked as seen");
+        self.nothing_is_new("the person has seen the stopped turn")
+            .await;
+    }
+
+    async fn session(&self) -> crate::session::RuntimeSession {
+        self.app
+            .lock()
+            .await
+            .sessions()
+            .get_session(&self.session_id)
+            .unwrap()
+    }
+
+    async fn nothing_is_new(&self, why: &str) {
+        let session = self.session().await;
+        assert!(
+            !session.agent_has_unread_output(session.owner_user_id(), &self.agent_id),
+            "{why}, and still something is new: {:?}",
+            self.rows().await
+        );
+    }
+
+    async fn rows(&self) -> Vec<String> {
+        self.app
+            .lock()
+            .await
+            .operational_history_store()
+            .load_session_history_entries(&self.session_id, Some(&self.agent_id))
+            .expect("the home's history should be readable")
+            .iter()
+            .map(|entry| format!("{:?} {}", entry.kind, entry.text))
+            .collect()
     }
 
     /// Waits for the late answer: it is there once, in the turn of `stopped` and not under the
@@ -1099,17 +1135,7 @@ impl StopWorld {
                 .iter()
                 .any(|turn| turn.prompt_id.as_deref() == Some(next)));
         }
-        let session = self
-            .app
-            .lock()
-            .await
-            .sessions()
-            .get_session(&self.session_id)
-            .unwrap();
-        assert!(
-            !session.agent_has_unread_output(session.owner_user_id(), &self.agent_id),
-            "a late answer is no new output"
-        );
+        self.nothing_is_new("only the late answer came").await;
     }
 
     fn owed_stops(&self) -> usize {
@@ -1304,7 +1330,7 @@ fn an_ending_on_its_way_while_the_home_ends_the_turn_still_counts() {
 
         world.stop_turn(&first).await;
         assert!(!world.home_shows("late answer of the stopped turn").await);
-        world.person_sees_the_agent().await;
+        world.person_sees_the_stopped_turn().await;
         world.worker.lock().unwrap().holds_completion = false;
         world.waiting_message_runs(&waiting).await;
         world
@@ -1745,7 +1771,7 @@ fn a_worker_is_back_after_the_turn_ended(name: &'static str, meanwhile: Meanwhil
         world.recovers_after_restart().await;
         world.nothing_is_open_within(Duration::from_secs(5)).await;
         assert!(!world.home_shows("late answer of the stopped turn").await);
-        world.person_sees_the_agent().await;
+        world.person_sees_the_stopped_turn().await;
 
         let mut next = None;
         match meanwhile {
