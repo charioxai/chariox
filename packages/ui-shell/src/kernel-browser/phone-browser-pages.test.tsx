@@ -88,14 +88,18 @@ test("row 2283: a still picture holds a video's frame and never its live stream"
   const stream = {} as MediaStream
   for (const [name, value] of Object.entries({ srcObject: stream, videoWidth: 320, videoHeight: 180, readyState: 4 })) Object.defineProperty(video, name, { configurable: true, value })
   const drawn: unknown[] = []
-  const canvasPrototype = window.HTMLCanvasElement.prototype, getContext = canvasPrototype.getContext
+  const canvasPrototype = window.HTMLCanvasElement.prototype, { getContext, toDataURL } = canvasPrototype
   canvasPrototype.getContext = (() => ({ drawImage(image: unknown) { drawn.push(image) } })) as unknown as typeof getContext
-  t.after(() => { canvasPrototype.getContext = getContext; source.remove(); surface.remove() })
+  canvasPrototype.toDataURL = function () { return `data:image/webp,${this.width}x${this.height}` }
+  const mediaPrototype = window.HTMLMediaElement.prototype, { play } = mediaPrototype
+  mediaPrototype.play = async () => {}
+  t.after(() => { Object.assign(canvasPrototype, { getContext, toDataURL }); mediaPrototype.play = play; source.remove(); surface.remove() })
   const preview = windowPreview(source, surface, { still: true })
   assert.equal(surface.querySelector("video"), null)
-  const frame = surface.querySelector<HTMLCanvasElement>("canvas.film")
+  // An image: Chrome paints no canvas in the copied page, which runs no script.
+  const frame = surface.querySelector<HTMLImageElement>("img.film")
   assert.ok(frame, "the frame stands where the video stood")
-  assert.deepEqual([frame.width, frame.height, frame.style.objectFit], [320, 180, "fill"])
+  assert.deepEqual([frame.src, frame.style.objectFit], ["data:image/webp,320x180", "fill"])
   assert.deepEqual(drawn, [video])
   preview.close()
   assert.equal(surface.childNodes.length, 0)
