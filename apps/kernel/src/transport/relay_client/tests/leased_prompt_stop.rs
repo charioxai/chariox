@@ -88,6 +88,8 @@ struct Worker {
     said_before: usize,
     /// The questions for output answered with nothing new.
     asked_in_vain: usize,
+    /// Until then the relay answers for it that it is not connected.
+    connects_at: Option<Instant>,
 }
 
 type Said = (
@@ -167,6 +169,18 @@ fn worker_item(
 }
 
 impl Worker {
+    /// From now on it keeps one run for every prompt.
+    fn keep_one_run(&mut self, name: &str) {
+        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            name,
+            "worker-session".to_string(),
+            Some(LEASED_AGENT.to_string()),
+            "managed-dev-stub".to_string(),
+        );
+        run.mark_running();
+        self.one_run = Some(run);
+    }
+
     fn run_name(&self, home_prompt_id: &str) -> String {
         self.one_run
             .as_ref()
@@ -242,6 +256,13 @@ impl Worker {
         &mut self,
         request: RelayPeerRequest,
     ) -> Option<Result<RelayPeerResponse, chariox_relay::protocol::RelayError>> {
+        if self.connects_at.is_some_and(|at| Instant::now() < at) {
+            return Some(Err(chariox_relay::protocol::RelayError {
+                code: "target_not_connected".to_string(),
+                message: "target daemon is not connected to relay".to_string(),
+                retryable: true,
+            }));
+        }
         let answer = match request {
             RelayPeerRequest::SubmitLeasedPrompt {
                 prompt,
@@ -340,6 +361,8 @@ impl Worker {
                             && self.first_run_over
                             && !self.rest
                             && !self.receipt_stays_active
+                            // The real one puts the ending together when it is asked for output.
+                            && (self.one_run.is_none() || self.said_sent > 0)
                         {
                             LeasedPromptReceiptPhase::Completed
                         } else {
@@ -598,6 +621,7 @@ impl StopWorld {
             said_sent: 0,
             said_before: 0,
             asked_in_vain: 0,
+            connects_at: None,
         }));
         let (stop_worker_tx, mut stop_worker_rx) = oneshot::channel::<()>();
         let worker_task = tokio::spawn({
@@ -1279,6 +1303,85 @@ fn a_home_that_restarts_after_stop_ends_the_turn_without_its_window() {
     });
 }
 
+/// Stop, then the home goes down, and the turn ends at the worker meanwhile. The home comes back
+/// before its connection to the worker does: the ending the worker kept settles the turn, with the
+/// answer the agent wrote.
+#[test]
+fn a_home_that_restarts_after_stop_takes_the_ending_its_worker_kept() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-restart-kept-ending", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        world.worker.lock().unwrap().keep_one_run("kept-run");
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message(WAITING).await;
+        world.worker.lock().unwrap().away = true;
+        tokio::select! {
+            stopped = world.press_stop(&first) => stopped.expect("Stop should be taken"),
+            () = world.until("the worker is asked", Duration::from_secs(10), |worker| worker.stop_asked) => {}
+        }
+
+        let world = world.restart_home().await;
+        assert_eq!(world.active().await.as_ref(), Some(&first));
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.away = false;
+            worker.end_first_turn_of_one_run();
+            worker.connects_at = Some(Instant::now() + Duration::from_secs(1));
+        }
+        let state = world.router.runtime_state();
+        world
+            .home
+            .run(async {
+                tokio::spawn(async move { state.recover_durable_runtime_after_restart().await });
+            })
+            .await;
+        world.waiting_message_runs(&waiting).await;
+        assert!(
+            world.home_shows("late answer of the stopped turn").await,
+            "the answer the agent wrote before the turn ended is lost"
+        );
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first, waiting]);
+            assert!(!worker.overlapped);
+        }
+        assert_eq!(world.owed_stops(), 0, "the worker ended the turn itself");
+        world.end().await;
+    });
+}
+
+/// The turn ended just before the stop arrived, and its ending is not here yet: the worker has no
+/// active prompt, and what it kept settles the turn.
+#[test]
+fn a_stop_that_finds_the_turn_over_takes_the_ending_its_worker_kept() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-kept-ending", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        world.worker.lock().unwrap().keep_one_run("kept-run");
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message(WAITING).await;
+        world.worker.lock().unwrap().ends_before_stop = true;
+
+        world.stop_turn(&first).await;
+        world.waiting_message_runs(&waiting).await;
+        assert!(
+            world.home_shows("late answer of the stopped turn").await,
+            "the answer the agent wrote before the turn ended is lost"
+        );
+        assert_eq!(world.worker.lock().unwrap().submitted, [first, waiting]);
+        assert_eq!(world.owed_stops(), 0, "the worker ended the turn itself");
+        world.end().await;
+    });
+}
+
 /// The worker acknowledges the stop, and its run never ends.
 #[test]
 fn stop_ends_a_turn_whose_worker_takes_the_stop_but_never_ends_the_run() {
@@ -1746,16 +1849,7 @@ async fn the_run_that_outlives_a_stop_holds_a_later_background_command(ends_befo
     let _test_home = RelayTestHome::new();
     let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
     let state = world.router.runtime_state();
-    {
-        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
-            ONE_RUN,
-            "worker-session".to_string(),
-            Some(LEASED_AGENT.to_string()),
-            "managed-dev-stub".to_string(),
-        );
-        run.mark_running();
-        world.worker.lock().unwrap().one_run = Some(run);
-    }
+    world.worker.lock().unwrap().keep_one_run(ONE_RUN);
     // Only a child's task waits for its background commands.
     {
         let parent = state

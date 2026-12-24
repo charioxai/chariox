@@ -305,7 +305,7 @@ impl KernelRuntimeState {
             let prompt = active_prompt.as_ref().expect("checked above");
             // The stop the person pressed before the restart ends the turn, whatever its worker
             // answers and whatever is stored about its delivery.
-            self.end_stopped_remote_prompt_after_grace(session_id, agent_id, prompt.id());
+            self.end_stopped_remote_prompt_after_restart(session_id, agent_id, prompt.id());
             match prompt.durable_delivery_phase() {
                 Some(crate::session::DurablePromptDeliveryPhase::Accepted)
                     if delivery_phase

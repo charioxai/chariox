@@ -302,8 +302,13 @@ impl KernelRuntimeState {
         else {
             return Ok(false);
         };
-        // Also a stop an earlier program of this kernel left waiting for its worker.
-        self.end_stopped_remote_prompt_after_grace(session_id, target_agent_id, active_prompt.id());
+        // Also a stop an earlier program of this kernel left waiting for its worker. A stop pressed
+        // in this program has its own, shorter grace.
+        self.end_stopped_remote_prompt_after_restart(
+            session_id,
+            target_agent_id,
+            active_prompt.id(),
+        );
         match active_prompt.durable_delivery_phase() {
             Some(crate::session::DurablePromptDeliveryPhase::Accepted) => {
                 self.finalize_expected_remote_prompt_cancellation_and_advance(
@@ -483,11 +488,23 @@ impl KernelRuntimeState {
                 operation: "cancel remote prompt",
                 message: format!("unexpected remote prompt cancellation response: {other:?}"),
             }),
-            // Over there, or not restored yet after its program was replaced: the turn ends here,
-            // and the worker is asked until one of the two is certain.
-            Err(error) if error.is_no_active_prompt() => Ok(self
-                .end_stopped_remote_prompt(session_id, target_agent_id, &prompt_id)?
-                .or(Some(cancellation_intent))),
+            // Over there, or not restored yet after its program was replaced: an ending the worker
+            // kept settles the turn with its last output. Without one the turn ends here, and the
+            // worker is asked until one of the two is certain.
+            Err(error) if error.is_no_active_prompt() => {
+                if let Some(settling) =
+                    self.spawn_settlement_from_kept_ending(session_id, target_agent_id, &prompt_id)
+                {
+                    let _ = tokio::time::timeout(
+                        super::remote_prompt_stop_runtime::STOP_WORKER_ANSWER_GRACE,
+                        settling,
+                    )
+                    .await;
+                }
+                Ok(self
+                    .end_stopped_remote_prompt(session_id, target_agent_id, &prompt_id)?
+                    .or(Some(cancellation_intent)))
+            }
             Err(error) if remote_prompt_cancellation_should_treat_as_settled(&error) => {
                 crate::logging::warn_with_fields(
                     "daemon.remote_prompt_dispatch",

@@ -4,8 +4,9 @@
 //!
 //! The worker gets [`STOP_WORKER_ANSWER_GRACE`] to end the turn itself, which keeps its last
 //! output. After that the home ends it and stores that it still owes the worker a stop for that
-//! run (`leased_worker_stop_obligation`). The turn is over then: a late answer, receipt or output
-//! of the run finds no turn of that name and opens none.
+//! run (`leased_worker_stop_obligation`). A home that restarted gives it
+//! [`STOP_AFTER_RESTART_GRACE`]: it has no connection to the worker yet. The turn is over then: a
+//! late answer, receipt or output of the run finds no turn of that name and opens none.
 use super::leased_worker_stop_obligation::{same_stop, worker_did_not_settle};
 use super::remote_prompt_projection_drain_runtime::COMPLETED_RECEIPT_PROJECTION_DRAIN_LIMIT;
 use super::*;
@@ -15,6 +16,10 @@ use crate::session::{DurablePromptDeliveryPhase, PromptStatus};
 /// How long Stop waits for the worker before the home ends the turn.
 pub(super) const STOP_WORKER_ANSWER_GRACE: std::time::Duration =
     std::time::Duration::from_millis(500);
+
+/// The same for a stop pressed before this program started. Its connection to the worker takes a
+/// second or two, and the turn may have ended over there meanwhile, with its last output kept.
+const STOP_AFTER_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How long the next message waits for a worker that is away, or that still ends the run stopped
 /// before it, as long as a message is retried for a worker that is not connected.
@@ -36,6 +41,36 @@ impl KernelRuntimeState {
         agent_id: &str,
         prompt_id: &str,
     ) {
+        self.end_stopped_remote_prompt_after(
+            session_id,
+            agent_id,
+            prompt_id,
+            STOP_WORKER_ANSWER_GRACE,
+        );
+    }
+
+    /// The same for a stop this program found pressed when it started.
+    pub(super) fn end_stopped_remote_prompt_after_restart(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) {
+        self.end_stopped_remote_prompt_after(
+            session_id,
+            agent_id,
+            prompt_id,
+            STOP_AFTER_RESTART_GRACE,
+        );
+    }
+
+    fn end_stopped_remote_prompt_after(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        grace: std::time::Duration,
+    ) {
         self.owned.remote_prompt_stopped.notify_waiters();
         let state = self.clone();
         let (session_id, agent_id, prompt_id) = (
@@ -45,8 +80,10 @@ impl KernelRuntimeState {
         );
         tokio::spawn(async move {
             let mut attempt = 0_u32;
+            let mut wait = grace;
             loop {
-                tokio::time::sleep(STOP_WORKER_ANSWER_GRACE).await;
+                tokio::time::sleep(wait).await;
+                wait = STOP_WORKER_ANSWER_GRACE;
                 match state.end_stopped_remote_prompt(&session_id, &agent_id, &prompt_id) {
                     Ok(_) => return,
                     Err(error) => {

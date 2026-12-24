@@ -7,6 +7,10 @@ use super::remote_prompt_worker_submission_runtime::{
 };
 use super::*;
 
+/// How often a home asks for the ending of a stopped turn its worker no longer has.
+const KEPT_ENDING_QUESTIONS: usize = 8;
+const KEPT_ENDING_QUESTION_PAUSE: std::time::Duration = std::time::Duration::from_millis(40);
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum RemotePromptReceiptAction {
     AssociateActiveRun(String),
@@ -240,6 +244,55 @@ impl KernelRuntimeState {
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
     ) -> Result<(), DaemonError> {
+        let (action, expected_provider_run_id, binding_after) =
+            self.stopped_remote_prompt_receipt(dispatch).await?;
+        let expected_provider_run_id = expected_provider_run_id.as_str();
+        match action {
+            RemotePromptReceiptAction::AssociateActiveRun(provider_run_id)
+                if provider_run_id.as_str() == expected_provider_run_id
+                    && binding_after.active_worker_provider_run_id.as_deref()
+                        == Some(expected_provider_run_id) =>
+            {
+                self.continue_remote_agent_prompt_cancellation(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &dispatch.source_attachment_id,
+                    &dispatch.prompt_id,
+                )
+                .await?;
+                Ok(())
+            }
+            RemotePromptReceiptAction::DrainCompletedProjection(provider_run_id)
+                if provider_run_id.as_str() == expected_provider_run_id =>
+            {
+                self.settle_stopped_prompt_from_completed_receipt(
+                    dispatch,
+                    expected_provider_run_id,
+                    &binding_after,
+                )
+                .await
+            }
+            _ => Err(DaemonError::LocalTransport {
+                operation: "resume remote prompt cancellation",
+                message: "worker receipt did not prove the exact delivered provider run"
+                    .to_string(),
+            }),
+        }
+    }
+
+    /// What the worker's receipt says about the stopped prompt, with the run its delivery names
+    /// and the binding both were checked against.
+    async fn stopped_remote_prompt_receipt(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+    ) -> Result<
+        (
+            RemotePromptReceiptAction,
+            String,
+            crate::agent::RemoteAgentBinding,
+        ),
+        DaemonError,
+    > {
         let session = self.owned.session_store.get_session(&dispatch.session_id)?;
         let Some(prompt) = self
             .owned
@@ -308,84 +361,135 @@ impl KernelRuntimeState {
                     .to_string(),
             });
         }
-        match action {
-            RemotePromptReceiptAction::AssociateActiveRun(provider_run_id)
-                if provider_run_id.as_str() == expected_provider_run_id
-                    && binding_after.active_worker_provider_run_id.as_deref()
-                        == Some(expected_provider_run_id) =>
-            {
-                self.continue_remote_agent_prompt_cancellation(
-                    &dispatch.session_id,
+        Ok((action, expected_provider_run_id.to_string(), binding_after))
+    }
+
+    /// A completed turn keeps its ending until the home took it: that ending settles the turn.
+    async fn settle_stopped_prompt_from_completed_receipt(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+        expected_provider_run_id: &str,
+        binding_before_drain: &crate::agent::RemoteAgentBinding,
+    ) -> Result<(), DaemonError> {
+        // A completed turn clears the worker's active-run pointer. Its exact
+        // receipt still owns the retained projection for this cancellation.
+        if binding_before_drain.active_worker_provider_run_id.is_none() {
+            self.owned
+                .agent_store
+                .set_remote_execution_active_worker_provider_run_id(
                     &dispatch.agent_id,
-                    &dispatch.source_attachment_id,
-                    &dispatch.prompt_id,
-                )
-                .await?;
-                Ok(())
+                    Some(expected_provider_run_id.to_string()),
+                )?;
+            self.owned.session_snapshot(&dispatch.session_id)?;
+        }
+        let ended_on = self
+            .drain_completed_remote_prompt_receipt_projection(dispatch, expected_provider_run_id)
+            .await
+            .map_err(|detail| DaemonError::LocalTransport {
+                operation: "resume remote prompt cancellation",
+                message: detail,
+            })?;
+        let binding = self
+            .remote_prompt_receipt_binding(dispatch)
+            .map_err(|detail| DaemonError::LocalTransport {
+                operation: "resume remote prompt cancellation",
+                message: detail,
+            })?;
+        let session = self.owned.session_store.get_session(&dispatch.session_id)?;
+        if let Some(prompt) = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &dispatch.agent_id)
+            .filter(|prompt| {
+                prompt.id() == dispatch.prompt_id
+                    && prompt.status() == crate::session::PromptStatus::Cancelling
+                    && prompt.durable_delivery_phase()
+                        == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+                    && prompt.durable_delivery_provider_run_id() == Some(ended_on.as_str())
+                    && same_remote_prompt_worker_binding(binding_before_drain, &binding)
+                    && binding
+                        .active_worker_provider_run_id
+                        .as_deref()
+                        .is_none_or(|run| run == ended_on)
+            })
+        {
+            self.finalize_expected_remote_prompt_cancellation_and_advance(
+                &dispatch.session_id,
+                &dispatch.agent_id,
+                prompt.source_attachment_id(),
+                Some(prompt.id()),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The worker has no such turn. When its receipt says that the turn completed there, the
+    /// ending it kept settles it; in every other case nothing happens here and the caller ends
+    /// the turn. On its own task: an ending that has begun to arrive is taken whole, also when
+    /// the caller stops waiting for it.
+    pub(super) fn spawn_settlement_from_kept_ending(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let agent = self.owned.agent_store.get_agent(agent_id).ok()?;
+        let dispatch = self
+            .remote_prompt_recovery_dispatch(&agent)
+            .ok()
+            .flatten()
+            .filter(|dispatch| {
+                dispatch.session_id == session_id && dispatch.prompt_id == prompt_id
+            })?;
+        let state = self.clone();
+        Some(tokio::spawn(async move {
+            if let Err(error) = state.settle_from_kept_ending(&dispatch).await {
+                crate::logging::debug_with_fields(
+                    "daemon.remote_prompt_dispatch",
+                    "the worker kept no ending of a stopped turn",
+                    serde_json::json!({
+                        "session_id": dispatch.session_id,
+                        "agent_id": dispatch.agent_id,
+                        "prompt_id": dispatch.prompt_id,
+                        "error": error.to_string(),
+                    }),
+                );
             }
-            RemotePromptReceiptAction::DrainCompletedProjection(provider_run_id)
-                if provider_run_id.as_str() == expected_provider_run_id =>
-            {
-                // A completed turn clears the worker's active-run pointer. Its exact
-                // receipt still owns the retained projection for this cancellation.
-                if binding_after.active_worker_provider_run_id.is_none() {
-                    self.owned
-                        .agent_store
-                        .set_remote_execution_active_worker_provider_run_id(
-                            &dispatch.agent_id,
-                            Some(expected_provider_run_id.to_string()),
-                        )?;
-                    self.owned.session_snapshot(&dispatch.session_id)?;
-                }
-                let ended_on = self
-                    .drain_completed_remote_prompt_receipt_projection(
-                        dispatch,
-                        expected_provider_run_id,
-                    )
-                    .await
-                    .map_err(|detail| DaemonError::LocalTransport {
-                        operation: "resume remote prompt cancellation",
-                        message: detail,
-                    })?;
-                let binding = self
-                    .remote_prompt_receipt_binding(dispatch)
-                    .map_err(|detail| DaemonError::LocalTransport {
-                        operation: "resume remote prompt cancellation",
-                        message: detail,
-                    })?;
-                let session = self.owned.session_store.get_session(&dispatch.session_id)?;
-                if let Some(prompt) = self
-                    .owned
-                    .prompt_state_owner
-                    .active_prompt_for_agent(&session, &dispatch.agent_id)
-                    .filter(|prompt| {
-                        prompt.id() == dispatch.prompt_id
-                            && prompt.status() == crate::session::PromptStatus::Cancelling
-                            && prompt.durable_delivery_phase()
-                                == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
-                            && prompt.durable_delivery_provider_run_id() == Some(ended_on.as_str())
-                            && same_remote_prompt_worker_binding(&binding_after, &binding)
-                            && binding
-                                .active_worker_provider_run_id
-                                .as_deref()
-                                .is_none_or(|run| run == ended_on)
-                    })
+        }))
+    }
+
+    async fn settle_from_kept_ending(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+    ) -> Result<(), DaemonError> {
+        for _ in 0..KEPT_ENDING_QUESTIONS {
+            match self.stopped_remote_prompt_receipt(dispatch).await {
+                Ok((RemotePromptReceiptAction::DrainCompletedProjection(ended), run, binding))
+                    if ended == run =>
                 {
-                    self.finalize_expected_remote_prompt_cancellation_and_advance(
+                    return self
+                        .settle_stopped_prompt_from_completed_receipt(dispatch, &run, &binding)
+                        .await;
+                }
+                // The worker puts the ending together only when it is asked for the turn's output.
+                // Until then its receipt has the turn as active, although it no longer has it.
+                Ok((RemotePromptReceiptAction::AssociateActiveRun(active), run, _))
+                    if active == run =>
+                {
+                    self.drain_remote_prompt_projection_once(
                         &dispatch.session_id,
                         &dispatch.agent_id,
-                        prompt.source_attachment_id(),
-                        Some(prompt.id()),
-                    )?;
+                    )
+                    .await?;
                 }
-                Ok(())
+                Ok(_) => return Ok(()),
+                // That output had the ending in it.
+                Err(DaemonError::NoActivePrompt { .. }) => return Ok(()),
+                Err(error) => return Err(error),
             }
-            _ => Err(DaemonError::LocalTransport {
-                operation: "resume remote prompt cancellation",
-                message: "worker receipt did not prove the exact delivered provider run"
-                    .to_string(),
-            }),
+            tokio::time::sleep(KEPT_ENDING_QUESTION_PAUSE).await;
         }
+        Ok(())
     }
 
     /// A restarted home asks the worker's exact receipt again until its Ctrl+C is delivered
