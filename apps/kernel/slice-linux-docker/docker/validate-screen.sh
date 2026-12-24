@@ -100,27 +100,42 @@ interact() {
   printf 'browser_input=SLICEPROBE\n'
 
   "$CDP" click-selector "#button" >/dev/null
-  local cursor_out dialog_out wait_out
-  cursor_out="$("$CDP" cursor-status)"
+  local cursor_out dialog_out wait_out clip_set_out
+  if ! dialog_out="$("$SCREEN" browser-dialog accept 2>&1)"; then
+    printf 'validate-screen: browser-dialog accept failed:\n%s\n' "$dialog_out" >&2
+    exit 1
+  fi
+  if ! grep -q '"ok":true' <<< "$dialog_out"; then
+    printf 'validate-screen: browser-dialog accept unexpected output: %s\n' "$dialog_out" >&2
+    exit 1
+  fi
+  printf 'browser_dialog=accepted\n'
+  if ! cursor_out="$("$CDP" cursor-status 2>&1)"; then
+    printf 'validate-screen: cursor-status failed:\n%s\n' "$cursor_out" >&2
+    exit 1
+  fi
   if ! grep -q '"visible":true' <<< "$cursor_out"; then
     printf 'validate-screen: agent cursor was not visible: %s\n' "$cursor_out" >&2
     exit 1
   fi
   printf 'agent_cursor=visible\n'
-  dialog_out="$("$SCREEN" browser-dialog accept)"
-  if ! grep -q '"ok":true' <<< "$dialog_out"; then
-    printf 'validate-screen: browser-dialog accept failed: %s\n' "$dialog_out" >&2
+  if ! wait_out="$("$CDP" wait-text "DIALOG ACCEPTED" 5000 2>&1)"; then
+    printf 'validate-screen: DIALOG ACCEPTED wait failed:\n%s\n' "$wait_out" >&2
     exit 1
   fi
-  wait_out="$("$CDP" wait-text "DIALOG ACCEPTED" 5000)"
   if ! grep -q '"ok":true' <<< "$wait_out"; then
     printf 'validate-screen: DIALOG ACCEPTED not observed: %s\n' "$wait_out" >&2
     exit 1
   fi
-  printf 'browser_dialog=accepted\n'
 
-  "$SCREEN" clipboard-set "slice clipboard ok"
-  clipboard="$("$SCREEN" clipboard-get)"
+  if ! clip_set_out="$("$SCREEN" clipboard-set "slice clipboard ok" 2>&1)"; then
+    printf 'validate-screen: clipboard-set failed:\n%s\n' "$clip_set_out" >&2
+    exit 1
+  fi
+  if ! clipboard="$("$SCREEN" clipboard-get 2>&1)"; then
+    printf 'validate-screen: clipboard-get failed:\n%s\n' "$clipboard" >&2
+    exit 1
+  fi
   if [[ "$clipboard" != "slice clipboard ok" ]]; then
     printf 'validate-screen: clipboard mismatch: got %q, expected "slice clipboard ok"\n' "$clipboard" >&2
     exit 1

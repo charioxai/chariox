@@ -41,10 +41,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - name: Save repaired validate-screen.sh from trial head and check out 5d560a9e3d84
+      - name: Save repaired validate-screen.sh and browser-cdp.mjs from trial head and check out 5d560a9e3d84
         run: |
           cp apps/kernel/slice-linux-docker/docker/validate-screen.sh "$RUNNER_TEMP/validate-screen-repaired.sh"
-          chmod 0755 "$RUNNER_TEMP/validate-screen-repaired.sh"
+          cp apps/kernel/slice-linux-docker/docker/browser-cdp.mjs "$RUNNER_TEMP/browser-cdp-repaired.mjs"
+          chmod 0755 "$RUNNER_TEMP/validate-screen-repaired.sh" "$RUNNER_TEMP/browser-cdp-repaired.mjs"
           git checkout "$TRIAL_COMMIT"
       - name: Download verified Linux x64 runtime from run 51579419355
         uses: actions/download-artifact@v4
@@ -111,10 +112,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/amd64-shots"
           docker cp "$CHARIOX_SLICE_NAME:/tmp/old-shot-with-profile.png" "$RUNNER_TEMP/amd64-shots/sectionA-old-shot-with-profile.png" || true
 
-          echo "=== B. Install repaired validate-screen.sh and run STRICT prepare + interact ==="
+          echo "=== B. Install repaired validate-screen.sh + browser-cdp.mjs and run STRICT prepare + interact ==="
           docker cp "$RUNNER_TEMP/validate-screen-repaired.sh" "$CHARIOX_SLICE_NAME:/opt/chariox-slice/validate-screen.sh"
-          docker exec -u root "$CHARIOX_SLICE_NAME" chown slice:slice /opt/chariox-slice/validate-screen.sh
-          docker exec -u root "$CHARIOX_SLICE_NAME" chmod 0755 /opt/chariox-slice/validate-screen.sh
+          docker cp "$RUNNER_TEMP/browser-cdp-repaired.mjs" "$CHARIOX_SLICE_NAME:/opt/chariox-slice/browser-cdp.mjs"
+          docker exec -u root "$CHARIOX_SLICE_NAME" chown slice:slice /opt/chariox-slice/validate-screen.sh /opt/chariox-slice/browser-cdp.mjs
+          docker exec -u root "$CHARIOX_SLICE_NAME" chmod 0755 /opt/chariox-slice/validate-screen.sh /opt/chariox-slice/browser-cdp.mjs
 
           docker exec -u slice "$CHARIOX_SLICE_NAME" /opt/chariox-slice/validate-screen.sh prepare
           docker exec -u slice "$CHARIOX_SLICE_NAME" /opt/chariox-slice/validate-screen.sh interact
@@ -192,10 +194,11 @@ jobs:
             test "$old_rc" -ne 0
           '
 
-          echo "=== B. Repaired validate-screen.sh (STRICT prepare + interact) on known-good arm64 image ==="
+          echo "=== B. Repaired validate-screen.sh + browser-cdp.mjs (STRICT prepare + interact) on known-good arm64 image ==="
           docker cp apps/kernel/slice-linux-docker/docker/validate-screen.sh chariox-arm64-good:/opt/chariox-slice/validate-screen.sh
-          docker exec -u root chariox-arm64-good chown slice:slice /opt/chariox-slice/validate-screen.sh
-          docker exec -u root chariox-arm64-good chmod 0755 /opt/chariox-slice/validate-screen.sh
+          docker cp apps/kernel/slice-linux-docker/docker/browser-cdp.mjs chariox-arm64-good:/opt/chariox-slice/browser-cdp.mjs
+          docker exec -u root chariox-arm64-good chown slice:slice /opt/chariox-slice/validate-screen.sh /opt/chariox-slice/browser-cdp.mjs
+          docker exec -u root chariox-arm64-good chmod 0755 /opt/chariox-slice/validate-screen.sh /opt/chariox-slice/browser-cdp.mjs
 
           docker exec -u slice chariox-arm64-good /opt/chariox-slice/validate-screen.sh prepare
           docker exec -u slice chariox-arm64-good /opt/chariox-slice/validate-screen.sh interact
