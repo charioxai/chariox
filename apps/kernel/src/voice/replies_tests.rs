@@ -146,13 +146,13 @@ fn row_1409_the_phones_own_voice_starts_with_a_few_words_and_its_pieces_grow() {
         said(
             &mut SentenceSplitter::growing(),
             "The meeting with Anna is at ten in the room on top of the old house by the lake with the \
-             pier. It is closed now in the evening."
+             pier. It is closed now on Monday in the evening."
         ),
         as_said(&[
             ("The meeting with Anna is", true),
             ("at ten in the room on top of the old house", true),
             ("by the lake with the pier.", false),
-            ("It is closed now in the evening.", false),
+            ("It is closed now on Monday in the evening.", false),
         ]),
         "each piece is as long as there is time for, and a sentence that is ready in time stays whole"
     );
@@ -169,12 +169,23 @@ fn row_1409_the_phones_own_voice_starts_with_a_few_words_and_its_pieces_grow() {
     assert_eq!(
         said(
             &mut SentenceSplitter::growing(),
-            "Tu alarma está puesta para las seis y media."
+            "El paquete debería llegar mañana entre las diez y las doce."
         ),
         as_said(&[
-            ("Tu alarma está puesta", true),
-            ("para las seis y media.", false),
+            ("El paquete debería llegar mañana", true),
+            ("entre las diez y las doce.", false),
         ])
+    );
+    assert_eq!(
+        said(
+            &mut SentenceSplitter::growing(),
+            "Thank you, I put it on the list in the kitchen."
+        ),
+        as_said(&[
+            ("Thank you, I put it on the list", true),
+            ("in the kitchen.", false)
+        ]),
+        "a comma after a word or two ends nothing, nor does a small word this early"
     );
     assert_eq!(
         said(
@@ -216,9 +227,9 @@ fn row_1409_growing_pieces_come_while_the_answer_is_written_and_lose_no_word() {
     }
     pieces.extend(splitter.last_pieces());
     let first = pieces[0].text.len();
-    assert_eq!(pieces[0].text, "I sent the draft");
+    assert_eq!(pieces[0].text, "I sent the draft to Peter");
     assert!(
-        first_after.is_some_and(|at| at < 30),
+        first_after.is_some_and(|at| at < 40),
         "it does not wait for the full stop: {first_after:?}"
     );
     let mut before = first;

@@ -113,6 +113,8 @@ enum Start {
 
 /// The least a voice can start with, so that it does not stop after a word.
 const FIRST_PART: usize = 16;
+/// The same where a sentence is also cut without a comma: long enough to sound like a group of words.
+const FIRST_PIECE: usize = 24;
 /// The least that is left for the piece after a cut.
 const LAST_PART: usize = 12;
 /// A sentence up to this length is said as a whole: its sound is ready soon enough.
@@ -272,10 +274,11 @@ fn group_ends(sentence: &str) -> impl Iterator<Item = usize> + '_ {
         let (before, after) = sentence.split_at(*at);
         let after = after.trim_start();
         let word = after.split_whitespace().next();
-        before.len() >= FIRST_PART
-            && after.len() >= LAST_PART
-            && (before.ends_with([',', ';', '–', '—'])
-                || word.is_some_and(|word| GROUP_STARTS.contains(&word.to_lowercase().as_str())))
+        let comma = before.ends_with([',', ';', '–', '—']);
+        let group =
+            || word.is_some_and(|word| GROUP_STARTS.contains(&word.to_lowercase().as_str()));
+        after.len() >= LAST_PART
+            && (comma && before.len() >= FIRST_PART || before.len() >= FIRST_PIECE && group())
     })
 }
 
