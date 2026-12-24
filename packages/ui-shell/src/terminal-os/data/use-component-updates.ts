@@ -68,7 +68,14 @@ function writeSkipped(storage: ClientStorage | undefined, skipped: ReadonlyMap<s
 
 const schedule = (run: () => void, delayMs: number) => { const timer = setTimeout(run, delayMs); return () => clearTimeout(timer) }
 
-export function useComponentUpdates(navigator: Navigator, outline: readonly OutlineKernel[], storage?: ClientStorage): ComponentUpdates {
+/** The lines without the releases the person skipped. A machine that can no longer save lists a skipped Chariox again: it is the way out (row 2135). */
+export const withoutSkipped = (lines: readonly ComponentUpdateLine[], skipped: ReadonlyMap<string, string>, notSaving: ReadonlySet<string>): readonly ComponentUpdateLine[] =>
+  lines.filter(({ entry, reportedBy }) => entry.availableVersion === null || skipped.get(entry.installId) !== entry.availableVersion
+    || entry.componentId === "chariox" && [reportedBy, ...entry.servingKernelIds].some(id => notSaving.has(id)))
+
+const allSaving: ReadonlySet<string> = new Set()
+
+export function useComponentUpdates(navigator: Navigator, outline: readonly OutlineKernel[], storage?: ClientStorage, notSaving: ReadonlySet<string> = allSaving): ComponentUpdates {
   const store = useDataStore()
   const registry = useProviderRegistry()
   const remembered = useHolders(componentUpdatesResource)
@@ -106,12 +113,12 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
   )
   const view = useMemo(() => {
     const base = componentUpdatesView(listsByKernel, own.map(kernel => ({ id: kernel.id, name: kernel.name, machineName: kernel.machineName })))
-    const visibleLines = base.lines.filter(line => !(line.entry.availableVersion !== null && skipped.get(line.entry.installId) === line.entry.availableVersion))
+    const visibleLines = withoutSkipped(base.lines, skipped, notSaving)
     const visibleMachineIds = new Set(visibleLines.map(line => line.entry.machineId))
     const machines = visibleLines.length === base.lines.length ? base.machines : base.machines.filter(machine => visibleMachineIds.has(machine.machineId))
     const count = visibleLines.filter(line => line.entry.status !== "applying" && outcomes.get(line.entry.installId) !== "sending").length
     return visibleLines.length === base.lines.length && count === base.count ? base : { lines: visibleLines, machines, count }
-  }, [listsByKernel, own, outcomes, skipped, registry])
+  }, [listsByKernel, own, outcomes, skipped, notSaving, registry])
 
   const kernelMachineMap = useMemo(() => {
     const map = new Map<KernelId, string>()

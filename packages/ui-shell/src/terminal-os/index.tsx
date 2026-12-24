@@ -292,7 +292,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   const { capable, nonSms, total: messagesUnread } = useMessagesUnread(navigator, kernelChoicesOutline)
   const stores = useReachableStores(navigator, kernelChoicesOutline)
   const smsKernels = useMemo(() => capable.size === 0 ? [] : kernelChoicesOutline.filter(k => capable.has(k.id)), [kernelChoicesOutline, capable])
-  const componentUpdates = useComponentUpdates(navigator, kernelChoicesOutline, storage)
+  const notSavingKey = inbox.filter(isSavingStopped).map(entry => entry.kernel.id).sort().join("\n")
+  const notSaving = useMemo<ReadonlySet<string>>(() => new Set(notSavingKey ? notSavingKey.split("\n") : []), [notSavingKey])
+  const componentUpdates = useComponentUpdates(navigator, kernelChoicesOutline, storage, notSaving)
   // The Notification center tile counts what waits for the person, as its Inbox tab does; Settings counts the updates waiting on the selected machine.
   const noticePrincipal = session.status === "ready" ? session.principal : null
   const shellPrincipal = session.status === "ready" ? session.principal : session.status === "loading" ? identity.lastPrincipal() : null
@@ -325,8 +327,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   }, [change, selectedUpdateKernel])
   const settingsUpdateBadgeCount = componentUpdates.countForKernel(selectedUpdateKernel)
   const notificationsBadgeCount = waitingCount(inbox)
-  const notSavingKey = inbox.filter(isSavingStopped).map(entry => entry.kernel.id).sort().join("\n")
-  const notSaving = useMemo<ReadonlySet<string>>(() => new Set(notSavingKey ? notSavingKey.split("\n") : []), [notSavingKey])
   const badges = useMemo(() => ({ notifications: notificationsBadgeCount, settings: settingsUpdateBadgeCount, messages: messagesUnread }), [notificationsBadgeCount, settingsUpdateBadgeCount, messagesUnread])
   const dismissNotice = useCallback((entry: InboxEntry) => inboxCardState.change.run([entry], { dismiss: true }), [inboxCardState.change])
   const personNotices = usePersonNotices(inbox, dismissNotice)

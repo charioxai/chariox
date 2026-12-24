@@ -6,13 +6,14 @@
 // button, restart note, and "Update on all machines"); providers (Codex, Claude, Antigravity, OpenCode) follow in a
 // "Providers" list with Update all / Update all machines at the top and Update + "Update on all machines" on each line.
 // Uses the shared SettingsRow component.
-import { memo, useEffect, useRef, useState, type ReactNode } from "react"
+import { memo, useContext, useEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 
 import { componentName, componentUpdateFailureText, kernelConnectivityLabel, matchingUpdatesAcrossMachines, needsUpdate, updatable, updateThenRestartHint, type ComponentUpdateLine, type OutlineKernel } from "@chariox/terminal-domain"
 
 import type { ComponentUpdates } from "./data/use-component-updates.js"
 import { Icon } from "./icon.js"
+import { NotSavingContext } from "./kernel-status.js"
 import { PhoneSheet } from "./phone-sheet.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { SettingsRow } from "./settings-row.js"
@@ -97,6 +98,7 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
   const selectedMachineId = machineIdForKernel(selectedKernelId)
   const lines = selectedMachineId ? view.lines.filter(line => line.entry.machineId === selectedMachineId) : []
   const machineReported = reportedForMachine(selectedMachineId)
+  const notSaving = useContext(NotSavingContext).has(selectedKernelId ?? "")
 
   const charioxLine = lines.find(line => line.entry.componentId === "chariox") ?? null
   const providerLines = lines.filter(line => line.entry.componentId !== "chariox")
@@ -232,7 +234,7 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
       ) : lines.length === 0 ? (
         <div className="settings-kernels">
           <SettingsRow
-            label={machineReported ? "Everything is up to date." : "No machine reports its updates yet."}
+            label={!machineReported ? "No machine reports its updates yet." : notSaving ? "No newer Chariox yet. Look here again later." : "Everything is up to date."}
             className="software-update-row"
             data-update-empty
           />
@@ -264,7 +266,8 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
                   <span className="software-update-status">Updating…</span>
                 ) : (
                   <div className="software-update-actions">
-                    {charioxLine.entry.availableVersion ? <UpdateRowMenu line={charioxLine} onSkip={() => skip(charioxLine)} /> : null}
+                    {/* A machine that can no longer save lists a skipped Chariox too, so skipping it is not offered. */}
+                    {charioxLine.entry.availableVersion && !notSaving ? <UpdateRowMenu line={charioxLine} onSkip={() => skip(charioxLine)} /> : null}
                     {charioxHasPrimary && ownMachinesCount > 1 ? (
                       <button
                         type="button"

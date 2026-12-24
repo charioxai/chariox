@@ -8,6 +8,7 @@ import { createRoot } from "react-dom/client"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { createDataStore } from "@chariox/terminal-domain"
 import { DataProvider } from "./data/data-context.js"
+import { withoutSkipped, type ComponentUpdates } from "./data/use-component-updates.js"
 import { isPersonAction, useInboxCardState, waitingCount, type InboxEntry } from "./data/use-person-inbox.js"
 import { AgentRow } from "./agents-panel/agents-panel-parts.js"
 import { KernelStatus, NotSavingContext } from "./kernel-status.js"
@@ -15,7 +16,9 @@ import { bannerContent, emptyBannerQueueState, reconcileBannerQueue } from "./no
 import { NotificationBanners } from "./notification-banner.js"
 import { OpenSoftwareUpdateContext } from "./pane-turn-info.js"
 import { NotificationCenterWindow } from "./notification-center/notification-center-window.js"
+import { SelectedMachineContext } from "./selected-machine.js"
 import { arrangement, mount } from "./shell-test-support.js"
+import { SoftwareUpdate } from "./software-update.js"
 
 const refusal = "local transport `durable_state.fenced` failed: This machine can no longer save. Its notice in the Notification center says what to do now. (code=saving_stopped retryable=false)"
 
@@ -144,4 +147,34 @@ test("row 2135 an agent's row in the list shows the attention dot of its machine
   await act(async () => root.render(<NotSavingContext.Provider value={new Set(["k1", "k3"])}>{[row("k1", "studio"), row("k2", "attic"), row("k3", "cellar", true)].map((each, index) => <AgentRow key={index} row={each} where={where} chip active={false} menuOpen={false} />)}</NotSavingContext.Provider>))
   assert.deepEqual([...host.querySelectorAll(".kernel-status-dot")].map(dot => dot.getAttribute("aria-label")), ["Machine studio can no longer save", "Machine attic reachable", "Machine cellar unreachable"])
   assert.deepEqual([...host.querySelectorAll(".kernel-status-dot")].map(dot => dot.className), ["kernel-status-dot waiting", "kernel-status-dot reachable", "kernel-status-dot unreachable"])
+})
+
+test("row 2135 without a newer Chariox, Software Update of a machine that can no longer save says to look again; every other machine reads as before", async t => {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  const words = async (notSaving: readonly string[], reported = true, lines: readonly unknown[] = []) => {
+    const updates = { view: { lines: lines as never, machines: [], count: lines.length }, reported, ownMachinesCount: 1, machineIdForKernel: () => "m1", reportedForMachine: () => reported, countForKernel: () => 0, outcomes: new Map(), check: () => {}, apply: () => {}, skip: () => {} } satisfies ComponentUpdates
+    await act(async () => root.render(<SelectedMachineContext.Provider value={{ kernel: kernel as never, select: () => {} }}><NotSavingContext.Provider value={new Set(notSaving)}><SoftwareUpdate updates={updates} /></NotSavingContext.Provider></SelectedMachineContext.Provider>))
+    return host.querySelector("[data-update-empty]")?.textContent
+  }
+  assert.equal(await words(["k1"]), "No newer Chariox yet. Look here again later.")
+  assert.equal(await words(["k2"]), "Everything is up to date.")
+  assert.equal(await words([]), "Everything is up to date.")
+  assert.equal(await words(["k1"], false), "No machine reports its updates yet.", "nothing is claimed before the machine answered")
+  const newer = { entry: { installId: "chariox-1", machineId: "m1", componentId: "chariox", installedVersion: "0.1.0", availableVersion: "0.9.9", status: "available", servingKernelIds: ["k1"] }, reportedBy: "k1", machineName: "studio" }
+  const offers = async (notSaving: readonly string[]) => { await words(notSaving, true, [newer]); return [Boolean(host.querySelector("[data-action='update-component']")), Boolean(host.querySelector("[aria-label^='More actions for']"))] }
+  assert.deepEqual(await offers([]), [true, true], "Update, and the menu with Skip")
+  assert.deepEqual(await offers(["k1"]), [true, false], "Update stays; the way out cannot be skipped")
+})
+
+test("row 2135 a skipped Chariox is offered again while its machine can no longer save; other skipped releases stay away", () => {
+  const line = (installId: string, componentId: string, kernelId: string) => ({ entry: { installId, componentId, availableVersion: "0.9.9", servingKernelIds: [kernelId] }, reportedBy: kernelId, machineName: "studio" }) as never
+  const lines = [line("chariox-1", "chariox", "k1"), line("codex-1", "codex", "k1"), line("chariox-2", "chariox", "k2")]
+  const skipped = new Map([["chariox-1", "0.9.9"], ["codex-1", "0.9.9"], ["chariox-2", "0.9.9"]])
+  const left = (notSaving: readonly string[]) => withoutSkipped(lines, skipped, new Set(notSaving)).map(each => each.entry.installId)
+  assert.deepEqual(left(["k1"]), ["chariox-1"])
+  assert.deepEqual(left([]), [])
+  assert.equal(withoutSkipped(lines, new Map([["chariox-1", "0.9.8"]]), new Set()).length, 3, "a newer release than the skipped one shows")
 })
