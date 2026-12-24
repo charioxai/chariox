@@ -70,6 +70,33 @@ for (const ended of [
   })
 }
 
+test("row 2311: a Tab opened while a lost browser is being started stays shown when the old Tabs are back", async () => {
+  const tab = (id: string, url: string) => ({ tab_id: id, document_id: `doc-${id}`, url, title: id, can_go_back: false, can_go_forward: false })
+  const old = tab("tab-1", "https://example.com/"), opened = tab("tab-2", "https://example.org/")
+  let tabs = [old], lost = false, answerStart = () => {}
+  const started = new Promise<void>(resolve => { answerStart = resolve })
+  const client: UserAppKernelClient = { localDaemonProtocolVersion: 454, async send<T>(request: any) {
+    const op = request.KernelBrowser.command.op
+    if (op === "start") await started
+    else if (op === "open" && lost) { lost = false; tabs = [old, opened] } // the kernel starts the browser with its saved Tabs for an open too
+    else if (lost) throw new BrowserKernelRequestError({ code: "local_transport_error", message: failure("MP-11: browser_unavailable: user browser controller is stopped or unavailable; explicitly start/open the browser") })
+    return { KernelBrowser: { result: { generation: 1, tab_id: tabs.at(-1)!.tab_id, tabs } } } as T
+  } }
+  const controller = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/kernel" })
+  await controller.open(old.url)
+  lost = true
+  await controller.refreshWindowAccess(true)
+  assert.equal(controller.restarting, true)
+  await controller.open(opened.url)
+  assert.equal(controller.current?.tab.tab_id, "tab-2")
+  answerStart()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  await controller.refreshWindowAccess(true)
+  assert.equal(controller.current?.tab.tab_id, "tab-2", "the Tab the person opened stays")
+  assert.equal(controller.restarting, false)
+  assert.equal(controller.tabs.length, 2)
+})
+
 test("row 1810: a stopped browser whose start fails reports the missing browser immediately instead of spinning", async () => {
   let startCalls = 0
   const client: UserAppKernelClient = {

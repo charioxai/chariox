@@ -1384,6 +1384,8 @@ export class KernelBrowserController {
           this.current = { tab, generation: result.generation, attachmentRevision:revision, client: op === "open" ? guarded : old?.client ?? guarded, deviceScaleFactor, ...(inlineSubscription ? { initialMirrorSubscription: inlineSubscription } : {}) }
         }
         if (op === "open") {
+          // The opened Tab is what the person looks at now: a restore still running for the page they left must not take its place.
+          this.reconnectView = null; this.restarting = false; this.restartReason = null
           const ignoredActiveIds = new Set<string>()
           if (activate) for (const existing of this.tabs) if (existing.tab_id !== tab.tab_id) ignoredActiveIds.add(existing.tab_id)
           if (old && old.tab.tab_id !== tab.tab_id) ignoredActiveIds.add(old.tab.tab_id)
