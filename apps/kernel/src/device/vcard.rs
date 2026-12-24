@@ -389,6 +389,19 @@ pub(super) struct Card {
     lines: Vec<Line>,
 }
 
+/// How the person's own word for somebody is compared: "My brother" is "brother".
+pub(super) fn other_name(text: &str) -> String {
+    let text = text.trim().to_lowercase();
+    text.strip_prefix("my ").unwrap_or(&text).trim().to_owned()
+}
+
+/// Each part of a note or nickname between commas, full stops and line ends, as [`other_name`] writes it.
+pub(super) fn other_names_in(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split([',', ';', '.', '\n'])
+        .map(other_name)
+        .filter(|name| !name.is_empty())
+}
+
 impl Card {
     /// A card for a contact that is not in the address book yet; the address book gives it its id.
     pub(super) fn new(fields: &Fields) -> Self {
@@ -585,6 +598,15 @@ impl Card {
 
     pub(super) fn note(&self) -> Option<String> {
         self.value("NOTE").map(Line::text)
+    }
+
+    /// What else the person calls this contact: its nicknames, and each part of its note, such as "my brother".
+    pub(super) fn other_names(&self) -> Vec<String> {
+        self.named("NICKNAME")
+            .map(Line::text)
+            .chain(self.note())
+            .flat_map(|text| other_names_in(&text).collect::<Vec<_>>())
+            .collect()
     }
 
     /// The organization's name; its departments, which follow in the same value, are not read.

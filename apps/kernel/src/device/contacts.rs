@@ -561,8 +561,14 @@ impl Step {
                     .map_err(refused)?;
                 let mut contacts: Vec<ContactSummary> = cards
                     .iter()
-                    .filter_map(|card| summary(&Card::parse(card)))
-                    .filter(|contact| query.as_ref().is_none_or(|query| query.finds(contact)))
+                    .filter_map(|card| {
+                        let card = Card::parse(card);
+                        let contact = summary(&card)?;
+                        query
+                            .as_ref()
+                            .is_none_or(|query| query.finds(&contact, &card.other_names()))
+                            .then_some(contact)
+                    })
                     .collect();
                 // A contact without a name comes after the named ones.
                 contacts.sort_by_cached_key(|contact| {
@@ -1232,6 +1238,12 @@ fn saved(id: String, card: &Card) -> ContactsResult {
     }
 }
 
+#[cfg(test)]
+pub(super) fn test_finds(query: &str, contact: &ContactSummary, note: &str) -> bool {
+    let other_names: Vec<String> = vcard::other_names_in(note).collect();
+    Query::new(query).is_none_or(|query| query.finds(contact, &other_names))
+}
+
 /// What a list is narrowed by.
 struct Query {
     /// The text in lower case, looked for in names, organizations and email addresses.
@@ -1258,8 +1270,11 @@ impl Query {
         })
     }
 
-    fn finds(&self, contact: &ContactSummary) -> bool {
+    /// `other_names` are the contact's nicknames and what its note calls it; only a whole one counts, so "brother"
+    /// does not find the note "brother of Ana".
+    fn finds(&self, contact: &ContactSummary, other_names: &[String]) -> bool {
         contact.name.to_lowercase().contains(&self.text)
+            || other_names.contains(&vcard::other_name(&self.text))
             || contact
                 .organization
                 .as_deref()

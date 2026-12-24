@@ -4031,6 +4031,55 @@ fn the_agent_calls_a_saved_person_by_name_with_the_contacts_of_that_moment() {
     end();
 }
 
+/// "Call my brother": what the person wrote into the note of the contact, or its nickname. A note about somebody
+/// else's brother is not that person.
+#[test]
+fn the_agent_calls_somebody_by_what_the_note_calls_them() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-by-note");
+    let phone = rig.harness.runtime_state().device_services().clone();
+    phone.set_test_contacts(vec![
+        saved("Carlos Silva", "+358403334444"),
+        saved("Ben Okafor", "+442079460018"),
+        saved("Brotherton Bakery", "+442079460019"),
+    ]);
+    let note = |name: &str, text: &str| {
+        phone
+            .test_contact_notes
+            .lock()
+            .unwrap()
+            .insert(name.into(), text.into());
+    };
+    note("Ben Okafor +442079460018", "Brother of Ana. Plays chess");
+    let place = |name: &str| {
+        rig.finish(rig.tool(
+            "chariox.call.place",
+            serde_json::json!({"number": name, "goal": "Say hello."}),
+        ))
+    };
+    let nobody = place("my brother").unwrap_err();
+    assert!(nobody.contains("Nothing was dialled"), "{nobody}");
+    note(
+        "Carlos Silva +358403334444",
+        "Birthday 3 May\nMy brother, Charly",
+    );
+    for said in ["my brother", "Brother", "charly"] {
+        let dialled = place(said).unwrap();
+        assert_eq!(dialled["call"]["number"], "+358403334444", "{said}");
+        let call = rig.open_calls().remove(0);
+        rig.call(CallCommand::Hangup {
+            call_id: call.call_id,
+        });
+        rig.until("the call is over", || rig.open_calls().is_empty());
+    }
+    note("Ben Okafor +442079460018", "my brother");
+    let which = place("my brother").unwrap_err();
+    assert!(
+        which.contains("Carlos Silva (mobile, ending 4444), Ben Okafor (mobile, ending 0018)"),
+        "{which}"
+    );
+}
+
 /// Another agent that passes the person's wish on gives the name too.
 #[test]
 fn a_call_request_of_another_agent_takes_the_name_too() {
