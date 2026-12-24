@@ -1,24 +1,10 @@
 import { randomUUID } from "node:crypto"
-import type { KernelClient, VisitorPage, VisitorTurn } from "./types.js"
-import type { Unconfirmed } from "./agent-trigger-unconfirmed.js"
-import type { TerminalOutputEntry, TerminalTurnState } from "@chariox/transcript-view"
-import { answeredElsewhere, type AgentHttpOptions, type HttpBody, type Invocation, type TriggerReply } from "./agent-trigger-http.js"
-import { requestText } from "./agent-trigger-request.js"
+import type { KernelClient, VisitorPage } from "./types.js"
+import { visitorConversation, type Conversation } from "./agent-trigger-conversation.js"
+import { pictureOf, type PictureContent } from "./agent-trigger-picture.js"
+import type { AgentHttpOptions, HttpBody, Invocation, TriggerReply } from "./agent-trigger-http.js"
 export type { Invocation } from "./agent-trigger-http.js"
-
-/** What the page of one visitor shows: their own requests and the answers to them. */
-export type Conversation = { alias: string; online: boolean; enabled: boolean; takesVisitors: boolean; activity: "idle" | "waiting" | "working"
-  entries: TerminalOutputEntry[]; turns: TerminalTurnState[]; nextBefore: number | null; unconfirmed: Unconfirmed[]
-  /** Pictures the answers name, and where the page reads them. */
-  pictures: Array<{ reference: string; prompt_id: string; image: number }> }
-
-const maxWorkspaceImageBytes = 8 * 1024 * 1024
-const imageMime = (bytes: Buffer): string | null =>
-  bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) ? "image/png"
-    : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff ? "image/jpeg"
-    : bytes.subarray(0, 6).toString("latin1").match(/^GIF8[79]a$/) ? "image/gif"
-    : bytes.subarray(0, 4).toString("latin1") === "RIFF" && bytes.subarray(8, 12).toString("latin1") === "WEBP" ? "image/webp"
-    : null
+export { visitorConversation, type Conversation } from "./agent-trigger-conversation.js"
 
 /**
  * The page server's own kernel attachment, never a provider connection. Whatever it reads for a visitor, the kernel has
@@ -74,12 +60,10 @@ export class AgentTriggerClient {
   }
   /** A picture an answer to this visitor names, by its place in that answer's list. Null when it is missing, too large or not a PNG, JPEG, GIF or WebP image. */
   async picture(promptId: string, image: number, visitor: string): Promise<{ mime: string; bytes: Buffer } | null> {
-    const response = await this.kernel.send<{ WorkspaceFileContent?: { content?: { content_base64?: string | null; truncated?: boolean; size_bytes?: number } } }>({
+    const response = await this.kernel.send<{ WorkspaceFileContent?: { content?: PictureContent } }>({
       ReadAgentTriggerPicture: { ...this.trigger, visitor, prompt_id: promptId, image } })
-    const content = response.WorkspaceFileContent?.content
-    if (!content?.content_base64 || content.truncated || (content.size_bytes ?? 0) > maxWorkspaceImageBytes) return null
-    const bytes = Buffer.from(content.content_base64, "base64"), mime = imageMime(bytes)
-    return mime ? { mime, bytes } : null
+    const picture = pictureOf(response.WorkspaceFileContent?.content)
+    return picture && { mime: picture.mime, bytes: Buffer.from(picture.base64, "base64") }
   }
   /** Tells that a page may have changed. `output` is true for a piece of a running answer; what it says is not passed on. */
   onChange(callback: (output: boolean) => void): () => void {
@@ -92,37 +76,4 @@ export class AgentTriggerClient {
     if (this.attachmentId) await this.kernel.send({ DetachFromSession: { attachment_id: this.attachmentId } }).catch(() => {})
     await this.kernel.close()
   }
-}
-
-/** The visitor's earlier agent is gone, after a long pause or because its owner removed it. */
-const startsOver = "A new conversation starts here. The agent does not know the messages above."
-
-export function visitorConversation(page: VisitorPage): Conversation {
-  const { turns } = page
-  const text = (turn: VisitorTurn) => requestText(turn.input).trim() || "Empty request"
-  return { alias: page.agent_alias, online: page.online, enabled: page.enabled, takesVisitors: page.takes_visitors,
-    activity: turns.some(turn => turn.state === "working") ? "working" : turns.some(turn => turn.state === "waiting") ? "waiting" : "idle",
-    entries: turns.flatMap(turn => [
-      ...(turn.new_conversation ? [{ key: `${turn.position}:-1`, role: "assistant" as const, agentId: page.agent_id, turnTracking: "none" as const, createdAtMs: turn.sent_at_ms, text: startsOver }] : []),
-      { key: `${turn.position}:0`, role: "user" as const, agentId: page.agent_id, turnId: turn.prompt_id, promptId: turn.prompt_id, createdAtMs: turn.sent_at_ms, text: text(turn) },
-      ...answerTexts(turn).map((answer, index) => ({ key: `${turn.position}:${index + 1}`, role: "assistant" as const, agentId: page.agent_id, turnId: turn.prompt_id, promptId: turn.prompt_id,
-        createdAtMs: answer.at_ms, text: answer.text })),
-    ]),
-    // A waiting request, and one answered in another conversation, has no working time of its own to tell.
-    turns: turns.filter(turn => turn.state === "working" || turn.state === "stopped" || turn.finished_at_ms !== null).map(turn => {
-      const settled = turn.state === "done" || turn.state === "stopped", finished = turn.finished_at_ms ?? turn.sent_at_ms
-      return { id: turn.prompt_id, agentId: page.agent_id, kernelPromptId: turn.prompt_id, startedAtMs: turn.sent_at_ms, lastEntryAtMs: turn.answers.at(-1)?.at_ms ?? turn.sent_at_ms,
-        kernelObservedActive: !settled, historyObserved: true, expanded: false,
-        ...(settled ? { completedAtMs: finished, kernelSettled: true, kernelSettlementStatus: turn.state === "done" ? "completed" as const : "cancelled" as const } : {}) }
-    }),
-    nextBefore: page.next_before,
-    unconfirmed: turns.filter(turn => turn.not_confirmed).map(turn => ({ prompt_id: turn.prompt_id, prompt: text(turn) })),
-    pictures: turns.flatMap(turn => turn.images.map((reference, image) => ({ reference, prompt_id: turn.prompt_id, image }))) }
-}
-
-/** The line stays with the last text before it: a finished turn shows its last answer and folds the others. */
-function answerTexts(turn: VisitorTurn): VisitorTurn["answers"] {
-  if (!turn.answered_elsewhere) return turn.answers
-  const last = turn.answers.at(-1)
-  return [...turn.answers.slice(0, -1), { text: answeredElsewhere(last?.text ?? ""), at_ms: last?.at_ms ?? turn.sent_at_ms }]
 }

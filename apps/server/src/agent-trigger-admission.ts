@@ -5,7 +5,8 @@ import type {AgentTriggerRelayBootstrap} from "@chariox/kernel-client/agent-trig
 import type {AgentTriggerBinding} from "./hosted-agent-trigger-invoke.js"
 
 export type TriggerDeployment = AgentTriggerBinding & {id: string}
-export type AdmissionAccess = "read" | "operate"
+/** "visit" asks for a visitor's relay ticket for the key of a browser that opened the page. */
+export type AdmissionAccess = "read" | "operate" | "visit"
 export type AdmissionCall = {deploymentId: string; access: AdmissionAccess; method: string; headers: Record<string, string>; thumbprint?: string}
 /**
  * What the ingress needs back: a status, headers and cookies to relay to the caller, and on success the binding.
@@ -105,6 +106,8 @@ export function selfHostedAdmission(config: SelfHostedAdmissionConfig): TriggerA
     async admit(call) {
       const found = byId.get(call.deploymentId)
       if (!found) return {status: 404, headers: {}, cookies: []}
+      // Only a service that signs tickets can give one to a stranger; the operator's own relay credential never leaves this process.
+      if (call.access === "visit") return {status: 403, headers: {}, cookies: []}
       const presented = /^Bearer (\S+)$/.exec(call.headers.authorization ?? "")?.[1]
       if (!presented || !timingSafeEqual(digest(presented), digest(found.accessToken))) return {status: 401, headers: {}, cookies: []}
       const {accessToken: _token, ...deployment} = found
