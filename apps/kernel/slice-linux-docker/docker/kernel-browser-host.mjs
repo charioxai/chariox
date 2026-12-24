@@ -27,7 +27,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { displayTiming, slowMark, timestamp, timedHostRequests } from './kernel-browser-timing.mjs';
-import { browserUserMessages, hostErrorLabel, hostFailureMessage, classifyBrowserExit, browserExitSummary, isCrashExit } from './kernel-browser-error-label.mjs';
+import { machineCannotStart, hostErrorLabel, hostFailureMessage, classifyBrowserExit, browserExitSummary, isCrashExit } from './kernel-browser-error-label.mjs';
 // The kernel's daemon log carries the lines of the controller's stderr that start with this prefix (fixed labels only).
 const LAUNCH_FAILURES_BEFORE_REBUILD = 3;
 const lifecycleLog = text => process.stderr.write(`CHARIOX-LOG ${text}\n`);
@@ -376,7 +376,7 @@ export class KernelBrowserHost {
     this.starting = this.serial(() => this.startNow({ signal: recovering ? undefined : signal }));
     try { const started = await this.starting; this.launchFailures = 0; this.startRefusal = null; return started; }
     catch (error) {
-      this.startRefusal = error?.message === browserUserMessages.pivot ? error : null;
+      this.startRefusal = machineCannotStart(error) ? error : null;
       this.recovery.schedule();
       if (++this.launchFailures >= LAUNCH_FAILURES_BEFORE_REBUILD) { this.launchFailures = 0; this.rebuildChromium(); }
       throw error;

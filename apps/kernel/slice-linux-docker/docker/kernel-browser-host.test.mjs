@@ -4158,12 +4158,20 @@ test('row 548: three launches in a row that fail continue on a new Chromium obje
   chromium.start = start;
 }));
 
-test('row 2089: while the machine lacks pivot_root every screen reads that reason, not that the browser was lost', () => using(async ({ host, chromium }) => {
+test('row 2089: while the machine cannot start its browser every screen reads the reason, not that the browser was lost', () => using(async ({ host, chromium }) => {
   const start = chromium.start;
-  chromium.start = async () => { throw Object.assign(new Error(browserUserMessages.pivot), { code: 'browser_user_unavailable' }); };
-  await assert.rejects(host.start(), /pivot_root is missing/);
-  assert.equal(host.recovery.waiting(), true);
-  await assert.rejects(host.start({ allowStart: false }), /pivot_root is missing/, 'the read of another screen');
+  const lasting = [
+    ...Object.values(browserUserMessages).map(message => Object.assign(new Error(message), { code: 'browser_user_unavailable' })),
+    new Error('MD-2: install native Chromium or set CHARIOX_KERNEL_BROWSER_EXECUTABLE'),
+    Object.assign(new Error('MD-2: host Chromium launch failed'), { code: 'browser_sandbox_unavailable' }),
+  ];
+  for (const failure of lasting) {
+    host.launchFailures = 0;
+    chromium.start = async () => { throw failure; };
+    await assert.rejects(host.start(), error => error === failure);
+    assert.equal(host.recovery.waiting(), true);
+    await assert.rejects(host.start({ allowStart: false }), error => error === failure, 'the read of another screen');
+  }
   chromium.start = async () => { throw new Error('MD-2: host Chromium launch failed'); };
   await assert.rejects(host.start());
   await assert.rejects(host.start({ allowStart: false }), /was lost and restarts/, 'another failure does not keep the old reason');

@@ -47,6 +47,14 @@ const causes: ReadonlyMap<string, string> = new Map([
   ["browser_launch_failed", "the browser could not start on this machine"],
   ["browser_executable_missing", "no browser is installed on this machine"],
   ["browser_pivot_root_missing", "the program pivot_root is missing on this machine. Install the package that has it: util-linux, on Ubuntu 26.04 util-linux-extra"],
+  ["browser_executable_unavailable", "no browser was found on this machine. Install Chromium or Chrome"],
+  ["browser_account_unavailable", "this machine has no usable account for its browser. Check that the programs useradd and getent are installed and that chariox-browser is a locked system account"],
+  ["browser_confinement_nested", "Chariox already runs inside Bubblewrap on this machine, so the browser cannot get a closed area of its own. Start Chariox as a service of the machine"],
+  ["browser_mount_not_permitted", "the Chariox service on this machine lacks the right CAP_SYS_ADMIN. Check the service's configuration"],
+  ["browser_ownership_not_permitted", "the Chariox service on this machine lacks the right CAP_CHOWN. Check the service's configuration"],
+  ["browser_confinement_denied", "Linux does not permit the browser's closed area on this machine. Check AppArmor, the rule for user namespaces and the rights of the Chariox service"],
+  ["browser_confinement_check_failed", "the check of the browser's closed area failed on this machine. Check the configuration of the Chariox service and that Bubblewrap and util-linux are installed"],
+  ["browser_launcher_missing", "the program unshare is missing on this machine. Install the package that has it: util-linux"],
   ["browser_executable_permission_denied", "this machine may not run its browser"],
   ["browser_sandbox_unavailable", "the browser's sandbox is not available on this machine"],
   ["browser_namespace_permission_denied", "the browser's sandbox is not permitted on this machine"],
@@ -99,7 +107,7 @@ function knownCause(reason: string): string | null {
 
 // Reasons that stay until someone changes the machine: the first open says them at once instead of waiting for a browser that cannot come.
 export const browserCannotStart = (reason: string): string | null =>
-  /\bbrowser_(?:pivot_root_missing|executable_missing|executable_permission_denied|sandbox_unavailable|namespace_permission_denied|root_user_unsupported)\b/.test(reason)
+  /\bbrowser_(?:pivot_root_missing|account_unavailable|confinement_nested|mount_not_permitted|ownership_not_permitted|confinement_denied|confinement_check_failed|launcher_missing|executable_unavailable|executable_missing|executable_permission_denied|sandbox_unavailable|namespace_permission_denied|root_user_unsupported)\b/.test(reason)
     ? `The browser cannot start because ${knownCause(reason)}.`
     : null
 
