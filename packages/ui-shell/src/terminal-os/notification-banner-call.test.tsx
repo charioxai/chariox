@@ -191,6 +191,28 @@ test("row 1546 while a call rings no banner shows and no chime sounds; what wait
   assert.deepEqual([p.banner(), p.chimes()], ["Anna", 2], "the next one sounds again, also from a caller who waited before")
 })
 
+// The kernel's order (publish_calls): the card goes, the notice comes, and only then the call leaves the list of calls.
+test("row 1546 a call that nobody answers on the open phone leaves one banner with one chime", async t => {
+  const p = await phone(t)
+  await p.calls("ringing_in")
+  await p.rings(true)
+  await p.rings(false)
+  const anna = missed("Anna")
+  await p.notices(anna)
+  assert.deepEqual([p.banner(), p.chimes()], [null, 0], "the call may still have been answered")
+  await p.calls(null)
+  assert.deepEqual([p.banner(), p.chimes()], ["Anna", 1], "the call is over")
+  await p.beat()
+  await p.calls("ringing_in")
+  await p.rings(true)
+  await p.rings(false)
+  await p.notices(anna, missed("Ben"))
+  await p.calls("active")
+  assert.deepEqual([p.banner(), p.chimes()], ["Ben", 1], "an answered call: the new one shows without a sound")
+  await p.calls(null)
+  assert.deepEqual([p.banner(), p.chimes()], ["Ben", 1])
+})
+
 test("row 1546 a new notice of another machine whose clock is behind this phone's raises its banner right after the unlock", async t => {
   const p = await phone(t)
   const anna = missed("Anna", Date.now() - 10_000)

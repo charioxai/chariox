@@ -486,8 +486,9 @@ export function useActiveAgentCalls(
     },
   )
 
-  // A ringing call counts too: its card goes a moment before its call is active.
-  const open = kernels.some(kernel => !kernel.shared && kernel.connectivity.state === "connected"
-    && byKernel.get(kernel.id)?.open_calls.some(call => call.state !== "ended"))
+  // The kernel closes the card of a ringing call before it says here that the call was answered or is over: until then it still rings here.
+  const phases = new Set(kernels.flatMap(kernel => kernel.shared || kernel.connectivity.state !== "connected" ? []
+    : (byKernel.get(kernel.id)?.open_calls ?? []).flatMap(call => call.state === "ended" ? [] : [call.state === "ringing_in" ? "rings" : "runs"] as const)))
+  const open = phases.has("runs") ? "runs" : phases.has("rings") ? "rings" : null
   return { entries, answered, remoteCalls, open, voiceCapable, nonVoice, pending, run: actOnCall.run, setAudioRoute: setAudioRoute.run, guide: guideCall.run }
 }

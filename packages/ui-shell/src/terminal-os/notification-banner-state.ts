@@ -59,8 +59,11 @@ function joinOrigin(senderLabel: string, machineLabel: string | null): string {
 /** This device's own machine and when it last unlocked this screen. Only its cards are held back until then, and it shares this page's clock. */
 export interface BannerUnlock { readonly kernel: string; readonly atMs: number }
 
-/** What the owner's phones do: a call rings, a call goes on, or neither. Every device reads it from the same kernel cards and calls. */
-export type BannerCall = "rings" | "runs" | null
+/**
+ * What the owner's phones do: a call rings, a call rang and is not known to be answered or over yet (`settles`), a call goes on, or none
+ * of it. Every device reads it from the same kernel cards and calls.
+ */
+export type BannerCall = "rings" | "settles" | "runs" | null
 
 export interface BannerQueueState {
   readonly baselinedKernels: ReadonlySet<string>
@@ -407,9 +410,12 @@ export function reconcileBannerQueue(
   return { baselinedKernels, seenArrivals, queue, waited }
 }
 
-/** The queued card whose banner may show now. While a call rings there is none: the first thing a person sees and hears is the call. */
+/**
+ * The queued card whose banner may show now. While a call rings there is none: the first thing a person sees and hears is the call. Nor
+ * while it settles: the notice of a missed call comes then, and only the end of the call says that it may sound.
+ */
 export function bannerKeyNow(state: BannerQueueState, call: BannerCall): string | undefined {
-  if (call === "rings") return undefined
+  if (call === "rings" || call === "settles") return undefined
   return state.queue.find(key => call === null || !state.waited.has(key))
 }
 

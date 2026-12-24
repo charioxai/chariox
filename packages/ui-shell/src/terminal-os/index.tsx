@@ -859,7 +859,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     if (previousLocked && previousLocked !== currentLocked) passkeys.wake(previousLocked)
   }, [enforcedLock?.kernel.id, passkeys])
   const cameraBuiltIn = dockApp("camera")
-  const bannerCall = incomingCalls.length > 0 ? "rings" : activeAgentCalls.open ? "runs" : null
+  const bannerCall = incomingCalls.length > 0 ? "rings" : activeAgentCalls.open === "rings" ? "settles" : activeAgentCalls.open
   const bannersHidden = Boolean(enforcedLock || popouts.child)
   const banners = useNotificationBanners(inbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, { call: bannerCall, hidden: bannersHidden, lockedBy: enforcedLock?.kernel.id ?? null }, storage, noticePrincipal)
   const dismissShellNotice = useCallback(() => setShellNoticeQueue(queue => queue.slice(1)), [])
