@@ -99,12 +99,18 @@ for (const { id } of themes) test(`a region over the desktop saves the picture o
   const page = await openTerminal(t)
   if (!page) return
   // Chrome 151 draws a blurred panel larger than its box once the page is an image, over what lies beside it; 152 draws it right.
-  if (parseInt(page.context().browser().version()) === 151) return t.skip("Chrome 151 paints backdrop blur outside its box in an SVG image")
+  // In every theme it shows, but only these two exceed the limit.
+  if (["original", "opal-light"].includes(id) && parseInt(page.context().browser().version()) === 151) return t.skip("Chrome 151 paints backdrop blur outside its box in an SVG image")
   if (id !== await page.evaluate(() => document.querySelector("[data-look]").dataset.look)) {
     const wallpaper = page.waitForResponse(response => response.url().endsWith("/" + landscapeAssets(id, false).full))
     await loadModules(page, 'export * from "@chariox/ui-shell/terminal-os/theme-paint"')
     await page.evaluate(id => shell.paintTheme(document.querySelector("[data-look]"), id), id)
-    await (await wallpaper).finished()
+    const { length } = await (await wallpaper).body()
+    // The preview stays on screen, at rest, until the full file is decoded.
+    await page.waitForFunction(async length => {
+      const url = document.querySelector("[data-look]").style.getPropertyValue("--landscape").slice(5, -2)
+      return url.startsWith("blob:") && (await fetch(url).then(answer => answer.blob(), () => null))?.size === length
+    }, length)
   }
   const area = { x: 4, y: 4, width: 1270, height: 600 }
   const screen = await stillScreen(page)
