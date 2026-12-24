@@ -203,6 +203,8 @@ export function startBrowserPage(options: {
   // returning to it is not a link outage and must not flash "Reconnecting…" or stall first input on LinkProbe.
   let parked=false
   let typingWaiting=false
+  // Part of what was held was lost while the rest still went out: the person is told when that is done, too.
+  let lostNotice=""
   // The live video is the page the person sees and works on, from its first picture until a copy takes over again.
   let videoView=false
   // Its page size, for a press made while the video is being replaced.
@@ -212,7 +214,9 @@ export function startBrowserPage(options: {
   const typing=new MirrorTypingHold({now:()=>performance.now(),maxAgeMs:60_000,max:256,retryMs:500,slowMs:1500,trace:(event,detail)=>diagnostic('typing_'+event,'ok',{detail:String(detail)}),
     page:()=>epoch?.document_id,
     ready:()=>!!(active&&!typingPaused&&displayReady?.value!==false&&mirror2&&epoch&&probe.answering),
-    prepare:(action:TypingAction)=>{
+    prepare:(held:TypingAction)=>{
+      // A key typed on the video carries its modifiers as bits: the copy names them in the key.
+      const action=held.kind==='key'&&held.modifiers?copyTyping(held)??held:held
       const request={KernelBrowser:{command:{op:'mirror_input',...epoch!,action}}}
       const commandIdentity={commandId:crypto.randomUUID()}
       return typingRequest(request,{commandIdentity,timeoutMs:2000,retryOnTimeout:false})
@@ -221,7 +225,7 @@ export function startBrowserPage(options: {
     frame:()=>mirror2?.renderer.painted!==false?mirror2?.renderer.frame:undefined,
     video:()=>videoView&&active&&!(mirror2&&epoch)?(action,page)=>typeToVideo(action,page):undefined,
     refused:error=>{diagnostic('typing_refused',error,{detail:error.code??'unknown'});options.onError(browserInputRefused(browserFailureReason(error)))},
-    changed:waiting=>{typingWaiting=waiting;if(active&&!parked)options.onError(waiting?"Reconnecting… what you typed is kept and goes out when the page is back":"");if(waiting){if(displayReady?.value!==false)probe.start()}else probe.stop()}})
+    changed:waiting=>{typingWaiting=waiting;if(active&&!parked)options.onError(waiting?"Reconnecting… what you typed is kept and goes out when the page is back":lostNotice);if(!waiting)lostNotice="";if(waiting){if(displayReady?.value!==false)probe.start()}else probe.stop()}})
   // The link is back (the kernel answered after not answering): a retry wait ends now and a stalled mirror subscribes again at once.
   const handOverTyping=(handed:Mirror2)=>handed.renderer.holdPendingTyping?.((action,page,pin,at)=>typing.hold(action,page,pin,at),outcome=>typing.awaiting(outcome))
   let wake=new AbortController(), restartMirror:((reason?:string)=>void)|undefined, previewHistory:((url:string,expectedEpoch?:number)=>boolean)|undefined, cancelHistory:((expectedEpoch?:number)=>boolean)|undefined, previewHistoryEpoch:(()=>number|undefined)|undefined
@@ -972,7 +976,7 @@ export function startBrowserPage(options: {
     }
     // Holding starts the link's check anew; the packet that brought this copy has answered it already.
     if(rest.length)probe.noteAnswer()
-    if(lost&&active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused("user_domain_stale_reference"))
+    if(lost&&active&&options.inputAllowed?.()!==false){const notice=browserInputRefused("user_domain_stale_reference");if(typing.waiting)lostNotice=notice;options.onError(notice)}
   }
   const done=run().finally(async()=>{releaseHeld();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{})})
   return {

@@ -9,7 +9,7 @@ const { build } = await import(process.env.ESBUILD_MODULE ?? 'esbuild')
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? 'playwright-core')
 const src = relative => fileURLToPath(new URL(relative, import.meta.url))
 const bundle = await build({
-  stdin: { contents: `export {startBrowserPage} from './kernel-browser/page-runtime.ts';export {bindBrowserCanvasInput} from './kernel-browser/canvas-text-input.ts'`, resolveDir: src('../src'), loader: 'ts' },
+  stdin: { contents: `export {startBrowserPage} from './kernel-browser/page-runtime.ts';export {bindBrowserCanvasInput} from './kernel-browser/canvas-text-input.ts';export {BrowserNavigationTransition} from './kernel-browser/page-navigation.ts'`, resolveDir: src('../src'), loader: 'ts' },
   bundle: true, format: 'iife', globalName: 'View', write: false, external: ['node:*'],
   plugins: [{ name: 'workspace', setup(b) {
     b.onResolve({ filter: /^@chariox\/kernel-transport\// }, args => ({ path: src(`../../kernel-transport/src/${args.path.split('/').slice(2).join('/')}.ts`) }))
@@ -135,4 +135,36 @@ for (const outcome of ['the video comes', 'the video fails', 'the video dies bef
     assert.deepEqual(out.sent, []); assert.deepEqual(out.errors.filter(message => /not delivered|dropped/.test(message)), [])
   }
   await page.evaluate(() => window.state.runtime.close())
+})
+
+// After a navigation the video shows first and the copy takes over. A person who typed or scrolled with the keyboard on the
+// video keeps it: in the page's focused field, or in the page itself when no field has the focus.
+for (const at of ['a field', 'no field', 'the address']) test(`MP-08/MP-10 the keyboard goes with the page when the copy replaces a navigation's video: ${at} has the focus`, async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 800, height: 600 } })
+  await page.setContent('<!doctype html><input id="address"><div id="wrap"><iframe></iframe></div><canvas id="video" tabindex="0" hidden></canvas>')
+  await page.addScriptTag({ content: bundle.outputFiles[0].text })
+  await page.evaluate(at => {
+    const container = document.getElementById('wrap'), canvas = document.getElementById('video'), frame = container.querySelector('iframe')
+    frame.contentDocument.body.innerHTML = '<input id="field">'
+    const state = window.state = { typed: [], sent: [] }, ready = new Promise(resolve => { window.hand = () => resolve(true) })
+    frame.contentDocument.addEventListener('keydown', event => state.typed.push(event.code))
+    const renderer = { frame, documentId: 'd2', viewportFilled: () => true, viewportPlaced: () => true, readyForHandover: () => ready, handover: focus => { if (focus && at === 'a field') frame.contentDocument.getElementById('field').focus() } }
+    const packet = { document_id: 'd2', sequence: 1, css_width: 600, css_height: 400, snapshot_complete: true }
+    const shown = [true]
+    state.nav = new View.BrowserNavigationTransition({ canvas, container, mirror: () => ({ renderer, synchronize: async () => packet }), video() { state.video = true }, mirrorPaint() { state.painted = true }, diagnostic() {},
+      attach: async () => ({ tabDisplay: true, documentId: 'd2', viewport: { width: 600, height: 400 }, park: async () => {}, next: () => shown.length ? Promise.resolve(shown.pop()) : new Promise(resolve => { state.last = resolve }), input: async value => { state.sent.push(value) }, close: async () => { state.last?.(false) } }) })
+    View.bindBrowserCanvasInput(canvas, value => { void state.nav.input(value) }, 1051, true)
+    state.nav.begin(packet); state.nav.packet(packet)
+  }, at)
+  await page.waitForFunction(() => window.state.video)
+  await page.focus(at === 'the address' ? '#address' : '#video')
+  await page.keyboard.press('ArrowDown')
+  await page.evaluate(() => window.hand()); await page.waitForFunction(() => window.state.painted)
+  await page.keyboard.press('Space'); await page.keyboard.press('ArrowDown')
+  const out = await page.evaluate(() => ({ typed: window.state.typed, sent: window.state.sent.length, address: document.getElementById('address').value }))
+  if (at === 'the address') assert.deepEqual(out, { typed: [], sent: 0, address: ' ' })
+  else assert.deepEqual(out, { typed: ['Space', 'ArrowDown'], sent: 1, address: '' }, 'the keys after the change reach the page')
+  await page.evaluate(() => { void window.state.nav.close(); window.state.last?.(false) })
 })

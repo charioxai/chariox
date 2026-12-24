@@ -596,3 +596,47 @@ for (const failure of ["never comes", "dies before it takes input"] as const) te
   assert.deepEqual(errors.filter(message => /not delivered|dropped/.test(message)), [])
   await runtime.close()
 })
+
+/** The copy, then a video that names no page, then the copy again. `answers`: the first copy's kernel answers a key. */
+async function copyVideoCopy(answers: boolean, between: (runtime: ReturnType<typeof startBrowserPage>, first: any) => void) {
+  const { container, canvas } = fakeSurface(), typed: any[] = [], notices: string[] = []
+  Object.assign(canvas, { hidden: true })
+  notePageSite("video-1", "https://shop.example/")
+  let handlers: any, first: any, copies = 0, shows = 0, tried = 0
+  const runtime = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1040, send: async (request: any, options: any) => {
+      const command = request?.KernelBrowser?.command
+      if (command?.op === "mirror_input") { options?.onWritten?.(); tried++; if (!answers && copies < 2) throw new Error("kernel request timed out"); typed.push(command.action) }
+      return {} as any
+    } },
+    binding: { tab_id: "t", generation: 1, device_scale_factor: 1 }, container, canvas, onMode() {}, onError: message => { notices.push(message) }, onMirror() {}, transientFallbackRetryMs: 300, mirrorRetryMs: 20,
+  }, {
+    mirror: async () => assert.fail("v2 required"),
+    mirror2: (async (_t: any, _c: any, _b: any, h: any) => { handlers = h; first ??= h; copies++; return { renderer: { frame: { focus() {} }, painted: true, documentId: "video-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } }) as any,
+    display: (async () => { let closed = false; return { tabDisplay: true, viewport: { width: 910, height: 460 }, documentId: undefined, park: async () => {}, next: async () => { if (closed) throw Error("closed"); if (shows++) await new Promise(resolve => setTimeout(resolve, 20)); return true }, input: async () => assert.fail("this video takes no input"), close: async () => { closed = true } } }) as any,
+  })
+  const packet = () => handlers.packet({ wire: 2, sequence: 1, tab_id: "t", generation: 1, document_id: "video-1", subscription_id: `copy-${copies}`, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, scroll: [0, 0] })
+  const until = async (done: () => boolean, ms: number) => { for (const end = Date.now() + ms; !done() && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 5)) }
+  await tick(); packet()
+  if (!answers) { first.heldTyping({ kind: "key", key: "a" }, "video-1"); await until(() => tried > 0, 2000); await tick() }
+  handlers.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
+  await until(() => !canvas.hidden, 2000); await new Promise(resolve => setTimeout(resolve, 60))
+  between(runtime, first)
+  await until(() => copies > 1, 5000); await tick(); packet()
+  return { runtime, typed, notices, until }
+}
+
+test("row 2099: capitals and Shift with an arrow typed on the video behind a key without an answer reach the copy as it names them", async () => {
+  const view = await copyVideoCopy(false, runtime => { runtime.input({ kind: "key", key: "B", modifiers: 8 }); runtime.input({ kind: "key", key: "ArrowLeft", modifiers: 8 }) })
+  await view.until(() => view.typed.length >= 3, 3000)
+  assert.deepEqual(view.typed, [{ kind: "key", key: "a" }, { kind: "key", key: "B" }, { kind: "key", key: "Shift+ArrowLeft" }])
+  await view.runtime.close()
+})
+
+test("row 2099: the notice about input that was lost stays when the rest has gone out", async () => {
+  const view = await copyVideoCopy(true, runtime => { runtime.input({ kind: "key", key: "k", modifiers: 4 }); runtime.input({ kind: "key", key: "c" }) })
+  await view.until(() => view.typed.length >= 1, 3000); await new Promise(resolve => setTimeout(resolve, 50))
+  assert.deepEqual(view.typed, [{ kind: "key", key: "c" }])
+  assert.match(view.notices.at(-1) ?? "", /not delivered/)
+  await view.runtime.close()
+})
