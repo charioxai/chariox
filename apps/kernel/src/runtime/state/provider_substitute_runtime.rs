@@ -124,7 +124,8 @@ impl KernelRuntimeState {
             {
                 None => return Ok(SubstituteRerun::Started),
                 Some(current) if current.status() == crate::session::PromptStatus::Cancelling => {
-                    return Ok(SubstituteRerun::Exhausted)
+                    self.finish_stop_on_latest_run(session_id, attempt.agent_id, &current);
+                    return Ok(SubstituteRerun::Started);
                 }
                 Some(_) => {}
             }
@@ -173,6 +174,33 @@ impl KernelRuntimeState {
                 }
             }
         }
+    }
+
+    /// A Stop aimed at the failed run cannot end the turn once the substitute's
+    /// run took that run's place, so it is carried out on the substitute's.
+    fn finish_stop_on_latest_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        stopped: &crate::session::PromptQueueItem,
+    ) {
+        let Some(run) = self
+            .owned
+            .provider_store
+            .get_latest_run_for_agent(session_id, agent_id)
+        else {
+            return;
+        };
+        self.spawn_prompt_abort(
+            crate::app::KernelPromptAbortDispatch {
+                session_id: session_id.to_owned(),
+                provider_run_id: run.id().to_owned(),
+                prompt_id: stopped.id().to_owned(),
+                source_attachment_id: stopped.source_attachment_id().to_owned(),
+                pty_input: b"\x03",
+            },
+            self.provider_runtime_lanes.clone(),
+        );
     }
 
     fn record_turn_substitute_notice(

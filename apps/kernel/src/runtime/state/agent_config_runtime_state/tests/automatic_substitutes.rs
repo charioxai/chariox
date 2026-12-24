@@ -565,34 +565,59 @@ async fn a_substitute_waiting_for_its_provider_leaves_the_app_to_other_agents() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_stopped_while_its_substitute_starts_does_not_run_on_it() {
-    let turn = Arc::new(failing_turn(&[("dev-stub", SUBSTITUTE_A, None)]).await);
-    let hold = held_start(&turn);
-    let failing = fail_in_background(&turn);
-    while !hold.entered() {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    let session = turn
-        .runtime
-        .owned
-        .session_store
-        .get_session(&turn.session_id)
-        .unwrap();
-    turn.runtime
-        .owned
-        .prompt_state_owner
-        .begin_cancelling_active_prompt(&session, &turn.agent_id)
-        .expect("the turn is cancelling");
-    hold.release();
-    failing.await.unwrap();
+    for aimed_at_the_failed_run in [false, true] {
+        let turn = Arc::new(failing_turn(&[("dev-stub", SUBSTITUTE_A, None)]).await);
+        let hold = held_start(&turn);
+        let failing = fail_in_background(&turn);
+        while !hold.entered() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let owned = &turn.runtime.owned;
+        if aimed_at_the_failed_run {
+            // Its own end finds a newer run in place and leaves the turn alone.
+            let session = owned.session_store.get_session(&turn.session_id).unwrap();
+            owned
+                .prompt_state_owner
+                .begin_cancelling_active_prompt(&session, &turn.agent_id)
+                .expect("the turn is cancelling");
+        } else {
+            let prompt = turn.active_prompt().expect("the turn is active");
+            let stop = turn
+                .runtime
+                .cancel_agent_prompt_with_external_authority(
+                    &turn.session_id,
+                    &turn.agent_id,
+                    prompt.source_attachment_id(),
+                    None,
+                )
+                .await
+                .expect("the person's Stop is accepted during the start");
+            if let Some(dispatch) = stop.dispatch {
+                turn.runtime
+                    .spawn_prompt_abort(dispatch, turn.runtime.provider_runtime_lanes.clone());
+            }
+        }
+        hold.release();
+        failing.await.unwrap();
 
-    assert!(turn.active_prompt().is_none(), "the stopped turn is over");
-    assert!(turn
-        .runtime
-        .owned
-        .terminal_stream
-        .input_records()
-        .iter()
-        .all(|record| !String::from_utf8_lossy(&record.bytes).contains("review this change")));
+        let over = async {
+            while turn.active_prompt().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), over)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the stopped turn is over (aimed at the failed run: {aimed_at_the_failed_run})"
+                )
+            });
+        assert!(owned
+            .terminal_stream
+            .input_records()
+            .iter()
+            .all(|record| !String::from_utf8_lossy(&record.bytes).contains("review this change")));
+    }
 }
 
 /// The next provider start of the turn's agent waits, as during OpenCode's install.
