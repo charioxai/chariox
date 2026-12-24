@@ -1,7 +1,7 @@
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -461,6 +461,22 @@ impl CompletedGitTurnSnapshot {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GitTurnSnapshotStore {
     inner: Arc<Mutex<BTreeMap<String, GitTurnSnapshot>>>,
+    ended: Arc<Mutex<Vec<Weak<EndedTurn>>>>,
+}
+
+/// A turn that ended while its changes are still looked up. The first picture taken for a later
+/// turn in the same worktree shows the files as the ended turn left them.
+#[derive(Debug)]
+pub(crate) struct EndedTurn {
+    repo_root: String,
+    worktree_path: String,
+    next_turn: OnceLock<GitTurnSnapshot>,
+}
+
+impl EndedTurn {
+    pub(crate) fn next_turn(&self) -> Option<&GitTurnSnapshot> {
+        self.next_turn.get()
+    }
 }
 
 impl GitTurnSnapshotStore {
@@ -472,7 +488,42 @@ impl GitTurnSnapshotStore {
         format!("{provider_run_id}:{prompt_id}")
     }
 
+    /// Keeps the picture of a turn that starts now.
     pub(crate) fn insert(&self, snapshot: GitTurnSnapshot) {
+        self.ended
+            .lock()
+            .expect("ended git turn mutex poisoned")
+            .retain(|ended| {
+                let Some(ended) = ended.upgrade() else {
+                    return false;
+                };
+                if ended.repo_root == snapshot.repo_root
+                    && ended.worktree_path == snapshot.worktree_path
+                {
+                    let _ = ended.next_turn.set(snapshot.clone());
+                }
+                true
+            });
+        self.put_back(snapshot);
+    }
+
+    /// Remembers which turn starts next in the worktree of a turn that ended, for as long as the
+    /// result is held.
+    pub(crate) fn turn_ended(&self, before: &GitTurnSnapshot) -> Arc<EndedTurn> {
+        let ended = Arc::new(EndedTurn {
+            repo_root: before.repo_root.clone(),
+            worktree_path: before.worktree_path.clone(),
+            next_turn: OnceLock::new(),
+        });
+        self.ended
+            .lock()
+            .expect("ended git turn mutex poisoned")
+            .push(Arc::downgrade(&ended));
+        ended
+    }
+
+    /// Keeps the picture of an ended turn for a later look; no turn starts with it.
+    pub(crate) fn put_back(&self, snapshot: GitTurnSnapshot) {
         let mut guard = self.inner.lock().expect("git turn snapshot mutex poisoned");
         guard.insert(
             Self::key(&snapshot.provider_run_id, &snapshot.prompt_id),
@@ -767,8 +818,19 @@ pub(crate) fn tracked_workspace_live_sync_change_after_turn(
     before: &GitTurnSnapshot,
     after: &GitTurnSnapshot,
 ) -> Option<WorkspaceLiveSyncChange> {
-    workspace_live_sync_tracked::change_after_turn(before, after)
+    workspace_live_sync_tracked::change_after_turn(before, after, FilesAfter::InWorktree)
 }
+
+/// The same for a turn whose worktree already belongs to the next turn: everything comes from the
+/// next turn's first picture and from git, nothing from the files as they are now.
+pub(crate) fn tracked_workspace_live_sync_change_until_next_turn(
+    before: &GitTurnSnapshot,
+    next_turn: &GitTurnSnapshot,
+) -> Option<WorkspaceLiveSyncChange> {
+    workspace_live_sync_tracked::change_after_turn(before, next_turn, FilesAfter::InPicture)
+}
+
+use workspace_live_sync_tracked::FilesAfter;
 
 pub(crate) use workspace_live_sync_apply::apply_workspace_live_sync_change_to_target;
 pub(crate) use workspace_live_sync_apply::apply_workspace_live_sync_undo_to_target;

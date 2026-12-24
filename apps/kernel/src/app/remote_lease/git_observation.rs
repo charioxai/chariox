@@ -83,6 +83,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .remove_for_provider_run(provider_run_id)
             .map(|before| LeasedGitAfter {
                 candidates: snapshots.candidates_for(&before),
+                ended: snapshots.turn_ended(&before),
                 before,
                 snapshots,
             }))
@@ -106,11 +107,13 @@ pub(crate) type LeasedGitChanges = (
     Option<crate::git_observer::WorkspaceLiveSyncChange>,
 );
 
-/// A leased turn whose changes are still to be looked up. A turn whose list is not complete yet
-/// goes back to the snapshots under its own message, so a later turn's snapshot stays untouched.
+/// A leased turn whose changes are still to be looked up. A turn without a change goes back to the
+/// snapshots under its own message. Without the app lock the next turn can start in the same
+/// worktree meanwhile; its first picture is then where this turn ended.
 pub(crate) struct LeasedGitAfter {
     before: crate::git_observer::GitTurnSnapshot,
     candidates: crate::git_observer::GitAttributionCandidates,
+    ended: std::sync::Arc<crate::git_observer::EndedTurn>,
     snapshots: crate::git_observer::GitTurnSnapshotStore,
 }
 
@@ -119,8 +122,10 @@ impl LeasedGitAfter {
         let Self {
             before,
             candidates,
+            ended,
             snapshots,
         } = self;
+        let tracked = before.workspace_live_sync_tracked;
         let provider_run_id = before.provider_run_id.clone();
         let after_context = crate::git_observer::GitTurnContext {
             session_id: before.session_id.clone(),
@@ -149,26 +154,33 @@ impl LeasedGitAfter {
         };
         let mut attempts = 0usize;
         let (after, tracked_change) = loop {
-            let Some(after) = crate::git_observer::capture_turn_snapshot(after_context.clone())
-            else {
-                if attempts >= retry_delays_ms.len() {
-                    if before.workspace_live_sync_tracked {
-                        snapshots.insert(before);
-                    }
-                    return (Vec::new(), None);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(retry_delays_ms[attempts]));
-                attempts += 1;
-                continue;
-            };
-            let tracked_change = if before.workspace_live_sync_tracked {
-                crate::git_observer::tracked_workspace_live_sync_change_after_turn(&before, &after)
+            let after = if ended.next_turn().is_none() {
+                crate::git_observer::capture_turn_snapshot(after_context.clone())
             } else {
                 None
             };
-            let should_retry = before.workspace_live_sync_tracked && tracked_change.is_none();
-            if !should_retry || attempts >= retry_delays_ms.len() {
-                break (after, tracked_change);
+            let change = after.as_ref().filter(|_| tracked).and_then(|after| {
+                crate::git_observer::tracked_workspace_live_sync_change_after_turn(&before, after)
+            });
+            // Asked last: with no next turn by now, everything above was read before one started.
+            if let Some(next_turn) = ended.next_turn() {
+                let change = tracked.then(|| {
+                    crate::git_observer::tracked_workspace_live_sync_change_until_next_turn(
+                        &before, next_turn,
+                    )
+                });
+                break (next_turn.clone(), change.flatten());
+            }
+            let last = attempts >= retry_delays_ms.len();
+            match after {
+                Some(after) if last || !tracked || change.is_some() => break (after, change),
+                None if last => {
+                    if tracked {
+                        snapshots.put_back(before);
+                    }
+                    return (Vec::new(), None);
+                }
+                _ => {}
             }
             std::thread::sleep(std::time::Duration::from_millis(retry_delays_ms[attempts]));
             attempts += 1;
@@ -194,7 +206,9 @@ impl LeasedGitAfter {
                     "after_status_fingerprint": after.status_fingerprint.as_str(),
                 }),
             );
-            snapshots.insert(before);
+            if ended.next_turn().is_none() {
+                snapshots.put_back(before);
+            }
             return (Vec::new(), None);
         }
         (
