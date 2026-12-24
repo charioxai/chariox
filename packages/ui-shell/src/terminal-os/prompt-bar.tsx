@@ -915,7 +915,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     recovering.clear()
     for (const sendId of remaining) recovering.add(sendId)
     const recovered = readPromptDraft(storage, principal, key)
-    if (recovered.text || recovered.attachments.length) put(key, recovered, false)
+    if (recovered.text || recovered.attachments.length) { put(key, recovered, false); notifyPromptDraftChanged(principal, key, recovered) }
   }
   useEffect(() => {
     if (!recovering.size) return
@@ -1182,6 +1182,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (!preserveDraft && dictationAnchor.current?.id === key) dictationAnchor.current = null
     const shouldClearDraft = !preserveDraft && (draftEdits.current.get(key) ?? 0) === edits
     const clearedSaved = shouldClearDraft && put(key, { text: "", attachments: [] }, false)
+    // Storage has it as a waiting send from here on; the kernel's copy of the draft goes at once, or it would come back as unsent.
+    if (shouldClearDraft) notifyPromptDraftChanged(principal, key, { text: "", attachments: [] })
     if (shouldClearDraft) resetPromptHeight(sourceWindowKey)
     if (preserveDraft) {
       const kept = drafts.current.get(key) ?? preservedDraft
