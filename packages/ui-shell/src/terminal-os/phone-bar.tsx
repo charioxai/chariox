@@ -22,6 +22,7 @@ import { useSelectedMachine } from "./selected-machine.js"
 import type { OutlineKernel, PersonAgentTotals, RoomsState, Store } from "@chariox/terminal-domain"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
+import { OUT_OF_USE } from "../out-of-use.js"
 
 warmHeadStyle("phone-shell", phoneShellStyles)
 
@@ -109,7 +110,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     const button = switcherButton.current
     if (!button) return
     const restore = () => {
-      if (button.isConnected && !button.closest("[inert]")) button.focus({ preventScroll: true })
+      if (button.isConnected && !button.closest(OUT_OF_USE)) button.focus({ preventScroll: true })
     }
     const view = button.ownerDocument.defaultView
     if (typeof view?.requestAnimationFrame === "function") {
@@ -237,7 +238,7 @@ const WindowPageHistory = memo(function WindowPageHistory({ button }: { button: 
   useEffect(() => {
     const doc = button.ownerDocument
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || !button.isConnected || button.closest("[inert]") || doc.querySelector("[data-phone-sheet],dialog[open],.phone-bar-menu,.phone-switcher") || doc.activeElement?.closest("[role=menu]")) return
+      if (event.key !== "Escape" || event.defaultPrevented || !button.isConnected || button.closest(OUT_OF_USE) || doc.querySelector("[data-phone-sheet],dialog[open],.phone-bar-menu,.phone-switcher") || doc.activeElement?.closest("[role=menu]")) return
       // Terminal and browser surfaces own Escape, as do an active field and its native picker.
       if ((event.target as Element | null)?.closest?.("input,textarea,select,[contenteditable=true],[data-room-terminal-screen],canvas")) return
       event.preventDefault()

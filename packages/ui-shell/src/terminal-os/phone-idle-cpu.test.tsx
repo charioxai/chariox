@@ -95,14 +95,13 @@ test("row 1433: ap-shimmer and freeform-title-shimmer use compositor-only opacit
   )
 })
 
-test("row 1433: hidden phone dock, hidden retained AppViews, inert surfaces, and locked shell all pause descendant animations", () => {
+test("row 1433: hidden phone dock, hidden retained AppViews and inert surfaces pause descendant animations, and the locked shell is skipped whole", () => {
   const pauseRule = /\.terminal-os\s+:is\(([^)]*(?:\([^)]*\)[^)]*)*)\)\s*\*,\s*[\s\S]*?animation-play-state:\s*paused\s*!important;/.exec(terminalOsStyles)
   assert.ok(pauseRule, "terminalOsStyles has a paused-animation rule")
   const selectors = pauseRule[1]
   for (const required of [
     '.desktop[data-desk-active="false"]',
     ".desktop-home[inert]",
-    '.shell[data-shell-locked="true"]',
     "[hidden]",
     "[inert]",
     '.shell[data-phone-window="true"] > .dock',
@@ -114,6 +113,9 @@ test("row 1433: hidden phone dock, hidden retained AppViews, inert surfaces, and
       `paused-animation selector must cover ${required} so hidden/off-screen animations cannot burn CPU`,
     )
   }
+  // Row 2335: a rule for everything inside the shell would work out every window anew at each lock and unlock.
+  assert.match(terminalOsStyles, /\.shell\[data-shell-locked="true"\] \{ content-visibility: hidden; \}/)
+  assert.doesNotMatch(selectors, /data-shell-locked/)
 })
 
 test("row 1433: phone stylesheet steps live shimmer, spinners, and pulses at low discrete cadence and disables lock-screen blur", () => {

@@ -8,6 +8,7 @@ import { useHeadStyle, warmHeadStyle } from "../terminal-os/head-style.js"
 import { windowPreview } from "../terminal-os/window-preview.js"
 import type { KernelBrowserController } from "./controller.js"
 import type { BrowserAgentLine } from "./tab-text.js"
+import { OUT_OF_USE } from "../out-of-use.js"
 
 const TILE_SWIPE_LOCK_PX = 12
 const TILE_SWIPE_RATIO = 1.5
@@ -264,7 +265,7 @@ export function PhoneBrowserPages({
       const target = shell
         ? (shell.querySelector<HTMLElement>(":scope > .phone-bar-host > .phone-controls, :scope > .phone-controls") ?? null)
         : null
-      const hidden = Boolean(el.closest("[hidden]:not([data-phone-service-subtitle]), [inert]"))
+      const hidden = Boolean(el.closest(`[hidden]:not([data-phone-service-subtitle]), ${OUT_OF_USE}`))
       const win = el.closest<HTMLElement>("[data-window-id]")
       const focused = !win || win.dataset.focused === "true"
       const tile = el.closest<HTMLElement>(".room-view-surface")

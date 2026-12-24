@@ -13,6 +13,7 @@ import { copySlices, inertTerminalViewHtml, type CopyYield } from "../terminal/t
 import { pageRuntimeState } from "@chariox/kernel-transport/page-runtime-state"
 import { visibleScreenshotSurfaces } from "../screenshot/registry.js"
 import { preloadShellFonts, shellFontFaces } from "../terminal-os/fonts.js"
+import { OUT_OF_USE } from "../out-of-use.js"
 
 const storageKey = "chariox.os.painted-view.v1"
 const limit = 2 * 1024 * 1024
@@ -40,7 +41,7 @@ const syncPresence = () => document.documentElement.toggleAttribute("data-os-vie
 const forget = () => { for (const overlay of state.overlays.values()) overlay.remove(); state.overlays.clear(); syncPresence() }
 const shell = (principal: string) => { try { const key = `${shellStateStorageName}:${encodeURIComponent(principal)}`; return sessionStorage.getItem(key) ?? localStorage.getItem(key) } catch { return null } }
 const path = () => window.location.pathname + window.location.search
-const visible = (e: Element) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== "hidden" && !e.closest("[inert]") }
+const visible = (e: Element) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== "hidden" && !e.closest(OUT_OF_USE) }
 /** The Room a view belongs to: its Room window, or the Browser window that shows the Room's browser. */
 const identity = (e: Element) => {
   const room = e.closest<HTMLElement>("[data-room-window]"), browser = e.closest<HTMLElement>("[data-browser-room], [data-browser-owner]")

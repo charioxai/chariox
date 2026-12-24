@@ -202,10 +202,12 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .desktop[data-desk-active] { z-index: 0; }
 .terminal-os .desktop[data-desk-active="true"] { z-index: 1; }
 .terminal-os .desktop[data-desk-active="false"] { will-change: opacity; pointer-events: none; }
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)),
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *,
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::before,
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::after { animation-play-state: paused !important; }
+/* Behind the lock screen nothing is drawn, runs, takes the focus or a press. Not inherited, so a lock or unlock leaves the look of the windows alone. */
+.terminal-os .shell[data-shell-locked="true"] { content-visibility: hidden; }
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)),
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *,
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::before,
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::after { animation-play-state: paused !important; }
 @keyframes m-sw-a { from { opacity: 0.78; } }
 @keyframes m-sw-b { from { opacity: 0.78; } }
 .terminal-os .window-layer[data-machine-switch="a"] { animation: m-sw-a calc(150 * var(--ms)) ease-out; }

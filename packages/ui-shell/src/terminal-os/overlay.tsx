@@ -5,6 +5,7 @@
 import { PhoneSheet } from "./phone-sheet.js"
 import { memo, useEffect, useRef, type ComponentProps, type ComponentType, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react"
 import { createPortal } from "react-dom"
+import { OUT_OF_USE } from "../out-of-use.js"
 
 export const focusable = "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])"
 
@@ -21,7 +22,7 @@ function outsideOpenerOf(active: HTMLElement | null): HTMLElement | null {
 
 /** The page behind the top sheet takes no input. A browser that does not know `inert` has it only as a property. */
 function takesNoInput(node: Element): boolean {
-  if (node.closest("[inert]")) return true
+  if (node.closest(OUT_OF_USE)) return true
   for (let at = node as HTMLElement | null; at; at = at.parentElement) if (at.inert) return true
   return false
 }
@@ -70,7 +71,7 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
       focusFrame = 0
       if (!dialog?.isConnected) return
       const first = dialog.querySelector<HTMLElement>("[data-autofocus]") ?? dialog.querySelector<HTMLElement>(focusable)
-      if (!dialog.closest("[inert]") && !dialog.contains(document.activeElement)) (first ?? dialog).focus({ preventScroll: true })
+      if (!dialog.closest(OUT_OF_USE) && !dialog.contains(document.activeElement)) (first ?? dialog).focus({ preventScroll: true })
     }
     const view = dialog?.ownerDocument.defaultView
     const overlayLayer = dialog?.parentElement
@@ -109,9 +110,9 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
         view.requestAnimationFrame(() => {
           const activeNow = document.activeElement
           if (activeNow && activeNow !== document.body && !dialog?.contains(activeNow)) return
-          if (target.isConnected && !target.closest("[inert]")) target.focus({ preventScroll: true })
+          if (target.isConnected && !target.closest(OUT_OF_USE)) target.focus({ preventScroll: true })
         })
-      } else if (!target.closest("[inert]")) {
+      } else if (!target.closest(OUT_OF_USE)) {
         target.focus({ preventScroll: true })
       }
     }

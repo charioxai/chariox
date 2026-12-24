@@ -17,6 +17,7 @@ import { DictationInlineControls } from "./dictation-waveform.js"
 import { Icon } from "./icon.js"
 import { reportUiError } from "./ui-error.js"
 import { useDictation } from "./use-dictation.js"
+import { OUT_OF_USE } from "../out-of-use.js"
 
 export interface PhoneFieldDictationProps {
   readonly navigator?: Pick<Navigator, "dictation" | "openViewLink"> | undefined
@@ -271,7 +272,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       raf = 0
       if (view.document.hidden) return
       // The prompt keeps its Send button and its microphone free: the pill lies above it. Under a sheet the prompt cannot be pressed.
-      const bar = view.document.querySelector<HTMLElement>(".prompt-bar"), prompt = bar && !bar.closest("[inert]") ? bar.getBoundingClientRect() : null
+      const bar = view.document.querySelector<HTMLElement>(".prompt-bar"), prompt = bar && !bar.closest(OUT_OF_USE) ? bar.getBoundingClientRect() : null
       const visibleBottom = viewport.offsetTop + viewport.height
       const free = prompt && prompt.height > 0 && prompt.top > viewport.offsetTop ? Math.min(visibleBottom, prompt.top) : visibleBottom
       // Nor does it lie on the field that is being written in: then it goes above that field.

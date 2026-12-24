@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { markKeyboardLast } from "./input-modality.js"
+import { OUT_OF_USE } from "../out-of-use.js"
 
 const modifiers = new Set(["Shift", "Control", "Alt", "Meta"])
 
@@ -33,7 +34,7 @@ function hasComposedAncestor(el: Element, selector: string): boolean {
 }
 
 function isVisibleControl(el: HTMLElement): boolean {
-  if (!el.isConnected || hasComposedAncestor(el, "[inert],[hidden]")) return false
+  if (!el.isConnected || hasComposedAncestor(el, `${OUT_OF_USE}, [hidden]`)) return false
   if (el.getClientRects().length === 0) return false
   const vis = el.ownerDocument.defaultView?.getComputedStyle(el)?.visibility
   return vis !== "hidden" && vis !== "collapse"
