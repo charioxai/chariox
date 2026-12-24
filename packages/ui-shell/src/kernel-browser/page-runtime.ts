@@ -206,6 +206,7 @@ export function startBrowserPage(options: {
   // subscribed again (one snapshot, the painted frame held meanwhile) when it is seen. The display streams follow `watched` themselves.
   // A short hide (a tab switch and back) keeps the subscription: only a hide that outlasts the grace releases it.
   let hideTimer:ReturnType<typeof setTimeout>|undefined
+  let releaseVideoOnHide:(()=>void)|undefined
   const hideGraceMs=()=>typeof options.hideGraceMs==="function"?options.hideGraceMs():(options.hideGraceMs??60_000)
   const scheduleReleaseOnHide=()=>{
     clearTimeout(hideTimer);hideTimer=undefined
@@ -774,19 +775,23 @@ export function startBrowserPage(options: {
       try {
         display=await adapters.display(options.client,options.binding,options.canvas,undefined,{resume,watched,presentedSize})
         if (display.generation!==undefined&&display.generation!==options.binding.generation) options.onGeneration?.(display.generation)
+        const releaseVideoNow=()=>{
+          if(videoUnwatched)return
+          videoUnwatched=true
+          clearTimeout(probeTimer);probeTimer=undefined
+          cadence.interrupt()
+          void display?.close({preserveFrame:true}).catch(()=>{})
+        }
+        releaseVideoOnHide=releaseVideoNow
         stopVideoWatch=watched.subscribe(value=>{
-          if(!value&&hideGraceMs()<=0){
-            videoUnwatched=true
-            clearTimeout(probeTimer);probeTimer=undefined
-            cadence.wake()
-            void display?.close({preserveFrame:true}).catch(()=>{})
-          }
+          if(!value&&hideGraceMs()<=0)releaseVideoNow()
         })
-        if(!watched.value&&hideGraceMs()<=0){videoUnwatched=true;void display.close({preserveFrame:true}).catch(()=>{})}
+        if(!watched.value&&hideGraceMs()<=0)releaseVideoNow()
         scheduleBgProbe()
         while (active&&!videoUnwatched) {
           const changed=await display.next()
           if(probePromoted) return true
+          if(videoUnwatched) break
           // Row 487: the kernel applied this view's resize; the crop it retired for it is replaced now, not when its pump notices.
           if(resizeApplied){resizeApplied=false;throw RESIZE_APPLIED}
           if (!active) return false
@@ -806,6 +811,7 @@ export function startBrowserPage(options: {
           if (probeFallbackKind===null && Date.now()>=mirrorRetryAt) return false
           await cadence.pause(changed!==false)
           if(probePromoted) return true
+          if(videoUnwatched) break
           // An idle page waits in the cadence (up to 8 s): the resize wakes it, and the swap happens before another read.
           if(resizeApplied){resizeApplied=false;throw RESIZE_APPLIED}
         }
@@ -839,6 +845,7 @@ export function startBrowserPage(options: {
         }
         }
       } finally {
+        releaseVideoOnHide=undefined
         stopVideoWatch?.();stopVideoWatch=undefined
         probeLoopActive=false
         clearTimeout(probeTimer);probeTimer=undefined
@@ -916,15 +923,34 @@ export function startBrowserPage(options: {
     // Row 487: a subscription the kernel keeps across the resize (resize_rebind) needs no swap: its next
     // frame is at the new size and names the new window epoch.
     resizeApplied() {if(!display||(display.region as {resize_rebind?:unknown}|undefined)?.resize_rebind===true)return;resizedAt=performance.now();resizeRetries=0;resizeApplied=true;void display.close({preserveFrame:true}).catch(()=>{});cadence.wake()},
-    /** Row 2253: drop a parked held frame immediately if the tab navigated to another page while suspended. */
+    /** Row 2253: re-evaluate hideGraceMs() when suspended flips true after visibilitychange already marked watched=false. */
+    syncHideGrace() {
+      if (!active || watched.value) return
+      if (hideGraceMs() <= 0) {
+        clearTimeout(hideTimer); hideTimer = undefined
+        restartMirror?.(UNWATCHED)
+        releaseVideoOnHide?.()
+      }
+    },
+    /** Row 2253: drop a parked held frame (mirror or preserved video canvas) if the tab navigated while suspended. */
     discardHeld(): boolean {
-      if (!heldMirror) return false
-      releaseHeld()
-      mirrorViewport = null
-      mirrorPixels = null
-      parked = false
-      promotePendingMirror?.()
-      return true
+      let discarded = false
+      if (heldMirror) {
+        releaseHeld()
+        mirrorViewport = null
+        mirrorPixels = null
+        parked = false
+        promotePendingMirror?.()
+        discarded = true
+      }
+      if (!display && (videoPainted || !options.canvas.hidden)) {
+        videoPainted = false
+        options.canvas.hidden = true
+        options.canvas.width = 1
+        options.canvas.height = 1
+        discarded = true
+      }
+      return discarded
     },
     get isParked(): boolean { return parked || Boolean(heldMirror) },
     /** The native document this view shows right now, when it shows one. */

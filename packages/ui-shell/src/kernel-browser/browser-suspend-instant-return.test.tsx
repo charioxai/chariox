@@ -598,3 +598,173 @@ test("Row 2253: video fallback releases display immediately on hideGraceMs=0 and
   await wait(60)
   assert.equal(displayOpens, 2, "video display re-opens on resume")
 })
+
+test("row 2253: visibilitychange before suspended commit still releases video immediately via syncHideGrace, breaks without throw, and discardHeld clears stale canvas", async t => {
+  let currentWatched = true
+  let isSuspended = false
+  const listeners = new Set<(value: boolean) => void>()
+  const watched: Watched & { set(next: boolean): void } = {
+    get value() { return currentWatched },
+    subscribe(fn) { listeners.add(fn); return () => { listeners.delete(fn) } },
+    set(next) {
+      if (currentWatched === next) return
+      currentWatched = next
+      for (const fn of [...listeners]) fn(next)
+    },
+  }
+  const doc = {
+    activeElement: null,
+    visibilityState: "visible",
+    hidden: false,
+    addEventListener() {},
+    removeEventListener() {},
+    defaultView: { addEventListener() {}, removeEventListener() {} },
+  }
+  const container = {
+    style: {},
+    inert: false,
+    ownerDocument: doc,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true },
+    getBoundingClientRect() { return { width: 390, height: 844, x: 0, y: 0, left: 0, top: 0, right: 390, bottom: 844 } },
+  } as unknown as HTMLElement
+  const canvas = { hidden: true, ownerDocument: doc, width: 390, height: 844 } as unknown as HTMLCanvasElement
+
+  let displayOpens = 0
+  let displayCloses = 0
+  let modeAfterSuspend = 0
+  let nextCalls = 0
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: 480, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-vid-2", generation: 1, device_scale_factor: 1 },
+    container,
+    canvas,
+    watched,
+    hideGraceMs: () => (isSuspended ? 0 : 60_000),
+    onMode(mode) { if (isSuspended && mode === "video") modeAfterSuspend++ },
+    onError() {},
+    onMirror() {},
+  }, {
+    mirror: async () => { throw Error("v1 unused") },
+    display: async () => {
+      displayOpens++
+      let closed = false
+      let wakeNext: (() => void) | undefined
+      return {
+        documentId: "doc-vid-2",
+        viewport: { width: 390, height: 844 },
+        async next() {
+          nextCalls++
+          if (nextCalls === 1) return true
+          await new Promise<void>(resolve => { wakeNext = resolve })
+          // Real attachBrowserDisplay.next() returns false (or true) on close without throwing.
+          return closed ? true : false
+        },
+        async input() { return {} },
+        async close() {
+          if (closed) return
+          closed = true
+          displayCloses++
+          wakeNext?.()
+        },
+      }
+    },
+    preloadDisplay: () => {},
+  })
+  t.after(async () => { await page.close() })
+
+  await wait(40)
+  assert.equal(displayOpens, 1)
+  assert.equal(canvas.hidden, false)
+
+  // Simulate phone screen lock: visibilitychange fires BEFORE React commits suspended=true.
+  doc.hidden = true
+  doc.visibilityState = "hidden"
+  watched.set(false)
+  await wait(20)
+  assert.equal(displayCloses, 0, "before suspended commits, grace was 60s")
+
+  // React now commits suspended=true and calls syncHideGrace().
+  isSuspended = true
+  page.syncHideGrace()
+  await wait(50)
+  assert.equal(displayCloses, 1, "syncHideGrace must release display immediately when hidden")
+  assert.equal(modeAfterSuspend, 0, "videoLoop must break immediately on videoUnwatched without post-suspend onMode")
+
+  // Navigating while suspended discards the preserved video frame.
+  const discarded = page.discardHeld()
+  assert.equal(discarded, true, "discardHeld must clear preserved video canvas")
+  assert.equal(canvas.hidden, true, "discarded video canvas must be hidden")
+  assert.equal(canvas.width, 1)
+  assert.equal(canvas.height, 1)
+
+  // Resume cleanly (proves videoLoop exited finally without stalling in cadence.pause while hidden).
+  isSuspended = false
+  doc.hidden = false
+  doc.visibilityState = "visible"
+  watched.set(true)
+  await wait(60)
+  assert.equal(displayOpens, 2, "video display must resume cleanly after exiting videoLoop")
+})
+
+test("row 2253: BrowserPageSurface keeps stale-navigation guard when mirror documentId is ahead of tab.document_id on suspend", async () => {
+  const { dom, cleanup } = setupPhoneDom()
+  // Tab state lags at "doc-old" while the mirror stream has already painted "doc-ahead".
+  const initialTab: Tab = { tab_id: "t-ahead", title: "A", url: "https://a.example/", document_id: "doc-old" }
+  const kernel = makeFakeKernel([initialTab], { "t-ahead": "Ahead page content" }, "t-ahead")
+  const origSend = kernel.client.send.bind(kernel.client)
+  const wrappedClient: UserAppKernelClient = {
+    ...kernel.client,
+    send: async <T,>(request: { KernelBrowser?: { command?: Record<string, unknown> } }): Promise<T> => {
+      const res = await origSend<T>(request)
+      const op = String(request.KernelBrowser?.command?.op ?? "")
+      if (op === "mirror_next") {
+        const kb = (res as { KernelBrowser?: { result?: Record<string, unknown> } }).KernelBrowser?.result
+        if (kb && kb.document_id === "doc-old") kb.document_id = "doc-ahead"
+      }
+      return res
+    },
+  } as unknown as UserAppKernelClient
+  const controller = new KernelBrowserController({ client: () => wrappedClient, bindingKey: () => "phone", withoutBand: true, focused: true })
+  const rootEl = dom.window.document.getElementById("root")!
+  const root = createRoot(rootEl)
+  const render = async (suspendSurfaces: boolean) => {
+    await act(async () => {
+      root.render(
+        <KernelBrowserModal open embedded suspendSurfaces={suspendSurfaces} controller={controller} />,
+      )
+    })
+  }
+  try {
+    await render(false)
+    await waitFor(
+      () => Boolean(visibleMirrorIframe(dom.window.document)?.contentDocument?.body?.textContent?.includes("Ahead page content")),
+      2000,
+      "initial mirror paint with doc-ahead",
+    )
+
+    // Suspend while runtime.documentId ("doc-ahead") leads view.tab.document_id ("doc-old").
+    await render(true)
+    await waitFor(() => kernel.openSubs.size === 0, 1500, "mirror released on suspend")
+
+    // While suspended, tab navigates to doc-new / b.example -> on return, held frame MUST be discarded immediately.
+    kernel.setTabs([{ tab_id: "t-ahead", title: "B", url: "https://b.example/", document_id: "doc-new" }], "t-ahead")
+    kernel.setHeading("t-ahead", "Brand New Page B")
+    kernel.setHoldSubscribe(true)
+    await render(false)
+    await waitFor(
+      () => {
+        const frame = visibleMirrorIframe(dom.window.document)
+        return !frame || !frame.contentDocument?.body?.textContent?.includes("Ahead page content")
+      },
+      1500,
+      "stale held page discarded when runtime.documentId led tab.document_id at suspend entry",
+    )
+  } finally {
+    kernel.closeAllPending()
+    await act(async () => { root.unmount() })
+    await controller.closePages()
+    cleanup()
+  }
+})

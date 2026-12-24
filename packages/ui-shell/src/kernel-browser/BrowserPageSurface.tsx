@@ -145,7 +145,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   const anchorRef=useRef(anchor);anchorRef.current=anchor
   const currentRef=useRef(current);currentRef.current=current
   const suspendedRef=useRef(suspended);suspendedRef.current=suspended
-  const suspendedOriginRef=useRef<{readonly documentId?:string;readonly url:string}|null>(null)
+  const suspendedOriginRef=useRef<{readonly documentId?:string;readonly paintedDocumentId?:string;readonly url:string}|null>(null)
   const settledRef=useRef(layoutSettled);settledRef.current=layoutSettled
   const reconcileSize=useRef<(()=>void)|null>(null),refreshWatch=useRef<(()=>void)|null>(null),syncFollowRef=useRef<(()=>void)|null>(null)
   const deactivateSize=useRef<(()=>void)|null>(null)
@@ -303,7 +303,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       onMirror:(mirror,wire)=>{if(!active)return;releaseWheel?.();releaseWheel=undefined;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active)activity.current?.(latest.current)};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{zoom?.attach();unlockRemoteBrowserAudio();noteActivity()};if(wire===1&&frame.contentDocument)releaseWheel=guardMirrorWheel(frame.contentDocument);frame.title="Browser page";lastPlacedViewport="";resize()},
       // A navigation is page activity: the cached view (os-view-cache-page) never copies a page mid-navigation.
       onNavigation:(phase,document)=>{if(active){setContextMenu(null);if(phase==="committed")zoom?.reset();root.dispatchEvent(new Event("chariox:browser-navigated",{bubbles:true}));onNavigation?.(phase,view,document)}},
-      onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";if(!suspendedRef.current&&value==="mirror"&&!runtime.current?.isParked)suspendedOriginRef.current=null;setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
+      onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";if(!suspendedRef.current&&((value==="mirror"&&!runtime.current?.isParked)||value==="video"))suspendedOriginRef.current=null;setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
         const next=runtime.current?.hasSelection;if(next!==selected){selected=next;notifyNoteSelectionChanged()}
       }},onError:message=>{if(active){setFailure(message);onError(message,view)}},
       onChanged:()=>{if(active)root.dispatchEvent(new Event("chariox:browser-painted",{bubbles:true}))},
@@ -324,12 +324,18 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     return ()=>{active=false;suspendedOriginRef.current=null;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();zoom?.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;syncFollowRef.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseWheel?.();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
   },[view.client,view.tab.tab_id,view.generation,view.attachmentRevision,view.deviceScaleFactor,fixedViewport?.width,fixedViewport?.height,displayReady,retention,resizeCache,followEpoch,registerHistoryPreview,onMode,onError,onPainted,onViewport,onNavigation])
   useLayoutEffect(()=>{
-    if(suspended){
-      suspendedOriginRef.current??={documentId:runtime.current?.documentId??view.tab.document_id,url:view.tab.url}
+    if(suspended&&!suspendedOriginRef.current){
+      suspendedOriginRef.current={documentId:view.tab.document_id,paintedDocumentId:runtime.current?.documentId,url:view.tab.url}
+      return
     }
     const origin=suspendedOriginRef.current
     if(origin){
-      const docChanged=Boolean(origin.documentId&&view.tab.document_id&&view.tab.document_id!==origin.documentId)
+      const docChanged=Boolean(
+        view.tab.document_id
+        &&(origin.documentId||origin.paintedDocumentId)
+        &&view.tab.document_id!==origin.documentId
+        &&view.tab.document_id!==origin.paintedDocumentId,
+      )
       const urlChanged=Boolean(origin.url&&view.tab.url&&view.tab.url!==origin.url)
       if(docChanged||urlChanged){
         suspendedOriginRef.current=null
@@ -340,7 +346,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   useLayoutEffect(()=>{if(!current||covered||suspended){setContextMenu(null);if(!current||suspended)deactivateSize.current?.()}},[current,covered,suspended])
   const wasInteractive=useRef(current&&!covered)
   // A selected cached page must own its keyboard before its first visible frame.
-  useLayoutEffect(()=>{syncFollowRef.current?.();refreshWatch.current?.();const interactive=current&&!covered&&!suspended;const activated=interactive&&!wasInteractive.current;wasInteractive.current=interactive;if(interactive)runtime.current?.restoreFocus(activated)},[current,covered,suspended,layoutSettled])
+  useLayoutEffect(()=>{syncFollowRef.current?.();refreshWatch.current?.();if(suspended)runtime.current?.syncHideGrace?.();const interactive=current&&!covered&&!suspended;const activated=interactive&&!wasInteractive.current;wasInteractive.current=interactive;if(interactive)runtime.current?.restoreFocus(activated)},[current,covered,suspended,layoutSettled])
   useEffect(()=>{refreshWatch.current?.();if(current&&!suspended&&layoutSettled)reconcileSize.current?.()},[current,suspended,layoutSettled])
   // BROWSER-UX-COLD-OPEN: a view that opens on a page it showed paints that page's last picture until the live page takes over.
   const picture=mode===null&&view.tab.document_id?lastBrowserPicture({tab_id:view.tab.tab_id,generation:view.generation,document_id:view.tab.document_id,url:view.tab.url}):null
