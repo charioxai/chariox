@@ -1,5 +1,8 @@
 //! A numbered trust selection the kernel did not start settles with a reason.
 use super::*;
+use crate::app::DaemonApp;
+use std::fs;
+use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_native_marker;
 
 #[test]
 fn invalid_startup_trust_selection_has_an_actionable_failure() {

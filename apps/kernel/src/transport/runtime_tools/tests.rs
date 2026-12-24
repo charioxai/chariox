@@ -983,7 +983,7 @@ fn all_runtime_tool_input_schemas_are_provider_compliant() {
     specs.extend(room_runtime_tool_specs());
     specs.extend(notification_tool_specs());
     specs.push(permission_prompt_runtime_tool_spec());
-    specs.push(crate::transport::mcp_server::lean_tools_find_spec_for_test());
+    specs.push(crate::boundary_stores::lean_tools_find_spec());
     specs.extend(crate::runtime::state::extra_runtime_tool_specs_for_test());
 
     assert!(

@@ -10,39 +10,44 @@ import { lockAcrossAwait } from './lib/kernel-lock-across-await.mjs'
 import { loopWaits } from './lib/kernel-loop-waits.mjs'
 import { productionSource } from './lib/rust-production-source.mjs'
 
-const path = 'apps/kernel/src/provider/example.rs'
+const path = 'apps/kernel/base/src/provider/example.rs'
 test('raw child waits and process output fail the gate', () => {
   assert.equal(blockingViolations('fn stop() { child.wait(); command.output(); }', path).length, 2)
 })
 test('comments, strings and test-only items do not enter production checks', () => {
-  assert.deepEqual(blockingViolations('// child.wait();\nfn run() { let x = "command.output()"; }\n#[cfg(test)] mod tests { fn test() { child.wait(); } }', path), [])
+  assert.deepEqual(blockingViolations('// child.wait();\nfn run() { let x = "command.output()"; }\n#[cfg(test)] mod tests { fn test() { child.wait(); } }\n#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]\nimpl Drop for Guard { fn drop(&mut self) { let _ = self.child.wait(); } }', path), [])
+  assert.equal(blockingViolations('#[cfg(all(any(test, feature = "native-display"), target_os = "linux"))]\nfn prod() { child.wait(); }', path).length, 1)
 })
 test('production environment lock and store-held connect fail the gate', () => {
-  assert.equal(blockingViolations('fn start() { env_lock::lock(); self.write().start_run_provider_only(request); }', 'apps/kernel/src/provider/service/store.rs').length, 2)
+  assert.equal(blockingViolations('fn start() { env_lock::lock(); self.write().start_run_provider_only(request); }', 'apps/kernel/base/src/provider/service/store.rs').length, 2)
 })
 test('bounded methods and helper implementation are admitted', () => {
   assert.deepEqual(blockingViolations('fn stop() { child.bounded_wait(); command.bounded_output(); }', path), [])
-  assert.deepEqual(blockingViolations('fn output() { child.wait(); }', 'apps/kernel/src/runtime/bounded_process.rs'), [])
+  assert.deepEqual(blockingViolations('fn output() { child.wait(); }', 'apps/kernel/base/src/runtime/bounded_process.rs'), [])
 })
 
 test('receipt modules do not exempt new child waits or process output', () => {
-  assert.equal(blockingViolations('fn stop() { child.wait(); command.output(); }', 'apps/kernel/src/room_terminal/store.rs').length, 2)
+  assert.equal(blockingViolations('fn stop() { child.wait(); command.output(); }', 'apps/kernel/base/src/room_terminal/store.rs').length, 2)
 })
 
 test('the gate runs without ripgrep on PATH and still flags a planted violation', () => {
   const script = fileURLToPath(new URL('./lint-kernel-blocking.mjs', import.meta.url))
   const root = mkdtempSync(join(tmpdir(), 'blocking-lint-'))
   try {
-    mkdirSync(join(root, 'apps/kernel/src/provider'), { recursive: true })
-    writeFileSync(join(root, 'apps/kernel/src/provider/clean.rs'), 'fn run() {}\n')
+    mkdirSync(join(root, 'apps/kernel/base/src/provider'), { recursive: true })
+    mkdirSync(join(root, 'apps/kernel/src/runtime'), { recursive: true })
+    writeFileSync(join(root, 'apps/kernel/base/src/provider/clean.rs'), 'fn run() {}\n')
+    writeFileSync(join(root, 'apps/kernel/src/runtime/clean.rs'), 'fn run() {}\n')
     const run = () => spawnSync(process.execPath, [script], { cwd: root, encoding: 'utf8', env: { PATH: join(root, 'no-binaries') } })
     const clean = run()
     assert.ok(clean.status === 0, `clean tree: ${clean.stderr}`)
-    assert.match(clean.stdout, /1 files checked, 0 violations/)
-    writeFileSync(join(root, 'apps/kernel/src/provider/planted.rs'), 'fn stop() { child.wait(); }\n')
+    assert.match(clean.stdout, /2 files checked, 0 violations/)
+    writeFileSync(join(root, 'apps/kernel/base/src/provider/planted.rs'), 'fn stop() { child.wait(); }\n')
+    writeFileSync(join(root, 'apps/kernel/src/runtime/planted_upper.rs'), 'fn stop() { command.output(); }\n')
     const planted = run()
     assert.ok(planted.status === 1, `planted tree exit ${planted.status}`)
-    assert.match(planted.stderr, /planted\.rs:1: raw subprocess call/)
+    assert.match(planted.stderr, /apps\/kernel\/base\/src\/provider\/planted\.rs:1: raw subprocess call/)
+    assert.match(planted.stderr, /apps\/kernel\/src\/runtime\/planted_upper\.rs:1: raw subprocess call/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -163,7 +168,7 @@ test('a reviewed registry lock site is keyed by path, enclosing fn and call', ()
   }
 })
 test('a registry lock entry point that was renamed or no longer takes the lock fails the gate', () => {
-  const definition = 'apps/kernel/src/runtime/process_resources.rs'
+  const definition = 'apps/kernel/base/src/runtime/process_resources.rs'
   const renamed = blockingViolations('pub(crate) fn unbind_key_v2(&self, key: &str) { registry().lock(); }', definition)
   assert.equal(renamed.filter(v => /unbind_key.*no longer/.test(v.rule)).length, 1)
   const unlocked = blockingViolations('pub(crate) fn unbind_key(&self, key: &str) { forget(key); }', definition)
@@ -174,12 +179,12 @@ test('a registry lock entry point that was renamed or no longer takes the lock f
 // Entry points the healthguard review found missing from the table: `end_owner` takes the registry mutex itself,
 // `keys_for_session` / `for_session` reach it through listed_keys / observed_keys_for_session, and the sweep of
 // process_resources/ adds every other pub / pub(crate) function that locks it directly or through a private helper.
-const processResources = 'apps/kernel/src/runtime/process_resources.rs'
-const processControl = 'apps/kernel/src/runtime/process_resources/control.rs'
-const handover = 'apps/kernel/src/runtime/process_resources/handover.rs'
-const projection = 'apps/kernel/src/runtime/process_resources/projection.rs'
-const launch = 'apps/kernel/src/runtime/process_resources/launch.rs'
-const ptyManager = 'apps/kernel/src/pty/manager.rs'
+const processResources = 'apps/kernel/base/src/runtime/process_resources.rs'
+const processControl = 'apps/kernel/base/src/runtime/process_resources/control.rs'
+const handover = 'apps/kernel/base/src/runtime/process_resources/handover.rs'
+const projection = 'apps/kernel/base/src/runtime/process_resources/projection.rs'
+const launch = 'apps/kernel/base/src/runtime/process_resources/launch.rs'
+const ptyManager = 'apps/kernel/base/src/pty/manager.rs'
 const viaPath = (call, args) => `crate::runtime::process_resources::${call}(${args})`
 const sweptEntryPoints = [
   { call: 'end_owner', defined: processControl, via: 'registry()', plant: viaPath('end_owner', 'None, None') },

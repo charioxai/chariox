@@ -3,7 +3,10 @@
 //! A durable prior tree and pinned target precede deletion. Recovery uses the
 //! receipt to choose prior (no commit) or target (commit), before App spawn.
 use super::app_snapshot_broker::LIMITS;
-use crate::{durable_state::DurableKernelStateStore, local::AppRequestErrorCode as Error};
+use crate::{
+    durable_state::{app_snapshot_restore::DurableStoreAppRestoreExt as _, DurableKernelStateStore},
+    local::AppRequestErrorCode as Error,
+};
 use chariox_app_runtime::{
     app_outbox::EventCatalog,
     worker_process::{PrivateData, TreeCopy},

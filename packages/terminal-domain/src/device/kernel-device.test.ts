@@ -156,11 +156,11 @@ test("deviceRefusal extracts kernel error code and plain message", () => {
 })
 
 const ossRoot = process.env.CHARIOX_OSS_ROOT
-const fixturePath = ossRoot ? join(ossRoot, "apps/kernel/src/local/api/tests/protocol_shapes/device-1040.json") : null
+const fixturePath = ossRoot ? join(ossRoot, "apps/kernel/base/src/local/api/tests/protocol_shapes/device-1040.json") : null
 
 test("wire contract matches OSS Device and SIM PUK fixtures at protocol 1040", { skip: !fixturePath || !existsSync(fixturePath) }, async () => {
   const fixture = JSON.parse(readFileSync(fixturePath!, "utf8")) as Record<string, unknown>
-  const pukPath = join(ossRoot!, "apps/kernel/src/local/api/tests/protocol_shapes/device-sim-puk-1040.json")
+  const pukPath = join(ossRoot!, "apps/kernel/base/src/local/api/tests/protocol_shapes/device-sim-puk-1040.json")
   const pukFixture = JSON.parse(readFileSync(pukPath, "utf8")) as Record<string, unknown>
   fixture.mobile_unlock_sim_puk_request = pukFixture.mobile_unlock_sim_puk_request
   const sent: KernelRequest[] = []

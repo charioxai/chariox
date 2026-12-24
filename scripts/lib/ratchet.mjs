@@ -4,7 +4,7 @@
 // The accepted list is read from git history, not from the working tree, so editing the list cannot excuse the entry just added.
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { basename, resolve } from 'node:path'
 
 export const gitOut = (root, ...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 }).trim()
 
@@ -88,9 +88,34 @@ export function requiredBaseline(root, env) {
   return found
 }
 
+// Exact 1-to-1 file renames from `base` to the current working tree: Map oldPath -> newPath.
+function renamesSince(root, base) {
+  const renamed = new Map()
+  if (!base) return renamed
+  let raw
+  try {
+    raw = execFileSync('git', ['diff', '--find-renames', '--diff-filter=R', '--name-status', '-z', base, '--'], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 1 << 28,
+    })
+  } catch { return renamed }
+  const parts = raw.split('\u0000')
+  for (let i = 0; i + 2 < parts.length;) {
+    const status = parts[i++]
+    if (!status) break
+    const oldPath = parts[i++]
+    const newPath = parts[i++]
+    if (status.startsWith('R') && oldPath && newPath && basename(oldPath) === basename(newPath)) renamed.set(oldPath, newPath)
+  }
+  return renamed
+}
+
 // For each list ({label, file, key, newKind}), the entries at the accepted baseline. Locally `keys` is null, with a note saying
 // what was not checked, when there is no baseline to compare with.
 export function acceptedEntries(root, lists, { base, reason }) {
+  const renamed = base ? renamesSince(root, base) : new Map()
   return new Map(lists.map(list => {
     const unchecked = why => ({ keys: null, entries: null, note: `${list.label} ${list.file}: ${why}; membership NOT checked, so an entry added in this change is not detected` })
     if (!base) return [list, unchecked(reason)]
@@ -99,6 +124,15 @@ export function acceptedEntries(root, lists, { base, reason }) {
       return [list, unchecked(`not in ${base.slice(0, 12)}, so the list is introduced by this change`)]
     }
     const entries = new Map(JSON.parse(text).map(entry => [entry[list.key], entry]))
+    if (list.key === 'path' && renamed.size) {
+      for (const [oldPath, newPath] of renamed) {
+        if (entries.has(oldPath) && !entries.has(newPath)) {
+          const carried = entries.get(oldPath)
+          entries.delete(oldPath)
+          entries.set(newPath, carried)
+        }
+      }
+    }
     return [list, { keys: new Set(entries.keys()), entries, note: null }]
   }))
 }

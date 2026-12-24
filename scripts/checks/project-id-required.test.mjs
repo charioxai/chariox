@@ -3,8 +3,8 @@ import { test } from 'node:test'
 import { makeRepo } from '../lib/check-fixture.mjs'
 import check from './project-id-required.mjs'
 
-const SESSION = 'apps/kernel/src/session/runtime_session.rs'
-const WIRE = 'apps/kernel/src/local/api/types/session_control.rs'
+const SESSION = 'apps/kernel/base/src/session/runtime_session.rs'
+const WIRE = 'apps/kernel/base/src/local/api/types/session_control.rs'
 const clean = {
   [SESSION]: 'pub struct RuntimeSession {\n    project_id: ProjectId,\n}\n',
   [WIRE]: 'pub struct SessionCreated {\n    pub project_id: String,\n}\n',
@@ -23,6 +23,7 @@ const planted = (path, text, expected) => {
 test('an optional ProjectId is red', () => {
   planted(SESSION, 'pub struct RuntimeSession {\n    project_id: Option<ProjectId>,\n}\n', /runtime_session\.rs:2: makes the (ProjectId|session project_id) optional/)
   planted('apps/kernel/src/app/other.rs', 'fn f(id: Option<crate::session::ProjectId>) {}\n', /other\.rs:1: makes the ProjectId optional/)
+  planted('apps/kernel/base/src/app/other.rs', 'fn f(id: Option<crate::session::ProjectId>) {}\n', /base\/src\/app\/other\.rs:1: makes the ProjectId optional/)
 })
 
 test('building an empty project id is red', () => {

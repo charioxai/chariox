@@ -16,7 +16,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--state-source", type=Path)
 parser.add_argument("--guard-source", type=Path)
 args = parser.parse_args()
-source = (args.state_source or repo / "apps/kernel/src/slice/local_docker/state.rs").read_text()
+source = (args.state_source or repo / "apps/kernel/base/src/slice/local_docker/state.rs").read_text()
 
 
 def function(name):
@@ -36,7 +36,7 @@ recovery = source.split("fn recover_pending_local_docker_slice_backup_restore(",
 assert recovery.index("validate_local_docker_slice_backup(") < recovery.index("run_local_docker_slice_action(") < recovery.index("recovered_rollback_generation(")
 assert "save_local_docker" not in recovery, "startup rollback must not recapture"
 
-guard = (args.guard_source or repo / "apps/kernel/src/slice/local_docker/capture_preflight.rs").resolve()
+guard = (args.guard_source or repo / "apps/kernel/base/src/slice/local_docker/capture_preflight.rs").resolve()
 header = r'''
 #![allow(dead_code)]
 use std::path::{Path, PathBuf};

@@ -1267,7 +1267,7 @@ mod tests {
     /// Row 2000 (found in review): an answer nobody listed went out with the whole Room in it.
     #[test]
     fn every_answer_that_carries_a_room_is_redacted() {
-        let answers = include_str!("../local/api/types/response.rs");
+        let answers = include_str!("../../base/src/local/api/types/response.rs");
         let answers = answers
             .split_once("pub enum LocalDaemonResponse {")
             .unwrap()

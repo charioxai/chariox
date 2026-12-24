@@ -675,18 +675,18 @@ mod tests {
         // Every code the device services answer with, read from their sources.
         let mut codes = std::collections::BTreeSet::new();
         for source in [
-            include_str!("../device/mod.rs"),
-            include_str!("../device/network.rs"),
-            include_str!("../device/bluetooth.rs"),
-            include_str!("../device/mobile.rs"),
-            include_str!("../device/sound.rs"),
-            include_str!("../device/display.rs"),
-            include_str!("../device/power.rs"),
-            include_str!("../device/address_book.rs"),
+            include_str!("../../device/src/device/mod.rs"),
+            include_str!("../../device/src/device/network.rs"),
+            include_str!("../../device/src/device/bluetooth.rs"),
+            include_str!("../../device/src/device/mobile.rs"),
+            include_str!("../../device/src/device/sound.rs"),
+            include_str!("../../device/src/device/display.rs"),
+            include_str!("../../device/src/device/power.rs"),
+            include_str!("../../device/src/device/address_book.rs"),
             include_str!("router/person_contacts.rs"),
             include_str!("router/person_contacts/import.rs"),
             include_str!("state/address_book.rs"),
-            include_str!("../device/unsupported.rs"),
+            include_str!("../../device/src/device/unsupported.rs"),
         ] {
             // A code is a whole string literal, so it stands alone between two quotes. A field read
             // from a file is none.

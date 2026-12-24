@@ -168,7 +168,7 @@ impl KernelRuntimeState {
             };
         let machines = match crate::transport::relay_discovery::list_live_machines_over(
             &discovery,
-            Some(&main),
+            Some(&main as &dyn crate::transport::relay_ports::RelayMetadataPort),
         )
         .await
         {

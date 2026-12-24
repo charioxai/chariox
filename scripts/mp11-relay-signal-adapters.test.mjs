@@ -5,8 +5,8 @@ import test from "node:test"
 // Extend #868's script guard boundary to the relay lane's incidentally found adapters.
 const unsafeSignal = /\b(?:process\s*\.\s*kill|\w+\s*\.\s*kill|libc\s*::\s*kill|os\s*\.\s*(?:kill|killpg))\s*\(|\b(?:pkill|killall)\b/
 const paths = [
-  "apps/kernel/src/managed_context/kernel/import.rs",
-  "apps/kernel/src/slice/local_docker/state.rs",
+  "apps/kernel/base/src/managed_context/kernel/import.rs",
+  "apps/kernel/base/src/slice/local_docker/state.rs",
   "apps/kernel/slice-linux-docker/slice-command-guard.py",
   "apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh",
   "apps/cli/scripts/live-relay-identity-security-drill.mjs",

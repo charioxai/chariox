@@ -64,20 +64,7 @@ pub(super) enum Signal {
     SupervisionFailed,
 }
 
-/// An output's tail and the line of its one match. The match is carried, not
-/// just flagged: its signal may have gone unheard while supervision stopped.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(super) struct OutputSnapshot {
-    tail: Vec<String>,
-    matched: Option<String>,
-}
-
-impl OutputSnapshot {
-    /// The line that matched before the snapshot, if one did.
-    pub(super) fn matched_line(&self) -> Option<String> {
-        self.matched.clone()
-    }
-}
+pub(super) use chariox_kernel_base::boundary_types::OutputSnapshot;
 
 #[derive(Default)]
 pub(super) struct Output {

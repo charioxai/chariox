@@ -1,5 +1,7 @@
 //! MP-08 / MP-10 / MP-11: synchronous refresh failure ordering and public retry envelope.
 //! Real local relay/kernel services with the supplementary managed-dev-stub provider.
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::support::*;
 
 #[test]

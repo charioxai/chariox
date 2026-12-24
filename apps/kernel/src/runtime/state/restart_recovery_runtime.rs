@@ -4,17 +4,9 @@ use super::prompt_cancellation_owned_state::PromptEnding;
 use super::*;
 use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState, Outcome};
 
-/// Prefix stamped onto the `source_attachment_id` of every kernel-internal
-/// restart-recovery dispatch. It identifies an envelope that carries provider
-/// resume text (not user input) so downstream fanout can suppress it.
-pub(crate) const KERNEL_RECOVERY_ATTACHMENT_PREFIX: &str = "kernel-recovery:";
-
-/// Whether an attachment id belongs to a kernel-internal restart-recovery
-/// dispatch. Kept as a shared helper so every fanout/persistence boundary
-/// checks the same marker.
-pub(crate) fn is_internal_recovery_prompt_attachment(attachment_id: &str) -> bool {
-    attachment_id.starts_with(KERNEL_RECOVERY_ATTACHMENT_PREFIX)
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::{
+    is_internal_recovery_prompt_attachment, KERNEL_RECOVERY_ATTACHMENT_PREFIX,
+};
 
 pub(super) fn restart_recovery_dispatch(
     session_id: &str,

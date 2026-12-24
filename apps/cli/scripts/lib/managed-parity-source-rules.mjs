@@ -47,7 +47,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "placement-selected-slice-sandbox-policy",
     "sourceCommit": "7f882d06a9e10950708d9e7c6a8b20ec57356304",
-    "path": "apps/kernel/src/slice/local_docker.rs",
+    "path": "apps/kernel/base/src/slice/local_docker.rs",
     "blob": "49ddff903e9c0682599bd5d8015ea6cba4142ebe",
     "ranges": [
       [
@@ -97,7 +97,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "placement-selected-kernel-dumpability",
     "sourceCommit": "7f882d06a9e10950708d9e7c6a8b20ec57356304",
-    "path": "apps/kernel/src/slice/local_docker/broker.rs",
+    "path": "apps/kernel/base/src/slice/local_docker/broker.rs",
     "blob": "2a5ec0a4e08235e74bd5ac1f0ce36b1f73772772",
     "ranges": [
       [
@@ -128,7 +128,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "broker-provisioner-environment-projection",
     "sourceCommit": "3679fbb8bee37152fa694436297f558af2197d2c",
-    "path": "apps/kernel/src/slice/local_docker/broker.rs",
+    "path": "apps/kernel/base/src/slice/local_docker/broker.rs",
     "blob": "2a5ec0a4e08235e74bd5ac1f0ce36b1f73772772",
     "ranges": [
       [
@@ -159,7 +159,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "shared-private-home-archive-dispatch",
     "sourceCommit": "7f882d06a9e10950708d9e7c6a8b20ec57356304",
-    "path": "apps/kernel/src/slice/local_docker/state.rs",
+    "path": "apps/kernel/base/src/slice/local_docker/state.rs",
     "blob": "ebd3aebffc2efd0ecc8ed26d217bd51fee07d56d",
     "ranges": [
       [
@@ -186,7 +186,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "ordinary-private-home-archive-stream",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/slice/local_docker/home_archive_capture.rs",
+    "path": "apps/kernel/base/src/slice/local_docker/home_archive_capture.rs",
     "blob": "b2fd0771360decf5ffdf8da781d4a1c0e9db675f",
     "ranges": [
       [
@@ -325,7 +325,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "account-pairing-session-authority", sourceCommit: OSS,
-    path: "apps/kernel/src/runtime/cloud_api_client/pairing.rs",
+    path: "apps/kernel/base/src/runtime/cloud_api_client/pairing.rs",
     blob: "a1a44ee2d37d59027fef835863c692423ca1cb29",
     classification: "shared_cloud_account_authority",
     rationale: "Explicit account-wide pairing requires an existing nonblank Cloud session and uses the shared authenticated transport; the same rule applies to ordinary and managed profiles.",
@@ -333,7 +333,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "account-client-session-selection", sourceCommit: OSS,
-    path: "apps/kernel/src/runtime/cloud_api_client/account_client_token.rs",
+    path: "apps/kernel/base/src/runtime/cloud_api_client/account_client_token.rs",
     blob: "262b0d06ecb0f55ca969691977d677a12dff89d5",
     classification: "shared_cloud_account_authority",
     rationale: "Account client token issuance selects the operator session by removing the machine credential from a local clone only. No topology selector or durable profile mutation is introduced.",
@@ -341,7 +341,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "terminal-client-authority-scope", sourceCommit: OSS,
-    path: "apps/kernel/src/runtime/cloud_api_client/terminal_client.rs",
+    path: "apps/kernel/base/src/runtime/cloud_api_client/terminal_client.rs",
     blob: "763356b76a9a63411c9ade9485db20ce8a6584a8",
     classification: "shared_cloud_terminal_capability",
     rationale: "Account clients use the linked session; machine-only clients use a machine-qualified subject and one canonical target without friendly aliases. Shared kernel/client behavior requires matching Cloud enforcement.",
@@ -449,7 +449,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "ordinary-provider-control-scrub-and-utility-launch", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/provider/managed_isolation.rs",
+    path: "apps/kernel/base/src/provider/managed_isolation.rs",
     blob: "37ae2123aaea0e9eaf82374a3ef45018a69cc017",
     ranges: [[12, 212], [1017, 1046], [1358, 1467]],
     classification: "shared_provider_launch_policy",
@@ -458,7 +458,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "official-provider-adapter-wiring", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/provider/registry.rs",
+    path: "apps/kernel/base/src/provider/registry.rs",
     blob: "1c985a28ea01e6c1b25dd7d7b93ee606aa2c9cb6",
     ranges: [[1, 259]],
     classification: "shared_provider_launch_policy",
@@ -467,7 +467,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "exact-kernel-state-working-directory-protection", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/git_worktree_placement.rs",
+    path: "apps/kernel/base/src/git_worktree_placement.rs",
     blob: "7715d4f909e7f33448d585071f934d2427c9313c",
     ranges: [[7, 400]],
     classification: "shared_exact_control_path_protection",
@@ -476,7 +476,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "ordinary-workspace-directory-discovery", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/runtime/workspace_search.rs",
+    path: "apps/kernel/base/src/runtime/workspace_search.rs",
     blob: "64d1d8783c846010fde8b23332208e098336e36c",
     ranges: [[1, 421]],
     classification: "shared_exact_control_path_protection",
@@ -485,7 +485,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "path1-bootstrap-topology-selection", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/managed_bootstrap/mod.rs",
+    path: "apps/kernel/base/src/managed_bootstrap/mod.rs",
     blob: "b9dbeab8ebe8bf8e4bae1eb6b9fd8d5f6d545e2e",
     ranges: [[43, 94]],
     classification: "explicit_deployment_topology_selection",
@@ -575,7 +575,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "shared-provider-status-probe-admission", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/local/provider_requests/catalog.rs",
+    path: "apps/kernel/base/src/local/provider_requests/catalog.rs",
     blob: "4727d4f3bcaf457a6f582a595e96d732a796788e",
     ranges: [[410, 445], [888, 910]],
     classification: "shared_provider_utility_resource_policy",
@@ -585,7 +585,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "machine-scoped-slice-creation-and-placement",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/slice/store.rs",
+    "path": "apps/kernel/base/src/slice/store.rs",
     "blob": "9ecfde8a5be7a91b4b235b0fc25821d9b76f6bca",
     "ranges": [
       [
@@ -666,7 +666,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "managed-bootstrap-machine-profile-shape", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/managed_bootstrap/cloud.rs",
+    path: "apps/kernel/base/src/managed_bootstrap/cloud.rs",
     blob: "746bdf16a934fa34f30795d52e0f9e7f3896145e",
     ranges: [[36, 52]],
     classification: "machine_bound_deployment_enrollment",
@@ -675,7 +675,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "managed-bootstrap-persisted-profile-conversion", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/managed_bootstrap/mod.rs",
+    path: "apps/kernel/base/src/managed_bootstrap/mod.rs",
     blob: "b9dbeab8ebe8bf8e4bae1eb6b9fd8d5f6d545e2e",
     ranges: [[1190, 1208]],
     classification: "machine_bound_deployment_enrollment",
@@ -693,7 +693,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "managed-machine-profile-config-persistence", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/config/persisted_daemon.rs",
+    path: "apps/kernel/base/src/config/persisted_daemon.rs",
     blob: "e06e927312d9737b4d2ab73ba6ecfa2d6ff5694e",
     ranges: [[234, 246]],
     classification: "machine_bound_deployment_enrollment",
@@ -702,7 +702,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "selected-official-provider-account-export", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/account_profile.rs",
+    path: "apps/kernel/base/src/account_profile.rs",
     blob: "a9c651d499151a4a4f6eaab5b1a796660c50efc8",
     ranges: [[2309, 2388]],
     classification: "selected_user_capability_export",
@@ -711,7 +711,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "selected-context-package-component-wiring", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/managed_context/outbound_service.rs",
+    path: "apps/kernel/base/src/managed_context/outbound_service.rs",
     blob: "d86b1fa6c47f813d6577706bb57ca63f580f9081",
     ranges: [[747, 966]],
     classification: "selected_user_capability_export",
@@ -720,7 +720,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "kernel-context-closed-component-payload", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/managed_context/kernel.rs",
+    path: "apps/kernel/base/src/managed_context/kernel.rs",
     blob: "bf868e763f1667514311da01e251b6dd0c894b89",
     ranges: [[64, 76]],
     classification: "selected_user_capability_export",
@@ -729,7 +729,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "kernel-extension-export-component-selection", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/managed_context/kernel/export.rs",
+    path: "apps/kernel/base/src/managed_context/kernel/export.rs",
     blob: "e3e05515d3c02ed3d1af2bb8f39e52d90d9cdecd",
     ranges: [[116, 208]],
     classification: "selected_user_capability_export",
@@ -738,7 +738,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   },
   {
     id: "kernel-context-source-registry-selection", sourceCommit: OSS_RUNTIME,
-    path: "apps/kernel/src/managed_context/kernel/source_snapshot.rs",
+    path: "apps/kernel/base/src/managed_context/kernel/source_snapshot.rs",
     blob: "1fb52fa07cfdfe0362800519f7b1f26acfbf248c",
     ranges: [[31, 105]],
     classification: "selected_user_capability_export",
@@ -766,7 +766,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "per-creation-machine-scoped-slice-ref",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/slice/worker_identity.rs",
+    "path": "apps/kernel/base/src/slice/worker_identity.rs",
     "blob": "7a10a6f3c0becbc991c29ffc95a26e403e4d00e5",
     "ranges": [
       [
@@ -805,7 +805,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "hosted-slice-credential-subject-admission",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/runtime/cloud_api_client.rs",
+    "path": "apps/kernel/base/src/runtime/cloud_api_client.rs",
     "blob": "0dc754ceeb32dc2996b1cbbcd796db9e55cee368",
     "ranges": [
       [
@@ -893,7 +893,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "slice-environment-parent-machine-exclusion",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/slice/store/environment.rs",
+    "path": "apps/kernel/base/src/slice/store/environment.rs",
     "blob": "a226240839737a5bcf868a83874081c18e087691",
     "ranges": [
       [
@@ -928,7 +928,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "slice-provisioned-canonical-and-display-identity",
     "sourceCommit": "7f882d06a9e10950708d9e7c6a8b20ec57356304",
-    "path": "apps/kernel/src/slice/local_docker.rs",
+    "path": "apps/kernel/base/src/slice/local_docker.rs",
     "blob": "49ddff903e9c0682599bd5d8015ea6cba4142ebe",
     "ranges": [
       [
@@ -1073,7 +1073,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     id: "shared-exact-slice-binding-recovery",
     sourceCommit: "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    path: "apps/kernel/src/app/remote_agent_binding.rs",
+    path: "apps/kernel/base/src/app/remote_agent_binding.rs",
     blob: "f6da84020a45993b4da15b92498bb56a0702bcae",
     ranges: [[45, 119], [419, 439], [651, 690], [1002, 1219], [1471, 1550]],
     classification: "shared_slice_binding_recovery",
@@ -1117,7 +1117,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     id: "guarded-friendly-slice-reference-resolution",
     sourceCommit: "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    path: "apps/kernel/src/slice/store/execution_reference.rs",
+    path: "apps/kernel/base/src/slice/store/execution_reference.rs",
     blob: "cfd0f380b87f21af7cdbf1a8bb40614c2acd2c6d",
     ranges: [[1, 41]],
     classification: "shared_room_slice_admission",
@@ -1128,7 +1128,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     id: "recorded-slice-recovery-policy",
     sourceCommit: "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    path: "apps/kernel/src/app/remote_agent_binding/slice_recovery.rs",
+    path: "apps/kernel/base/src/app/remote_agent_binding/slice_recovery.rs",
     blob: "3148f1449c4c858c0c05106978a3f419548af4c8",
     ranges: [[18, 125], [136, 180], [192, 207]],
     classification: "shared_slice_binding_recovery",
@@ -1139,7 +1139,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     id: "slice-local-worker-context",
     sourceCommit: "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    path: "apps/kernel/src/slice/worker_context.rs",
+    path: "apps/kernel/base/src/slice/worker_context.rs",
     blob: "9d8313104a54e09c4713ebdd76cb1b4aead5c8b2",
     ranges: [[5, 50]],
     classification: "shared_slice_worker_context",
@@ -1150,7 +1150,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     id: "slice-recorded-attachment-identity",
     sourceCommit: "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    path: "apps/kernel/src/slice/worker_context.rs",
+    path: "apps/kernel/base/src/slice/worker_context.rs",
     blob: "9d8313104a54e09c4713ebdd76cb1b4aead5c8b2",
     ranges: [[52, 93], [95, 165]],
     classification: "shared_slice_attachment_identity",
@@ -1161,7 +1161,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     id: "room-worker-binding-scope",
     sourceCommit: "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    path: "apps/kernel/src/config/room_environment.rs",
+    path: "apps/kernel/base/src/config/room_environment.rs",
     blob: "d70d46dad413dfec2fe1c6a9713ebbc9a5dcd634",
     ranges: [[34, 64]],
     classification: "shared_room_slice_authority",
@@ -1172,7 +1172,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     id: "slice-provider-prompt-context",
     sourceCommit: "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    path: "apps/kernel/src/prompt_assembly.rs",
+    path: "apps/kernel/base/src/prompt_assembly.rs",
     blob: "e88d3ba96fd58f6053e6eefe5fbbdcb8967d2556",
     ranges: [[827, 842], [988, 990]],
     classification: "shared_slice_provider_context",
@@ -1183,7 +1183,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     id: "slice-isolated-mcp-materialization",
     sourceCommit: "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    path: "apps/kernel/src/app/remote_lease/mcp_availability.rs",
+    path: "apps/kernel/base/src/app/remote_lease/mcp_availability.rs",
     blob: "7ad0a913b508beb7feba343a78750090bfc2b5f2",
     ranges: [[231, 280]],
     classification: "shared_slice_provider_context",
@@ -1216,7 +1216,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     id: "restored-exact-slice-attachments",
     sourceCommit: "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    path: "apps/kernel/src/app/durable_runtime_state.rs",
+    path: "apps/kernel/base/src/app/durable_runtime_state.rs",
     blob: "9f6bbc4c26a8e3674de54f5992c83f451e9ccb25",
     ranges: [[674, 720]],
     classification: "shared_slice_attachment_identity",
@@ -1250,7 +1250,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     id: "shared-extension-image-cache-identity",
     sourceCommit: "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    path: "apps/kernel/src/slice/local_docker/image.rs",
+    path: "apps/kernel/base/src/slice/local_docker/image.rs",
     blob: "43da416ec1a8fecdd3b1afebade5457cfa525e38",
     ranges: [[1, 46]],
     classification: "shared_slice_image_identity",
@@ -1261,7 +1261,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     id: "path1-extension-build-sender",
     sourceCommit: "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    path: "apps/kernel/src/slice/local_docker/extension_build.rs",
+    path: "apps/kernel/base/src/slice/local_docker/extension_build.rs",
     blob: "a7f2c8b2536b75f07d0a739d71d6fbdd578eb5f1",
     ranges: [[1, 305]],
     classification: "path1_extension_build_adapter",
@@ -1488,7 +1488,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "home-archive-broker-response-lifetime",
     "sourceCommit": "3679fbb8bee37152fa694436297f558af2197d2c",
-    "path": "apps/kernel/src/slice/local_docker/broker.rs",
+    "path": "apps/kernel/base/src/slice/local_docker/broker.rs",
     "blob": "2a5ec0a4e08235e74bd5ac1f0ce36b1f73772772",
     "ranges": [
       [
@@ -1519,7 +1519,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "shared-home-archive-disk-reserve-admission",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/slice/local_docker/disk_admission.rs",
+    "path": "apps/kernel/base/src/slice/local_docker/disk_admission.rs",
     "blob": "c97438de3b8ce2dd78d049f25e28be42a151a4a1",
     "ranges": [
       [
@@ -1554,7 +1554,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "shared-windows-pipe-producer-ownership",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/io/windows_pipe_process.rs",
+    "path": "apps/kernel/base/src/io/windows_pipe_process.rs",
     "blob": "9ee7448312dbc063dbc5fb6cf37bf8299b8b9ac4",
     "ranges": [
       [
@@ -1593,7 +1593,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "ordinary-backup-verification-cancellation-scope",
     "sourceCommit": "3679fbb8bee37152fa694436297f558af2197d2c",
-    "path": "apps/kernel/src/slice/local_docker/state.rs",
+    "path": "apps/kernel/base/src/slice/local_docker/state.rs",
     "blob": "ebd3aebffc2efd0ecc8ed26d217bd51fee07d56d",
     "ranges": [
       [
@@ -1919,7 +1919,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "ordinary-pinned-archive-verify",
     "sourceCommit": "3679fbb8bee37152fa694436297f558af2197d2c",
-    "path": "apps/kernel/src/slice/local_docker/home_archive_verify.rs",
+    "path": "apps/kernel/base/src/slice/local_docker/home_archive_verify.rs",
     "blob": "383df4fa45fd7a67fdd571650cde463f29ac8440",
     "ranges": [
       [
@@ -1942,7 +1942,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "common-slice-tuning-options",
     "sourceCommit": "3679fbb8bee37152fa694436297f558af2197d2c",
-    "path": "apps/kernel/src/slice/local_docker/tuning.rs",
+    "path": "apps/kernel/base/src/slice/local_docker/tuning.rs",
     "blob": "15db8bf32b354e16834c6075556f1049a1a44714",
     "ranges": [
       [
@@ -2141,7 +2141,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "mp11b-scm-home-selection",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/managed_context/scm.rs",
+    "path": "apps/kernel/base/src/managed_context/scm.rs",
     "blob": "ac4c45f2afb93daefd8749f9f06cdea4642e7562",
     "ranges": [
       [
@@ -2168,7 +2168,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "mp11b-pty-process-marker",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/pty/manager.rs",
+    "path": "apps/kernel/base/src/pty/manager.rs",
     "blob": "1560ca2dcbc15dae6c0240c477233eb67b8b2867",
     "ranges": [
       [
@@ -2186,7 +2186,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "mp11b-opencode-discovery-namespace-adapter",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/provider/opencode/discovery.rs",
+    "path": "apps/kernel/base/src/provider/opencode/discovery.rs",
     "blob": "a466ebb02f58b10e08af75464248c86dd792e983",
     "ranges": [
       [
@@ -2209,7 +2209,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "mp11b-preparation-namespace-adapters",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/provider/managed_isolation.rs",
+    "path": "apps/kernel/base/src/provider/managed_isolation.rs",
     "blob": "37ae2123aaea0e9eaf82374a3ef45018a69cc017",
     "ranges": [
       [
@@ -2236,7 +2236,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "mp11b-provider-reported-path-adapter",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/provider/managed_isolation.rs",
+    "path": "apps/kernel/base/src/provider/managed_isolation.rs",
     "blob": "37ae2123aaea0e9eaf82374a3ef45018a69cc017",
     "ranges": [
       [
@@ -2259,7 +2259,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "mp11b-runtime-environment-inputs",
     "sourceCommit": "686ec57d5e46cdd46e723155b7eb89f6f25202a2",
-    "path": "apps/kernel/src/config/env_loader.rs",
+    "path": "apps/kernel/base/src/config/env_loader.rs",
     "blob": "b7707033b9d9fe03f3ad911ddac38e6f119bc5ec",
     "ranges": [
       [
@@ -2981,7 +2981,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "impld-repository-component-safety",
     "sourceCommit": "05a0cb7f4f188348daf2e14f3e13175a47679ced",
-    "path": "apps/kernel/src/managed_context/development/export.rs",
+    "path": "apps/kernel/base/src/managed_context/development/export.rs",
     "blob": "bfd2fa952039e2f1d7bd4d3d61f6f1f77db4b30d",
     "ranges": [
       [
@@ -3016,7 +3016,7 @@ export const SOURCE_AUDIT_RULES = Object.freeze([
   {
     "id": "impld-repository-final-destination",
     "sourceCommit": "05a0cb7f4f188348daf2e14f3e13175a47679ced",
-    "path": "apps/kernel/src/managed_context/development/import.rs",
+    "path": "apps/kernel/base/src/managed_context/development/import.rs",
     "blob": "6bcee96a2fe2ba32964e29993d528d84e594d694",
     "ranges": [
       [

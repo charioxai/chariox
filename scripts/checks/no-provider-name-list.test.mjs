@@ -80,11 +80,11 @@ test('a launch variant pair of the same provider family is not flagged as a two-
 
 test('excluded paths (table, adapters, tests, fixtures, docs) and comments pass', () => {
   const r = makeRepo({
-    'apps/kernel/src/provider/descriptors.rs': 'const P: &[&str] = &["claude", "codex", "opencode", "antigravity"];\n',
-    'apps/kernel/src/provider/registry.rs': 'const P: &[&str] = &["claude", "codex", "opencode", "antigravity"];\n',
-    'apps/kernel/src/provider/codex.rs': 'const P: &[&str] = &["claude", "codex", "opencode"];\n',
-    'apps/kernel/src/provider/claude_runtime/events.rs': 'const P: &[&str] = &["claude", "codex", "opencode"];\n',
-    'apps/kernel/src/app/external_provider_session_discovery/codex.rs': 'const P: &[&str] = &["claude", "codex", "opencode"];\n',
+    'apps/kernel/base/src/provider/descriptors.rs': 'const P: &[&str] = &["claude", "codex", "opencode", "antigravity"];\n',
+    'apps/kernel/base/src/provider/registry.rs': 'const P: &[&str] = &["claude", "codex", "opencode", "antigravity"];\n',
+    'apps/kernel/base/src/provider/codex.rs': 'const P: &[&str] = &["claude", "codex", "opencode"];\n',
+    'apps/kernel/base/src/provider/claude_runtime/events.rs': 'const P: &[&str] = &["claude", "codex", "opencode"];\n',
+    'apps/kernel/base/src/app/external_provider_session_discovery/codex.rs': 'const P: &[&str] = &["claude", "codex", "opencode"];\n',
     'apps/cli/src/sample.test.ts': 'const ids = ["claude", "codex", "opencode"]\n',
     'apps/cli/src/sample.bun-test.ts': 'const ids = ["claude", "codex", "opencode"]\n',
     'apps/cli/src/sample.fixture.ts': 'const ids = ["claude", "codex", "opencode"]\n',
@@ -124,4 +124,19 @@ test('ratchet allow list keeps existing count, fails on increase, and shrinks wi
   assert.equal(r.run(check.name, { args: ['--shrink'] }).status, 0)
   assert.equal(r.run(check.name).status, 0)
   r.dispose()
+})
+
+test('lower-half provider lists are red, test-support helpers pass, and non-test-support cfg features stay red', () => {
+  const lower = 'apps/kernel/base/src/app/sample.rs'
+  const r1 = makeRepo({ [lower]: 'pub fn ok() {}\n' })
+  r1.write(lower, 'pub fn f(p: &str) -> bool { matches!(p, "codex" | "claude") }\n')
+  planted(r1, /base\/src\/app\/sample\.rs:1: gates on 2 providers \(claude, codex\) by name/)
+
+  const r2 = makeRepo({ [lower]: '#[cfg(any(test, feature = "test-support"))]\npub fn helper(p: &str) -> bool { matches!(p, "codex" | "claude") }\n' })
+  assert.equal(r2.run(check.name).status, 0)
+  r2.dispose()
+
+  const r3 = makeRepo({ [lower]: 'pub fn ok() {}\n' })
+  r3.write(lower, '#[cfg(any(test, feature = "native-display"))]\npub fn helper(p: &str) -> bool { matches!(p, "codex" | "claude") }\n')
+  planted(r3, /base\/src\/app\/sample\.rs:2: gates on 2 providers \(claude, codex\) by name/)
 })

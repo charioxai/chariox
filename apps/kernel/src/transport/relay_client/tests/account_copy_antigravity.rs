@@ -1,4 +1,6 @@
 //! Native Antigravity copy over the public source router and encrypted relay transaction.
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::*;
 use crate::account_profile::{ProviderAccountAuthState, ProviderAccountProfileRegistry};
 

@@ -1,6 +1,8 @@
 //! MP-08 / MP-10: after a worker restart on the same ports the home's remote agent holds
 //! a lease the worker no longer knows. Skills requests recover it like a plain prompt does.
 //! Real local relay and worker kernel with the supplementary managed-dev-stub provider.
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::support::*;
 use crate::skill::{storage::SkillCatalogStorage, v2::*};
 

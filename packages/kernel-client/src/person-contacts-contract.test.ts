@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs"
 import test from "node:test"
 import type { ContactBookState, ContactDetails, PersonContactsCommand, PersonContactsRequest, PersonContactsResult } from "@chariox/kernel-client/person-contacts"
 
-const kernel = new URL("../../../apps/kernel/src/local/api/tests/protocol_shapes/person-contacts-1052.json", import.meta.url)
+const kernel = new URL("../../../apps/kernel/base/src/local/api/tests/protocol_shapes/person-contacts-1052.json", import.meta.url)
 const shapes = JSON.parse(readFileSync(kernel, "utf8")) as Record<string, { readonly PersonContacts?: { readonly command?: PersonContactsCommand; readonly contacts?: PersonContactsResult } }>
 
 test("every contacts command and answer of the client is one the kernel pins", () => {

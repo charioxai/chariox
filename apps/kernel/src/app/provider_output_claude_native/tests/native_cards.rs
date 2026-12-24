@@ -2,6 +2,15 @@
 //! becomes the kernel-owned question card, its answer reaches the waiting
 //! hook whatever the agent's permission level, and a stopped turn interrupts it.
 use super::*;
+use crate::app::DaemonApp;
+use crate::error::DaemonError;
+use crate::provider::ProviderNativeInteractionBridge;
+use crate::session::RuntimeInteraction;
+use crate::session::RuntimeInteractionKind;
+use crate::provider::RuntimeProviderRun;
+use std::fs;
+use chariox_kernel_base::app::provider_output_claude_native::permission::should_bridge_claude_permission;
+use chariox_kernel_base::app::provider_output_claude_native::permission::timestamp_millis;
 
 #[derive(Clone)]
 struct AnsweringBridge {

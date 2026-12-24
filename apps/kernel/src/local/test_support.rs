@@ -27,7 +27,7 @@ const LOCAL_ROUTER_TEST_RUNTIME_THREAD_STACK_SIZE: usize = 32 * 1024 * 1024;
 /// All local API requests must enter through `dispatch`, which builds a
 /// `KernelCommand` and exercises `CommandRouter`. Direct app access is kept only
 /// for non-request state setup/inspection that has no local command boundary yet.
-pub(crate) struct LocalRouterTestHarness {
+pub struct LocalRouterTestHarness {
     runtime: Runtime,
     app: Arc<Mutex<DaemonApp>>,
     router: CommandRouter,
@@ -36,7 +36,7 @@ pub(crate) struct LocalRouterTestHarness {
 }
 
 impl LocalRouterTestHarness {
-    pub(crate) fn list_mcp_tools(&self, token: &str) -> serde_json::Value {
+    pub fn list_mcp_tools(&self, token: &str) -> serde_json::Value {
         use http_body_util::BodyExt;
         self.runtime.block_on(async {
             let response = crate::transport::mcp_server::handle_json_rpc_value(
@@ -51,18 +51,18 @@ impl LocalRouterTestHarness {
         })
     }
 
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::with_config(DaemonConfig::for_tests())
     }
 
-    pub(crate) fn with_config(config: DaemonConfig) -> Self {
+    pub fn with_config(config: DaemonConfig) -> Self {
         Self::with_config_and_aegs_management_http_client(
             config,
             crate::runtime::event_catalog_control::AegsManagementHttpClient::default(),
         )
     }
 
-    pub(crate) fn with_config_and_aegs_management_http_client(
+    pub fn with_config_and_aegs_management_http_client(
         config: DaemonConfig,
         management_client: crate::runtime::event_catalog_control::AegsManagementHttpClient,
     ) -> Self {
@@ -88,7 +88,7 @@ impl LocalRouterTestHarness {
     }
 
     /// Keep real fixture directories alive for the full router fixture lifetime.
-    pub(crate) fn fixture_session_request(
+    pub fn fixture_session_request(
         &self,
         label: &str,
     ) -> crate::session::CreateSessionRequest {
@@ -102,7 +102,7 @@ impl LocalRouterTestHarness {
             .session_request()
     }
 
-    pub(crate) fn dispatch(
+    pub fn dispatch(
         &self,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
@@ -113,7 +113,7 @@ impl LocalRouterTestHarness {
         )
     }
 
-    pub(crate) fn dispatch_runtime_tool(
+    pub fn dispatch_runtime_tool(
         &self,
         auth_token: &str,
         tool_name: &str,
@@ -126,7 +126,7 @@ impl LocalRouterTestHarness {
     }
 
     /// The owner's own terminal on this computer, with the identity the kernel gives it.
-    pub(crate) fn dispatch_from_this_computer(
+    pub fn dispatch_from_this_computer(
         &self,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
@@ -137,7 +137,7 @@ impl LocalRouterTestHarness {
         self.dispatch_with_caller(request, caller)
     }
 
-    pub(crate) fn dispatch_as_user(
+    pub fn dispatch_as_user(
         &self,
         user_id: &str,
         request: LocalDaemonRequest,
@@ -149,7 +149,7 @@ impl LocalRouterTestHarness {
     }
 
     /// A terminal of the owner on another machine, through the relay (not the kernel's own computer).
-    pub(crate) fn dispatch_from_another_machine(
+    pub fn dispatch_from_another_machine(
         &self,
         request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
@@ -203,7 +203,7 @@ impl LocalRouterTestHarness {
         })
     }
 
-    pub(crate) fn dispatch_with_caller(
+    pub fn dispatch_with_caller(
         &self,
         request: LocalDaemonRequest,
         caller: KernelCaller,
@@ -215,7 +215,7 @@ impl LocalRouterTestHarness {
         self.dispatch_command_with_caller(&command_id, request, caller)
     }
 
-    pub(crate) fn dispatch_command_with_caller(
+    pub fn dispatch_command_with_caller(
         &self,
         command_id: &str,
         request: LocalDaemonRequest,
@@ -237,36 +237,36 @@ impl LocalRouterTestHarness {
         })
     }
 
-    pub(crate) fn with_app<R>(&self, f: impl FnOnce(&DaemonApp) -> R) -> R {
+    pub fn with_app<R>(&self, f: impl FnOnce(&DaemonApp) -> R) -> R {
         let app = self.runtime.block_on(self.app.lock());
         f(&app)
     }
 
-    pub(crate) fn with_app_mut<R>(&self, f: impl FnOnce(&mut DaemonApp) -> R) -> R {
+    pub fn with_app_mut<R>(&self, f: impl FnOnce(&mut DaemonApp) -> R) -> R {
         let mut app = self.runtime.block_on(self.app.lock());
         f(&mut app)
     }
 
-    pub(crate) fn router_for_test(&self) -> CommandRouter {
+    pub fn router_for_test(&self) -> CommandRouter {
         self.router.clone()
     }
 
-    pub(crate) fn runtime_state(&self) -> crate::runtime::state::KernelRuntimeState {
+    pub fn runtime_state(&self) -> crate::runtime::state::KernelRuntimeState {
         self.router.runtime_state()
     }
 
-    pub(crate) fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+    pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
     }
 
     /// One machine-discovery pass followed by the catalog warm-up a started kernel does.
-    pub(crate) fn run_provider_discovery_pass(&self) {
+    pub fn run_provider_discovery_pass(&self) {
         self.runtime
             .block_on(self.router.discover_machine_providers());
     }
 
     /// The background task a started kernel runs, stopped by the returned sender.
-    pub(crate) fn spawn_provider_discovery(
+    pub fn spawn_provider_discovery(
         &self,
     ) -> (
         tokio::sync::watch::Sender<bool>,
@@ -280,21 +280,21 @@ impl LocalRouterTestHarness {
         (stop, task)
     }
 
-    pub(crate) fn warmed_default_catalog(
+    pub fn warmed_default_catalog(
         &self,
     ) -> Option<crate::provider::OpenCodeProviderCatalog> {
         self.router.warmed_default_catalog()
     }
 
     /// The provider update rows a subscription follows: the owner's, or anyone else's.
-    pub(crate) fn component_update_feed(
+    pub fn component_update_feed(
         &self,
         owner: bool,
     ) -> crate::transport::component_update_feed::ComponentUpdateFeed {
         crate::transport::component_update_feed::ComponentUpdateFeed::new(&self.router, owner)
     }
 
-    pub(crate) fn start_provider_update_records_watcher(
+    pub fn start_provider_update_records_watcher(
         &self,
     ) -> (
         tokio::sync::watch::Sender<bool>,
@@ -308,11 +308,11 @@ impl LocalRouterTestHarness {
         (stop, task)
     }
 
-    pub(crate) fn client_catalog_change_sequence(&self) -> u64 {
+    pub fn client_catalog_change_sequence(&self) -> u64 {
         self.router.client_catalog_change_sequence()
     }
 
-    pub(crate) fn spawn_test_task<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    pub fn spawn_test_task<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
     where
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
@@ -320,18 +320,18 @@ impl LocalRouterTestHarness {
         self.runtime.spawn(future)
     }
 
-    pub(crate) fn block_on_test_task<F>(&self, future: F) -> F::Output
+    pub fn block_on_test_task<F>(&self, future: F) -> F::Output
     where
         F: std::future::Future,
     {
         self.runtime.block_on(future)
     }
 
-    pub(crate) fn pump_transport_runtime(&self) {
+    pub fn pump_transport_runtime(&self) {
         self.runtime.block_on(self.router.pump_transport_runtime());
     }
 
-    pub(crate) fn reconcile_pending_event_connections(
+    pub fn reconcile_pending_event_connections(
         &self,
     ) -> crate::runtime::router::event_connection_lifecycle::EventConnectionReconciliationSummary
     {
@@ -340,7 +340,7 @@ impl LocalRouterTestHarness {
             .expect("event connection reconciliation should succeed")
     }
 
-    pub(crate) fn refresh_ready_event_connections(
+    pub fn refresh_ready_event_connections(
         &self,
     ) -> crate::runtime::router::event_connection_lifecycle::EventConnectionReconciliationSummary
     {
@@ -348,14 +348,14 @@ impl LocalRouterTestHarness {
             .block_on(self.router.refresh_ready_event_connections())
     }
 
-    pub(crate) fn load_imported_event_connections(&self, owner_user_id: &str, ids: &[String]) {
+    pub fn load_imported_event_connections(&self, owner_user_id: &str, ids: &[String]) {
         self.runtime.block_on(
             self.router
                 .load_imported_event_connections(owner_user_id, ids),
         );
     }
 
-    pub(crate) fn transport_runtime_pump_interval_ms(
+    pub fn transport_runtime_pump_interval_ms(
         &self,
         active_interval_ms: u64,
         idle_interval_ms: u64,
@@ -365,11 +365,11 @@ impl LocalRouterTestHarness {
             .transport_runtime_pump_interval_ms(active_interval_ms, idle_interval_ms, now_ms)
     }
 
-    pub(crate) fn spawn_workflow_test_agent(&self, session_id: &str, alias: &str) -> AgentInstance {
+    pub fn spawn_workflow_test_agent(&self, session_id: &str, alias: &str) -> AgentInstance {
         self.spawn_workflow_test_agent_with_worktree(session_id, alias, None)
     }
 
-    pub(crate) fn spawn_workflow_test_agent_with_worktree(
+    pub fn spawn_workflow_test_agent_with_worktree(
         &self,
         session_id: &str,
         alias: &str,
@@ -404,7 +404,7 @@ impl LocalRouterTestHarness {
         }
     }
 
-    pub(crate) fn launch_workflow_test_provider(&self, session_id: &str, agent_id: &str) {
+    pub fn launch_workflow_test_provider(&self, session_id: &str, agent_id: &str) {
         match self
             .dispatch(LocalDaemonRequest::LaunchProviderRun(
                 LaunchProviderRunRequest {
@@ -447,7 +447,7 @@ impl LocalRouterTestHarness {
     /// Block until the provider has received the agent's active prompt. A
     /// cancel that lands earlier finds nothing delivered to interrupt and
     /// settles the prompt at once, so tests that expect an interrupt wait here.
-    pub(crate) fn wait_for_prompt_delivery(
+    pub fn wait_for_prompt_delivery(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -475,7 +475,7 @@ impl LocalRouterTestHarness {
         });
     }
 
-    pub(crate) fn add_workflow_test_node(
+    pub fn add_workflow_test_node(
         &self,
         session_id: &str,
         workflow_id: &str,
@@ -497,7 +497,7 @@ impl LocalRouterTestHarness {
         }
     }
 
-    pub(crate) fn add_workflow_test_edge(
+    pub fn add_workflow_test_edge(
         &self,
         session_id: &str,
         workflow_id: &str,
@@ -525,12 +525,12 @@ impl LocalRouterTestHarness {
         }
     }
 
-    pub(crate) fn fan_out_workflow_test_output(&self, session_id: &str, label: &str) {
+    pub fn fan_out_workflow_test_output(&self, session_id: &str, label: &str) {
         let provider_run_id = self.wait_for_active_provider_run(session_id);
         self.fan_out_workflow_test_output_to_provider(session_id, &provider_run_id, label);
     }
 
-    pub(crate) fn fan_out_workflow_test_output_for_agent(
+    pub fn fan_out_workflow_test_output_for_agent(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -591,7 +591,7 @@ impl LocalRouterTestHarness {
         });
     }
 
-    pub(crate) fn complete_workflow_test_prompt(&self, session_id: &str, label: &str) {
+    pub fn complete_workflow_test_prompt(&self, session_id: &str, label: &str) {
         self.fan_out_workflow_test_output(session_id, label);
         match self.dispatch(LocalDaemonRequest::CompletePrompt(CompletePromptRequest {
             session_id: session_id.to_string(),
@@ -606,7 +606,7 @@ impl LocalRouterTestHarness {
         }
     }
 
-    pub(crate) fn complete_workflow_test_prompt_for_agent(
+    pub fn complete_workflow_test_prompt_for_agent(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -634,7 +634,7 @@ impl LocalRouterTestHarness {
         }
     }
 
-    pub(crate) fn get_workflow_test_run(
+    pub fn get_workflow_test_run(
         &self,
         session_id: &str,
         workflow_run_id: &str,
@@ -651,7 +651,7 @@ impl LocalRouterTestHarness {
         }
     }
 
-    pub(crate) fn wait_for_workflow_test_run_where(
+    pub fn wait_for_workflow_test_run_where(
         &self,
         session_id: &str,
         workflow_run_id: &str,
@@ -680,7 +680,7 @@ impl LocalRouterTestHarness {
         })
     }
 
-    pub(crate) fn wait_for_session_where(
+    pub fn wait_for_session_where(
         &self,
         session_id: &str,
         reason: &str,
@@ -724,7 +724,7 @@ impl LocalRouterTestHarness {
         })
     }
 
-    pub(crate) fn wait_for_active_provider_run(&self, session_id: &str) -> String {
+    pub fn wait_for_active_provider_run(&self, session_id: &str) -> String {
         self.runtime.block_on(async {
             for _ in 0..500 {
                 if let Some(provider_run_id) = self

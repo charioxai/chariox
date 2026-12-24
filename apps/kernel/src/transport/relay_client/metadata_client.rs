@@ -73,6 +73,17 @@ impl MainConnection {
     }
 }
 
+impl crate::transport::relay_ports::RelayMetadataPort for MainConnection {
+    fn query<'a>(
+        &'a self,
+        relay_url: &'a str,
+        request: RelayEnvelope,
+        wait: Duration,
+    ) -> crate::transport::relay_ports::RelayFuture<'a, Result<Option<RelayEnvelope>, DaemonError>> {
+        Box::pin(MainConnection::query(self, relay_url, request, wait))
+    }
+}
+
 /// Hands a `ClientMetadataResponse` that arrived on the connection to its waiting question.
 pub(super) async fn resolve_pending_metadata_response(
     state: &Arc<RwLock<RelayClientState>>,

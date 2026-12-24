@@ -23,14 +23,7 @@ const HOSTS_MAX: usize = 8;
 const FINISHED_RETENTION_MS: u64 = 3_600_000;
 const REQUESTS_KEPT: usize = 64;
 
-/// What the requesting agent may read back about its request. Never the value.
-#[derive(Debug, Clone)]
-pub(crate) struct SecretRequest {
-    grant_id: String,
-    credential_id: String,
-    status: VaultSecretStatus,
-    expires_at_ms: u64,
-}
+pub(crate) use chariox_kernel_base::boundary_types::SecretRequest;
 
 impl KernelRuntimeState {
     pub(crate) async fn request_vault_secret(

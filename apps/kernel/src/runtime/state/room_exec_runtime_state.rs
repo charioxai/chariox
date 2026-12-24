@@ -12,6 +12,29 @@ use crate::room_terminal::TerminalActor;
 use crate::runtime::command::{KernelCaller, KernelCallerKind};
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 
+impl crate::room_exec::RoomExecAuthority for KernelRuntimeState {
+    fn authorize_queued_exec(
+        &self,
+        intent: &crate::room_exec::LaunchIntent,
+    ) -> Result<(), DaemonError> {
+        KernelRuntimeState::authorize_queued_exec(self, intent)
+    }
+
+    fn job_kernel_access(
+        &self,
+        intent: &crate::room_exec::LaunchIntent,
+    ) -> std::collections::BTreeMap<String, String> {
+        KernelRuntimeState::job_kernel_access(self, intent)
+    }
+
+    fn project_environment_for_shell(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::provider::ProviderCredentialEnvironment, DaemonError> {
+        KernelRuntimeState::project_environment_for_shell(self, session_id)
+    }
+}
+
 impl KernelRuntimeState {
     /// Whether this Room's launch `exec_id` was placed on another kernel.
     pub(crate) fn room_exec_is_placed(&self, session_id: &str, exec_id: &str) -> bool {
@@ -235,7 +258,7 @@ impl KernelRuntimeState {
                     owner,
                     &cwd,
                     &command,
-                    self.clone(),
+                    std::sync::Arc::new(self.clone()),
                     actor,
                     timeout_ms,
                     deadline_unix_ms,
@@ -264,7 +287,7 @@ impl KernelRuntimeState {
                     root,
                     &command,
                     &needs,
-                    Some(self.clone()),
+                    Some(std::sync::Arc::new(self.clone())),
                     actor,
                     agent_run_id,
                     owner_gateway_reach,

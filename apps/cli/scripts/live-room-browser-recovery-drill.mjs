@@ -112,7 +112,7 @@ try {
   // Archive only public provisioner resources from the requested input; this
   // is not another worktree. Pin the existing image's attested resource hash
   // so this drill never rebuilds or retags a shared image.
-  const archive=execFileSync("git",["archive",args["--source-ref"],"apps/kernel/slice-linux-docker","apps/kernel/src/transport/relay_peer.rs","apps/browser-session-import"],{cwd:repo,maxBuffer:16*1024*1024});
+  const archive=execFileSync("git",["archive",args["--source-ref"],"apps/kernel/slice-linux-docker","apps/kernel/base/src/transport/relay_peer.rs","apps/browser-session-import"],{cwd:repo,maxBuffer:16*1024*1024});
   execFileSync("tar",["-x","-C",resources],{input:archive});
   const provisioner=path.join(resources,"apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh");
   const imageRevision=docker("image","inspect","-f",'{{ index .Config.Labels "io.chariox.runtime-source-revision" }}',args["--image"]);

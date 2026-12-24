@@ -8,6 +8,7 @@ use crate::provider::{
     ProviderLaunchResult, ProviderResumeState, ProviderRunState, ProviderRunTokenUsage,
     RuntimeProviderRun,
 };
+use crate::test_support::TestWorktreeRuntimeMcpExt as _;
 
 async fn compact_fixture() -> (
     crate::test_support::TestWorktree,

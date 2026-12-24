@@ -4,24 +4,7 @@
 use super::*;
 use crate::local::SettingsApplies;
 
-/// Who asked for a settings change.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) enum SettingsOrigin {
-    #[default]
-    Person,
-    Agent(String),
-    /// An outside agent acting for the person through an owner grant.
-    ExternalAgent,
-    /// Automatic start-up backfill for stored agents missing an explicit model or variant.
-    StartupDefault,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SettingChange {
-    pub(crate) field: &'static str,
-    pub(crate) old: String,
-    pub(crate) new: String,
-}
+pub(crate) use chariox_kernel_base::boundary_types::{SettingChange, SettingsOrigin};
 
 /// An agent's settings as people read them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -475,97 +458,10 @@ impl KernelRuntimeOwnedState {
     }
 }
 
-/// Shared eligibility check for whether a worker already holds a usable credential to relaunch a
-/// leased Claude run mid-turn.
-pub(crate) fn can_relaunch_run_with_held_credential(
-    config: &crate::config::DaemonConfig,
-    provider_account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
-    is_leased_provider_run: bool,
-    agent: &crate::agent::AgentInstance,
-) -> bool {
-    if !is_leased_provider_run
-        || crate::provider::canonical_provider_family(agent.provider()).unwrap_or(agent.provider())
-            != "claude"
-    {
-        return true;
-    }
-    crate::account_profile::provider_account_authority_owner_for_profile(
-        config,
-        provider_account_profiles,
-        agent.owner_user_id(),
-        agent.provider(),
-        agent.provider_account_profile(),
-    )
-    .and_then(|owner| {
-        provider_account_profiles.get(&owner, agent.provider(), agent.provider_account_profile())
-    })
-    .is_ok_and(|profile| {
-        profile.auth_state == crate::account_profile::ProviderAccountAuthState::Authenticated
-    })
-}
-
-/// Whether a live Chariox run must be retired before starting the next turn: either it was
-/// explicitly marked `settings_stale`, or (defense-in-depth, e.g. after a hot reload) a
-/// non-substitute run's canonical provider family or concrete account profile no longer matches
-/// the agent's configured profile.
-pub(crate) fn run_profile_is_stale_for_agent(
-    run: &crate::provider::RuntimeProviderRun,
-    agent: &crate::agent::AgentInstance,
-) -> bool {
-    if !run.client_interface().is_chariox()
-        || run.state() == crate::provider::ProviderRunState::Ended
-    {
-        return false;
-    }
-    if run.settings_stale() {
-        return true;
-    }
-    if run.turn_substitute().is_some() {
-        return false;
-    }
-    let expected_provider = crate::provider::provider_id_for_launch(agent.provider());
-    if let (Some(run_family), Some(agent_family)) = (
-        crate::provider::canonical_provider_family(run.provider()),
-        crate::provider::canonical_provider_family(expected_provider),
-    ) {
-        if run_family != agent_family {
-            return true;
-        }
-    }
-    if crate::provider::canonical_provider_family(expected_provider).is_some() {
-        let agent_account = agent.provider_account_profile();
-        if agent_account != "default"
-            && run.account_profile() != agent_account
-            && crate::account_profile::provider_account_selection_for_run(run) != agent_account
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Shared mid-turn swap eligibility check: only a live, stale Chariox run in the same provider
-/// family whose adapter resumes conversations in a new process and whose credential is already
-/// held may swap mid-turn; all other stale runs defer to turn end.
-pub(crate) fn run_eligible_for_mid_turn_settings_swap(
-    run: &crate::provider::RuntimeProviderRun,
-    agent: &crate::agent::AgentInstance,
-    adapter_resumes_conversation_in_new_process: bool,
-    relaunchable_with_held_credential: bool,
-) -> bool {
-    if !run.settings_stale()
-        || run.state() == crate::provider::ProviderRunState::Ended
-        || !run.client_interface().is_chariox()
-        || agent.remote_execution().is_some()
-        || !adapter_resumes_conversation_in_new_process
-    {
-        return false;
-    }
-    let same_family = crate::provider::canonical_provider_family(run.provider())
-        .unwrap_or(run.provider())
-        == crate::provider::canonical_provider_family(agent.provider()).unwrap_or(agent.provider());
-    same_family && relaunchable_with_held_credential
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::{
+    can_relaunch_run_with_held_credential, run_eligible_for_mid_turn_settings_swap,
+    run_profile_is_stale_for_agent,
+};
 
 /// Who asked for a change and why.
 #[derive(Debug, Clone)]

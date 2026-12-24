@@ -46,7 +46,7 @@ for (const [name, directory, dockerfilePath] of [
 }
 
 test('Claude Code pin satisfies the version the kernel credential check requires', async () => {
-  const probe = await readFile(new URL('apps/kernel/src/provider/claude/usage_probe.rs', root), 'utf8')
+  const probe = await readFile(new URL('apps/kernel/base/src/provider/claude/usage_probe.rs', root), 'utf8')
   const required = probe.match(/CLAUDE_CREDENTIAL_CHECK_MIN_CODE_VERSION: &str = "(\d+\.\d+\.\d+)"/)?.[1]
   assert.ok(required, 'usage_probe.rs declares the minimum Claude Code version')
   const parts = version => version.split('.').map(Number)

@@ -1,6 +1,8 @@
 //! MP-08 / MP-09 / MP-10 / MP-11: moving an agent re-limits its leased subtree on the worker
 //! and the existing provider runs of its local subtree, so the next provider turn of either
 //! starts within the new parent chain.
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::*;
 use crate::provider::{AgentExecutionMode as Mode, AgentPermissionLevel as Level};
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};

@@ -20,7 +20,7 @@ use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeSessio
 
 pub(crate) const PASSKEY_ALREADY_ANSWERED: &str = "PASSKEY_ALREADY_ANSWERED";
 /// The kernel error code of an answer to a decision that is no longer pending.
-pub(crate) const INTERACTION_CLOSED: &str = "interaction_closed";
+pub(crate) use chariox_kernel_base::boundary_constants::INTERACTION_CLOSED;
 
 pub(super) fn interaction_closed() -> DaemonError {
     DaemonError::LocalTransport {

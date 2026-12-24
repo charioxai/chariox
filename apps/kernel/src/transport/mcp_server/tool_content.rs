@@ -6,11 +6,11 @@ const RESULT_PREVIEW_BYTES: usize = 6 * 1024;
 const RESULT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]
-pub(super) fn runtime_tool_content(payload: Value) -> (Vec<Value>, Value) {
+pub fn runtime_tool_content(payload: Value) -> (Vec<Value>, Value) {
     runtime_tool_content_ordered(payload, &[])
 }
 
-pub(super) fn runtime_tool_content_ordered(
+pub fn runtime_tool_content_ordered(
     mut payload: Value,
     first_keys: &[&str],
 ) -> (Vec<Value>, Value) {

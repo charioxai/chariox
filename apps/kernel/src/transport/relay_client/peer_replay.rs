@@ -23,7 +23,7 @@ pub(super) const PEER_REPLAY_TTL: Duration = Duration::from_secs(300);
 /// The code of a request that was refused before it ran because no record was free for it.
 pub(crate) const PEER_REPLAY_FULL_CODE: &str = "peer_dedup_capacity_exhausted";
 /// The code of a repeated request that ran before and whose answer is no longer kept.
-pub(crate) const PEER_ANSWER_DROPPED_CODE: &str = "peer_answer_no_longer_kept";
+pub(crate) use chariox_kernel_base::boundary_constants::PEER_ANSWER_DROPPED_CODE;
 
 /// A record without its answer takes about 200 bytes: at most about 25 MiB for one sender.
 const MAX_RECORDS: usize = 131_072;

@@ -1,5 +1,7 @@
 //! Exercise the signed relay boundary and the owner handler together. Directly
 //! injecting a Kernel identity misses the relay's Machine identity projection.
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::*;
 use chariox_relay::protocol::{ClientTarget, DaemonRegistration, RelayEnvelope};
 use chariox_relay::{RelayAuthVerifier, RelayConfig, RelayServer};

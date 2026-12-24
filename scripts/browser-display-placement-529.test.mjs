@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {localProtocolVersion,relayPeerProtocolVersion} from './lib/protocol-versions.mjs';
-const shapes=new URL('../apps/kernel/src/local/api/tests/protocol_shapes/',import.meta.url);
+const shapes=new URL('../apps/kernel/base/src/local/api/tests/protocol_shapes/',import.meta.url);
 test('MP-08/MP-10/MP-11: page placement has its allocated 529/137 floor and pinned wire shape',()=>{
  const bytes=readFileSync(new URL('browser-display-placement-529.json',shapes));
  const fixture=JSON.parse(bytes);

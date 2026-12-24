@@ -1,51 +1,51 @@
 [
   {
-    "path": "apps/kernel/src/session/service/helpers.rs",
+    "path": "apps/kernel/base/src/session/service/helpers.rs",
     "method": "output",
     "context": "completion: &Option<WorkflowCompletionSnapshot>, ) -> Result<Option<String>, DaemonError> { let Some(schema_ref) = edge.handoff_schema_ref() else { return Ok(None); }; let policy = edge .validation_policy() .unwrap_or(WorkflowHandoffValidationPolicy::Warn); let failure = |message: String| -> Result<Option<String>, DaemonError> { match policy { WorkflowHandoffValidationPolicy::Warn => Ok(Some(message)), WorkflowHandoffValidationPolicy::Halt => { Err(DaemonError::WorkflowHandoffValidationFailed { session_id: session_id.to_string(), workflow_id: workflow.id().to_string(), edge_id: edge.id().to_string(), message, }) } } }; let output = completion .as_ref() .and_then(|value| value"
   },
   {
-    "path": "apps/kernel/src/session/service/turns.rs",
+    "path": "apps/kernel/base/src/session/service/turns.rs",
     "method": "output",
     "context": "{ session_id: session_id.to_string(), workflow_run_id: workflow_run_id.to_string(), } })?; let workflow_id_for_error = workflow_run.workflow_id().to_string(); let node_run = workflow_run .node_runs_mut() .iter_mut() .find(|node_run| node_run.id() == workflow_node_run_id) .ok_or_else(|| DaemonError::InvalidWorkflowGraphReference { session_id: session_id.to_string(), workflow_id: workflow_id_for_error.clone(), reference: workflow_node_run_id.to_string(), message: , })?; let envelope = node_run.turn_envelope_mut().ok_or_else(|| { DaemonError::InvalidWorkflowGraphReference { session_id: session_id.to_string(), workflow_id: workflow_id_for_error, reference: workflow_node_run_id.to_string(), message: , } })?; envelope.set_pending_output_submission(WorkflowTurnSubmissionKind::Intermediate, None); workflow_run.add_intermediate_output(WorkflowIntermediateOutput::new( format!( , workflow_node_run_id, unix_epoch_ms() ), workflow_node_run_id.to_string(), submission"
   },
   {
-    "path": "apps/kernel/src/session/service/turn_completion.rs",
+    "path": "apps/kernel/base/src/session/service/turn_completion.rs",
     "method": "output",
     "context": "= session.workflow_run_mut(workflow_run_id).ok_or_else(|| { DaemonError::WorkflowRunNotFound { session_id: session_id.to_string(), workflow_run_id: workflow_run_id.to_string(), } })?; let workflow_id_for_error = workflow_run.workflow_id().to_string(); let node_run = workflow_run .node_runs_mut() .iter_mut() .find(|node_run| node_run.id() == workflow_node_run_id) .ok_or_else(|| DaemonError::InvalidWorkflowGraphReference { session_id: session_id.to_string(), workflow_id: workflow_id_for_error, reference: workflow_node_run_id.to_string(), message: , })?; let completed_node_id = node_run.node_id().to_string(); let has_pending_final_output = node_run .turn_envelope() .and_then(|envelope| { envelope.pending_output_submission(WorkflowTurnSubmissionKind::Final) }) .is_some(); let should_clear_resolved_failures = validation_warnings.is_empty() && (completion .as_ref() .is_some_and(|snapshot| snapshot"
   },
   {
-    "path": "apps/kernel/src/session/service/turn_completion.rs",
+    "path": "apps/kernel/base/src/session/service/turn_completion.rs",
     "method": "output",
     "context": "target_node.id().to_string(), context.workflow_run.invocation_prompt().map(str::to_string), edge_completion.clone(), edge.handoff_schema_ref().map(str::to_string), warning.clone(), ); let message = WorkflowMessage::new( self.next_workflow_message_id(), Some(context.source_node_run.id().to_string()), target_node.id().to_string(), , format!( , context.source_node_run.node_id(), target_node.id() ), serde_json::to_string(&payload).map_err(|error| DaemonError::LocalTransport { operation: , message: error.to_string(), })?, ); let mut message = message; message.set_edge_id(edge.id().to_string()); message.set_source_node_iteration_index(context.source_node_run.iteration_index()); emitted_messages.push(message); } Ok((emitted_messages, validation_warnings)) } fn validate_workflow_handoff_selectors( session_id: &str, workflow: &WorkflowDefinition, outgoing_edges: &[&WorkflowEdgeDefinition], completion: Option<&WorkflowCompletionSnapshot>, ) -> Result<(), DaemonError> { let Some(output) = completion.and_then(|snapshot| snapshot"
   },
   {
-    "path": "apps/kernel/src/session/service/turn_completion.rs",
+    "path": "apps/kernel/base/src/session/service/turn_completion.rs",
     "method": "output",
     "context": "let to_node_id = handoff.get( ).and_then(Value::as_str); let matches_outgoing_edge = outgoing_edges.iter().any(|edge| { edge_id.is_some_and(|candidate| candidate == edge.id()) || to_node_id.is_some_and(|candidate| candidate == edge.to_node_id()) }); if matches_outgoing_edge { continue; } let selector = edge_id.or(to_node_id).unwrap_or( ); return Err(DaemonError::WorkflowHandoffValidationFailed { session_id: session_id.to_string(), workflow_id: workflow.id().to_string(), edge_id: selector.to_string(), message: .to_string(), }); } Ok(()) } fn workflow_edge_completion( edge: &WorkflowEdgeDefinition, completion: Option<&WorkflowCompletionSnapshot>, ) -> Option<Option<WorkflowCompletionSnapshot>> { let Some(output) = completion.and_then(|snapshot| snapshot"
   },
   {
-    "path": "apps/kernel/src/session/service/turn_completion.rs",
+    "path": "apps/kernel/base/src/session/service/turn_completion.rs",
     "method": "output",
     "context": "{ handoff .get( ) .and_then(Value::as_str) .is_some_and(|edge_id| edge_id == edge.id()) || handoff .get( ) .and_then(Value::as_str) .is_some_and(|node_id| node_id == edge.to_node_id()) })?; let message_value = handoff .get( ) .and_then(|output| output.get( )) .or_else(|| handoff.get( )) .cloned() .or_else(|| Self::workflow_handoff_inline_message(handoff)) .unwrap_or(Value::Null); if message_value.is_null() { return None; } let message = match message_value { Value::String(message) => message, other => other.to_string(), }; let artifacts = completion .and_then(|snapshot| snapshot"
   },
   {
-    "path": "apps/kernel/src/session/service/turn_completion.rs",
+    "path": "apps/kernel/base/src/session/service/turn_completion.rs",
     "method": "output",
     "context": "{ envelope .pending_output_submission(WorkflowTurnSubmissionKind::Final) .cloned() }); if let Some(envelope) = envelope { envelope.set_pending_output_submission(WorkflowTurnSubmissionKind::Intermediate, None); envelope.set_pending_output_submission(WorkflowTurnSubmissionKind::Final, None); } PendingWorkflowTurnOutputs { intermediate, final_output, } } fn fallback_terminal_completion_as_final_output( context: &WorkflowCompletionContext, completion: Option<&WorkflowCompletionSnapshot>, ) -> Option<WorkflowRunOutputSubmission> { let source_node = context.workflow.node(context.source_node_run.node_id())?; if !source_node.can_complete_workflow_run() { return None; } if context .workflow .edges() .iter() .any(|edge| edge.from_node_id() == source_node.id()) { return None; } let output = completion.and_then(|snapshot| snapshot"
   },
   {
-    "path": "apps/kernel/src/session/service/turn_completion.rs",
+    "path": "apps/kernel/base/src/session/service/turn_completion.rs",
     "method": "output",
     "context": "edge_id, message } } fn workflow_missing_output_failure() -> WorkflowMissingOutputFailure { WorkflowMissingOutputFailure { message: MISSING_WORKFLOW_OUTPUT_MESSAGE.to_string(), } } fn apply_workflow_node_completion( node_run: &mut WorkflowNodeRun, completion: Option<WorkflowCompletionSnapshot>, ) { node_run.set_status(WorkflowNodeRunStatus::Completed); node_run.set_summary(Some( completion .as_ref() .map(|value| value.summary().to_string()) .unwrap_or_else(|| .to_string()), )); node_run.set_completion(completion); } fn commit_pending_workflow_turn_outputs( workflow_run: &mut WorkflowRun, workflow_node_run_id: &str, pending_outputs: PendingWorkflowTurnOutputs, ) { if let Some(submission) = pending_outputs.intermediate { workflow_run.add_intermediate_output(WorkflowIntermediateOutput::new( format!( , workflow_node_run_id, unix_epoch_ms() ), workflow_node_run_id.to_string(), submission"
   },
   {
-    "path": "apps/kernel/src/session/service/turn_completion.rs",
+    "path": "apps/kernel/base/src/session/service/turn_completion.rs",
     "method": "output",
     "context": "MISSING_WORKFLOW_OUTPUT_MESSAGE.to_string(), } } fn apply_workflow_node_completion( node_run: &mut WorkflowNodeRun, completion: Option<WorkflowCompletionSnapshot>, ) { node_run.set_status(WorkflowNodeRunStatus::Completed); node_run.set_summary(Some( completion .as_ref() .map(|value| value.summary().to_string()) .unwrap_or_else(|| .to_string()), )); node_run.set_completion(completion); } fn commit_pending_workflow_turn_outputs( workflow_run: &mut WorkflowRun, workflow_node_run_id: &str, pending_outputs: PendingWorkflowTurnOutputs, ) { if let Some(submission) = pending_outputs.intermediate { workflow_run.add_intermediate_output(WorkflowIntermediateOutput::new( format!( , workflow_node_run_id, unix_epoch_ms() ), workflow_node_run_id.to_string(), submission.output().clone(), submission.valid(), submission.warning().map(str::to_string), )); } if let Some(submission) = pending_outputs.final_output { workflow_run.set_final_output( Some(submission"
   },
   {
-    "path": "apps/kernel/src/slice/local_docker/broker.rs",
+    "path": "apps/kernel/base/src/slice/local_docker/broker.rs",
     "method": "output",
     "context": "where I: IntoIterator<Item = S>, S: AsRef<OsStr>, { self.args .extend(args.into_iter().map(|arg| arg.as_ref().to_os_string())); self } pub(super) fn stdout(&mut self, _stdio: Stdio) -> &mut Self { self.quiet_stdout = true; self } pub(super) fn stderr(&mut self, _stdio: Stdio) -> &mut Self { self.quiet_stderr = true; self } pub(super) fn bounded_status(&mut self) -> io::Result<std::process::ExitStatus> { self.status() } pub(super) fn bounded_output(&mut self) -> io::Result<std::process::Output> { self"
   },
@@ -70,57 +70,57 @@
     "context": "response_timeout: Duration, ) -> Result< ( RelayPeerResponse, crate::runtime::relay_peer_authority::RelayPeerAuthority, ), DaemonError, > { send_peer_request_via_temporary_connection_with_optional_timeout_authenticated( config, target, request, Some(response_timeout), || Ok(()), ) .await } pub(crate) async fn send_peer_request_via_connected_relay_authorized( config: &crate::config::DaemonConfig, state: &Arc<RwLock<RelayClientState>>, target: ClientTarget, request: RelayPeerRequest, response_timeout: Duration, authorize: impl Fn() -> Result<(), DaemonError> + Send + Sync, ) -> Result<RelayPeerResponse, DaemonError> { enqueue_peer_request_via_connected_relay_authorized( config, state, target, request, response_timeout, authorize, ) .await?"
   },
   {
-    "path": "apps/kernel/src/app/workflow_runtime.rs",
+    "path": "apps/kernel/base/src/app/workflow_runtime.rs",
     "method": "output",
     "context": "true; } let (Some(workflow_run_id), Some(workflow_node_run_id)) = (prompt.workflow_run_id(), prompt.workflow_node_run_id()) else { return true; }; let Ok(session) = app.sessions().get_session(session_id) else { return false; }; if session .workflow_run(workflow_run_id) .and_then(|workflow_run| { workflow_run .node_runs() .iter() .find(|node_run| node_run.id() == workflow_node_run_id) }) .is_some_and(|node_run| node_run.has_valid_pending_final_output()) { return true; } let Ok(history) = crate::app::KernelSessionReadService::new(app).session_history(session_id) else { return false; }; crate::scheduler::runtime::build_workflow_completion_snapshot_from_history( &session, history, session_id, workflow_run_id, workflow_node_run_id, provider_run_id.unwrap_or_default(), ) .and_then(|snapshot| snapshot"
   },
   {
-    "path": "apps/kernel/src/app/remote_agent_binding/cleanup.rs",
+    "path": "apps/kernel/base/src/app/remote_agent_binding/cleanup.rs",
     "method": "wait",
     "context": ", &|| Ok(()), ) .await, ); } RemoteAgentCleanupResult { binding: self.binding, receipts, } } async fn request( &self, request: RelayPeerRequest, resource_id: &str, missing_code: &'static str, authorize: &(dyn Fn() -> Result<(), DaemonError> + Send + Sync), ) -> Result<CleanupReceipt, DaemonError> { let response = async { self.relays .enqueue_leased_worker_request_authorized( &self.config, ClientTarget { daemon_id: Some(self.binding.worker_kernel_id.clone()), daemon_alias: None, }, request, Duration::from_millis(self.config.relay_request_timeout_ms), authorize, ) .await?"
   },
   {
-    "path": "apps/kernel/src/room_terminal/store.rs",
+    "path": "apps/kernel/base/src/room_terminal/store.rs",
     "method": "wait",
     "context": "pub(super) fn new(root: PathBuf) -> Result<Self, DaemonError> { let writer = writer::Writer::new(root.clone())?; Ok(Self { root, writer }) } pub(super) fn enqueue_save( &self, record: &TerminalRecord, ) -> Result<PendingWrite, DaemonError> { let body = serde_json::to_vec(record).map_err(|error| DaemonError::LocalTransport { operation: , message: error.to_string(), })?; self.writer.submit( writer::Operation::Save { id: record.terminal_id.clone(), body, }, false, ) } pub(super) fn save(&self, record: &TerminalRecord) -> Result<(), DaemonError> { self.enqueue_save(record)?"
   },
   {
-    "path": "apps/kernel/src/room_terminal/store.rs",
+    "path": "apps/kernel/base/src/room_terminal/store.rs",
     "method": "wait",
     "context": "fn enqueue_save( &self, record: &TerminalRecord, ) -> Result<PendingWrite, DaemonError> { let body = serde_json::to_vec(record).map_err(|error| DaemonError::LocalTransport { operation: , message: error.to_string(), })?; self.writer.submit( writer::Operation::Save { id: record.terminal_id.clone(), body, }, false, ) } pub(super) fn save(&self, record: &TerminalRecord) -> Result<(), DaemonError> { self.enqueue_save(record)?.wait() } pub(super) fn remove(&self, terminal_id: &str) -> Result<(), DaemonError> { self.writer .submit( writer::Operation::Remove { id: terminal_id.into(), }, true, )?"
   },
   {
-    "path": "apps/kernel/src/room_terminal/service.rs",
+    "path": "apps/kernel/base/src/room_terminal/service.rs",
     "method": "wait",
     "context": "shell_pid, reports_first_prompt); let (owner, pending, summary) = { let mut state = self.lock(); let pending = match self.inner.store.enqueue_save(&terminal.record) { Ok(pending) => pending, Err(error) => { drop(state); if let Some(sweep) = &terminal.session_sweep { sweep.stop(); } pty.remove_process(&run_id)?; return Err(error); } }; let summary = terminal.summary(RoomTerminalDriver::Free); let owner = Arc::new(TerminalOwner::new(terminal, pty)); state.terminals.insert(terminal_id.clone(), owner.clone()); (owner, pending, summary) }; drop(creation); if let Err(error) = pending"
   },
   {
-    "path": "apps/kernel/src/room_terminal/service.rs",
+    "path": "apps/kernel/base/src/room_terminal/service.rs",
     "method": "wait",
     "context": "true); self.settle_outside_jobs(&mut owner.lock().terminal)?; self.inner.store.remove(terminal_id)?; self.report_work(); Ok(()) } pub(crate) fn stop_agent(&self, session_id: &str, agent_id: &str) -> Result<(), DaemonError> { for owner in self .owners_for_session(session_id) .into_iter() .filter(|owner| owner.opened_by == TerminalActor::Agent(agent_id.to_owned())) { self.pump_terminal(&owner, true); self.stop_owner(&owner, false)?; let pending = { let mut state = owner.lock(); if state.removed { continue; } let pending = self .inner .store .enqueue_save(&state.terminal.persisted_record())?; state.terminal.unsaved_since = None; pending }; pending"
   },
   {
-    "path": "apps/kernel/src/room_terminal/service/outside_events.rs",
+    "path": "apps/kernel/base/src/room_terminal/service/outside_events.rs",
     "method": "wait",
     "context": "use super::*; impl RoomTerminalService { pub(crate) fn bind_outside_events(&self, store: crate::durable_state::DurableKernelStateStore) { *self .inner .outside_events .write() .expect( ) = Some(store); } pub(super) fn settle_outside_jobs(&self, terminal: &mut Terminal) -> Result<(), DaemonError> { if let Some(pending) = terminal.pending_outside.take() { pending"
   },
   {
-    "path": "apps/kernel/src/room_terminal/service/outside_events.rs",
+    "path": "apps/kernel/base/src/room_terminal/service/outside_events.rs",
     "method": "wait",
     "context": "store: crate::durable_state::DurableKernelStateStore) { *self .inner .outside_events .write() .expect( ) = Some(store); } pub(super) fn settle_outside_jobs(&self, terminal: &mut Terminal) -> Result<(), DaemonError> { if let Some(pending) = terminal.pending_outside.take() { pending.wait()?; terminal.outside_ends.remove(0); } let store = self .inner .outside_events .read() .expect( ) .clone(); if let Some(store) = store { for end in &terminal.outside_ends { if let Some(pending) = store.enqueue_outside_publish_job(completion(terminal, end))? { pending"
   },
   {
-    "path": "apps/kernel/src/room_terminal/service/handover.rs",
+    "path": "apps/kernel/base/src/room_terminal/service/handover.rs",
     "method": "wait",
     "context": "true; let TerminalState { terminal, pty, .. } = &mut *state; let Some(run_id) = terminal.run_id.clone() else { continue; }; let deadline = Instant::now() + HOLD_TIMEOUT; while !pty.hold_output(&run_id, Duration::from_millis(200))? { terminal.pump_output(pty, Instant::now()); if Instant::now() >= deadline { return Err(refused(format!( , terminal.record.terminal_id ))); } } terminal.pump_output(pty, Instant::now()); let OutgoingPty { handover, master } = pty.handover(&run_id)?; handovers.push((terminal.handover(handover), master)); let record = terminal.persisted_record(); self.inner.store.enqueue_save(&record)?"
   },
   {
-    "path": "apps/kernel/src/room_terminal/service/pump_task.rs",
+    "path": "apps/kernel/base/src/room_terminal/service/pump_task.rs",
     "method": "wait",
     "context": "pty, terminal, waiters, .. } = &mut *state; waiters.clear(); if handed_over { continue; } if let Some(run_id) = &terminal.run_id { if let Some(sweep) = &terminal.session_sweep { sweep.stop(); } if let Err(error) = pty.remove_process(run_id) { crate::logging::error_with_fields( , , serde_json::json!({ : terminal.record.terminal_id, : error.to_string()}), ); } terminal.end(RoomTerminalOutcome::KernelRestarted); } owner.mark_exited(); terminal.unsaved_since = None; self.inner.store.enqueue_save(&terminal.persisted_record()) }; owner.pump_wake.notify_one(); owner.output_changed.notify_waiters(); if let Err(error) = pending.and_then(|pending| pending"
   },
   {
-    "path": "apps/kernel/src/durable_state/agent_lifecycle.rs",
+    "path": "apps/kernel/base/src/durable_state/agent_lifecycle.rs",
     "method": "wait",
     "context": "let Ok(event) = decode_inbox(seq, &room, &agent, &source, &occ, &payload) else { continue; }; if delivery::is_timer_event_in(&tx, &event)? { tx.execute( , params![room, agent, seq], ) .map_err(sql)?; } } tx.execute( , params![ INBOX_RENAME_MIGRATION_OWNER, INBOX_INDEX_BACKFILL_KEY, crate::session::unix_epoch_ms() as i64, ], ) .map_err(sql)?; tx.commit().map_err(sql)?; Ok(()) } impl DurableKernelStateStore { pub(crate) fn agent_lifecycle(&self, operation: Operation) -> Result<Outcome, DaemonError> { let step = transition_log::followed_step(&operation); let outcome = self.enqueue_agent_lifecycle(operation)?"
   },

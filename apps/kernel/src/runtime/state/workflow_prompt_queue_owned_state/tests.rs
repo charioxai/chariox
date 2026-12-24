@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::DaemonAppUpperExt as _;
 use std::sync::{Arc, Barrier};
 use tokio::sync::Mutex;
 mod archive_delete;

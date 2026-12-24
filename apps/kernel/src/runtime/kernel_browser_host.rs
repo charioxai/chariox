@@ -163,13 +163,7 @@ impl HostState {
         Ok(())
     }
 }
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-pub(crate) enum KernelBrowserCapability {
-    Browser,
-    Computer,
-}
+pub(crate) use chariox_kernel_base::boundary_types::KernelBrowserCapability;
 
 /// Internal admission bound to one user, agent and retained grant epoch.
 #[derive(Clone)]
@@ -184,29 +178,7 @@ pub(crate) struct KernelBrowserAdmission {
     handoff_reserved: Option<Arc<dyn Fn() -> HandoffTabReservation + Send + Sync>>,
 }
 
-/// The run fence an asynchronous App call retains: it is cancelled when the agent's run ends.
-/// The gate serializes that cancellation with the App submission a commit makes, so ending a run
-/// never overtakes a call that already passed its last check.
-#[derive(Clone)]
-pub(crate) struct AgentRunFence {
-    cancellation: Arc<BrowserCancellation>,
-    gate: Arc<Mutex<()>>,
-}
-impl AgentRunFence {
-    /// Safe in a durable queue budget even while a commit holds the gate.
-    pub(crate) fn cancelled(&self) -> bool {
-        self.cancellation.requested()
-    }
-    /// Runs `call` (the submission) with the run's gate held: the run cannot end between the
-    /// final check and the submission.
-    pub(crate) fn commit<T>(&self, call: impl FnOnce() -> T) -> Result<T, ()> {
-        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        if self.cancelled() {
-            return Err(());
-        }
-        Ok(call())
-    }
-}
+pub(crate) use chariox_kernel_base::boundary_types::AgentRunFence;
 
 impl KernelBrowserAdmission {
     pub(crate) fn agent_id(&self) -> Option<&str> {

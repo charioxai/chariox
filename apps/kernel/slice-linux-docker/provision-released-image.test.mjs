@@ -69,7 +69,7 @@ async function install(root, { descriptor = {}, archive = archiveBytes, withImag
   await mkdir(join(provisionerDirectory, "prebuilt"), { recursive: true })
   await writeFile(join(provisionerDirectory, "prebuilt/.managed-release"), "builder-attested\n")
   await mkdir(join(context, "apps/kernel/src/transport"), { recursive: true })
-  await writeFile(join(context, "apps/kernel/src/transport/relay_peer.rs"), "pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 128;\n")
+  await writeFile(join(context, "apps/kernel/base/src/transport/relay_peer.rs"), "pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 128;\n")
   if (withImage) {
     const image = join(root, "slice-image")
     await mkdir(image, { mode: 0o755 })
@@ -238,7 +238,7 @@ describe("a release bundle's image", { concurrency: 4 }, () => {
     await cp(sliceDirectory, directory, { recursive: true, filter: source => !source.includes("/node_modules") })
     await writeFile(join(directory, "runtime-source-roots.txt"), "apps/kernel/src/transport\n")
     await mkdir(join(context, "apps/kernel/src/transport"), { recursive: true })
-    await writeFile(join(context, "apps/kernel/src/transport/relay_peer.rs"), `pub const RELAY_PEER_PROTOCOL_VERSION: u32 = ${protocol};\n`)
+    await writeFile(join(context, "apps/kernel/base/src/transport/relay_peer.rs"), `pub const RELAY_PEER_PROTOCOL_VERSION: u32 = ${protocol};\n`)
     const image = await writeSliceImageFixture(join(root, "slice-image"), context, "amd64", { archive: archiveBytes, layers, relayPeerProtocolVersion: protocol })
     const descriptor = JSON.parse(await readFile(join(image, "slice-image.json"), "utf8"))
     descriptor.archive.url = `${releaseBase}/v0.1.0/chariox-0.1.0-slice-image-amd64.tar.gz`
@@ -254,7 +254,7 @@ describe("a release bundle's image", { concurrency: 4 }, () => {
     // Exercise the working provisioner, including an uncommitted regression fix.
     for (const name of ["provision-linux-docker-slice.sh", "released-slice-image.py"])
       await cp(join(sliceDirectory, name), join(context, "apps/kernel/slice-linux-docker", name))
-    const protocol = /^pub const RELAY_PEER_PROTOCOL_VERSION: u32 = (\d+);$/m.exec(await readFile(join(context, "apps/kernel/src/transport/relay_peer.rs"), "utf8"))[1]
+    const protocol = /^pub const RELAY_PEER_PROTOCOL_VERSION: u32 = (\d+);$/m.exec(await readFile(join(context, "apps/kernel/base/src/transport/relay_peer.rs"), "utf8"))[1]
     const sliceImage = await writeSliceImageFixture(join(root, "slice-image"), context, "amd64", { archive: archiveBytes, layers, relayPeerProtocolVersion: protocol })
     const executables = join(root, "executables")
     await mkdir(join(executables, "bin"), { recursive: true })

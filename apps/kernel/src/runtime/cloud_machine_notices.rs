@@ -17,13 +17,11 @@ const READ_INTERVAL: Duration = Duration::from_secs(30);
 /// A failed read waits twice as long each time, up to this.
 const MAX_FAILURE_DELAY: Duration = Duration::from_secs(300);
 
-static WAKE: Notify = Notify::const_new();
+use chariox_kernel_base::boundary_helpers::CLOUD_MACHINE_NOTICES_WAKE as WAKE;
 
 /// The kernel's Cloud enrollment changed (linked, re-linked, unlinked): the owner's machines are
 /// read again, or the watcher goes back to waiting when there is no enrollment.
-pub(crate) fn enrollment_changed() {
-    WAKE.notify_one();
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::enrollment_changed;
 
 /// A request through this kernel that can change the owner's machines. Held for the length of the
 /// request; the owner's machines are read after it ends.

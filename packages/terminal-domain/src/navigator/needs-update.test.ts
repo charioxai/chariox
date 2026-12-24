@@ -38,7 +38,7 @@ test("the floor is no newer than the pinned machine and retains its Project cont
 })
 
 test("the floor machine's finished-work shapes are the ones the Room history sends and reads", { skip: !process.env.CHARIOX_OSS_ROOT }, () => {
-  const shapes = join(process.env.CHARIOX_OSS_ROOT!, "apps/kernel/src/local/api/tests/protocol_shapes")
+  const shapes = join(process.env.CHARIOX_OSS_ROOT!, "apps/kernel/base/src/local/api/tests/protocol_shapes")
   const lean = JSON.parse(readFileSync(join(shapes, "lean-room-state-1013.json"), "utf8")) as { protocol_version: number; shapes: Record<string, unknown>[] }
   assert.doesNotThrow(() => requireWebKernelProtocol(lean.protocol_version))
   assert.deepEqual(Object.keys(lean.shapes[0]!), ["ListFinishedRoomWork"])

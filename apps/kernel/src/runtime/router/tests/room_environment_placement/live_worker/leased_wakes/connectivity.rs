@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 // MP-08 / MP-10 / MP-11 G03: a short connection loss is visible without
 // changing the home task, its source, or the worker's lease. A10-S04: a worker
 // the relay reports offline for the grace period ends its turn as failed.

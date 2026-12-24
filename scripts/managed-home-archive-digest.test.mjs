@@ -43,7 +43,7 @@ test("managed digest retains the pinned inode and leaves its caller descriptor o
 
 test("MP-08 MP-11 ordinary preverification uses the descriptor-owned progress supervisor", async () => {
  const {readFile}=await import("node:fs/promises")
- const source=await readFile(new URL("../apps/kernel/src/slice/local_docker/state.rs",import.meta.url),"utf8")
+ const source=await readFile(new URL("../apps/kernel/base/src/slice/local_docker/state.rs",import.meta.url),"utf8")
  const hash=source.slice(source.indexOf("fn file_sha256("),source.indexOf("fn valid_sha256_digest("))
  assert.doesNotMatch(hash,/std::io::copy/)
  assert.match(hash,/home_archive_verify::digest/)

@@ -115,7 +115,7 @@ fn seed_catalog(
             ..Default::default()
         };
         app.provider_catalog_projection_store().update_scoped(
-            &crate::runtime::provider_catalog_control::provider_catalog_cache_key(owner, &request),
+            &crate::boundary_helpers::provider_catalog_cache_key(owner, &request),
             catalog,
         );
     });

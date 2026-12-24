@@ -106,20 +106,7 @@ fn vault_lease_extends(
 
 /// Where the owner's own client leaves the Vault open afterwards: the policy's
 /// lease, and under "ask every time" just the next operation.
-pub(crate) fn owner_client_lease(
-    config: &crate::config::UserCredentialVaultConfig,
-) -> crate::secret::VaultUnlockLease {
-    match config.unlock_policy {
-        CredentialVaultUnlockPolicy::Always => crate::secret::VaultUnlockLease::SingleUse,
-        CredentialVaultUnlockPolicy::KernelInit => crate::secret::VaultUnlockLease::KernelShutdown,
-        CredentialVaultUnlockPolicy::Ttl => crate::secret::VaultUnlockLease::TtlMinutes(
-            config
-                .default_ttl_minutes
-                .min(config.max_ttl_minutes)
-                .max(1),
-        ),
-    }
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::owner_client_lease;
 
 impl KernelRuntimeState {
     /// The kernel owner's own client: a terminal (local token or relay client

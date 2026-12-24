@@ -853,21 +853,7 @@ pub(super) fn catalog_continuation_context(mcp_name: &str) -> Result<String, Dae
 /// The Room-state tools appear for every run in a Room the moment any agent
 /// there waits or gets a sub-agent. A provider that consumes tools/list_changed
 /// sees them in place; only one that cannot (Codex) needs the reload.
-pub(crate) fn arms_catalog_reload(tool: &str, provider: &str) -> bool {
-    if tool == sudo::SUDO_TOOL {
-        return false;
-    }
-    if tool == "chariox.events.cancel_wait" || tool == "chariox.agents.hide_sub_agents" {
-        return !crate::provider::provider_descriptor_for_launch_id(provider).is_some_and(
-            |descriptor| {
-                descriptor
-                    .capabilities
-                    .refreshes_mcp_catalog_by_notification
-            },
-        );
-    }
-    true
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::arms_catalog_reload;
 
 pub(in crate::runtime::state) fn is_catalog_reload_handoff_placeholder(text: &str) -> bool {
     let trimmed = text.trim();

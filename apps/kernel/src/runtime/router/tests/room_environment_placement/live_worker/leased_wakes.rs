@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 // MP-08/MP-09/MP-10/MP-11 A10: home-ordered wakes for leased agents through
 // the real home kernel, real relay and real worker kernel (dev-stub provider).
 use super::*;

@@ -342,7 +342,7 @@ export const DEFAULT_REVIEWED_PREDICATES = Object.freeze([
     id: "MP-07-release-verify-release",
     sourceCommit: PRIOR_REVIEWED_SOURCE_COMMIT,
     sourceTree: PRIOR_REVIEWED_SOURCE_TREE,
-    path: "apps/kernel/src/managed_bootstrap/release.rs",
+    path: "apps/kernel/base/src/managed_bootstrap/release.rs",
     line: 39,
     symbol: "verify_release",
     sourceLine: "pub(super) fn verify_release(",

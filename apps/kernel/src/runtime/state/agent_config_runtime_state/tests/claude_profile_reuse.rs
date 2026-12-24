@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::*;
 use crate::account_profile::{
     ProviderAccountMaterializationState, ProviderAccountMaterializationStatus,

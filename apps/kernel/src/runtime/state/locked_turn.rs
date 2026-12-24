@@ -491,7 +491,7 @@ mod tests {
             "Schedule",
             "Trigger",
         ];
-        let requests = include_str!("../../local/api/types/request.rs");
+        let requests = include_str!("../../../base/src/local/api/types/request.rs");
         let requests = requests
             .split("pub enum LocalDaemonRequest ")
             .nth(1)

@@ -1,3 +1,4 @@
+use crate::app::DaemonAppUpperExt as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

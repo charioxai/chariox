@@ -345,7 +345,7 @@ fn secret_responses() -> Vec<LocalDaemonResponse> {
 // executor produced a response. This is not a claim to execute all operations.
 #[test]
 fn external_response_all_request_variants_protect_secret_replies() {
-    let source = include_str!("../../local/api/types/request.rs");
+    let source = include_str!("../../../base/src/local/api/types/request.rs");
     let names: Vec<_> = source
         .lines()
         .filter_map(|line| {

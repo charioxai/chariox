@@ -12,59 +12,7 @@ const COMPLETED_BROWSER_ACTION_LIMIT: usize = 256;
 type ExecutionKey = (String, String);
 type ExecutionOutcome = Result<Response, String>;
 
-#[derive(Default)]
-pub(crate) struct CancellationSignal {
-    parent: Option<Arc<CancellationSignal>>,
-    authority: Option<Box<dyn Fn() -> bool + Send + Sync>>,
-    requested: AtomicBool,
-    stopped: AtomicBool,
-    accepted: AtomicBool,
-    fenced: AtomicBool,
-}
-
-impl CancellationSignal {
-    pub(crate) fn for_authority(
-        parent: Arc<Self>,
-        authority: impl Fn() -> bool + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            parent: Some(parent),
-            authority: Some(Box::new(authority)),
-            ..Self::default()
-        }
-    }
-    pub(crate) fn request_cancel(&self) {
-        self.requested.store(true, Ordering::Release);
-    }
-    pub(crate) fn requested(&self) -> bool {
-        self.requested.load(Ordering::Acquire)
-            || self
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.requested())
-            || self
-                .authority
-                .as_ref()
-                .is_some_and(|authority| !authority())
-    }
-    pub(super) fn confirm_stop(&self) {
-        self.accepted.store(true, Ordering::Release);
-        self.stopped.store(true, Ordering::Release);
-    }
-    pub(super) fn reject_after_stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-    }
-    pub(super) fn confirm_fence(&self) {
-        self.fenced.store(true, Ordering::Release);
-        self.confirm_stop();
-    }
-    fn fenced(&self) -> bool {
-        self.fenced.load(Ordering::Acquire)
-    }
-    fn accepted(&self) -> bool {
-        self.accepted.load(Ordering::Acquire)
-    }
-}
+pub(crate) use chariox_kernel_base::runtime::browser_controller_wire::CancellationSignal;
 
 struct ExecutionRecord {
     fingerprint: [u8; 32],

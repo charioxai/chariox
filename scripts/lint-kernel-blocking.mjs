@@ -24,7 +24,7 @@
 //  | runtime/state/app_wake_pump_runtime.rs    | run_app_wake_scheduler         | app wake delivery                 |
 //  | runtime/state/provider_output_pump_runtime.rs | run_provider_output_pump_until | provider output into history  |
 //  | runtime/state/disk_pressure.rs            | run_disk_maintenance           | disk pressure scans (own task)    |
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { lockAcrossAwait } from './lib/kernel-lock-across-await.mjs'
 import { loopWaits } from './lib/kernel-loop-waits.mjs'
@@ -43,9 +43,10 @@ const loopFunctions = {
   'apps/kernel/src/runtime/state/provider_output_pump_runtime.rs': ['run_provider_output_pump_until'],
   'apps/kernel/src/runtime/state/disk_pressure.rs': ['run_disk_maintenance'],
 }
+const normalizeVisibility = text => text.replace(/\bpub\([^)]*\)/g, 'pub')
 function domainCall(code, path, match) {
-  const context = code.slice(Math.max(0, match.index - 3000), match.index).replace(/\s+/g, ' ').trim().split(' ').slice(-60).join(' ')
-  return domainCalls.some(site => site.path === path && site.method === match[1] && site.context === context)
+  const context = normalizeVisibility(code.slice(Math.max(0, match.index - 3000), match.index).replace(/\s+/g, ' ').trim().split(' ').slice(-60).join(' '))
+  return domainCalls.some(site => site.path === path && site.method === match[1] && normalizeVisibility(site.context) === context)
 }
 
 export function blockingViolations(source, path) {
@@ -67,7 +68,8 @@ export function blockingViolations(source, path) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  const files = readdirSync('apps/kernel/src', { recursive: true }).filter(path => path.endsWith('.rs')).map(path => `apps/kernel/src/${path}`).sort()
+  const roots = ['apps/kernel/src', 'apps/kernel/base/src'].filter(dir => existsSync(dir))
+  const files = roots.flatMap(dir => readdirSync(dir, { recursive: true }).filter(path => path.endsWith('.rs')).map(path => `${dir}/${path}`)).sort()
   const violations = files.flatMap(path => blockingViolations(readFileSync(path, 'utf8'), path))
   for (const violation of violations) console.error(`${violation.path}:${violation.line}: ${violation.rule}`)
   console.log(`Kernel blocking discipline: ${files.length} files checked, ${violations.length} violations`)

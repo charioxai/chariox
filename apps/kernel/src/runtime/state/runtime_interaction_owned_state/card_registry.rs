@@ -17,88 +17,9 @@ mod sudo_task_approval;
 pub(in crate::runtime::state) use kernel_access::KernelAccessAgentOrigin;
 pub(crate) use live_room_interaction::LiveRoomInteraction;
 
-const ANTIGRAVITY_PERMISSION_ARGS_MAX_CHARS: usize = 600;
-const ANTIGRAVITY_QUESTION_CUSTOM_CHOICE_ID: &str = "other";
-const ANTIGRAVITY_QUESTION_CUSTOM_ANSWER_MAX_CHARS: usize = 4000;
-static ANTIGRAVITY_QUESTION_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Registered native permission card definition for Antigravity ACP requests.
-pub(crate) fn antigravity_native_permission_card(
-    agent_id: &str,
-    provider_title: Option<&str>,
-    tool_name: &str,
-    args_summary: &str,
-    choices: Vec<RuntimeInteractionChoice>,
-    origin: Option<NativeInteractionOrigin>,
-) -> RuntimeInteraction {
-    let title = provider_title
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| "Antigravity permission required".to_string());
-    let message = if args_summary.trim().is_empty() {
-        format!("Antigravity wants to run `{tool_name}`.")
-    } else {
-        let truncated =
-            bounded_display_text(args_summary, ANTIGRAVITY_PERMISSION_ARGS_MAX_CHARS, true);
-        format!("Antigravity wants to run `{tool_name}`:\n{truncated}")
-    };
-    RuntimeInteraction::new(
-        format!("antigravity-permission-{}", unix_epoch_ms()),
-        agent_id,
-        RuntimeInteractionKind::Permission,
-        RuntimeInteractionLevel::Warning,
-        Some(title),
-        message,
-        choices,
-        None,
-        None,
-        None,
-    )
-    .with_native_origin(origin)
-}
-
-/// Registered native input/question card definition for Antigravity ACP user questions.
-/// Kept outside the sudo permission prefix and `Permission` kind so questions are never
-/// auto-resolved as command permissions.
-pub(crate) fn antigravity_native_question_card(
-    agent_id: &str,
-    provider_title: Option<&str>,
-    choices: Vec<RuntimeInteractionChoice>,
-    origin: Option<NativeInteractionOrigin>,
-) -> RuntimeInteraction {
-    let title = provider_title
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| "Antigravity question".to_string());
-    let message = provider_title
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| "Choose an option to continue.".to_string());
-    let seq = ANTIGRAVITY_QUESTION_SEQ.fetch_add(1, Ordering::Relaxed);
-    RuntimeInteraction::new(
-        format!("antigravity-question-{}-{seq}", unix_epoch_ms()),
-        agent_id,
-        RuntimeInteractionKind::Choice,
-        RuntimeInteractionLevel::Info,
-        Some(title),
-        message,
-        choices,
-        Some(RuntimeInteractionCustomChoice::new(
-            ANTIGRAVITY_QUESTION_CUSTOM_CHOICE_ID,
-            "Other",
-            None,
-            Some(1),
-            Some(ANTIGRAVITY_QUESTION_CUSTOM_ANSWER_MAX_CHARS),
-        )),
-        None,
-        None,
-    )
-    .with_card_type("Question")
-    .with_native_origin(origin)
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::{
+    antigravity_native_permission_card, antigravity_native_question_card,
+};
 
 /// Registered kernel-owned App folder-request card definition (`card_action`).
 /// Carries canonical title, Decline + Approve folder path choices, `installation_id`,

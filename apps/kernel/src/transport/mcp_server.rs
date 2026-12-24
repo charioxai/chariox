@@ -31,24 +31,24 @@ mod catalog_stream;
 mod catalog_stream_tests;
 mod handover;
 #[cfg(unix)]
-pub(crate) use handover::write_adopted_tool_call_response;
-pub(crate) use handover::{
+pub use handover::write_adopted_tool_call_response;
+pub use handover::{
     current_mcp_call, ConnectionFdGuard, McpCallContext, McpConnectionHandover,
 };
 mod lean_tools;
 
 #[cfg(test)]
-pub(crate) fn lean_tools_find_spec_for_test() -> crate::transport::runtime_tools::RuntimeToolSpec {
+pub fn lean_tools_find_spec_for_test() -> crate::transport::runtime_tools::RuntimeToolSpec {
     lean_tools::find_spec()
 }
-pub(crate) use lean_tools::LeanLoads;
+pub use lean_tools::LeanLoads;
 mod terminal_pane;
 #[cfg(test)]
-pub(crate) use terminal_pane::test_pause as terminal_pane_test_pause;
+pub use terminal_pane::test_pause as terminal_pane_test_pause;
 mod tool_content;
 mod tool_loading;
 
-pub(crate) fn catalog_changed() {
+pub fn catalog_changed() {
     catalog::changed();
 }
 
@@ -90,7 +90,7 @@ fn with_on_demand_room_listing(
     })
 }
 
-pub(crate) async fn bind_mcp_http_server(
+pub async fn bind_mcp_http_server(
     router: &CommandRouter,
 ) -> Result<TcpListener, DaemonError> {
     let (bind_host, bind_port) = router.runtime_mcp_bind_address();
@@ -124,7 +124,7 @@ pub(crate) async fn bind_mcp_http_server(
     Ok(listener)
 }
 
-pub(crate) async fn run_mcp_http_server_on_listener(
+pub async fn run_mcp_http_server_on_listener(
     router: Arc<CommandRouter>,
     listener: TcpListener,
 ) -> Result<(), DaemonError> {
@@ -467,7 +467,7 @@ async fn handle_json_rpc_request(
 }
 
 #[cfg(test)]
-pub(crate) async fn handle_json_rpc_value(
+pub async fn handle_json_rpc_value(
     router: Arc<CommandRouter>,
     auth_token: &str,
     payload: Value,
@@ -851,7 +851,7 @@ async fn handle_json_rpc_value_with_handover(
 
 // MP-08 / MP-10 / MP-11: exercise both real MCP encodings without widening production visibility.
 #[cfg(test)]
-pub(crate) fn runtime_tool_content_for_test(payload: Value) -> (Vec<Value>, Value) {
+pub fn runtime_tool_content_for_test(payload: Value) -> (Vec<Value>, Value) {
     tool_content::runtime_tool_content(payload)
 }
 

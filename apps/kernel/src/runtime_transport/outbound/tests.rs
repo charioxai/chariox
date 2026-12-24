@@ -139,7 +139,7 @@ fn tainted_body() -> Value {
 #[test]
 fn outbound_generated_every_response_variant_hides_worker_credentials() {
     let names = enum_names(
-        include_str!("../../local/api/types/response.rs"),
+        include_str!("../../../base/src/local/api/types/response.rs"),
         "pub enum LocalDaemonResponse {",
     );
     assert!(names.len() >= 380);
@@ -163,8 +163,8 @@ fn outbound_generated_every_response_variant_hides_worker_credentials() {
 }
 #[test]
 fn outbound_generated_every_event_variant_hides_worker_credentials() {
-    let source = include_str!("../../transport/kernel_protocol.rs");
-    let names = enum_names(source, "pub(crate) enum KernelEvent {");
+    let source = include_str!("../../../base/src/transport/kernel_protocol.rs");
+    let names = enum_names(source, "pub enum KernelEvent {");
     assert!(names.len() >= 21);
     eprintln!("MP-11 generated event variants: {}", names.len());
     let mut delivered = Vec::new();
@@ -315,7 +315,7 @@ fn outbound_projected_browser_artifacts_keep_the_shared_chunk_budget() {
 #[test]
 fn outbound_preserves_kernel_error_codes_and_retries_without_error_payloads() {
     // MP-11: every mapped kernel code, plus explicit admission/cache errors.
-    let source = include_str!("../../transport/kernel_protocol.rs");
+    let source = include_str!("../../../base/src/transport/kernel_protocol.rs");
     let mapped = source
         .split("kernel_error(\"")
         .skip(1)

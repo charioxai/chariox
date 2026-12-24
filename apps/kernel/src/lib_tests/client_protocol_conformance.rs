@@ -220,7 +220,7 @@ fn conformance_evidence() -> BTreeMap<&'static str, BTreeMap<&'static str, Vec<E
                     "version_rules",
                     vec![
                         evidence(
-                            "apps/kernel/src/local/api/types.rs",
+                            "apps/kernel/base/src/local/api/types.rs",
                             &["LOCAL_DAEMON_PROTOCOL_VERSION"],
                         ),
                         evidence(
@@ -659,11 +659,11 @@ fn assert_file_contains(path: &str, markers: &[&str], failures: &mut Vec<String>
 }
 
 fn rust_kernel_event_names() -> BTreeSet<String> {
-    let source = read_repo_file("apps/kernel/src/transport/kernel_protocol.rs");
+    let source = read_repo_file("apps/kernel/base/src/transport/kernel_protocol.rs");
     let function_source = source
-        .split("pub(crate) fn kernel_event_name")
+        .split("pub fn kernel_event_name")
         .nth(1)
-        .and_then(|after_start| after_start.split("pub(crate) fn event_session_id").next())
+        .and_then(|after_start| after_start.split("pub fn event_session_id").next())
         .expect("kernel_event_name function should exist");
     extract_quoted_values_after(function_source, "=> ")
 }

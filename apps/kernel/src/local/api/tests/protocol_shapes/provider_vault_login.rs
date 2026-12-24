@@ -36,7 +36,7 @@ fn vault_login_1000_shapes_are_pinned() {
         provider: "claude".into(),
         profile_id: "work".into(),
     };
-    let login = crate::provider_vault_login::seal(
+    let login = crate::provider_vault_login::seal_with_issued_at(
         &source.relay_private_key,
         &target.relay_public_key,
         &binding,
@@ -50,6 +50,7 @@ fn vault_login_1000_shapes_are_pinned() {
             is_default: false,
         },
         "sk-ant-oat01-SHAPE-ONLY",
+        None,
     )
     .unwrap();
     let value = serde_json::to_value(&login).unwrap();

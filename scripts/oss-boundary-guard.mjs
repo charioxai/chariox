@@ -97,7 +97,7 @@ function productText(path, text) {
   if (!path.endsWith('.rs')) return text
   let out = ''
   let cursor = 0
-  const attribute = /^#\[cfg\(test\)\]/gm
+  const attribute = /^#\[\s*cfg\(\s*(?:test|feature\s*=\s*"test-support"|any\(\s*(?:test\s*,\s*feature\s*=\s*"test-support"|feature\s*=\s*"test-support"\s*,\s*test)\s*\))\s*\)\s*\]/gm
   for (let hit = attribute.exec(text); hit; hit = attribute.exec(text)) {
     if (hit.index < cursor) continue
     const end = itemEnd(text, hit.index + hit[0].length)
@@ -162,7 +162,7 @@ export function vocabularyFindings(path, text) {
   return patternFindings(path, text, [
     ...VOCABULARY_PATTERNS,
     ...(path.startsWith(NEUTRAL_DEPLOY_ROOT) ? NEUTRAL_DEPLOY_PATTERNS : []),
-    ...(path.startsWith('apps/kernel/src/managed_bootstrap/') ? [ENROLLMENT_AUTHORITY_POLICY] : []),
+    ...(path.startsWith('apps/kernel/src/managed_bootstrap/') || path.startsWith('apps/kernel/base/src/managed_bootstrap/') ? [ENROLLMENT_AUTHORITY_POLICY] : []),
   ])
 }
 
@@ -171,7 +171,7 @@ const isProductPath = path => !SELF_FILES.has(path) && !EXEMPT_PATH.test(path)
 export const isCheckedPath = (path, allowedFiles = new Set()) => isProductPath(path) && !allowedFiles.has(path)
 
 const PATH_SCAN_ROOTS = [
-  'apps/kernel/src/', 'apps/cli/src/', 'apps/cli/scripts/', 'packages/kernel-client/src/', 'apps/relay/src/',
+  'apps/kernel/src/', 'apps/kernel/base/src/', 'apps/cli/src/', 'apps/cli/scripts/', 'packages/kernel-client/src/', 'apps/relay/src/',
   'apps/server/', 'apps/setup/', 'deploy/', 'docker/', 'packages/aegs-sdk/src/', 'scripts/',
 ]
 const PATH_SCAN_EXTENSION = /\.(?:rs|tsx?|mjs|cjs|js|sh)$|(?:^|\/)Dockerfile[^/]*$/
@@ -204,8 +204,8 @@ export function enumVariants(text, name) {
 
 const CLOUD_SHAPED_REQUEST = /Cloud|Managed|Disposable|Reimage|AutoStop|Rent|Billing|Hosted|Price|Image/
 const REQUEST_ENUMS = [
-  ['apps/kernel/src/local/api/types/request.rs', 'LocalDaemonRequest'],
-  ['apps/kernel/src/local/api/types/control_plane.rs', 'ControlPlaneRequest'],
+  [['apps/kernel/base/src/local/api/types/request.rs', 'apps/kernel/src/local/api/types/request.rs'], 'LocalDaemonRequest'],
+  [['apps/kernel/base/src/local/api/types/control_plane.rs', 'apps/kernel/src/local/api/types/control_plane.rs'], 'ControlPlaneRequest'],
 ]
 const CLIENT_BUILDER_FILE = /^packages\/kernel-client\/src\/ipc-(?:managed|disposable|cloud)-[^/]*\.ts$/
 const REQUEST_REASON = /^(?:generic seam: |Cloud-only, deleted by ).{8,}/
@@ -313,8 +313,8 @@ function controlPlanePathProblems(root, files) {
 function requestProblems(root, files) {
   const entries = readAllowlist(root, 'control-plane-requests.allow.json')
   const present = new Set()
-  for (const [path, name] of REQUEST_ENUMS) {
-    const text = readText(root, path)
+  for (const [paths, name] of REQUEST_ENUMS) {
+    const text = paths.map(path => readText(root, path)).find(t => t !== null) ?? null
     if (text !== null) enumVariants(text, name).filter(v => CLOUD_SHAPED_REQUEST.test(v)).forEach(v => present.add(`${name}::${v}`))
   }
   files.filter(f => CLIENT_BUILDER_FILE.test(f) && isProductPath(f)).forEach(f => present.add(f))

@@ -1,6 +1,6 @@
 pub(crate) mod action_facts;
-pub(crate) mod aegs_network_policy;
-pub(crate) mod agent_account_admission;
+pub(crate) use chariox_kernel_base::runtime::aegs_network_policy;
+pub(crate) use chariox_kernel_base::runtime::agent_account_admission;
 pub mod agent_actor;
 pub(crate) mod agent_control_executor;
 pub(crate) mod agent_machine_install;
@@ -41,14 +41,14 @@ pub(crate) mod app_http;
 pub(crate) mod app_install_control;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_lifecycle;
-pub(crate) mod app_lock;
+pub(crate) use chariox_kernel_base::runtime::app_lock;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_log_broker;
 pub(crate) mod app_memory_pressure;
 pub(crate) mod app_oauth;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_on_demand;
-pub(crate) mod app_operation_budget;
+pub(crate) use chariox_kernel_base::runtime::app_operation_budget;
 mod app_package_preparation;
 mod app_package_upload_control;
 pub(crate) mod app_publisher_control;
@@ -68,56 +68,86 @@ mod app_validation_broker;
 pub(crate) mod app_view_authority;
 pub(crate) mod app_views;
 pub(crate) mod app_wake_pump;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-pub(crate) mod app_worker;
+#[cfg(all(not(test), any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+pub(crate) use chariox_kernel_base::runtime::app_worker;
+#[cfg(all(test, any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+pub mod app_worker {
+    pub use chariox_kernel_base::runtime::app_worker::*;
+    mod tests;
+    pub mod startup {
+        pub use chariox_kernel_base::runtime::app_worker::startup::*;
+        mod tests;
+    }
+}
 mod app_workspace_broker;
 pub(crate) mod assistant_view;
-pub(crate) mod bounded_process;
-pub(crate) mod browser_artifact;
-pub(crate) mod browser_controller_action;
-pub(crate) mod browser_controller_compatibility;
-pub(crate) mod browser_controller_event;
-pub(crate) mod browser_controller_file_transfer;
-pub(crate) mod browser_controller_history;
-pub(crate) mod browser_controller_permission;
+#[cfg(not(test))]
+pub(crate) use chariox_kernel_base::runtime::bounded_process;
+#[cfg(test)]
+pub mod bounded_process {
+    pub use chariox_kernel_base::runtime::bounded_process::*;
+    mod progress_tests;
+}
+pub(crate) use chariox_kernel_base::runtime::browser_artifact;
+pub(crate) use chariox_kernel_base::runtime::browser_controller_action;
+pub(crate) use chariox_kernel_base::runtime::browser_controller_compatibility;
+pub(crate) use chariox_kernel_base::runtime::browser_controller_event;
+pub(crate) use chariox_kernel_base::runtime::browser_controller_file_transfer;
+pub(crate) use chariox_kernel_base::runtime::browser_controller_history;
+pub(crate) use chariox_kernel_base::runtime::browser_controller_permission;
 pub(crate) mod browser_controller_process;
-pub(crate) mod browser_controller_snapshot;
-pub(crate) mod browser_controller_tab;
+pub(crate) use chariox_kernel_base::runtime::browser_controller_snapshot;
+pub(crate) use chariox_kernel_base::runtime::browser_controller_tab;
 pub(crate) mod browser_import_admission;
-pub(crate) mod browser_import_payload;
+pub(crate) use chariox_kernel_base::runtime::browser_import_payload;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod builtin_apps;
 pub mod capability_executor;
 pub(crate) mod capability_registry;
 pub(crate) mod card_action;
-pub(crate) mod checked_lock;
-pub(crate) mod child_shutdown;
+pub(crate) use chariox_kernel_base::runtime::checked_lock;
+pub(crate) use chariox_kernel_base::runtime::child_shutdown;
 mod claude_setup_token_login;
 pub mod client_app_view_confirm;
 pub mod client_app_view_vault;
 mod client_catalog_revisions;
-pub(crate) mod cloud_api_client;
+#[cfg(not(test))]
+pub(crate) use chariox_kernel_base::runtime::cloud_api_client;
+#[cfg(test)]
+pub mod cloud_api_client {
+    pub use chariox_kernel_base::runtime::cloud_api_client::*;
+    pub mod account_client_token {
+        pub use chariox_kernel_base::runtime::cloud_api_client::account_client_token::*;
+        mod tests;
+    }
+}
 pub(crate) mod cloud_machine_notices;
 pub(crate) mod cloud_machine_rebind;
 mod cloud_relay_authorization;
 pub(crate) mod cloud_relay_connection_executor;
-pub(crate) mod cloud_relay_control;
+pub(crate) use chariox_kernel_base::runtime::cloud_relay_control;
 pub(crate) mod cloud_relay_executor;
 pub(crate) mod cloud_relay_login_executor;
 mod cloud_relay_logout;
 pub(crate) mod cloud_relay_profile_store;
-pub mod command;
-pub(crate) mod command_latency;
+#[cfg(not(test))]
+pub use chariox_kernel_base::runtime::command;
+#[cfg(test)]
+pub mod command {
+    pub use chariox_kernel_base::runtime::command::*;
+    mod tests;
+}
+pub(crate) use chariox_kernel_base::runtime::command_latency;
 pub(crate) mod command_response_refresh;
 pub(crate) mod computer_input_action;
 pub(crate) mod computer_input_execution;
-pub mod containment;
+pub use chariox_kernel_base::runtime::containment;
 pub(crate) mod control_plane;
-pub mod cpu_attribution;
+pub use chariox_kernel_base::runtime::cpu_attribution;
 pub(crate) mod credential_enrollment_control;
 pub(crate) mod daemon_health_projection;
 pub(crate) mod debug_bundle_control;
-pub mod disk_usage;
+pub use chariox_kernel_base::runtime::disk_usage;
 pub(crate) mod event_catalog_control;
 pub mod event_log;
 pub(crate) mod external_provider_session_control;
@@ -133,42 +163,48 @@ mod kernel_browser_assets;
 mod kernel_browser_display_gate;
 pub(crate) mod kernel_browser_features;
 pub(crate) mod kernel_browser_host;
-pub(crate) mod kernel_files;
+pub(crate) use chariox_kernel_base::runtime::kernel_files;
 pub(crate) mod kernel_lifecycle_executor;
-pub(crate) mod kernel_presence;
+pub(crate) use chariox_kernel_base::runtime::kernel_presence;
 pub(crate) mod kernel_process_identity;
 pub(crate) mod kernel_runtime_role_policy;
-pub(crate) mod kernel_trash;
+pub(crate) use chariox_kernel_base::runtime::kernel_trash;
 pub(crate) mod kernel_wedge_watchdog;
-pub(crate) mod machine_presence;
+pub(crate) use chariox_kernel_base::runtime::machine_presence;
 pub(crate) mod managed_bootstrap_observation_control;
 pub(crate) mod managed_context_outbound_control;
 pub(crate) mod managed_context_target_control;
 pub(crate) mod managed_kernel_activity;
 pub(crate) mod managed_kernel_quiescence;
 pub(crate) mod metaagent_command_registry;
-pub(crate) mod metaagent_event;
+pub(crate) use chariox_kernel_base::runtime::metaagent_event;
 pub(crate) mod metaagent_event_control;
 pub(crate) mod metaagent_guides;
-pub(crate) mod metaagent_trace;
+pub(crate) use chariox_kernel_base::runtime::metaagent_trace;
 pub(crate) mod native_interaction_bridge;
 pub(crate) mod notes;
 mod opencode_console_login;
-pub(crate) mod owned_process_signals;
+pub(crate) use chariox_kernel_base::runtime::owned_process_signals;
 pub(crate) mod pairing_invite_executor;
 pub(crate) mod pane_feed;
 pub(crate) mod pane_feed_stripes;
 pub(crate) mod path_in_use;
-pub(crate) mod perf_timing;
+pub(crate) use chariox_kernel_base::runtime::perf_timing;
 pub(crate) mod person_inbox;
 mod phone_let_in;
 #[cfg(any(target_os = "linux", test))]
-pub(crate) mod proc_file;
-pub mod process_health;
-pub(crate) mod process_resources;
-pub mod projection;
+pub(crate) use chariox_kernel_base::runtime::proc_file;
+#[cfg(not(test))]
+pub use chariox_kernel_base::runtime::process_health;
+#[cfg(test)]
+pub mod process_health {
+    pub use chariox_kernel_base::runtime::process_health::*;
+    mod tests;
+}
+pub(crate) use chariox_kernel_base::runtime::process_resources;
+pub use chariox_kernel_base::runtime::projection;
 pub(crate) mod prompt_settings_executor;
-pub mod prompt_state;
+pub use chariox_kernel_base::runtime::prompt_state;
 pub(crate) mod provider_account_control;
 pub(crate) mod provider_account_portability;
 pub(crate) mod provider_auth_control;
@@ -196,7 +232,7 @@ pub(crate) mod room_tab_outline;
 pub mod router;
 pub(crate) mod runtime_lane_cleanup;
 pub(crate) mod runtime_mcp_proxy_dispatcher;
-pub(crate) mod runtime_tool_catalog;
+pub(crate) use chariox_kernel_base::runtime::runtime_tool_catalog;
 pub(crate) mod semantic_recall_utility;
 pub mod session_actor;
 pub(crate) mod session_collaboration_executor;
@@ -205,14 +241,14 @@ pub(crate) mod session_projection_refresh;
 pub(crate) mod session_read_control;
 mod shell_notifications;
 pub(crate) mod slice_command_executor;
-pub(crate) mod stall_watchdog;
+pub(crate) use chariox_kernel_base::runtime::stall_watchdog;
 pub(crate) mod start_gate;
 pub(crate) mod state;
 pub(crate) mod store;
 pub(crate) mod terminal_command_catalog;
 pub mod terminal_output_executor;
-pub(crate) mod terminal_pairings;
-pub(crate) mod ui_surface;
+pub(crate) use chariox_kernel_base::runtime::terminal_pairings;
+pub(crate) use chariox_kernel_base::runtime::ui_surface;
 pub(crate) mod usage_alerts;
 pub(crate) mod user_config_executor;
 pub(crate) mod user_config_policy;
@@ -220,31 +256,40 @@ pub mod workflow_actor;
 pub(crate) mod workflow_projection;
 pub(crate) mod workspace_command_executor;
 pub(crate) mod workspace_commit_message_utility;
-pub mod workspace_coordinator;
+pub use chariox_kernel_base::runtime::workspace_coordinator;
 pub(crate) mod workspace_git_actions;
 pub(crate) mod workspace_git_changes;
-pub(crate) mod workspace_git_common;
+pub(crate) use chariox_kernel_base::runtime::workspace_git_common;
 pub(crate) mod workspace_git_overview;
-pub mod workspace_identity_monitor;
+pub use chariox_kernel_base::runtime::workspace_identity_monitor;
 pub(crate) mod workspace_repo_files;
-pub(crate) mod workspace_search;
-pub(crate) mod workspace_worktrees;
+pub(crate) use chariox_kernel_base::runtime::workspace_search;
+pub(crate) use chariox_kernel_base::runtime::workspace_worktrees;
 
-pub(crate) mod kernel_access;
+#[cfg(not(test))]
+pub(crate) use chariox_kernel_base::runtime::kernel_access;
+#[cfg(test)]
+pub mod kernel_access {
+    pub use chariox_kernel_base::runtime::kernel_access::*;
+    pub mod requester {
+        pub use chariox_kernel_base::runtime::kernel_access::requester::*;
+        mod tests;
+    }
+}
 pub(crate) mod kernel_gateway;
 
 pub(crate) mod relay_issuer;
-pub(crate) mod relay_peer_authority;
+pub(crate) use chariox_kernel_base::runtime::relay_peer_authority;
 pub(crate) mod self_host_terminal_grants;
 
 pub(crate) mod room_tool_admission;
 
 pub mod client_app_view_handoff;
 mod client_app_views;
-pub(crate) mod room_dispatch_registration;
+pub(crate) use chariox_kernel_base::runtime::room_dispatch_registration;
 mod user_app_views;
 
 pub(crate) mod account_join;
 pub(crate) mod own_machine_enrollment;
 
-pub mod request_metrics;
+pub use chariox_kernel_base::runtime::request_metrics;

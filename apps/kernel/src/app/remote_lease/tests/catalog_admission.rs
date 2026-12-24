@@ -1,4 +1,8 @@
 use super::*;
+use crate::app::DaemonApp;
+use crate::error::DaemonError;
+use crate::execution_lease::LeasedAgent;
+use crate::provider::ProviderRunState;
 use crate::extension::{
     ExtensionAuthority, ExtensionDefinitionOrigin, ExtensionExecutionLocation, ExtensionKind,
     RemoteExtensionManifest, RemoteExtensionTool,

@@ -9,7 +9,7 @@ use serde_json::json;
 #[path = "support/real_kernel.rs"]
 mod real_kernel;
 #[allow(dead_code)]
-#[path = "../src/test_temp_dir.rs"]
+#[path = "../base/src/test_temp_dir.rs"]
 mod test_temp_dir;
 use real_kernel::{connect, create_session, request, Socket};
 

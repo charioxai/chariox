@@ -4,7 +4,7 @@ import { makeRepo } from '../lib/check-fixture.mjs'
 import check from './agent-tools-on-demand.mjs'
 
 const LIST = 'apps/kernel/agent_upfront_tools.json'
-const LOADER = 'apps/kernel/src/transport/mcp_server/tool_loading.rs'
+const LOADER = 'apps/kernel/base/src/transport/mcp_server/tool_loading.rs'
 const lists = agent => `${JSON.stringify({ claude: { agent }, opencode: { agent: ['chariox.agents.run'] } }, null, 2)}\n`
 const base = () => ({ [LIST]: lists(['chariox.agents.run', 'chariox.events.inbox']), [LOADER]: 'include_str!("../../../agent_upfront_tools.json")\n' })
 
@@ -57,5 +57,19 @@ test('"deferred-by-provider" is a shrink from "*" and from a list; the way back 
   const red = r.run(check.name, { base: deferred })
   assert.equal(red.status, 1)
   assert.match(red.text, /codex\.agent gains chariox\.vault\.use_env/)
+  r.dispose()
+})
+
+test('works with tool_loading.rs in upper apps/kernel/src and flags anthropic/alwaysLoad in lower apps/kernel/base/src', () => {
+  const upperLoader = 'apps/kernel/src/transport/mcp_server/tool_loading.rs'
+  const r = makeRepo({
+    [LIST]: lists(['chariox.agents.run']),
+    [upperLoader]: 'include_str!("../../../agent_upfront_tools.json")\n',
+  })
+  assert.equal(r.run(check.name).status, 0)
+  r.write('apps/kernel/base/src/app/rogue.rs', 'const K: &str = "anthropic/alwaysLoad";\n')
+  const red = r.run(check.name)
+  assert.equal(red.status, 1)
+  assert.match(red.text, /base\/src\/app\/rogue\.rs:1: marks a tool load-upfront outside tool_loading\.rs/)
   r.dispose()
 })

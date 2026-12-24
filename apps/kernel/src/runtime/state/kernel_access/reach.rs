@@ -9,7 +9,7 @@ use super::*;
 
 /// A reach caller's id: this prefix plus its provider run id (or `job:<exec_id>` for
 /// a locally opened owner Room background job).
-pub(crate) const REACH_PREFIX: &str = "reach:";
+pub(crate) use chariox_kernel_base::boundary_constants::REACH_PREFIX;
 pub(crate) const JOB_REACH_PREFIX: &str = "job:";
 
 /// The kernel owner's own gateway grant, for what a person asks their kernel to do on

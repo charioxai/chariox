@@ -124,7 +124,7 @@ fn daemon_run_starts_discovery_but_not_attached_transcript_observation() {
     )
     .expect("source should be readable");
     let run_start = source
-        .find("pub async fn run(self) -> Result<(), DaemonError>")
+        .find("async fn run_inner(")
         .expect("daemon run should exist");
     let run_source = &source[run_start..];
 

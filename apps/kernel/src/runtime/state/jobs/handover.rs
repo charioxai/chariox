@@ -3,7 +3,7 @@ use super::execute::{Output, OutputCheckpoint};
 use super::*;
 use crate::room_exec::{FrozenJobExec, JobExecBuffer, JobExecHandover};
 use serde::{Deserialize, Serialize};
-use std::os::fd::{FromRawFd as _, OwnedFd};
+use std::os::fd::FromRawFd as _;
 use tokio::sync::Notify;
 
 impl KernelRuntimeState {
@@ -164,60 +164,19 @@ struct JobState {
     progress: JobProgress,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct JobHandover {
-    job: String,
-    wake: String,
-    exec: Option<JobExecHandover>,
-    state_fd: i32,
-    log_fd: i32,
+pub(crate) use chariox_kernel_base::boundary_types::JobHandover;
+
+pub(super) trait JobHandoverExt {
+    fn matches(&self, record: &Record) -> bool;
+    fn restore(
+        self,
+        runtime: &KernelRuntimeState,
+        record: &Record,
+    ) -> Result<(Output, JobProgress), DaemonError>;
 }
 
-impl JobHandover {
-    pub(crate) fn new(
-        job: String,
-        wake: String,
-        exec: Option<JobExecHandover>,
-        state_fd: i32,
-        log_fd: i32,
-    ) -> Self {
-        Self {
-            job,
-            wake,
-            exec,
-            state_fd,
-            log_fd,
-        }
-    }
-
-    pub(crate) fn id(&self) -> &str {
-        &self.job
-    }
-
-    pub(crate) fn wake_id(&self) -> &str {
-        &self.wake
-    }
-
-    pub(crate) fn pid(&self) -> Option<u32> {
-        self.exec.as_ref().and_then(JobExecHandover::pid)
-    }
-
-    pub(crate) fn fds(&self) -> impl Iterator<Item = i32> + '_ {
-        [self.state_fd, self.log_fd]
-            .into_iter()
-            .chain(self.exec.iter().flat_map(JobExecHandover::fds))
-    }
-
-    pub(crate) fn discard(self) {
-        // The previous program named both sets of descriptors for this job alone.
-        drop(unsafe { OwnedFd::from_raw_fd(self.state_fd) });
-        drop(unsafe { OwnedFd::from_raw_fd(self.log_fd) });
-        if let Some(exec) = self.exec {
-            exec.discard();
-        }
-    }
-
-    pub(super) fn matches(&self, record: &Record) -> bool {
+impl JobHandoverExt for JobHandover {
+    fn matches(&self, record: &Record) -> bool {
         self.wake == record.wake_id
             && record.result.is_none()
             && match &self.exec {
@@ -232,7 +191,7 @@ impl JobHandover {
             }
     }
 
-    pub(super) fn restore(
+    fn restore(
         self,
         runtime: &KernelRuntimeState,
         record: &Record,

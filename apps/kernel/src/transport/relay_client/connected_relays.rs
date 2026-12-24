@@ -117,6 +117,157 @@ impl ConnectedRelays {
     }
 }
 
+pub(crate) fn relay_peer_port_for_state(
+    primary: SharedRelayClientState,
+) -> Arc<dyn crate::transport::relay_ports::RelayPeerPort> {
+    Arc::new(ConnectedRelays {
+        primary,
+        slice_private: Arc::default(),
+    })
+}
+
+impl crate::transport::relay_ports::RelayPeerPort for ConnectedRelays {
+    fn is_connected(&self) -> crate::transport::relay_ports::RelayFuture<'_, bool> {
+        Box::pin(async move { self.primary.read().await.connected() })
+    }
+
+    fn send_to_known_kernel<'a>(
+        &'a self,
+        config: &'a crate::config::DaemonConfig,
+        target: chariox_relay::protocol::ClientTarget,
+        target_public_key: &'a str,
+        request: RelayPeerRequest,
+    ) -> crate::transport::relay_ports::RelayFuture<
+        'a,
+        Result<crate::transport::relay_peer::RelayPeerResponse, DaemonError>,
+    > {
+        Box::pin(super::send_peer_request_to_known_kernel_via_relay(
+            config,
+            &self.primary,
+            target,
+            target_public_key,
+            request,
+        ))
+    }
+
+    fn discover_paired_worker<'a>(
+        &'a self,
+        config: &'a crate::config::DaemonConfig,
+        kernel_ref: &'a str,
+    ) -> crate::transport::relay_ports::RelayFuture<
+        'a,
+        Result<Option<chariox_relay::protocol::RelayKernelPresence>, DaemonError>,
+    > {
+        Box::pin(super::discover_paired_worker(
+            config,
+            &self.primary,
+            kernel_ref,
+        ))
+    }
+
+    fn send_via_connected_relay_authorized<'a>(
+        &'a self,
+        config: &'a crate::config::DaemonConfig,
+        target: chariox_relay::protocol::ClientTarget,
+        request: RelayPeerRequest,
+        timeout: Duration,
+        authorize: &'a (dyn Fn() -> Result<(), DaemonError> + Send + Sync),
+    ) -> crate::transport::relay_ports::RelayFuture<
+        'a,
+        Result<crate::transport::relay_peer::RelayPeerResponse, DaemonError>,
+    > {
+        Box::pin(super::send_peer_request_via_connected_relay_authorized(
+            config,
+            &self.primary,
+            target,
+            request,
+            timeout,
+            authorize,
+        ))
+    }
+
+    fn send_via_temporary_connection_authorized<'a>(
+        &'a self,
+        config: &'a crate::config::DaemonConfig,
+        target: chariox_relay::protocol::ClientTarget,
+        request: RelayPeerRequest,
+        timeout: Duration,
+        authorize: &'a (dyn Fn() -> Result<(), DaemonError> + Send + Sync),
+    ) -> crate::transport::relay_ports::RelayFuture<
+        'a,
+        Result<crate::transport::relay_peer::RelayPeerResponse, DaemonError>,
+    > {
+        Box::pin(send_peer_request_via_temporary_connection_authorized(
+            config, target, request, timeout, authorize,
+        ))
+    }
+
+    fn send_via_temporary_connection<'a>(
+        &'a self,
+        config: &'a crate::config::DaemonConfig,
+        target: chariox_relay::protocol::ClientTarget,
+        request: RelayPeerRequest,
+    ) -> crate::transport::relay_ports::RelayFuture<
+        'a,
+        Result<crate::transport::relay_peer::RelayPeerResponse, DaemonError>,
+    > {
+        Box::pin(super::send_peer_request_via_temporary_connection(
+            config, target, request,
+        ))
+    }
+
+    fn send_leased_worker_request_authorized<'a>(
+        &'a self,
+        config: &'a crate::config::DaemonConfig,
+        target: chariox_relay::protocol::ClientTarget,
+        request: RelayPeerRequest,
+        timeout: Duration,
+        authorize: &'a (dyn Fn() -> Result<(), DaemonError> + Send + Sync),
+    ) -> crate::transport::relay_ports::RelayFuture<
+        'a,
+        Result<crate::transport::relay_peer::RelayPeerResponse, DaemonError>,
+    > {
+        Box::pin(async move {
+            self.enqueue_leased_worker_request_authorized(
+                config, target, request, timeout, authorize,
+            )
+            .await?
+            .await_response()
+            .await
+        })
+    }
+
+    fn direct_worker<'a>(
+        &'a self,
+        kernel_ref: &'a str,
+    ) -> crate::transport::relay_ports::RelayFuture<
+        'a,
+        Option<chariox_relay::protocol::RelayKernelPresence>,
+    > {
+        Box::pin(async move { self.primary.read().await.direct_worker(kernel_ref) })
+    }
+
+    fn claim_connected_peer_public_key<'a>(
+        &'a self,
+        relay_url: &'a str,
+        kernel_id: &'a str,
+        public_key: &'a str,
+    ) -> crate::transport::relay_ports::RelayFuture<'a, bool> {
+        Box::pin(async move {
+            let mut state = self.primary.write().await;
+            if state.connected() && state.connected_relay_url().as_deref() == Some(relay_url) {
+                state.claim_peer_public_key(kernel_id, public_key)
+            } else {
+                true
+            }
+        })
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 /// A worker on the other end of a home's connected relay connection: the
 /// home holds its peer key, and requests leave over the encrypted wire.
 #[cfg(test)]

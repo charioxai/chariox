@@ -148,7 +148,7 @@ impl AgentCliKernel {
                 &room.workspace,
                 &argv,
                 &crate::local::JobNeeds::default(),
-                Some(state.clone()),
+                Some(std::sync::Arc::new(state.clone())),
                 started_by.map(|(agent, _)| agent.to_string()),
                 started_by.map(|(_, run)| run.to_string()),
                 Some(input.into_bytes()),

@@ -2,6 +2,7 @@
 //! substitute, and the next turn starts on the agent's configured profile.
 
 use super::*;
+use crate::app::DaemonAppUpperExt as _;
 use crate::provider::{ProviderRunState, ProviderRunTermination, TurnSubstitute};
 
 // The deterministic dev-stub provider launches a local `cat` process, so the

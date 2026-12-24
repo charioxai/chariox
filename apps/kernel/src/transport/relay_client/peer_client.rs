@@ -71,6 +71,10 @@ impl RelayPeerResponseWaiter {
         Self::new(std::future::ready(Ok(response)))
     }
 
+    pub(crate) async fn await_response(self) -> Result<RelayPeerResponse, DaemonError> {
+        self.response.await
+    }
+
     fn with_authority(
         mut self,
         authority: crate::runtime::relay_peer_authority::RelayPeerAuthority,
@@ -267,15 +271,7 @@ pub async fn send_peer_request_to_known_kernel_via_relay(
 /// The other kernel answered, but in a form this one cannot read: another release's wire.
 /// Asking again gets the same answer. Both operations name the decode of an authenticated
 /// peer payload; a relay frame that cannot be read names no peer and stays a link error.
-pub(crate) fn peer_reply_unreadable(error: &DaemonError) -> bool {
-    matches!(
-        error,
-        DaemonError::LocalTransport {
-            operation: "decode relay peer response" | "decode temporary relay peer response",
-            ..
-        }
-    )
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::peer_reply_unreadable;
 
 pub(crate) fn relay_peer_response_timed_out(response_timeout: Option<Duration>) -> DaemonError {
     DaemonError::LocalTransport {
@@ -293,7 +289,7 @@ fn relay_peer_response_timeout_message(response_timeout: Option<Duration>) -> St
     )
 }
 
-pub(crate) const RELAY_PEER_RESPONSE_TIMED_OUT: &str = "timed out waiting for relay peer response";
+pub(crate) use chariox_kernel_base::boundary_constants::RELAY_PEER_RESPONSE_TIMED_OUT;
 
 pub(crate) async fn send_peer_request_to_known_kernel_via_relay_with_timeout(
     config: &crate::config::DaemonConfig,
@@ -312,7 +308,7 @@ pub(crate) async fn send_peer_request_to_known_kernel_via_relay_with_timeout(
         response_timeout,
     )
     .await?
-    .wait()
+    .await_response()
     .await
 }
 

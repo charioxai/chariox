@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::*;
 use chariox_relay::protocol::RelayEnvelope;
 use tokio::sync::mpsc;

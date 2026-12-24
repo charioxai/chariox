@@ -29,12 +29,12 @@ struct Catalog {
 /// first connection nor its open notification stream may wait for it. A
 /// change to a run's listing wakes its streams; a change outside the sudo
 /// tools also arms the run's reload or continuation.
-pub(super) struct CatalogMonitor {
+pub struct CatalogMonitor {
     catalogs: std::sync::Mutex<std::collections::BTreeMap<String, Catalog>>,
 }
 
 impl CatalogMonitor {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             catalogs: Default::default(),
         }
@@ -43,7 +43,7 @@ impl CatalogMonitor {
     /// Refreshes once at start, again after every change hint (hints that
     /// arrive during a refresh are folded into the next one) and at least
     /// every `UNHINTED_REFRESH`.
-    pub(super) async fn watch(self: Arc<Self>, router: Arc<CommandRouter>) -> Infallible {
+    pub async fn watch(self: Arc<Self>, router: Arc<CommandRouter>) -> Infallible {
         let mut changes = changes().subscribe();
         loop {
             let (monitor, router) = (Arc::clone(&self), Arc::clone(&router));
@@ -58,7 +58,7 @@ impl CatalogMonitor {
 
     /// Records a run's catalog before opening its notification stream, so a
     /// change between that listing and the next refresh is not missed.
-    pub(super) async fn seed(self: &Arc<Self>, router: &Arc<CommandRouter>, token: &str) {
+    pub async fn seed(self: &Arc<Self>, router: &Arc<CommandRouter>, token: &str) {
         if self.lock().contains_key(token) {
             return;
         }
@@ -88,7 +88,7 @@ impl CatalogMonitor {
     /// Only this refresh replaces a known run's catalog; a run seeded while it
     /// computed keeps the catalog its stream opened with. Returns
     /// how many runs it armed a reload for.
-    pub(super) fn refresh(&self, router: &CommandRouter) -> usize {
+    pub fn refresh(&self, router: &CommandRouter) -> usize {
         let known = self.lock().keys().cloned().collect::<BTreeSet<_>>();
         let next = router
             .runtime_tool_catalog_auth_tokens()
@@ -162,27 +162,26 @@ fn reload_view<'a>(
 ) -> impl Iterator<Item = &'a (String, String, Value)> {
     listing
         .iter()
-        .filter(move |tool| crate::runtime::state::arms_catalog_reload(&tool.0, provider))
+        .filter(move |tool| chariox_kernel_base::boundary_helpers::arms_catalog_reload(&tool.0, provider))
 }
 
 fn changes() -> &'static broadcast::Sender<()> {
-    static CHANGES: OnceLock<broadcast::Sender<()>> = OnceLock::new();
-    CHANGES.get_or_init(|| broadcast::channel(64).0)
+    chariox_kernel_base::boundary_stores::mcp_catalog_changes()
 }
 
-pub(super) fn changed() {
+pub fn changed() {
     let _ = changes().send(());
 }
 
 /// This token's listing, computed off the async runtime.
-pub(super) async fn listing(router: &Arc<CommandRouter>, token: &str) -> Option<Listing> {
+pub async fn listing(router: &Arc<CommandRouter>, token: &str) -> Option<Listing> {
     let (router, token) = (Arc::clone(router), token.to_owned());
     tokio::task::spawn_blocking(move || router.runtime_catalog_listing(&token))
         .await
         .ok()
 }
 
-pub(super) async fn listing_with_granted(
+pub async fn listing_with_granted(
     router: &Arc<CommandRouter>,
     token: &str,
 ) -> Option<(Listing, BTreeSet<String>)> {
@@ -200,7 +199,7 @@ fn event(value: &Value) -> String {
     format!("event: message\ndata: {value}\n\n")
 }
 
-pub(super) fn tool_response(changed: bool, value: Value) -> Response<HttpBody> {
+pub fn tool_response(changed: bool, value: Value) -> Response<HttpBody> {
     if !changed {
         return json_response(StatusCode::OK, value);
     }
@@ -212,7 +211,7 @@ pub(super) fn tool_response(changed: bool, value: Value) -> Response<HttpBody> {
         .expect("static MCP response headers")
 }
 
-pub(super) fn stream_response(
+pub fn stream_response(
     catalogs: &CatalogMonitor,
     headers: &hyper::HeaderMap,
 ) -> Response<HttpBody> {

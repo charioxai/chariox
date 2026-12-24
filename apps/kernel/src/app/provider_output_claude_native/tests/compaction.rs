@@ -1,4 +1,9 @@
 use super::*;
+use crate::app::DaemonApp;
+use crate::app::provider_output_fanout::ProviderOutputFanout;
+use crate::terminal::TerminalOutputKind;
+use serde_json::Value;
+use std::fs;
 use crate::provider::ContextCompaction;
 
 #[test]

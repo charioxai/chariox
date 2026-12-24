@@ -6,8 +6,8 @@ import { localProtocolVersion, relayPeerProtocolVersion } from "./lib/protocol-v
 const read = path => readFileSync(new URL("../" + path, import.meta.url), "utf8")
 
 test("MP-08 / MP-11 current union retains C5 minimum 520 and relay peer 128", () => {
-  const local = read("apps/kernel/src/local/api/types.rs")
-  const peer = read("apps/kernel/src/transport/relay_peer.rs")
+  const local = read("apps/kernel/base/src/local/api/types.rs")
+  const peer = read("apps/kernel/base/src/transport/relay_peer.rs")
   assert.equal(Number(local.match(/LOCAL_DAEMON_PROTOCOL_VERSION: u32 = (\d+);/)[1]), localProtocolVersion)
   assert.equal(Number(peer.match(/RELAY_PEER_PROTOCOL_VERSION: u32 = (\d+);/)[1]), relayPeerProtocolVersion)
   assert.equal(Number(read("packages/kernel-client/src/kernel-types.ts").match(/LOCAL_DAEMON_PROTOCOL_VERSION = (\d+)\b/)[1]), localProtocolVersion)

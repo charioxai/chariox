@@ -2,6 +2,11 @@
 //! while a turn runs, so tool rows reach clients as the calls happen and not
 //! only when Claude stops.
 use super::*;
+use crate::app::DaemonApp;
+use crate::provider::RuntimeProviderRun;
+use crate::terminal::TerminalOutputKind;
+use std::fs;
+use chariox_kernel_base::app::provider_output_claude_native::permission::timestamp_millis;
 
 struct RunningTurn {
     app: DaemonApp,

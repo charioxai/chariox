@@ -29,7 +29,7 @@ const FORWARDED_DECISION_RETENTION: Duration = Duration::from_secs(600);
 const PROVIDER_TERMINAL_RECHECK: Duration = Duration::from_secs(5);
 /// How long past its own deadline a card waits for the person at a provider terminal. The
 /// kernel then settles it, so the provider's handler, which outwaits this, always gets an answer.
-pub(crate) const PROVIDER_TERMINAL_HOLD_LIMIT_SECS: u64 = 23 * 60 * 60;
+pub(crate) use chariox_kernel_base::boundary_constants::PROVIDER_TERMINAL_HOLD_LIMIT_SECS;
 const PROVIDER_TERMINAL_HOLD_LIMIT: Duration =
     Duration::from_secs(PROVIDER_TERMINAL_HOLD_LIMIT_SECS);
 // A Claude permission hook outwaits a held card and a forwarded interaction's timeout and
@@ -1248,7 +1248,7 @@ mod tests {
 
     #[test]
     fn the_claude_permission_hook_outwaits_every_card_the_kernel_holds() {
-        let handler = include_str!("../provider/claude/native_tui_hook.mjs");
+        let handler = include_str!("../../base/src/provider/claude/native_tui_hook.mjs");
         let wait_ms = crate::provider::CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS * 1000;
         assert!(handler.contains(&format!(r#"const deadline = input.tool_name === "AskUserQuestion" ? Infinity : Date.now() + {wait_ms}"#)));
         assert!(

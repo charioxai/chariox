@@ -51,27 +51,7 @@ pub(crate) struct Holder {
     pub(crate) held: Duration,
 }
 
-/// The hold a recovery was decided on: the app lock's one continuous hold, or one registered
-/// operation at the progress it had made. Anything else holding the kernel later is not it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Hold {
-    AppLock(u64),
-    Operation(Registration),
-}
-
-impl Hold {
-    /// Runs `act` only while this hold stands, and keeps it from ending (or the operation from
-    /// advancing) until `act` returns, so a check is never stale by the time it acts. `act` must
-    /// be quick and take no other lock.
-    pub(crate) fn while_stands<R>(self, act: impl FnOnce() -> R) -> Option<R> {
-        match self {
-            Self::AppLock(id) => crate::runtime::app_lock::while_held(id, act),
-            Self::Operation(registration) => {
-                crate::runtime::stall_watchdog::while_stalled(registration, act)
-            }
-        }
-    }
-}
+pub(crate) use chariox_kernel_base::boundary_types::Hold;
 
 /// The relay token's own lifetime, `exp - iat`; none without a readable token.
 pub(crate) fn token_lifetime(token: Option<&str>) -> Option<Duration> {

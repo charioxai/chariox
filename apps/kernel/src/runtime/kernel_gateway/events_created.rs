@@ -80,7 +80,7 @@ impl KernelGateway {
             };
             if failed {
                 response["SessionCreated"]["event_subscription_error"] =
-                    serde_json::to_value(event_subscription_failure())
+                    serde_json::to_value(crate::local::api::event_subscription_failure())
                         .expect("event issue serializes");
             }
             return;
@@ -114,30 +114,4 @@ impl KernelGateway {
     }
 }
 
-impl LocalDaemonResponse {
-    pub(crate) fn record_event_subscription_failure(&mut self) {
-        let issue = match self {
-            Self::SessionCreated {
-                event_subscription_error,
-                ..
-            }
-            | Self::AgentSpawned {
-                event_subscription_error,
-                ..
-            }
-            | Self::AgentsSpawned {
-                event_subscription_error,
-                ..
-            } => event_subscription_error,
-            _ => return,
-        };
-        *issue = Some(event_subscription_failure());
-    }
-}
 
-fn event_subscription_failure() -> EventKernelIssue {
-    EventKernelIssue {
-        code: "events_subscription_failed".into(),
-        message: "Work was created, but automatic event subscription failed. Keep the returned IDs. Run chariox events subscription; if it ended, request a new access grant, otherwise remove unneeded targets or restore the connection, then subscribe using those IDs.".into(),
-    }
-}

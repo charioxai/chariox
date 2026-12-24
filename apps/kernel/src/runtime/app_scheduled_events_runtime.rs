@@ -187,16 +187,27 @@ pub struct FilteredDispatchReceipt {
     pub duplicate: bool,
 }
 
-impl crate::app::DaemonApp {
+pub trait DaemonAppScheduledEventsExt {
+    fn set_app_event_subscription_standing(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        active: bool,
+        now_ms: i64,
+    ) -> Result<SubscriptionStanding, AppScheduledEventError>;
+}
+
+impl DaemonAppScheduledEventsExt for crate::app::DaemonApp {
     /// Updates authoritative subscription standing for `(owner_id, installation_id)` in the
     /// kernel's durable scheduled-events store.
-    pub fn set_app_event_subscription_standing(
+    fn set_app_event_subscription_standing(
         &self,
         owner_id: &str,
         installation_id: &str,
         active: bool,
         now_ms: i64,
     ) -> Result<SubscriptionStanding, AppScheduledEventError> {
+        use crate::app::DaemonAppUpperExt as _;
         let control = self.app_control_service();
         let store = control.scheduled_events()?;
         Ok(store.set_subscription_active(owner_id, installation_id, active, now_ms)?)

@@ -41,49 +41,7 @@ const ENV_ALLOW: &[&str] = &[
     "GH_CONFIG_DIR",
 ];
 
-/// Whether a kernel-owned watched process runs inside the default kernel-state
-/// confinement sandbox or explicitly unconfined with owner authority.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(in crate::runtime::state) enum ProcessConfinement {
-    #[default]
-    Confined,
-    Unconfined,
-}
-
-impl ProcessConfinement {
-    pub(in crate::runtime::state) fn as_str(self) -> &'static str {
-        match self {
-            Self::Confined => "confined",
-            Self::Unconfined => "unconfined",
-        }
-    }
-
-    pub(in crate::runtime::state) fn parse(
-        value: Option<&serde_json::Value>,
-    ) -> Result<Self, DaemonError> {
-        match value {
-            None | Some(serde_json::Value::Null) => Ok(Self::Confined),
-            Some(serde_json::Value::String(text)) => match text.as_str() {
-                "confined" => Ok(Self::Confined),
-                "unconfined" => Ok(Self::Unconfined),
-                _ => Err(crate::durable_state::agent_lifecycle::error(
-                    "confinement must be \"confined\" or \"unconfined\"",
-                )),
-            },
-            Some(_) => Err(crate::durable_state::agent_lifecycle::error(
-                "confinement must be \"confined\" or \"unconfined\"",
-            )),
-        }
-    }
-
-    pub(in crate::runtime::state) fn from_wake_detail(detail: &serde_json::Value) -> Self {
-        match detail["confinement"].as_str() {
-            Some("unconfined") => Self::Unconfined,
-            _ => Self::Confined,
-        }
-    }
-}
+pub(in crate::runtime::state) use chariox_kernel_base::boundary_types::ProcessConfinement;
 
 struct OwnedChild {
     child: Leader,

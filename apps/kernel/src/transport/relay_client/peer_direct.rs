@@ -162,9 +162,9 @@ struct PeerDirectLink {
 pub(super) const PEER_DIRECT_REPLAY_WINDOW: Duration = Duration::from_secs(240);
 const _: () = assert!(PEER_REPLAY_TTL.as_secs() > PEER_DIRECT_REPLAY_WINDOW.as_secs());
 /// The direct link dropped while a request waited for its answer.
-pub(crate) const PEER_DIRECT_DISCONNECTED_CODE: &str = "peer_direct_disconnected";
+pub(crate) use chariox_kernel_base::boundary_constants::PEER_DIRECT_DISCONNECTED_CODE;
 /// The same, too late to send the request again.
-pub(crate) const PEER_DIRECT_AMBIGUOUS_CODE: &str = "peer_direct_ambiguous_disconnect";
+pub(crate) use chariox_kernel_base::boundary_constants::PEER_DIRECT_AMBIGUOUS_CODE;
 
 struct Dial {
     started: Instant,

@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 mod dev_apps;
 use super::*;
 #[path = "tests/account_sync_timeout.rs"]

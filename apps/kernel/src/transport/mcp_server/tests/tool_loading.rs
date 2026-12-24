@@ -677,7 +677,7 @@ async fn every_provider_lists_each_runtime_tool_once_by_its_canonical_name() {
 }
 
 /// The raw reply of a tool call: it is an event stream when the call changed the listing.
-pub(super) async fn call_text(
+pub async fn call_text(
     router: &Arc<CommandRouter>,
     token: &str,
     name: &str,

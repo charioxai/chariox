@@ -8,68 +8,8 @@ use crate::durable_state::agent_lifecycle::Outcome;
 use serde::{Deserialize, Serialize};
 use std::os::fd::{AsRawFd, FromRawFd as _};
 
-/// What the next program needs to know about a watched process besides the
-/// wake itself.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(super) struct Origin {
-    /// The agent's unit: the memory ceiling the process counts under.
-    pub unit: String,
-    pub session_id: String,
-    /// The agent that lists the process in Health.
-    pub agent: Option<String>,
-    /// The room whose secrets scrub the output.
-    pub protect_room: String,
-    /// Whether the watched process runs confined (Bubblewrap/Seatbelt) or unconfined.
-    #[serde(default)]
-    pub confinement: ProcessConfinement,
-    /// Set across hot reload for processes that received Vault credentials: the
-    /// raw masks never cross exec/disk, so post-reload output is withheld while
-    /// exit supervision continues.
-    #[serde(default)]
-    pub vault_output_withheld: bool,
-    /// Optional Unix epoch ms deadline after which supervision terminates the session.
-    #[serde(default)]
-    pub deadline_ms: Option<u64>,
-    /// Private disposable directory removed after the session physically settles.
-    #[serde(default)]
-    pub disposable_home_root: Option<PathBuf>,
-}
-
-/// One watched process handed to the next kernel program.
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct WatchedHandover {
-    wake: String,
-    pid: u32,
-    birth: u64,
-    /// The read ends of its output pipes, which the next program inherits.
-    fds: Vec<i32>,
-    origin: Origin,
-    /// The memory domain the next program takes over.
-    cgroup: Option<std::path::PathBuf>,
-    output: OutputSnapshot,
-}
-
-impl WatchedHandover {
-    pub(crate) fn fds(&self) -> &[i32] {
-        &self.fds
-    }
-
-    pub(crate) fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime::state) fn wake_id_for_test(&self) -> &str {
-        &self.wake
-    }
-}
-
-/// Owns what the old supervisor must keep alive until exec.
-pub(crate) struct WatchedProcessTransfer {
-    pub(crate) handover: WatchedHandover,
-    pub(crate) pipes: Vec<OwnedFd>,
-    pub(crate) resources: Option<crate::runtime::process_resources::ProcessDomain>,
-}
+pub(super) use chariox_kernel_base::boundary_types::WatchedOrigin as Origin;
+pub(crate) use chariox_kernel_base::boundary_types::{WatchedHandover, WatchedProcessTransfer};
 
 /// How long supervision may take to stop for a hot reload.
 const STOP_LIMIT: Duration = Duration::from_secs(5);

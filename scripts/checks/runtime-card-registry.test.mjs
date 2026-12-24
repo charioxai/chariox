@@ -126,3 +126,28 @@ test('card copy metadata rejects invalid or empty labels', () => {
     assert.ok(check.scan(fixture([entry], [syntheticDecision(entry.type, entry.class)])).some(f => f.what.includes('copy')))
   }
 })
+
+test('lower-half kernel files under apps/kernel/base/src are scanned and runtime_session exemption follows the move', () => {
+  const rogue = 'apps/kernel/base/src/app/rogue_card.rs'
+  const ctx = fixture([])
+  ctx.files.push(rogue, 'apps/kernel/base/src/session/runtime_session.rs')
+  const read = ctx.read
+  ctx.read = name => {
+    if (name === rogue) {
+      return [
+        'fn a() { session.active_interactions.push(raw); }',
+        'fn b() { interaction.with_card_type("fixture_lower_unregistered"); }',
+        'fn c() { let _ = InteractionSurface::PaneStatus; }',
+      ].join('\n')
+    }
+    if (name === 'apps/kernel/base/src/session/runtime_session.rs') {
+      return 'fn record(&mut self, card: LiveRoomInteraction) { self.active_interactions.push(card); }\n'
+    }
+    return read(name)
+  }
+  const findings = check.scan(ctx)
+  assert.ok(findings.some(f => f.file === rogue && f.what === 'adds a card outside its registry'))
+  assert.ok(findings.some(f => f.file === rogue && f.what.includes('fixture_lower_unregistered')))
+  assert.ok(findings.some(f => f.file === rogue && f.what.includes('pane status admission')))
+  assert.ok(!findings.some(f => f.file === 'apps/kernel/base/src/session/runtime_session.rs'))
+})

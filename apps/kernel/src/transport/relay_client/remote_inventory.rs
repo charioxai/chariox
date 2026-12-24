@@ -70,22 +70,7 @@ pub(super) fn retain_remembered_remote_machines(router: &CommandRouter) {
     }
 }
 
-pub(crate) fn retain_remembered_machines(
-    host_machine_id: &str,
-    projection: &RemoteRelayInventoryProjectionStore,
-) -> Result<(), DaemonError> {
-    // The projection is written while the registry is held, so a Remove that lands between the
-    // registry read and the projection write cannot be undone by this pass.
-    DaemonConfig::update_machine_registry(|registry| {
-        projection.retain_remembered(machine_presence::reconcile(
-            registry,
-            Vec::new(),
-            &projection.online_machine_ids(),
-            host_machine_id,
-            unix_epoch_ms(),
-        ));
-    })
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::retain_remembered_machines;
 
 /// A Remove can land while a live pass awaits the relay; the pass then starts over, this many
 /// times at most.
@@ -269,7 +254,11 @@ async fn live_pass(
     } else {
         None
     };
-    let live_machines = relay_discovery::list_live_machines_over(runtime_config, main).await?;
+    let live_machines = relay_discovery::list_live_machines_over(
+        runtime_config,
+        main.map(|m| m as &dyn crate::transport::relay_ports::RelayMetadataPort),
+    )
+    .await?;
     let update_needed = update_needed_kernels(&live_machines, linked_kernel_ids.as_ref());
     let mut remote_machines = crate::local::provider_requests::remote_machine_records(
         live_machines,
@@ -287,7 +276,7 @@ async fn live_pass(
     {
         let kernels = relay_discovery::list_live_kernels_for_machine_over(
             runtime_config,
-            main,
+            main.map(|m| m as &dyn crate::transport::relay_ports::RelayMetadataPort),
             &machine.machine_id,
         )
         .await?;

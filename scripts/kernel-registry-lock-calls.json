@@ -1,6 +1,6 @@
 [
   {
-    "path": "apps/kernel/src/room_terminal/service.rs",
+    "path": "apps/kernel/base/src/room_terminal/service.rs",
     "fn": "input",
     "call": "submit_line_for_key",
     "reason": "known, tracked: submit_line_for_key marks a submitted terminal line under the registry mutex on the runtime thread when input is written"

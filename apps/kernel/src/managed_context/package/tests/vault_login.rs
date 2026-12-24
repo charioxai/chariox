@@ -1,6 +1,11 @@
 //! MP-08 / MP-09 / MP-10 / MP-11: a Vault-backed provider login travels in the
 //! managed-context package, sealed, and lands in the new machine's own Vault.
 use super::*;
+use crate::error::DaemonError;
+use std::path::Path;
+use std::path::PathBuf;
+use crate::account_profile::ProviderAccountProfileRegistry;
+use std::fs;
 use crate::account_profile::{ProviderAccountAuthState, VaultLoginOpen, VaultLoginSeal};
 use crate::config::{CredentialVaultBackend, DaemonConfig};
 use crate::provider_vault_login::VaultLoginMaterialization;

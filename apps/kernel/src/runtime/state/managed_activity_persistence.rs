@@ -9,13 +9,7 @@ use crate::error::DaemonError;
 const MANAGED_ACTIVITY_EVENT_KIND: &str = "managed_kernel.activity.changed";
 const MAX_PENDING_ACTIVITY_TRANSITIONS: usize = 256;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ManagedActivityObservation {
-    /// Agents running a turn, or idle but woken by something they registered.
-    pub(crate) working_agent_count: u8,
-    pub(crate) changed_at_ms: u64,
-}
+pub(crate) use chariox_kernel_base::boundary_stores::ManagedActivityObservation;
 
 /// One sample of the working agents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

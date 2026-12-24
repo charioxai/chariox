@@ -8,7 +8,7 @@ import { test } from "node:test"
 
 const provisioner = fileURLToPath(new URL("../apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh", import.meta.url))
 const digest = "sha256:" + "a".repeat(64)
-const relaySource = await readFile(fileURLToPath(new URL("../apps/kernel/src/transport/relay_peer.rs", import.meta.url)), "utf8")
+const relaySource = await readFile(fileURLToPath(new URL("../apps/kernel/base/src/transport/relay_peer.rs", import.meta.url)), "utf8")
 const protocol = relaySource.match(/pub const RELAY_PEER_PROTOCOL_VERSION: u32 = ([0-9]+);/)[1]
 
 async function fixture(context, images = []) {
@@ -237,7 +237,7 @@ test("MP-08 MP-11 builds use the configured slice engine despite caller builder 
 })
 
 test("MP-08 MP-11 raw Docker controls share explicit engine selection with builds", async () => {
- const source=await readFile(new URL("../apps/kernel/src/slice/local_docker/broker.rs",import.meta.url),"utf8")
+ const source=await readFile(new URL("../apps/kernel/base/src/slice/local_docker/broker.rs",import.meta.url),"utf8")
  const command=source.slice(source.indexOf("fn local_command(&self)"),source.indexOf("#[cfg(all(test, unix))]",source.indexOf("fn local_command(&self)")))
  assert.match(command,/env_remove\("DOCKER_CONTEXT"\)/)
 })

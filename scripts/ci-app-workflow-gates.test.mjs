@@ -314,8 +314,8 @@ test('App components workflow runs on pushes to main as well as pull requests', 
     'fixtures/protocol-hash-pins.json',
     'docker/publication/Dockerfile',
     'packages/kernel-client/src/kernel-types.ts',
-    'apps/kernel/src/local/api/types.rs',
-    'apps/kernel/src/transport/relay_peer.rs',
+    'apps/kernel/base/src/local/api/types.rs',
+    'apps/kernel/base/src/transport/relay_peer.rs',
   ]);
   for (const match of generatorSource.matchAll(/"((?:fixtures|apps\/kernel|packages\/kernel-client|docker)\/[^"]+)"/g)) {
     checkedPaths.add(match[1]);

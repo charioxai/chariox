@@ -10,22 +10,33 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use super::*;
+use chariox_kernel_base::dictation::audio::AudioError;
+use chariox_kernel_base::dictation::audio::AudioUploads;
+use crate::local::DICTATION_SAMPLE_RATE_HZ;
+use crate::error::DaemonError;
+use crate::local::DictationCommand;
+use crate::local::DictationProvider;
+use crate::local::DictationResult;
+use crate::local::DictationStatus;
+use std::time::Duration;
+use chariox_kernel_base::dictation::engine::SpeechEngine;
+use chariox_kernel_base::dictation::engine::WhisperEngine;
 use crate::local::DictationModelState;
 
-pub(super) const OWNER: &str = "user-a";
+pub const OWNER: &str = "user-a";
 const FAILING: &str = "fail";
 const MODEL_BYTES: &[u8] = b"pretend this is a speech model, long enough to resume in the middle";
 
-pub(super) struct ScriptedEngine {
+pub struct ScriptedEngine {
     heard: Mutex<Vec<(usize, Option<String>)>>,
     choices: Mutex<Vec<crate::dictation::languages::RecognitionLanguages>>,
     text: String,
     fail: bool,
-    pub(super) released: AtomicUsize,
+    pub released: AtomicUsize,
 }
 
 impl ScriptedEngine {
-    pub(super) fn saying(text: &str) -> Self {
+    pub fn saying(text: &str) -> Self {
         Self {
             heard: Mutex::new(Vec::new()),
             choices: Mutex::new(Vec::new()),
@@ -63,13 +74,13 @@ impl SpeechEngine for ScriptedEngine {
     }
 }
 
-pub(super) fn scratch(name: &str) -> PathBuf {
+pub fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("chariox-dictation-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
 
-pub(super) fn sha256_hex(bytes: &[u8]) -> String {
+pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -87,7 +98,7 @@ fn spec_for(url: String, body: &[u8]) -> ModelSpec {
 }
 
 /// Serves `body`, honouring `Range` only when `ranges` is set. Returns the URL and the Range headers seen.
-pub(super) fn serve(
+pub fn serve(
     body: &'static [u8],
     ranges: bool,
     requests: usize,
@@ -140,7 +151,7 @@ fn service(
     )
 }
 
-pub(super) async fn settle(service: &Arc<DictationService>) -> DictationStatus {
+pub async fn settle(service: &Arc<DictationService>) -> DictationStatus {
     for _ in 0..200 {
         let status = service.status(OWNER);
         if !matches!(status.model, DictationModelState::Downloading { .. })
@@ -157,7 +168,7 @@ fn pcm_base64(samples: usize) -> String {
     base64::engine::general_purpose::STANDARD.encode(vec![1_u8; samples * 2])
 }
 
-pub(super) fn code(error: DaemonError) -> String {
+pub fn code(error: DaemonError) -> String {
     match error {
         DaemonError::RelayTransport { code, .. } => code,
         other => panic!("unexpected error {other}"),

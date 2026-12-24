@@ -40,7 +40,7 @@ import { DESCRIPTOR, releaseArchive, validateSliceImage } from './slice-image-ar
 
 export const SCHEMA = 'chariox.release-bundle.v1';
 const MACOS_RECEIPT_SCHEMA = 'chariox.macos-release-signing.v1';
-// Release kernels look for this beside their bin/ (apps/kernel/src/slice/local_docker.rs).
+// Release kernels look for this beside their bin/ (apps/kernel/base/src/slice/local_docker.rs).
 export const SLICE_CONTEXT = 'share/chariox/slice-build-context';
 // Signed built-in v2 Apps (e.g. com.chariox.mail) scanned by apps/kernel/src/runtime/builtin_apps.rs.
 export const BUILTIN_APPS = 'share/chariox/apps';
@@ -215,7 +215,7 @@ async function releasedSliceImage(sliceImage, sliceContext, architecture, versio
 
 /** The kernel protocol this source builds. The signed manifest states it, so a deploy can refuse an installer older than the web needs. */
 async function kernelProtocolOf(sourceRoot) {
-  const source = await readFile(join(sourceRoot, 'apps/kernel/src/local/api/types.rs'), 'utf8').catch(() => fail('the source root has no apps/kernel/src/local/api/types.rs'));
+  const source = await readFile(join(sourceRoot, 'apps/kernel/base/src/local/api/types.rs'), 'utf8').catch(() => fail('the source root has no apps/kernel/base/src/local/api/types.rs'));
   const match = /^pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = (\d+);$/m.exec(source) ?? fail('the kernel source does not state LOCAL_DAEMON_PROTOCOL_VERSION');
   return Number(match[1]);
 }

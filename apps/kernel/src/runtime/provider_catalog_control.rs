@@ -498,16 +498,7 @@ pub(crate) fn provider_catalog_revision(
     )
 }
 
-pub(crate) fn provider_catalog_cache_key(
-    owner_user_id: &str,
-    request: &crate::local::GetProviderCatalogRequest,
-) -> String {
-    format!(
-        "{}:{}",
-        owner_user_id,
-        serde_json::to_string(request).expect("provider catalog request serializes")
-    )
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::provider_catalog_cache_key;
 
 #[cfg(test)]
 mod tests {

@@ -693,6 +693,7 @@ fn graphql_stream_buffers_authorizes_and_refuses_before_vault_or_network() {
                 &|_, _| Err(HttpError::ValidationRequired),
                 &accounts,
             )?;
+            use crate::durable_state::app_http::DurableStoreAppHttpExt as _;
             fixture.store.enqueue_app_http(job);
             let reply = timeout(WAIT, open_rx).await.unwrap().unwrap()?;
             let (value, mut guard) = reply.into_publication();

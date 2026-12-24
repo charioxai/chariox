@@ -1,6 +1,6 @@
-// Parses `PROVIDERS` from apps/kernel/src/provider/descriptors.rs and renders
+// Parses `PROVIDERS` from apps/kernel/base/src/provider/descriptors.rs and renders
 // fixtures/provider-registry.json plus <!-- provider-registry:start/end --> doc blocks.
-export const DESCRIPTORS_PATH = 'apps/kernel/src/provider/descriptors.rs'
+export const DESCRIPTORS_PATH = 'apps/kernel/base/src/provider/descriptors.rs'
 export const REGISTRY_FIXTURE_PATH = 'fixtures/provider-registry.json'
 export const REGENERATE_COMMAND = 'pnpm provider-registry:generate'
 export const DOC_BLOCK_START = '<!-- provider-registry:start -->'

@@ -1,4 +1,8 @@
 use super::*;
+use std::sync::Arc;
+use rusqlite::Connection;
+use crate::durable_state::DurableKernelStateStore;
+use chariox_app_runtime::app_outbox::EventCatalog;
 use crate::session::SessionService;
 use chariox_app_package::{pack, verify, Limits, Manifest, TrustedPublisher, VerificationPolicy};
 use chariox_app_runtime::{
@@ -12,18 +16,18 @@ use ed25519_dalek::SigningKey;
 use serde_json::json;
 use std::{collections::BTreeMap, path::PathBuf};
 
-pub(super) struct Fixture {
-    pub(super) root: PathBuf,
-    pub(super) catalog: Arc<EventCatalog>,
+pub struct Fixture {
+    pub root: PathBuf,
+    pub catalog: Arc<EventCatalog>,
 }
 impl Fixture {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self::with_event(
             "changed",
             json!({"type":"object","additionalProperties":false,"properties":{}}),
         )
     }
-    pub(super) fn with_event(event_name: &str, payload_schema: serde_json::Value) -> Self {
+    pub fn with_event(event_name: &str, payload_schema: serde_json::Value) -> Self {
         let root =
             std::env::temp_dir().join(format!("chariox-app-event-{:016x}", rand::random::<u64>()));
         std::fs::create_dir(&root).unwrap();
@@ -100,7 +104,7 @@ impl Fixture {
         );
         Self { root, catalog }
     }
-    pub(super) fn open(&self) -> DurableKernelStateStore {
+    pub fn open(&self) -> DurableKernelStateStore {
         DurableKernelStateStore::open_owned(self.root.join("kernel.sqlite")).unwrap()
     }
 }
@@ -110,7 +114,7 @@ impl Drop for Fixture {
     }
 }
 
-pub(super) fn workflow() -> (SessionService, String, String) {
+pub fn workflow() -> (SessionService, String, String) {
     use crate::{
         agent::{AgentInstance, GridPosition},
         session::CreateSessionRequest,

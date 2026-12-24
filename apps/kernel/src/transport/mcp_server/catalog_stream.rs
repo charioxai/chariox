@@ -13,7 +13,7 @@ struct Stream {
     last_sent: Option<u64>,
 }
 
-pub(super) fn open(
+pub fn open(
     router: Arc<CommandRouter>,
     headers: &hyper::HeaderMap,
     shutdown: tokio::sync::watch::Receiver<()>,

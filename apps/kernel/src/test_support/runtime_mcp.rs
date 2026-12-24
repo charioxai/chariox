@@ -2,13 +2,13 @@ use crate::{DaemonApp, DaemonConfig};
 
 /// A real MCP listener on an OS-assigned port, owned by the fixture that needs
 /// it. Provider launch may block its caller, so serve on a separate runtime.
-pub(crate) struct TestRuntimeMcp {
+pub struct TestRuntimeMcp {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl TestRuntimeMcp {
-    pub(crate) fn serve(config: &mut DaemonConfig) -> Self {
+    pub fn serve(config: &mut DaemonConfig) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         config.runtime_mcp_port = listener.local_addr().unwrap().port();
@@ -53,5 +53,15 @@ impl Drop for TestRuntimeMcp {
         if let Some(thread) = self.thread.take() {
             thread.join().expect("fixture MCP server should stop");
         }
+    }
+}
+
+pub trait TestWorktreeRuntimeMcpExt {
+    fn serve_runtime_mcp(&mut self, config: &mut DaemonConfig);
+}
+
+impl TestWorktreeRuntimeMcpExt for crate::test_support::TestWorktree {
+    fn serve_runtime_mcp(&mut self, config: &mut DaemonConfig) {
+        self.attach_runtime_mcp_guard(Box::new(TestRuntimeMcp::serve(config)));
     }
 }

@@ -106,15 +106,11 @@ const CONTROLLER_COMMAND_TIMEOUT_ENV: &str = "CHARIOX_BROWSER_CONTROLLER_COMMAND
 pub(crate) const CONTROLLER_RESTARTED_BEFORE_OPERATION: &str =
     "browser controller restarted before the operation; reconcile and retry with fresh references";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum BrowserControllerProcessState {
-    Stopped,
-    Starting,
-    Ready,
-    Unhealthy,
-    Failed,
-}
+pub(crate) use chariox_kernel_base::runtime::browser_controller_wire::{
+    BrowserControllerBrowserSnapshot, BrowserControllerProcessSnapshot,
+    BrowserControllerProcessState, BrowserControllerReconciliation,
+    BrowserControllerResourceInventory, BrowserControllerTabSnapshot, BrowserControllerViewport,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BrowserControllerProcessHealth {
@@ -127,55 +123,6 @@ pub(crate) struct BrowserControllerProcessHealth {
 pub(crate) enum BrowserCookieImportOutcome {
     Applied(Vec<crate::transport::room_browser_controller::BrowserImportDomainResult>),
     RolledBack,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BrowserControllerProcessSnapshot {
-    pub(crate) state: BrowserControllerProcessState,
-    pub(crate) process_id: Option<u32>,
-    pub(crate) diagnostic_code: Option<String>,
-    pub(crate) runtime_generation: u64,
-    pub(crate) restart_count: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BrowserControllerReconciliation {
-    pub(crate) process: BrowserControllerProcessSnapshot,
-    pub(crate) browser: BrowserControllerBrowserSnapshot,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BrowserControllerResourceInventory {
-    pub(crate) browser_ids: Vec<String>,
-    pub(crate) profile_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BrowserControllerBrowserSnapshot {
-    pub(crate) browser_generation: u64,
-    #[serde(default)]
-    pub(crate) event_cursor: u64,
-    pub(crate) tabs: Vec<BrowserControllerTabSnapshot>,
-    pub(crate) focused_target_id: Option<String>,
-    pub(crate) resource_inventory: BrowserControllerResourceInventory,
-    viewport: BrowserControllerViewport,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BrowserControllerTabSnapshot {
-    pub(crate) target_id: String,
-    pub(crate) document_id: String,
-    pub(crate) url: String,
-    pub(crate) title: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct BrowserControllerViewport {
-    css_width: u32,
-    css_height: u32,
-    device_scale_factor: u32,
-    desktop_pixel_width: u32,
-    desktop_pixel_height: u32,
 }
 
 pub(crate) trait BrowserControllerProcessBackend {
@@ -1036,7 +983,7 @@ pub(crate) fn controller_error_marker(code: &str) -> String {
 /// Relay error code of a controller that answered `ok: false`: the worker
 /// reached the controller and the controller refused, so there is no transport
 /// fault to retry and no lost answer to recover.
-pub(crate) const BROWSER_CONTROLLER_FAILED_CODE: &str = "browser_controller_failed";
+pub(crate) use chariox_kernel_base::boundary_constants::BROWSER_CONTROLLER_FAILED_CODE;
 
 /// Controller failures of a browser that is still starting; the same call
 /// succeeds once it is up.
@@ -1585,75 +1532,8 @@ pub(crate) struct BrowserControllerRpcResponse {
     error: Option<BrowserControllerRpcError>,
 }
 
-impl BrowserControllerBrowserSnapshot {
-    fn validate(&self, expected_viewport: &CanonicalViewport) -> Result<(), String> {
-        if self.browser_generation == 0 {
-            return Err("browser controller returned zero browser generation".to_string());
-        }
-        self.resource_inventory.validate()?;
-        if self.viewport.css_width != expected_viewport.css_width
-            || self.viewport.css_height != expected_viewport.css_height
-            || self.viewport.device_scale_factor != expected_viewport.device_scale_factor
-            || self.viewport.desktop_pixel_width != expected_viewport.desktop_pixel_width
-            || self.viewport.desktop_pixel_height != expected_viewport.desktop_pixel_height
-        {
-            return Err("browser controller did not apply the canonical viewport".to_string());
-        }
-        let mut target_ids = BTreeSet::new();
-        for tab in &self.tabs {
-            if tab.target_id.is_empty() || tab.document_id.is_empty() {
-                return Err(
-                    "browser controller returned an empty target or document identity".to_string(),
-                );
-            }
-            if !target_ids.insert(tab.target_id.as_str()) {
-                return Err(format!(
-                    "browser controller returned duplicate target `{}`",
-                    tab.target_id
-                ));
-            }
-        }
-        if let Some(focused_target_id) = &self.focused_target_id {
-            if !target_ids.contains(focused_target_id.as_str()) {
-                return Err(format!(
-                    "browser controller focused unknown target `{focused_target_id}`"
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl BrowserControllerResourceInventory {
-    fn validate(&self) -> Result<(), String> {
-        validate_resource_identities(&self.browser_ids, "browser")?;
-        validate_resource_identities(&self.profile_ids, "profile")?;
-        Ok(())
-    }
-}
-
-fn validate_resource_identities(identities: &[String], kind: &str) -> Result<(), String> {
-    let mut unique = BTreeSet::new();
-    for identity in identities {
-        if identity.trim().is_empty() {
-            return Err(format!(
-                "browser controller returned an empty {kind} identity"
-            ));
-        }
-        if !unique.insert(identity) {
-            return Err(format!(
-                "browser controller returned duplicate {kind} identity `{identity}`"
-            ));
-        }
-    }
-    if identities.len() != 1 {
-        return Err(format!(
-            "browser controller must observe exactly one {kind} identity, got {}",
-            identities.len()
-        ));
-    }
-    Ok(())
-}
+// BrowserControllerBrowserSnapshot::validate and BrowserControllerResourceInventory::validate
+// live with the snapshot wire types in chariox_kernel_base::runtime::browser_controller_wire.
 
 #[derive(Deserialize)]
 struct BrowserControllerRpcError {

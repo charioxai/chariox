@@ -93,11 +93,12 @@ test("row 2177: the newest Node.js release reaches the kernel's compiler tests t
   const bins = join(root, "kernel-lib-bins")
   const tools = join(root, "tools")
   const program = async (path, text) => writeFile(path, `#!/bin/bash\n${text}\n`, { mode: 0o755 })
-  await Promise.all([mkdir(bins), mkdir(tools), mkdir(join(root, "apps/kernel"), { recursive: true }), mkdir(join(root, "scripts/ci"), { recursive: true })])
+  await Promise.all([mkdir(bins), mkdir(tools), mkdir(join(root, "apps/kernel/base"), { recursive: true }), mkdir(join(root, "scripts/ci"), { recursive: true })])
   await Promise.all([
     copyFile(new URL("ci/delegated.sh", import.meta.url), join(root, "scripts/ci/delegated.sh")),
-    writeFile(join(bins, "manifest.json"), JSON.stringify({ test_binary: "kernel-tests" })),
-    program(join(bins, "kernel-tests"), 'echo "tests=$1 node=$NODE"'),
+    writeFile(join(bins, "manifest.json"), JSON.stringify({ test_binary: "kernel-tests", base_test_binary: "kernel-base-tests" })),
+    program(join(bins, "kernel-tests"), 'echo "upper=$1 node=$NODE"'),
+    program(join(bins, "kernel-base-tests"), 'echo "base=$1 node=$NODE"'),
     program(join(tools, "node"), "echo v99.0.0"),
     // sudo and systemd-run hand on only what they are told to, as the real ones do.
     program(join(tools, "sudo"), `exec env -i PATH="${tools}:/usr/bin:/bin" "$@"`),
@@ -109,5 +110,5 @@ test("row 2177: the newest Node.js release reaches the kernel's compiler tests t
     env: { PATH: `${tools}:/usr/bin:/bin`, HOME: root, RUNNER_TEMP: root },
   })
   assert.equal(run.status, 0, run.stderr)
-  assert.equal(run.stdout, `v99.0.0\ntests=workflow_code node=${join(tools, "node")}\n`)
+  assert.equal(run.stdout, `v99.0.0\nbase=workflow_code node=${join(tools, "node")}\nupper=workflow_code node=${join(tools, "node")}\n`)
 })

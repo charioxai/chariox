@@ -13,7 +13,7 @@ use super::tool_loading::{upfront_names, ToolLoadingRole};
 use crate::config::ToolLoadingMode;
 use crate::transport::runtime_tools::RuntimeToolSpec;
 
-pub(super) const FIND_TOOL: &str = "chariox.tools.find";
+pub const FIND_TOOL: &str = "chariox.tools.find";
 const FIND_LIMIT: usize = 8;
 const LEAN_AGENT_INSTRUCTIONS: &str = "Chariox runtime tools: chariox.agents.run, chariox.events.inbox, chariox.events.ack and chariox.tools.find are loaded. Load any other tool on demand with chariox.tools.find (by query or names), or invoke it in the same turn with call:{name,arguments}.";
 const LEAN_SUB_AGENT_INSTRUCTIONS: &str = "Chariox runtime tools: chariox.events.inbox, chariox.events.ack, chariox.events.blocked and chariox.tools.find are loaded. Load any other tool (for example chariox.events.yield, chariox.send_agent_message, chariox.vault.use_env) with chariox.tools.find, or invoke it in the same turn with call:{name,arguments}.";
@@ -25,7 +25,7 @@ type ListedTool = (String, String, Value);
 
 /// How one lean run lists its tools.
 #[derive(Debug, Clone)]
-pub(super) struct LeanListing {
+pub struct LeanListing {
     provider: String,
     role: ToolLoadingRole,
     mode: ToolLoadingMode,
@@ -34,7 +34,7 @@ pub(super) struct LeanListing {
 
 /// The tools each run of one kernel has loaded through `chariox.tools.find`, by run token.
 #[derive(Clone, Default, Debug)]
-pub(crate) struct LeanLoads(std::sync::Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>);
+pub struct LeanLoads(std::sync::Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>);
 
 impl LeanLoads {
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, BTreeSet<String>>> {
@@ -44,7 +44,7 @@ impl LeanLoads {
     }
 
     /// Forgets the loaded tools of runs that ended.
-    pub(crate) fn retain_runs(&self, running: &BTreeSet<String>) {
+    pub fn retain_runs(&self, running: &BTreeSet<String>) {
         self.lock().retain(|token, _| running.contains(token));
     }
 }
@@ -53,7 +53,7 @@ impl LeanLoads {
 /// or resolves and dispatches a tool in the same turn for providers whose active-turn toolbox
 /// stays fixed until the next turn (such as `agy`).
 #[derive(Debug, PartialEq)]
-pub(super) enum LeanFindAction {
+pub enum LeanFindAction {
     Response(Value),
     Call { tool_name: String, arguments: Value },
 }
@@ -90,7 +90,7 @@ fn is_find_tool_name(raw_name: &str) -> bool {
 impl LeanListing {
     /// `Some` for any run whose provider has an explicit upfront list in `agent_upfront_tools.json`;
     /// `None` only for providers with `"*"` or no upfront list (such as `dev-stub`).
-    pub(super) fn for_run(
+    pub fn for_run(
         router: &crate::runtime::router::CommandRouter,
         auth_token: &str,
     ) -> Option<Self> {
@@ -110,7 +110,7 @@ impl LeanListing {
         (!upfront_names(&lean.provider, lean.role.as_str()).is_empty()).then_some(lean)
     }
 
-    pub(super) fn instructions(&self) -> &'static str {
+    pub fn instructions(&self) -> &'static str {
         match (self.role, self.mode) {
             (ToolLoadingRole::Agent, _) => LEAN_AGENT_INSTRUCTIONS,
             (ToolLoadingRole::SubAgent, _) => LEAN_SUB_AGENT_INSTRUCTIONS,
@@ -132,7 +132,7 @@ impl LeanListing {
     fn lists(&self, token: &str, name: &str) -> bool {
         // A live call cannot wait for a second discovery round.
         name.starts_with("chariox.call.")
-            || crate::runtime::state::listed_once_loaded(name)
+            || chariox_kernel_base::boundary_helpers::listed_once_loaded(name)
             || self.upfront().iter().any(|upfront| upfront == name)
             || upfront_names(&self.provider, "workflow_turn")
                 .iter()
@@ -145,7 +145,7 @@ impl LeanListing {
     }
 
     /// The tools this run lists now, from the full authorised catalog.
-    pub(super) fn view_with_granted(
+    pub fn view_with_granted(
         &self,
         token: &str,
         tools: Vec<RuntimeToolSpec>,
@@ -161,7 +161,7 @@ impl LeanListing {
 
     /// The same view of a `(name, description, schema)` listing, including
     /// tools of granted Apps, scripts and connectors.
-    pub(super) fn view_listing_with_granted(
+    pub fn view_listing_with_granted(
         &self,
         token: &str,
         listing: Option<(Vec<ListedTool>, BTreeSet<String>)>,
@@ -177,7 +177,7 @@ impl LeanListing {
     /// Handles `chariox.tools.find`: loads tools out of `catalog` (returning descriptions and
     /// input schemas plus same-turn invocation guidance) or resolves `call: {name, arguments}` so
     /// a newly found tool can run immediately in the same turn.
-    pub(super) fn handle(
+    pub fn handle(
         &self,
         token: &str,
         arguments: &Value,
@@ -242,7 +242,7 @@ impl LeanListing {
     }
 
     /// Loads the tools `arguments` ask for out of `catalog` and says what happened.
-    pub(super) fn find(
+    pub fn find(
         &self,
         token: &str,
         arguments: &Value,
@@ -335,7 +335,7 @@ impl LeanListing {
     }
 }
 
-pub(super) fn find_spec() -> RuntimeToolSpec {
+pub fn find_spec() -> RuntimeToolSpec {
     RuntimeToolSpec {
         name: FIND_TOOL.to_owned(),
         description:

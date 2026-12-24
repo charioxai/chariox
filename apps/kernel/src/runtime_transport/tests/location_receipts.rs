@@ -180,7 +180,8 @@ async fn location_current_transport_reply_never_persists_across_off_and_restart(
     config.user_config_path = root.path().join("config/chariox.toml");
     let boot = |config: &DaemonConfig, bus: &PrivateBus, root: &Path| {
         let mut daemon = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
-        daemon.device = Arc::new(DeviceServices::new(bus.environment(root)));
+        use crate::app::DaemonAppUpperExt as _;
+        daemon.set_device_services(Arc::new(DeviceServices::new(bus.environment(root))));
         let app = Arc::new(Mutex::new(daemon));
         let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
             app,

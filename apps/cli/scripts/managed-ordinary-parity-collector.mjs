@@ -775,7 +775,7 @@ export function createParityCollector({
     const kernelProtocolStep = await runText(ctx, "MP-10", "source_protocol_identity", "kernel-protocol", kernel, ["--print-local-daemon-protocol-version"], { cwd: ctx.sourceRoot })
     const actualKernelProtocol = parseInteger(kernelProtocolStep.text, "kernel protocol")
     if (actualKernelProtocol !== ctx.kernelProtocol) throw new CollectorError("protocol_identity_mismatch", "kernel protocol mismatch")
-    const relayStep = await runText(ctx, "MP-10", "source_protocol_identity", "relay-protocol", git, ["grep", "-h", "-m1", "RELAY_PEER_PROTOCOL_VERSION", "--", ctx.relayProtocolFile ?? "apps/kernel/src/transport/relay_peer.rs"], { cwd: ctx.sourceRoot })
+    const relayStep = await runText(ctx, "MP-10", "source_protocol_identity", "relay-protocol", git, ["grep", "-h", "-m1", "RELAY_PEER_PROTOCOL_VERSION", "--", ctx.relayProtocolFile ?? "apps/kernel/base/src/transport/relay_peer.rs"], { cwd: ctx.sourceRoot })
     const actualRelayProtocol = parseRelayVersion(relayStep.text)
     if (actualRelayProtocol !== ctx.relayProtocol) throw new CollectorError("protocol_identity_mismatch", "relay protocol mismatch")
 

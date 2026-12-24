@@ -3,8 +3,8 @@ import { test } from 'node:test'
 import { makeRepo } from '../lib/check-fixture.mjs'
 import check from './protocol-hashes-rehashed.mjs'
 
-const TYPES = 'apps/kernel/src/local/api/types.rs'
-const PEER = 'apps/kernel/src/transport/relay_peer.rs'
+const TYPES = 'apps/kernel/base/src/local/api/types.rs'
+const PEER = 'apps/kernel/base/src/transport/relay_peer.rs'
 const PINS = 'fixtures/protocol-hash-pins.json'
 const files = (local, peer, pins) => ({
   [TYPES]: `pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = ${local};\n`,
@@ -47,5 +47,17 @@ test('a missing pins file is red', () => {
   const result = r.run(check.name)
   assert.equal(result.status, 1)
   assert.match(result.text, /run pnpm protocol:rehash/)
+  r.dispose()
+})
+
+test('works with pre-split apps/kernel/src protocol files too', () => {
+  const r = makeRepo({
+    'apps/kernel/src/local/api/types.rs': 'pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 11;\n',
+    'apps/kernel/src/transport/relay_peer.rs': 'pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 5;\n',
+    [PINS]: JSON.stringify({ local: 10, relayPeer: 5 }) + '\n',
+  })
+  const result = r.run(check.name)
+  assert.equal(result.status, 1)
+  assert.match(result.text, /the protocol is 11\/5 but the snapshot hashes .* pinned for 10\/5/)
   r.dispose()
 })

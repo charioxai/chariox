@@ -13,32 +13,10 @@ use base64::Engine;
 pub(super) const ALREADY_SUPPLIED_SKILL_ERROR: &str =
     "these instructions are already loaded and were already supplied in the current context; continue using that body instead of loading a duplicate";
 
-/// MP-08 / MP-10 / MP-11: only the kernel that owns the home catalog and finished its
-/// startup reset serves Skills.
-pub(super) fn catalog_available(durable: &DurableKernelStateStore) -> bool {
-    durable.owns_skill_catalog() && durable.skills_v2_reset_complete().unwrap_or(false)
-}
-
-/// MP-08 / MP-10 / MP-11: all status/registration paths project one kernel-owned gate.
-pub(crate) fn control_capabilities(durable: &DurableKernelStateStore) -> Vec<String> {
-    capabilities_for_readiness(catalog_available(durable))
-}
-fn capabilities_for_readiness(ready: bool) -> Vec<String> {
-    crate::local::RUNTIME_CONTROL_CAPABILITIES
-        .iter()
-        .copied()
-        .chain(
-            ready
-                .then_some([
-                    crate::local::SKILLS_V2_RUNTIME_CAPABILITY,
-                    crate::local::SKILLS_REPOSITORY_UPDATE_CAPABILITY,
-                ])
-                .into_iter()
-                .flatten(),
-        )
-        .map(str::to_owned)
-        .collect()
-}
+#[cfg(test)]
+use chariox_kernel_base::boundary_types::capabilities_for_readiness;
+pub(super) use chariox_kernel_base::boundary_types::catalog_available;
+pub(crate) use chariox_kernel_base::boundary_types::control_capabilities;
 
 fn unavailable() -> DaemonError {
     DaemonError::LocalTransport {

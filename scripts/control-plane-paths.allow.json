@@ -35,7 +35,7 @@
   {
     "path": "/kernels/account/list",
     "callers": [
-      "apps/kernel/src/runtime/cloud_api_client/account_kernels.rs"
+      "apps/kernel/base/src/runtime/cloud_api_client/account_kernels.rs"
     ],
     "why": "The connected service owns account kernel enrollment and its directory",
     "seam": "account kernel enrollment"
@@ -43,7 +43,7 @@
   {
     "path": "/kernels/account/undo-unlink",
     "callers": [
-      "apps/kernel/src/runtime/cloud_api_client/account_kernels.rs"
+      "apps/kernel/base/src/runtime/cloud_api_client/account_kernels.rs"
     ],
     "why": "The connected service owns account kernel enrollment and its directory",
     "seam": "account kernel enrollment"
@@ -51,7 +51,7 @@
   {
     "path": "/kernels/account/unlink",
     "callers": [
-      "apps/kernel/src/runtime/cloud_api_client/account_kernels.rs"
+      "apps/kernel/base/src/runtime/cloud_api_client/account_kernels.rs"
     ],
     "why": "The connected service owns account kernel enrollment and its directory",
     "seam": "account kernel enrollment"
@@ -67,7 +67,7 @@
   {
     "path": "/kernels/gateway-client",
     "callers": [
-      "apps/kernel/src/runtime/cloud_api_client/gateway_client.rs"
+      "apps/kernel/base/src/runtime/cloud_api_client/gateway_client.rs"
     ],
     "why": "hosted relay sign-in, tokens and presence of the owner's connected service; the self-hosted control plane serves the same paths",
     "seam": "hosted relay account (cloud_api_client)"
@@ -103,7 +103,7 @@
     "callers": [
       "apps/cli/scripts/live-owner-context-transfer-drill.mjs",
       "apps/cli/src/cloud-client.ts",
-      "apps/kernel/src/runtime/cloud_api_client/http.rs"
+      "apps/kernel/base/src/runtime/cloud_api_client/http.rs"
     ],
     "why": "hosted relay sign-in, tokens and presence of the owner's connected service; the self-hosted control plane serves the same paths",
     "seam": "hosted relay account (cloud_api_client)"
@@ -114,7 +114,7 @@
       "apps/cli/scripts/lib/live-cloud-relay-drill-helpers.mjs",
       "apps/cli/scripts/live-owner-context-transfer-drill.mjs",
       "apps/cli/src/cloud-client.ts",
-      "apps/kernel/src/runtime/cloud_api_client.rs"
+      "apps/kernel/base/src/runtime/cloud_api_client.rs"
     ],
     "why": "hosted relay sign-in, tokens and presence of the owner's connected service; the self-hosted control plane serves the same paths",
     "seam": "hosted relay account (cloud_api_client)"
@@ -296,7 +296,7 @@
   {
     "path": "/v1/kernels/bootstrap/confirm",
     "callers": [
-      "apps/kernel/src/managed_bootstrap/cloud.rs"
+      "apps/kernel/base/src/managed_bootstrap/cloud.rs"
     ],
     "why": "kernel enrollment exchange and confirmation supplied by its authority",
     "seam": "worker kernel enrollment bootstrap"
@@ -304,7 +304,7 @@
   {
     "path": "/v1/kernels/bootstrap/exchange",
     "callers": [
-      "apps/kernel/src/managed_bootstrap/cloud.rs"
+      "apps/kernel/base/src/managed_bootstrap/cloud.rs"
     ],
     "why": "kernel enrollment exchange and confirmation supplied by its authority",
     "seam": "worker kernel enrollment bootstrap"
@@ -312,7 +312,7 @@
   {
     "path": "/v1/kernels/context/complete",
     "callers": [
-      "apps/kernel/src/managed_context/cloud_completion.rs"
+      "apps/kernel/base/src/managed_context/cloud_completion.rs"
     ],
     "why": "transfer tickets issued and completed by the owner's control plane",
     "seam": "context transfer ticket authority"
@@ -320,7 +320,7 @@
   {
     "path": "/v1/kernels/context/report",
     "callers": [
-      "apps/kernel/src/managed_context/outbound_report.rs"
+      "apps/kernel/base/src/managed_context/outbound_report.rs"
     ],
     "why": "the source kernel tells the owner's control plane why a machine's context copy stopped",
     "seam": "context transfer ticket authority"
@@ -331,8 +331,8 @@
       "apps/cli/scripts/live-byom-account-drill.mjs",
       "apps/cli/scripts/live-owner-context-refusal-drill.mjs",
       "apps/cli/scripts/live-owner-context-transfer-drill.mjs",
-      "apps/kernel/src/managed_context/outbound_service.rs",
-      "apps/kernel/src/managed_context/owner_authority.rs"
+      "apps/kernel/base/src/managed_context/outbound_service.rs",
+      "apps/kernel/base/src/managed_context/owner_authority.rs"
     ],
     "why": "transfer tickets issued and completed by the owner's control plane",
     "seam": "context transfer ticket authority"
@@ -364,7 +364,7 @@
   {
     "path": "/v1/kernels/runtime-identity",
     "callers": [
-      "apps/kernel/src/managed_bootstrap/cloud.rs"
+      "apps/kernel/base/src/managed_bootstrap/cloud.rs"
     ],
     "why": "Kernel-observed boot, machine and signed release identity reported to the enrollment authority",
     "seam": "kernel runtime identity observation"
@@ -438,7 +438,7 @@
     "callers": [
       "apps/cli/scripts/live-owner-context-refusal-drill.mjs",
       "apps/cli/scripts/live-owner-context-transfer-drill.mjs",
-      "apps/kernel/src/managed_context/owner_authority.rs"
+      "apps/kernel/base/src/managed_context/owner_authority.rs"
     ],
     "why": "transfer tickets issued and completed by the owner's control plane; rename in OSS-boundary item 7",
     "seam": "context transfer ticket authority"
@@ -457,7 +457,7 @@
       "apps/cli/scripts/live-byom-account-drill.mjs",
       "apps/cli/scripts/live-owner-context-refusal-drill.mjs",
       "apps/cli/scripts/live-owner-context-transfer-drill.mjs",
-      "apps/kernel/src/managed_context/owner_authority.rs"
+      "apps/kernel/base/src/managed_context/owner_authority.rs"
     ],
     "why": "transfer tickets issued and completed by the owner's control plane; rename in OSS-boundary item 7",
     "seam": "context transfer ticket authority"
@@ -481,7 +481,7 @@
   {
     "path": "/v1/phone-sign-ins",
     "callers": [
-      "apps/kernel/src/runtime/cloud_api_client/phone_sign_ins.rs"
+      "apps/kernel/base/src/runtime/cloud_api_client/phone_sign_ins.rs"
     ],
     "why": "the connected service owns browser logins and which of them a phone approved; the phone's own screen lists them",
     "seam": "phone sign-in"
@@ -489,7 +489,7 @@
   {
     "path": "/v1/phone-sign-ins/code",
     "callers": [
-      "apps/kernel/src/runtime/cloud_api_client/phone_sign_ins.rs"
+      "apps/kernel/base/src/runtime/cloud_api_client/phone_sign_ins.rs"
     ],
     "why": "the connected service holds the code of the browser that waits; the phone shows, approves or refuses it",
     "seam": "phone sign-in"
@@ -497,7 +497,7 @@
   {
     "path": "/v1/phone-sign-ins/end",
     "callers": [
-      "apps/kernel/src/runtime/cloud_api_client/phone_sign_ins.rs"
+      "apps/kernel/base/src/runtime/cloud_api_client/phone_sign_ins.rs"
     ],
     "why": "the connected service ends a browser login that a phone approved",
     "seam": "phone sign-in"
@@ -505,7 +505,7 @@
   {
     "path": "/v1/phone-sign-ins/notices",
     "callers": [
-      "apps/kernel/src/runtime/cloud_api_client/phone_sign_ins.rs"
+      "apps/kernel/base/src/runtime/cloud_api_client/phone_sign_ins.rs"
     ],
     "why": "the connected service keeps which phone sign-ins the person was not yet told of on every machine",
     "seam": "phone sign-in"
@@ -513,7 +513,7 @@
   {
     "path": "/v1/phone-sign-ins/notices/clear",
     "callers": [
-      "apps/kernel/src/runtime/cloud_api_client/phone_sign_ins.rs"
+      "apps/kernel/base/src/runtime/cloud_api_client/phone_sign_ins.rs"
     ],
     "why": "a notice dismissed on one machine leaves the person's other machines",
     "seam": "phone sign-in"
@@ -521,7 +521,7 @@
   {
     "path": "/v1/phone-sign-ins/permission",
     "callers": [
-      "apps/kernel/src/runtime/cloud_api_client/phone_sign_ins.rs"
+      "apps/kernel/base/src/runtime/cloud_api_client/phone_sign_ins.rs"
     ],
     "why": "the connected service keeps whether this phone may approve browser logins; the person confirms it with the phone's PIN",
     "seam": "phone sign-in"

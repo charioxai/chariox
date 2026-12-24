@@ -1,4 +1,6 @@
 //! Regression for accepted work held through a native crash-loop quarantine.
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::*;
 use crate::{
     durable_state::{

@@ -1,4 +1,6 @@
 #![allow(unused_imports)]
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::support::*;
 
 #[test]

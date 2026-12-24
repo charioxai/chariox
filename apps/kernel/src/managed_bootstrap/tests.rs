@@ -1462,17 +1462,17 @@ fn legacy_confirmed_receipt_remains_readable_without_context_authorization() {
     assert!(receipt.context_plan.is_none());
 }
 
-pub(super) struct Fixture {
+pub struct Fixture {
     root: crate::test_support::TestTempDir,
-    pub(super) config: BootstrapConfig,
+    pub config: BootstrapConfig,
     now: chrono::DateTime<Utc>,
-    pub(super) release_digest: String,
+    pub release_digest: String,
     token: String,
     kernel_started_marker: PathBuf,
 }
 
 impl Fixture {
-    pub(super) fn new(label: &str) -> Self {
+    pub fn new(label: &str) -> Self {
         let owner = crate::test_support::TestTempDir::new(&format!("managed-bootstrap-{label}"));
         let root = owner.to_path_buf();
         let process_home = root.join("home");

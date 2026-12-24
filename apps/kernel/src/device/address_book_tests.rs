@@ -5,6 +5,10 @@
 //! hands out under another bus name, as EDS serves each one from a process of its own.
 use super::test_bus::PrivateBus;
 use super::*;
+use crate::error::DaemonError;
+use std::time::Duration;
+use zbus::zvariant::OwnedObjectPath;
+use std::path::PathBuf;
 use crate::test_support::TestTempDir;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -510,7 +514,8 @@ fn running_on(
         .person_asset_root()
         .with_file_name("address-book-copies");
     let mut app = crate::DaemonApp::bootstrap(config).unwrap();
-    app.device = Arc::new(services);
+    use crate::app::DaemonAppUpperExt as _;
+    app.set_device_services(Arc::new(services));
     let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
         Arc::new(tokio::sync::Mutex::new(app)),
         1,

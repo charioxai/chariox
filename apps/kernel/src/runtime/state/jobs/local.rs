@@ -30,7 +30,7 @@ impl KernelRuntimeState {
             &record.cwd,
             &validate(&record.request)?,
             &record.request.needs,
-            Some(self.clone()),
+            Some(std::sync::Arc::new(self.clone())),
             agent,
             record.agent_run_id.clone(),
             Some(input.as_bytes().to_vec()),

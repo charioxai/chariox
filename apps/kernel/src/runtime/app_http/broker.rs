@@ -6,7 +6,8 @@ use super::{
 };
 use crate::durable_state::app_validations::EffectReceipt;
 use crate::{
-    durable_state::DurableKernelStateStore, runtime::app_operation_budget::AppOperationBudget,
+    durable_state::{app_http::DurableStoreAppHttpExt as _, DurableKernelStateStore},
+    runtime::app_operation_budget::AppOperationBudget,
 };
 use chariox_app_package::VerifiedApp;
 use chariox_app_runtime::worker_peer::ResponsePublication;

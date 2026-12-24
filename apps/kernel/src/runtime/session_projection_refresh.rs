@@ -340,31 +340,7 @@ pub(crate) fn response_sessions(response: &LocalDaemonResponse) -> Vec<RuntimeSe
 /// The activity `member` (the identity the room stores for the viewer) reads in its redacted
 /// `session`: of the agents it sees, with waits that name no running child it may not see, by the
 /// rule of the sub-agent tree.
-pub(crate) fn redact_agent_activity_for_session(
-    mut agent_activity: BTreeMap<String, AgentRuntimeActivity>,
-    session: &RuntimeSession,
-    member: &str,
-) -> BTreeMap<String, AgentRuntimeActivity> {
-    agent_activity.retain(|agent_id, _| {
-        session
-            .agents()
-            .iter()
-            .any(|agent| agent.id() == agent_id.as_str() && agent.visible_in_freeform())
-    });
-    let is_viewers = |owner: &str| owner == member;
-    for activity in agent_activity.values_mut() {
-        activity.liveness.hide_children(|child| {
-            crate::runtime::agent_tree_projection::sees_tree_agent(
-                session,
-                member,
-                &is_viewers,
-                &child.owner_user_id,
-                &child.room_id,
-            )
-        });
-    }
-    agent_activity
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::redact_agent_activity_for_session;
 
 pub(crate) fn response_removed_session_ids(response: &LocalDaemonResponse) -> Vec<&str> {
     match response {

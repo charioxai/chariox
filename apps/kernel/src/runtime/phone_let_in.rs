@@ -13,24 +13,8 @@ use crate::runtime::state::{
     is_kernel_enrollment_decision, is_machine_acquisition_decision, sudo_arguments, LimitGrant,
 };
 
-/// How the connected service begins the name of such a browser.
-const LET_IN_BY_PHONE: &str = "phone-browser:";
-
 const ADD: &str = "To add a machine or a terminal, sign in the normal way in this browser.";
 const CHANGE: &str = "To change this, sign in the normal way.";
-
-impl KernelCaller {
-    /// The name the connection was admitted with decides: `caller_id` can carry the name of the
-    /// agent a gateway forwards for, which that agent's machine chooses.
-    pub(crate) fn let_in_by_phone(&self) -> bool {
-        self.caller_kind == KernelCallerKind::RemoteClient
-            && self
-                .client_id
-                .as_deref()
-                .unwrap_or(&self.caller_id)
-                .starts_with(LET_IN_BY_PHONE)
-    }
-}
 
 pub(crate) fn authorize_let_in_by_phone(
     caller: &KernelCaller,

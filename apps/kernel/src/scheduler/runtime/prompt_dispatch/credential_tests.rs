@@ -1,4 +1,9 @@
 use super::*;
+use crate::app::DaemonApp;
+use crate::error::DaemonError;
+use std::path::PathBuf;
+use crate::session::PromptQueueItem;
+use crate::session::PromptSubmissionOutcome;
 use crate::agent::{CreateAgentRequest, RemoteAgentBinding};
 use crate::app::{KernelAgentService, KernelSessionService};
 use crate::attachment::{AttachRequest, ClientCapabilityLevel};

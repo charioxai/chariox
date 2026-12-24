@@ -1,4 +1,6 @@
 //! MP-08 / MP-10 / MP-11: one delivery reaching a workflow endpoint and an agent.
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::*;
 
 #[test]

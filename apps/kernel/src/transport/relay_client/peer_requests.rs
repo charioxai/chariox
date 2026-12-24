@@ -2,6 +2,7 @@
 
 //! Inbound relay peer request dispatch for leased runtimes and forwarded tools.
 
+use crate::app::DaemonAppUpperExt as _;
 use std::sync::Arc;
 
 use base64::Engine;

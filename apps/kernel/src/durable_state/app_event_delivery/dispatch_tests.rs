@@ -1,5 +1,10 @@
 //! Real SQLite writer/reopen checks. No provider processes are started.
 use super::*;
+use std::sync::Arc;
+use rusqlite::Connection;
+use crate::durable_state::DurableKernelStateStore;
+use chariox_app_runtime::app_outbox::Receipt;
+use chariox_app_runtime::app_outbox::ReceiptState;
 use crate::durable_prompt_state::{
     DurablePromptStateEventPayload, DURABLE_PROMPT_STATE_EVENT_KIND,
 };
@@ -364,7 +369,7 @@ fn mp11_private_owner_can_list_and_get_app_event_run_after_reopen() {
         Some(fixture.root.join("kernel.sqlite").to_string_lossy().into());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+        .thread_stack_size(crate::boundary_constants::KERNEL_RUNTIME_THREAD_STACK_SIZE)
         .build()
         .unwrap();
     let router = {

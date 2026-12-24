@@ -1,4 +1,6 @@
 //! Row 787: a home prompt the worker never received settles, and its late submit is refused.
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::support::*;
 
 /// A home and a worker kernel joined by a real relay, with one leased agent placed on the worker.

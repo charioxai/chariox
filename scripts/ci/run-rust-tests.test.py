@@ -137,8 +137,12 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             tmp_path = Path(tmp)
             src_worker = tmp_path / "src-worker"
             src_kernel = tmp_path / "src-kernel"
+            src_base = tmp_path / "src-base"
+            src_device = tmp_path / "src-device"
             src_worker.write_bytes(b"#!/bin/sh\nexit 0\n")
             src_kernel.write_bytes(b"#!/bin/sh\nexit 0\n")
+            src_base.write_bytes(b"#!/bin/sh\nexit 0\n")
+            src_device.write_bytes(b"#!/bin/sh\nexit 0\n")
             out_dir = tmp_path / "artifact"
 
             worker_json = json.dumps({
@@ -153,12 +157,28 @@ class KernelLibShardRunnerTests(unittest.TestCase):
                 "profile": {"test": True},
                 "executable": str(src_kernel),
             }) + "\n"
+            base_json = json.dumps({
+                "reason": "compiler-artifact",
+                "target": {"name": "chariox_kernel_base", "kind": ["lib"]},
+                "profile": {"test": True},
+                "executable": str(src_base),
+            }) + "\n"
+            device_json = json.dumps({
+                "reason": "compiler-artifact",
+                "target": {"name": "chariox_kernel_device", "kind": ["lib"]},
+                "profile": {"test": True},
+                "executable": str(src_device),
+            }) + "\n"
 
             def fake_build_check_output(cmd, text=True):
                 if cmd[0] == "git":
                     return "deadbeef\n"
                 if "chariox-app-node-worker" in cmd:
                     return worker_json
+                if "chariox-kernel-base" in cmd and "--no-run" in cmd:
+                    return base_json
+                if "chariox-kernel-device" in cmd and "--no-run" in cmd:
+                    return device_json
                 if "--no-run" in cmd:
                     return kernel_json
                 raise AssertionError(f"Unexpected command: {cmd}")
@@ -170,8 +190,14 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             manifest = json.loads((out_dir / "manifest.json").read_text())
             self.assertEqual(manifest["source_commit"], "deadbeef")
             self.assertEqual(manifest["manifest_dir"], str(Path("apps/kernel").resolve()))
+            self.assertEqual(manifest["base_manifest_dir"], str(Path("apps/kernel/base").resolve()))
+            self.assertEqual(manifest["device_manifest_dir"], str(Path("apps/kernel/device").resolve()))
+            self.assertEqual(manifest["base_test_binary"], "deps/chariox-kernel-base-lib-test")
+            self.assertEqual(manifest["device_test_binary"], "deps/chariox-kernel-device-lib-test")
             self.assertTrue((out_dir / "chariox-app-node-worker").is_file())
             self.assertTrue((out_dir / "deps" / "chariox-kernel-lib-test").is_file())
+            self.assertTrue((out_dir / "deps" / "chariox-kernel-base-lib-test").is_file())
+            self.assertTrue((out_dir / "deps" / "chariox-kernel-device-lib-test").is_file())
 
             all_tests = [f"crate::pre_{i:02d}" for i in range(9)]
             listing = "\n".join(f"{name}: test" for name in all_tests) + "\n"

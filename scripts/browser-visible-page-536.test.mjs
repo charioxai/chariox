@@ -20,7 +20,7 @@ test('MP-08/MP-10/MP-11: default native subscribe reaches visible-page admission
 test('MP-08/MP-10/MP-11: visible page has allocated536/144 snapshot and client activation floor',()=>{
  assert(localProtocolVersion>=536);assert(relayPeerProtocolVersion>=144);
  assert.equal(region.visiblePageMinimumProtocolVersion,536);
- const root=new URL('../apps/kernel/src/local/api/tests/protocol_shapes/',import.meta.url);
+ const root=new URL('../apps/kernel/base/src/local/api/tests/protocol_shapes/',import.meta.url);
  const bytes=readFileSync(new URL('browser-visible-page-536.json',root));
  const fixture=JSON.parse(bytes);assert.equal(fixture.local,536);assert.equal(fixture.relay_peer,144);
  assert.equal(fixture.requests[0].KernelBrowser.command.target,undefined);

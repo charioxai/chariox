@@ -10,10 +10,10 @@ import { test } from "node:test"
 
 const dockerfile = await readFile(new URL("../docker/publication/Dockerfile", import.meta.url), "utf8")
 const egressDockerfile = await readFile(new URL("../docker/publication-egress/Dockerfile", import.meta.url), "utf8")
-const runtimeTypes = await readFile(new URL("../apps/kernel/src/local/api/types.rs", import.meta.url), "utf8")
+const runtimeTypes = await readFile(new URL("../apps/kernel/base/src/local/api/types.rs", import.meta.url), "utf8")
 const kernelTypes = await readFile(new URL("../packages/kernel-client/src/kernel-types.ts", import.meta.url), "utf8")
 const kernelCargo = await readFile(new URL("../apps/kernel/Cargo.toml", import.meta.url), "utf8")
-const workflowCode = await readFile(new URL("../apps/kernel/src/workflow_code.rs", import.meta.url), "utf8")
+const workflowCode = await readFile(new URL("../apps/kernel/base/src/workflow_code.rs", import.meta.url), "utf8")
 const toolchainPackage = JSON.parse(await readFile(
   new URL("../docker/publication/toolchain/package.json", import.meta.url),
   "utf8",
@@ -50,7 +50,7 @@ test("publication image copies the appearance registry the kernel compiles in be
   const rustStageStart = dockerfile.indexOf("FROM rust:1.99.1-bookworm@sha256:")
   const rustStage = dockerfile.slice(rustStageStart, dockerfile.indexOf("\nFROM ", rustStageStart + 1))
   const registryCopy = rustStage.indexOf("COPY fixtures/appearance fixtures/appearance")
-  assert.ok(registryCopy >= 0, "the Rust build stage must copy fixtures/appearance (include_str! in apps/kernel/src/appearance/registry.rs)")
+  assert.ok(registryCopy >= 0, "the Rust build stage must copy fixtures/appearance (include_str! in apps/kernel/base/src/appearance/registry.rs)")
   assert.ok(registryCopy < rustStage.indexOf("cargo build --locked --manifest-path apps/kernel/Cargo.toml"))
 })
 

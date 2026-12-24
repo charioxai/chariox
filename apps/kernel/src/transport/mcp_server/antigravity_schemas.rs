@@ -26,7 +26,7 @@ use crate::transport::runtime_tools::RuntimeToolSpec;
 /// across the runtime MCP catalog served to Antigravity. Kept well below
 /// `agy 1.5.24`'s measured ~61.2 KiB global eager cap so dynamically loaded
 /// browser/computer/app tools and proxied external MCP servers have headroom.
-pub(super) const ANTIGRAVITY_WIRE_BUDGET_BYTES: usize = 52_000;
+pub const ANTIGRAVITY_WIRE_BUDGET_BYTES: usize = 52_000;
 
 const STRIP_SCHEMA_KEYS: &[&str] = &[
     "additionalProperties",
@@ -62,7 +62,7 @@ const MIN_DESCRIPTION_CHARS: usize = 24;
 /// Normalizes every tool's `input_schema` for Antigravity and compacts wire
 /// descriptions if needed so the full catalog stays within
 /// [`ANTIGRAVITY_WIRE_BUDGET_BYTES`].
-pub(super) fn normalize_tool_specs(mut tools: Vec<RuntimeToolSpec>) -> Vec<RuntimeToolSpec> {
+pub fn normalize_tool_specs(mut tools: Vec<RuntimeToolSpec>) -> Vec<RuntimeToolSpec> {
     for tool in &mut tools {
         tool.description = collapse_whitespace(&tool.description);
         tool.input_schema = normalize_root_input_schema(std::mem::take(&mut tool.input_schema));
@@ -73,7 +73,7 @@ pub(super) fn normalize_tool_specs(mut tools: Vec<RuntimeToolSpec>) -> Vec<Runti
 
 /// Normalizes `result.tools[].inputSchema` in an external MCP proxy `tools/list`
 /// JSON-RPC response served to an Antigravity run.
-pub(super) fn normalize_proxy_tools_list_response(response: &mut Value) {
+pub fn normalize_proxy_tools_list_response(response: &mut Value) {
     let Some(tools) = response
         .get_mut("result")
         .and_then(|result| result.get_mut("tools"))
@@ -102,7 +102,7 @@ pub(super) fn normalize_proxy_tools_list_response(response: &mut Value) {
 
 /// Measures the exact `{name, description, parameters}` JSON footprint `agy`
 /// writes per tool and sums against its global eager budget.
-pub(super) fn serialized_wire_bytes(tools: &[RuntimeToolSpec]) -> usize {
+pub fn serialized_wire_bytes(tools: &[RuntimeToolSpec]) -> usize {
     tools.iter().map(tool_wire_bytes).sum()
 }
 
@@ -126,7 +126,7 @@ fn normalize_root_input_schema(schema: Value) -> Value {
     json!({ "type": "object" })
 }
 
-pub(super) fn normalize_schema_node(node: Value) -> Value {
+pub fn normalize_schema_node(node: Value) -> Value {
     let Value::Object(raw) = node else {
         return node;
     };

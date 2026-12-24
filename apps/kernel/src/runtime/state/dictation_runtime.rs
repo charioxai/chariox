@@ -453,7 +453,8 @@ esac
             crate::device::DeviceEnvironment::without_buses(&config.private_runtime_state_root());
         device_env.runtime_dir = Some(runtime_dir);
         device_env.tool_path = Some(bin_dir.into_os_string());
-        app.device = Arc::new(crate::device::DeviceServices::new(device_env));
+        use crate::app::DaemonAppUpperExt as _;
+        app.set_device_services(Arc::new(crate::device::DeviceServices::new(device_env)));
         let provider_lanes = app.provider_run_operation_lanes();
         let app = Arc::new(tokio::sync::Mutex::new(app));
         let router =

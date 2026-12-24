@@ -836,7 +836,8 @@ impl LockRouterHarness {
         std::env::set_var("CHARIOX_HOME", temp.path().join("home"));
         let mut app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
         if let Some(device) = device {
-            app.device = Arc::new(device);
+            use crate::app::DaemonAppUpperExt as _;
+            app.set_device_services(Arc::new(device));
         }
         let router = Arc::new(CommandRouter::with_interactive_capacity(
             Arc::new(Mutex::new(app)),

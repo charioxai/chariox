@@ -1,12 +1,12 @@
 import { closing, inside, lineOf } from './rust-scan.mjs'
 
-const processResources = 'apps/kernel/src/runtime/process_resources.rs'
-const processControl = 'apps/kernel/src/runtime/process_resources/control.rs'
-const handover = 'apps/kernel/src/runtime/process_resources/handover.rs'
-const projection = 'apps/kernel/src/runtime/process_resources/projection.rs'
-const launch = 'apps/kernel/src/runtime/process_resources/launch.rs'
-const providerProcesses = 'apps/kernel/src/app/provider_processes.rs'
-const ptyManager = 'apps/kernel/src/pty/manager.rs'
+const processResources = 'apps/kernel/base/src/runtime/process_resources.rs'
+const processControl = 'apps/kernel/base/src/runtime/process_resources/control.rs'
+const handover = 'apps/kernel/base/src/runtime/process_resources/handover.rs'
+const projection = 'apps/kernel/base/src/runtime/process_resources/projection.rs'
+const launch = 'apps/kernel/base/src/runtime/process_resources/launch.rs'
+const providerProcesses = 'apps/kernel/base/src/app/provider_processes.rs'
+const ptyManager = 'apps/kernel/base/src/pty/manager.rs'
 
 // Entry points that take the process-resources registry mutex, directly (`via: 'registry()'`) or through the entry
 // point or private helper named in `via`. `form` is how a caller names it: a method (`x.call(..)`), a path

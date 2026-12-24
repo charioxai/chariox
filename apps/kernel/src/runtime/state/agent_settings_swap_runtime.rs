@@ -4,17 +4,8 @@
 use super::agent_settings_change::SettingChange;
 use super::*;
 
-/// A mid-turn settings swap whose continuation a planned hot reload refused: when admission
-/// reopens it retries the same continuation and posts its notice only once it goes out.
 #[cfg(unix)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HeldSettingsSwap {
-    pub(crate) prompt_id: String,
-    pub(crate) fallback_run_id: String,
-    pub(crate) keeps_native_session: bool,
-    pub(crate) changes: Vec<SettingChange>,
-    pub(crate) by: SettingsOrigin,
-}
+pub(crate) use chariox_kernel_base::boundary_types::HeldSettingsSwap;
 
 impl KernelRuntimeOwnedState {
     /// Whether the run has a tool call open: the provider has not finished that step.

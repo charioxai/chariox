@@ -50,7 +50,7 @@ fn transport_output_pump_is_ready_run_driven() {
 #[test]
 fn provider_run_actors_use_async_mailboxes_and_bounded_blocking_work() {
     let source = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/run_actor/worker.rs"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("base/src/provider/run_actor/worker.rs"),
     )
     .expect("provider run actor worker source should be readable");
     for forbidden in ["thread::spawn", "mpsc::sync_channel"] {
@@ -95,12 +95,12 @@ fn remote_extension_manifest_sync_threads_use_the_kernel_runtime_stack() {
 
 #[test]
 fn remote_provider_launches_preserve_explicit_adapter_selection() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for relative in [
-        "runtime/state/provider_launch_runtime.rs",
-        "local/provider_requests.rs",
+        "src/runtime/state/provider_launch_runtime.rs",
+        "base/src/local/provider_requests.rs",
     ] {
-        let source = std::fs::read_to_string(src_root.join(relative))
+        let source = std::fs::read_to_string(manifest_root.join(relative))
             .expect("remote provider launch source should be readable");
         assert!(
             source.contains("adapter_key_for_provider(&request.adapter_key)"),
@@ -112,7 +112,7 @@ fn remote_provider_launches_preserve_explicit_adapter_selection() {
         );
     }
     let peer_dispatch =
-        std::fs::read_to_string(src_root.join("transport/relay_client/peer_requests.rs"))
+        std::fs::read_to_string(manifest_root.join("src/transport/relay_client/peer_requests.rs"))
             .expect("relay peer dispatch source should be readable");
     assert!(peer_dispatch.contains("adapter_key,"));
     assert!(!peer_dispatch.contains("adapter_key: _,"));

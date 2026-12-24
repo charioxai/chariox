@@ -5,7 +5,7 @@ import { posix } from 'node:path'
 import { closing } from '../lib/rust-scan.mjs'
 import { productionSource } from '../lib/rust-production-source.mjs'
 
-const PEER_FILES = /^apps\/kernel\/src\/transport\/relay_peer[\w]*\.rs$/
+const PEER_FILES = /^apps\/kernel\/(?:base\/)?src\/transport\/relay_peer[\w]*\.rs$/
 const PEER_ENUMS = /\bpub enum (RelayPeer(?:Request|Response|Event)|Peer\w+)\s*\{/g
 // A variant is a candidate when its name says it moves a credential, or a field type is a credential, secret, Vault or token type.
 const NAMED = /(Credential|Secret|Vault)/

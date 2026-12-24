@@ -28,18 +28,7 @@ pub(super) fn action(notice: &StoredNotice) -> Option<PersonInboxNoticeAction> {
 }
 
 /// The same link for a thread that got a new id. The text it names keeps its own.
-pub(crate) fn text_link_for_thread(link: &str, thread: &str) -> Option<String> {
-    let target = link.strip_prefix(TARGET)?;
-    let (encoded, text) = target.split_at(target.find(SMS_NOTICE_TEXT_ID).unwrap_or(target.len()));
-    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
-    let mut action = serde_json::from_slice::<PersonInboxNoticeAction>(&bytes).ok()?;
-    let PersonInboxNoticeAction::OpenMessages { thread_id, .. } = &mut action else {
-        return None;
-    };
-    *thread_id = thread.to_owned();
-    let encoded = serde_json::to_vec(&action).ok()?;
-    Some(format!("{TARGET}{}{text}", URL_SAFE_NO_PAD.encode(encoded)))
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::text_link_for_thread;
 
 impl KernelRuntimeState {
     pub(crate) async fn notify_incoming_sms(

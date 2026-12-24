@@ -1,5 +1,6 @@
 use base64::Engine as _;
 
+use crate::app::DaemonAppUpperExt as _;
 use crate::history::{HistoryEventKind, HistoryEventTurnContext};
 use crate::local::test_support::LocalRouterTestHarness;
 use crate::local::{
@@ -458,7 +459,7 @@ fn live_voice_choice_is_the_persons_and_only_names_live_voice_providers() {
 
 #[test]
 fn row_1409_a_person_records_and_deletes_how_they_sound_and_nobody_else_sees_it() {
-    use crate::calls::owner_voice_tests::{files_with_print, marks_of_print, put_model, speech};
+    use crate::calls::owner_voice_fixture::{files_with_print, marks_of_print, put_model, speech};
     let config = crate::config::DaemonConfig::for_tests();
     let state = config.private_runtime_state_root();
     let harness = LocalRouterTestHarness::with_config(config);

@@ -113,7 +113,7 @@ test('the release bundle\'s darwin layout is accepted, and chariox-cli is packag
 test('the package puts the slice build context where this tree\'s release kernel looks for it', async () => {
   // installed_slice_script looks in <the parent of its canonical executable's bin/>/RELEASE_SLICE_BUILD_CONTEXT,
   // here /usr/local (realpath /usr/local/bin is itself), before /usr/lib; the kernel's own test covers a link to the executable.
-  const kernel = await readFile(join(dirname(fileURLToPath(import.meta.url)), '../apps/kernel/src/slice/local_docker.rs'), 'utf8');
+  const kernel = await readFile(join(dirname(fileURLToPath(import.meta.url)), '../apps/kernel/base/src/slice/local_docker.rs'), 'utf8');
   const constant = name => kernel.match(new RegExp(`const ${name}: &str =\\s*"([^"]+)";`, 'u'))?.[1];
   assert.equal(constant('RELEASE_SLICE_BUILD_CONTEXT'), CONTEXT);
   assert.equal(join(dirname(dirname('/usr/local/bin/chariox-kernel')), constant('RELEASE_SLICE_BUILD_CONTEXT')), `/${CONTEXT_DIR}`);

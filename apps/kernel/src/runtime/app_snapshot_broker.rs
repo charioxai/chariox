@@ -320,19 +320,7 @@ fn prune(root: &Path, new: &str) {
     }
 }
 
-#[allow(
-    clippy::unnecessary_cast,
-    reason = "f_bavail is u32 on macOS and u64 on Linux"
-)]
-pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
-    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let stat = unsafe { stat.assume_init() };
-    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::free_bytes;
 
 fn storage(_: std::io::Error) -> RemoteError {
     error("STORAGE_UNAVAILABLE", true)

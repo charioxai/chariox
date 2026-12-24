@@ -340,10 +340,11 @@ jobs:
         run: |
           bins="$RUNNER_TEMP/kernel-lib-bins"
           test_bin="$bins/$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["test_binary"])' "$bins/manifest.json")"
+          base_test_bin="$bins/$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["base_test_binary"])' "$bins/manifest.json")"
           export NODE="$(command -v node)"
           "$NODE" --version
-          cd apps/kernel
-          ../../scripts/ci/delegated.sh env NODE="$NODE" "$test_bin" workflow_code
+          (cd apps/kernel/base && ../../../scripts/ci/delegated.sh env NODE="$NODE" "$base_test_bin" workflow_code)
+          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$test_bin" workflow_code)
         env:
           RUST_MIN_STACK: 16777216
           RUST_TEST_THREADS: 1
@@ -504,14 +505,14 @@ jobs:
 
       - name: Kernel library with the off-Linux device module
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
-        # macOS and Windows build apps/kernel/src/device/unsupported.rs instead of
+        # macOS and Windows build apps/kernel/device/src/device/unsupported.rs instead of
         # device/mod.rs; this cfg selects it on Linux, so a method the shared code
         # calls but only the Linux module has fails here, not first on a Mac.
         # -D warnings also holds that module free of code only Linux uses; the
         # rest of the kernel's off-Linux warnings need a real Mac to see.
         # The tests are checked too, so they still compile on a Mac.
         # Its own target dir keeps the different RUSTFLAGS out of the cached one.
-        run: cargo check --locked -p chariox-kernel --lib --tests
+        run: cargo check --locked -p chariox-kernel-base -p chariox-kernel-device -p chariox-kernel --lib --tests
         env:
           RUSTFLAGS: --cfg chariox_device_unsupported -D warnings
           CARGO_TARGET_DIR: ${{ runner.temp }}/device-unsupported-target

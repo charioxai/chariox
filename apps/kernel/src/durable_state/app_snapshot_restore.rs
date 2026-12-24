@@ -1,7 +1,7 @@
 //! Saved state replacement on the existing FULL-synchronous writer. Only
 //! private values and pending wakes roll back; authority and delivery tables
 //! are never decoded from a snapshot or mutated by this operation.
-use super::{DurableKernelStateStore, DurableWriterRequest};
+use super::{DurableKernelStateStore, DurableWriterCustomOp, DurableWriterHealth};
 use crate::{local::AppRequestErrorCode as Error, runtime::app_snapshot_restore::Result};
 use chariox_app_runtime::{app_outbox::EventCatalog, managed_state::*};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -120,8 +120,36 @@ pub(crate) fn validate_state(state: &Value) -> Result<()> {
     decode(state).map(|_| ())
 }
 
-impl DurableKernelStateStore {
-    pub(crate) fn commit_app_snapshot_restore(
+impl DurableWriterCustomOp for RestoreRequest {
+    fn execute(
+        self: Box<Self>,
+        connection: &mut Connection,
+        health: &DurableWriterHealth,
+    ) -> bool {
+        execute(connection, *self, health)
+    }
+}
+
+pub(crate) trait DurableStoreAppRestoreExt {
+    fn commit_app_snapshot_restore(
+        &self,
+        owner: &str,
+        catalog: Arc<EventCatalog>,
+        restore_id: String,
+        state: Value,
+        #[cfg(test)] fault: Option<RestoreFault>,
+    ) -> Result<()>;
+
+    fn app_snapshot_restore_committed(
+        &self,
+        owner: &str,
+        installation: &str,
+        restore_id: &str,
+    ) -> Result<bool>;
+}
+
+impl DurableStoreAppRestoreExt for DurableKernelStateStore {
+    fn commit_app_snapshot_restore(
         &self,
         owner: &str,
         catalog: Arc<EventCatalog>,
@@ -130,22 +158,21 @@ impl DurableKernelStateStore {
         #[cfg(test)] fault: Option<RestoreFault>,
     ) -> Result<()> {
         let (response, receiver) = mpsc::channel();
-        self.writer
-            .enqueue(DurableWriterRequest::AppRestore(Box::new(RestoreRequest {
-                owner: owner.into(),
-                catalog,
-                restore_id,
-                state,
-                wake_changed: self.app_wake_changed.clone(),
-                response,
-                #[cfg(test)]
-                fault,
-            })))
-            .map_err(|_| Error::StorageUnavailable)?;
+        self.enqueue_custom_write(Box::new(RestoreRequest {
+            owner: owner.into(),
+            catalog,
+            restore_id,
+            state,
+            wake_changed: self.app_wake_changed_signal(),
+            response,
+            #[cfg(test)]
+            fault,
+        }))
+        .map_err(|_| Error::StorageUnavailable)?;
         crate::durable_state::await_writer_response(receiver)
             .map_err(|_| Error::StorageUnavailable)?
     }
-    pub(crate) fn app_snapshot_restore_committed(
+    fn app_snapshot_restore_committed(
         &self,
         owner: &str,
         installation: &str,

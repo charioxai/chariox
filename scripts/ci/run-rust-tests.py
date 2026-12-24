@@ -20,6 +20,8 @@ TEST_RESULT = re.compile(rb"(?:^|\s)(?:ok|FAILED|ignored(?:,.*)?|bench:.*)\s*$")
 TEST_LINE = re.compile(rb"^test (.+?) \.\.\.(.*)$")
 LIST_ENTRY = re.compile(r"^(.+): (?:test|benchmark)$")
 KERNEL = ["cargo", "test", "--locked", "-p", "chariox-kernel"]
+KERNEL_BASE = ["cargo", "test", "--locked", "-p", "chariox-kernel-base"]
+KERNEL_DEVICE = ["cargo", "test", "--locked", "-p", "chariox-kernel-device"]
 
 
 def with_watchdog(command, seconds, cwd=None, env=None):
@@ -159,24 +161,48 @@ def build_kernel_lib_artifacts(out_dir):
     )
     kernel_src = parse_artifact_executable(kernel_out, "chariox_kernel", require_lib_test=True)
 
+    base_out = subprocess.check_output(
+        [*KERNEL_BASE, "--lib", "--no-run", "--message-format=json-render-diagnostics"],
+        text=True,
+    )
+    base_src = parse_artifact_executable(base_out, "chariox_kernel_base", require_lib_test=True)
+
+    device_out = subprocess.check_output(
+        [*KERNEL_DEVICE, "--lib", "--no-run", "--message-format=json-render-diagnostics"],
+        text=True,
+    )
+    device_src = parse_artifact_executable(device_out, "chariox_kernel_device", require_lib_test=True)
+
     elapsed_s = round(time.monotonic() - started, 2)
     peak_rss_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
 
     worker_dst = out_path / "chariox-app-node-worker"
     kernel_dst = deps_dir / "chariox-kernel-lib-test"
+    base_dst = deps_dir / "chariox-kernel-base-lib-test"
+    device_dst = deps_dir / "chariox-kernel-device-lib-test"
     shutil.copy2(worker_src, worker_dst)
     shutil.copy2(kernel_src, kernel_dst)
+    shutil.copy2(base_src, base_dst)
+    shutil.copy2(device_src, device_dst)
     worker_dst.chmod(0o755)
     kernel_dst.chmod(0o755)
+    base_dst.chmod(0o755)
+    device_dst.chmod(0o755)
 
     receipt = {
         "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "manifest_dir": str(Path("apps/kernel").resolve()),
+        "base_manifest_dir": str(Path("apps/kernel/base").resolve()),
+        "device_manifest_dir": str(Path("apps/kernel/device").resolve()),
         "node_worker_binary": "chariox-app-node-worker",
         "test_binary": "deps/chariox-kernel-lib-test",
+        "base_test_binary": "deps/chariox-kernel-base-lib-test",
+        "device_test_binary": "deps/chariox-kernel-device-lib-test",
         "sha256": {
             "chariox-app-node-worker": sha256_file(worker_dst),
             "deps/chariox-kernel-lib-test": sha256_file(kernel_dst),
+            "deps/chariox-kernel-base-lib-test": sha256_file(base_dst),
+            "deps/chariox-kernel-device-lib-test": sha256_file(device_dst),
         },
         "elapsed_s": elapsed_s,
         "peak_rss_kib": peak_rss_kib,

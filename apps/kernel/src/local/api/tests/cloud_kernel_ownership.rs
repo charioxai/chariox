@@ -1258,12 +1258,12 @@ fn browser_account_owner_survives_restart_while_signed_out_and_recovers_if_crash
     drop(harness_b);
 }
 
-pub(super) fn device_start() -> serde_json::Value {
+pub fn device_start() -> serde_json::Value {
     serde_json::json!({"deviceCode":"synthetic-device", "userCode":"SAFE-CODE", "verificationUrl":"https://cloud.example.test/device", "expiresAt":"2099-01-01T00:00:00Z", "intervalSeconds":1})
 }
 
 /// A Cloud that answers each expected request in order and returns the request bodies it saw.
-pub(super) fn serve_cloud(
+pub fn serve_cloud(
     listener: TcpListener,
     exchanges: Vec<(&'static str, &'static str, serde_json::Value)>,
 ) -> thread::JoinHandle<Vec<serde_json::Value>> {

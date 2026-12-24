@@ -6,6 +6,7 @@
 //! This root keeps the public `KernelRuntimeState` entry points, shared fields, and cross-domain
 //! plumbing that would otherwise create cycles between those modules.
 
+use crate::app::DaemonAppUpperExt as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1326,11 +1327,11 @@ impl KernelRuntimeState {
                         app.managed_kernel_registration(),
                         app.managed_context_transfer_store(),
                         app.runtime_tool_call_activity.clone(),
-                        app.kernel_browser_host.clone(),
+                        app.kernel_browser_host(),
                         app.dictation.clone(),
-                        app.device.clone(),
+                        app.device_services(),
                         app.calls(),
-                        app.voice.clone(),
+                        app.voice(),
                         app.sudo_window_projection(),
                         app.pending_agent_context_handoff_store(),
                         app.room_terminals(),
@@ -1503,16 +1504,22 @@ impl KernelRuntimeState {
             let started = Instant::now();
             loop {
                 if let Ok(mut app) = app.try_lock() {
-                    let dispatch = app
-                        .private_assessment_dispatch
-                        .get_or_insert_with(|| {
-                            PrivateAssessmentDispatch::new(
-                                config_projection.clone(),
-                                durable_state_store.clone(),
-                                room_secret_observations.clone(),
-                            )
-                        })
-                        .clone();
+                    let dispatch = if let Some(existing) = app.private_assessment_dispatch.as_ref()
+                    {
+                        existing
+                            .as_any()
+                            .downcast_ref::<PrivateAssessmentDispatch>()
+                            .expect("app private assessment dispatch must be PrivateAssessmentDispatch")
+                            .clone()
+                    } else {
+                        let created = PrivateAssessmentDispatch::new(
+                            config_projection.clone(),
+                            durable_state_store.clone(),
+                            room_secret_observations.clone(),
+                        );
+                        app.private_assessment_dispatch = Some(Arc::new(created.clone()));
+                        created
+                    };
                     break (dispatch, Arc::clone(&app.person_inbox_changes));
                 }
                 if started.elapsed() >= Duration::from_secs(5) {
@@ -2160,33 +2167,7 @@ impl KernelRuntimeState {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct RuntimeChangeSignal {
-    sequence: AtomicU64,
-    notify: Notify,
-}
-
-impl RuntimeChangeSignal {
-    pub(crate) fn sequence(&self) -> u64 {
-        self.sequence.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn record_change(&self) {
-        self.sequence.fetch_add(1, Ordering::AcqRel);
-        self.notify.notify_waiters();
-    }
-
-    pub(crate) async fn wait_for_change_after(&self, sequence: u64) {
-        if self.sequence() != sequence {
-            return;
-        }
-        let notified = self.notify.notified();
-        if self.sequence() != sequence {
-            return;
-        }
-        notified.await;
-    }
-}
+pub(crate) use chariox_kernel_base::boundary_stores::RuntimeChangeSignal;
 
 pub(crate) struct CapabilityRuntimeSnapshot {
     pub(crate) workspace_id: String,

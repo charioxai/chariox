@@ -1,3 +1,4 @@
+use super::handover::JobHandoverExt as _;
 use super::*;
 
 impl WakeDriver for JobDriver {

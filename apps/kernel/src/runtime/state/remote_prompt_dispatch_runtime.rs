@@ -2,6 +2,7 @@
 
 //! Remote prompt dispatch coordinator wiring.
 
+use crate::app::DaemonAppUpperExt as _;
 use super::remote_prompt_claim_runtime::RemotePromptAgentClaim;
 use super::*;
 

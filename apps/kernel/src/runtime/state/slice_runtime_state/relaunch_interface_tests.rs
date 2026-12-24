@@ -1,5 +1,7 @@
 //! A slice start rebinds every attached agent to the restarted worker, but relaunches a provider
 //! only for a native terminal that was running. Real local relay and worker kernel.
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::*;
 
 #[test]

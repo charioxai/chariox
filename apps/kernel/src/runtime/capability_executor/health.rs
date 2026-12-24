@@ -11,17 +11,7 @@ use crate::local::LocalDaemonResponse;
 
 pub(crate) const CAPABILITY_EXECUTOR_CONCURRENCY_LIMIT: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct CapabilityExecutorHealthSnapshot {
-    pub max_concurrent_jobs: usize,
-    pub available_permits: usize,
-    pub submitted_jobs: u64,
-    pub running_jobs: u64,
-    pub completed_jobs: u64,
-    pub failed_jobs: u64,
-    pub rejected_jobs: u64,
-    pub join_errors: u64,
-}
+pub use chariox_kernel_base::boundary_types::CapabilityExecutorHealthSnapshot;
 
 #[derive(Clone)]
 pub(crate) struct CapabilityExecutorHealthStore {

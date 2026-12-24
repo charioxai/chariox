@@ -1,0 +1,959 @@
+use std::env;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::MetadataExt;
+use url::Url;
+
+use crate::config::write_private_file;
+use crate::error::DaemonError;
+
+use super::context_plan::ManagedKernelContextPlan;
+const MAX_STATE_BYTES: u64 = 96 * 1024;
+pub const DEFAULT_MANAGED_REPOSITORY_ROOT: &str = "/home/chariox";
+pub const TRUSTED_BUILDER_PUBLIC_KEY_ENV: &str = "CHARIOX_TRUSTED_BUILDER_PUBLIC_KEY";
+pub const MANAGED_BOOTSTRAP_PATH: &str = "/var/lib/chariox/managed-bootstrap.json";
+pub const PROTECTED_BOOTSTRAP_DIRECTORY: &str = "/etc/chariox/bootstrap";
+pub const PROTECTED_MANAGED_BOOTSTRAP_PATH: &str =
+    "/etc/chariox/bootstrap/managed-bootstrap.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapConfig {
+    pub process_home: PathBuf,
+    pub chariox_home: PathBuf,
+    pub envelope_path: PathBuf,
+    pub receipt_path: PathBuf,
+    pub manifest_path: PathBuf,
+    pub signature_path: PathBuf,
+    pub public_key_path: PathBuf,
+    pub kernel_binary: PathBuf,
+    pub kernel_host: String,
+    pub kernel_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedBootstrapEnvelope {
+    pub schema_version: u32,
+    pub control_plane_url: String,
+    pub environment_id: String,
+    /// Empty once the grant is redeemed: root blanks it once the control plane confirmed the enrollment.
+    pub token: String,
+    /// The grant binding digest the blanked token had, so the binding survives the blanking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redeemed_grant_binding_digest: Option<String>,
+    pub expires_at: String,
+    pub runtime_release_digest: String,
+    #[serde(default)]
+    pub managed_repository_root: Option<String>,
+    /// Opaque evidence supplied by the installation's enrollment authority.
+    /// The authority validates its policy; the kernel binds and forwards the exact value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_evidence: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_data: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedKernelPurpose {
+    UserMachine,
+    OffloadJob,
+}
+
+impl ManagedKernelPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UserMachine => "user_machine",
+            Self::OffloadJob => "offload_job",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, DaemonError> {
+        match value {
+            "user_machine" => Ok(Self::UserMachine),
+            "offload_job" => Ok(Self::OffloadJob),
+            _ => Err(state_error("managed bootstrap purpose is invalid")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootstrapReceiptStatus {
+    Exchanged,
+    Confirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BootstrapReceipt {
+    pub schema_version: u32,
+    pub status: BootstrapReceiptStatus,
+    pub environment_id: String,
+    pub machine_id: String,
+    pub kernel_id: String,
+    #[serde(default = "initial_enrollment_generation")]
+    pub generation: u64,
+    pub relay_public_key: String,
+    pub runtime_release_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_repository_root: Option<String>,
+    pub confirmed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_plan: Option<ManagedKernelContextPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<ManagedKernelPurpose>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedBootstrapGrantBinding {
+    pub schema_version: u32,
+    pub envelope_schema_version: u32,
+    pub grant_binding_digest: String,
+    pub exchange_identity_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_binding_digest: Option<String>,
+}
+
+fn initial_enrollment_generation() -> u64 {
+    1
+}
+
+impl BootstrapConfig {
+    pub fn from_env() -> Result<Self, DaemonError> {
+        trusted_builder_public_key_path()?;
+        let (process_home, chariox_home) = managed_home_paths()?;
+        let configured_envelope_path =
+            env::var_os("CHARIOX_MANAGED_BOOTSTRAP_PATH").filter(|value| !value.is_empty());
+        let envelope_path = match super::managed_provider_topology()? {
+            super::ManagedProviderTopology::Path1 => {
+                if configured_envelope_path.as_ref().is_some_and(|value| {
+                    Path::new(value) != Path::new(PROTECTED_MANAGED_BOOTSTRAP_PATH)
+                }) {
+                    return Err(state_error(
+                        "Path-1 managed bootstrap must use the protected bootstrap path",
+                    ));
+                }
+                PathBuf::from(PROTECTED_MANAGED_BOOTSTRAP_PATH)
+            }
+            super::ManagedProviderTopology::SharedHost => configured_envelope_path
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(MANAGED_BOOTSTRAP_PATH)),
+        };
+        validate_managed_state_path(&envelope_path, "CHARIOX_MANAGED_BOOTSTRAP_PATH")?;
+        let receipt_path = env::var_os("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_managed_bootstrap_receipt_path);
+        validate_managed_state_path(&receipt_path, "CHARIOX_MANAGED_BOOTSTRAP_RECEIPT")?;
+        let manifest_path = absolute_env_path(
+            "CHARIOX_MANAGED_RELEASE_MANIFEST",
+            "/usr/lib/chariox/release-manifest.json",
+        )?;
+        let signature_path = absolute_env_path(
+            "CHARIOX_MANAGED_RELEASE_SIGNATURE",
+            "/usr/lib/chariox/release-manifest.sig",
+        )?;
+        let public_key_path = absolute_env_path(
+            "CHARIOX_MANAGED_RELEASE_PUBLIC_KEY",
+            "/usr/lib/chariox/release-public-key",
+        )?;
+        let kernel_binary = absolute_env_path(
+            "CHARIOX_MANAGED_KERNEL_BINARY",
+            "/usr/local/bin/chariox-kernel",
+        )?;
+        let kernel_host =
+            env::var("CHARIOX_KERNEL_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+        if !matches!(kernel_host.trim(), "127.0.0.1" | "localhost" | "::1") {
+            return Err(state_error("managed kernel must bind only to loopback"));
+        }
+        let kernel_port = env::var("CHARIOX_KERNEL_PORT")
+            .ok()
+            .map(|value| value.parse::<u16>())
+            .transpose()
+            .map_err(|_| state_error("managed kernel port is invalid"))?
+            .unwrap_or(43118);
+        if kernel_port == 0 {
+            return Err(state_error("managed kernel port is invalid"));
+        }
+        Ok(Self {
+            process_home,
+            chariox_home,
+            envelope_path,
+            receipt_path,
+            manifest_path,
+            signature_path,
+            public_key_path,
+            kernel_binary,
+            kernel_host: kernel_host.trim().to_string(),
+            kernel_port,
+        })
+    }
+}
+
+pub fn trusted_builder_public_key_path() -> Result<Option<PathBuf>, DaemonError> {
+    match super::managed_provider_topology()? {
+        super::ManagedProviderTopology::Path1 => {
+            let path = required_absolute_env_path(TRUSTED_BUILDER_PUBLIC_KEY_ENV)?;
+            validate_managed_state_path(&path, TRUSTED_BUILDER_PUBLIC_KEY_ENV)?;
+            Ok(Some(path))
+        }
+        super::ManagedProviderTopology::SharedHost => Ok(None),
+    }
+}
+
+pub fn managed_home_paths() -> Result<(PathBuf, PathBuf), DaemonError> {
+    let process_home = required_absolute_env_path("HOME")?;
+    let chariox_home = required_absolute_env_path("CHARIOX_HOME")?;
+    if process_home == Path::new("/") || chariox_home != process_home.join(".chariox") {
+        return Err(state_error(
+            "CHARIOX_HOME must equal HOME/.chariox for a managed kernel",
+        ));
+    }
+    Ok((process_home, chariox_home))
+}
+
+pub fn default_managed_bootstrap_receipt_path() -> PathBuf {
+    PathBuf::from("/var/lib/chariox/managed/bootstrap-receipt.json")
+}
+
+pub fn validate_managed_state_path(
+    path: &Path,
+    variable_name: &str,
+) -> Result<(), DaemonError> {
+    if !path.is_absolute()
+        || path == Path::new("/")
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(state_error(&format!(
+            "{variable_name} must be an absolute non-root path without parent-directory components"
+        )));
+    }
+    Ok(())
+}
+
+impl ManagedBootstrapEnvelope {
+    pub fn read(path: &Path) -> Result<Self, DaemonError> {
+        let protected_path = path == Path::new(PROTECTED_MANAGED_BOOTSTRAP_PATH);
+        if protected_path {
+            validate_protected_bootstrap_file(path, PROTECTED_MANAGED_BOOTSTRAP_PATH)?;
+        }
+        let envelope: Self = read_bounded_json(path, "managed bootstrap envelope")?;
+        envelope.validate(protected_path)?;
+        Ok(envelope)
+    }
+
+    pub fn expires_at(&self) -> Result<DateTime<Utc>, DaemonError> {
+        DateTime::parse_from_rfc3339(&self.expires_at)
+            .map(|value| value.with_timezone(&Utc))
+            .map_err(|_| state_error("managed bootstrap expiry is invalid"))
+    }
+
+    pub fn validate(&self, protected_storage_input: bool) -> Result<(), DaemonError> {
+        if !(matches!(self.schema_version, 1 | 2) && !protected_storage_input
+            || matches!(self.schema_version, 3 | 4) && protected_storage_input)
+            || !valid_identifier(&self.environment_id)
+            || !self.grant_state_is_valid(protected_storage_input)
+            || !valid_digest(&self.runtime_release_digest)
+            || managed_repository_root_for_schema(
+                self.schema_version,
+                self.managed_repository_root.as_deref(),
+            )
+            .is_err()
+        {
+            return Err(state_error("managed bootstrap envelope is invalid"));
+        }
+        self.machine_purpose()?;
+        self.expires_at()?;
+        validate_cloud_url(&self.control_plane_url)
+    }
+
+    pub fn machine_purpose(&self) -> Result<ManagedKernelPurpose, DaemonError> {
+        let Some(authority_data) = self.authority_data.as_ref() else {
+            return Ok(ManagedKernelPurpose::UserMachine);
+        };
+        let Some(object) = authority_data.as_object() else {
+            return Ok(ManagedKernelPurpose::UserMachine);
+        };
+        match object.get("purpose") {
+            None | Some(serde_json::Value::Null) => Ok(ManagedKernelPurpose::UserMachine),
+            Some(serde_json::Value::String(value)) => ManagedKernelPurpose::parse(value),
+            Some(_) => Err(state_error("managed bootstrap purpose is invalid")),
+        }
+    }
+
+    pub fn managed_repository_root(&self) -> Result<String, DaemonError> {
+        managed_repository_root_for_schema(
+            self.schema_version,
+            self.managed_repository_root.as_deref(),
+        )
+    }
+
+    fn grant_state_is_valid(&self, protected_storage_input: bool) -> bool {
+        match self.redeemed_grant_binding_digest.as_deref() {
+            None => valid_secret(&self.token, "mkboot_"),
+            Some(digest) => {
+                protected_storage_input && self.token.is_empty() && valid_digest(digest)
+            }
+        }
+    }
+
+    pub fn is_redeemed(&self) -> bool {
+        self.redeemed_grant_binding_digest.is_some()
+    }
+
+    /// The same envelope without its bearer token, for a grant Cloud has confirmed.
+    pub fn redeemed(&self) -> Self {
+        Self {
+            token: String::new(),
+            redeemed_grant_binding_digest: Some(self.grant_binding_digest()),
+            ..self.clone()
+        }
+    }
+
+    /// Bind every envelope field, including the bearer token, without
+    /// persisting or formatting the token itself. A redeemed envelope keeps
+    /// the digest its token produced.
+    pub fn grant_binding_digest(&self) -> String {
+        if let Some(digest) = self.redeemed_grant_binding_digest.as_deref() {
+            return digest.to_string();
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"chariox/managed-bootstrap-grant-binding/v1\0");
+        update_binding_component(&mut digest, &self.schema_version.to_be_bytes());
+        update_binding_component(&mut digest, self.control_plane_url.as_bytes());
+        update_binding_component(&mut digest, self.environment_id.as_bytes());
+        update_binding_component(&mut digest, self.token.as_bytes());
+        update_binding_component(&mut digest, self.expires_at.as_bytes());
+        update_binding_component(&mut digest, self.runtime_release_digest.as_bytes());
+        update_optional_binding_component(&mut digest, self.managed_repository_root.as_deref());
+        for value in [&self.authority_data, &self.confirmation_evidence] {
+            match value {
+                Some(value) => {
+                    digest.update([1]);
+                    update_binding_component(
+                        &mut digest,
+                        &serde_json::to_vec(value).expect("JSON value serializes"),
+                    );
+                }
+                None => digest.update([0]),
+            }
+        }
+        format!("sha256:{:x}", digest.finalize())
+    }
+}
+
+impl ManagedBootstrapGrantBinding {
+    pub fn pending_exchange(
+        envelope: &ManagedBootstrapEnvelope,
+        machine_id: &str,
+        kernel_id: &str,
+        relay_public_key: &str,
+    ) -> Self {
+        Self {
+            schema_version: 1,
+            envelope_schema_version: envelope.schema_version,
+            grant_binding_digest: envelope.grant_binding_digest(),
+            exchange_identity_digest: exchange_identity_digest(
+                &envelope.environment_id,
+                machine_id,
+                kernel_id,
+                relay_public_key,
+                &envelope.runtime_release_digest,
+            ),
+            generation: None,
+            receipt_binding_digest: None,
+        }
+    }
+
+    /// The exchange happened on the envelope's provisioned release; the receipt
+    /// binding covers identity only, so an in-place update keeps the binding.
+    pub fn for_receipt(
+        envelope: &ManagedBootstrapEnvelope,
+        receipt: &BootstrapReceipt,
+    ) -> Self {
+        Self {
+            schema_version: RECEIPT_BINDING_SCHEMA,
+            envelope_schema_version: envelope.schema_version,
+            grant_binding_digest: envelope.grant_binding_digest(),
+            exchange_identity_digest: exchange_identity_digest(
+                &receipt.environment_id,
+                &receipt.machine_id,
+                &receipt.kernel_id,
+                &receipt.relay_public_key,
+                &envelope.runtime_release_digest,
+            ),
+            generation: Some(receipt.generation),
+            receipt_binding_digest: Some(receipt_binding_digest(receipt)),
+        }
+    }
+
+    pub fn read_for_receipt(receipt_path: &Path) -> Result<Option<Self>, DaemonError> {
+        let path = managed_bootstrap_grant_binding_path(receipt_path)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let binding: Self = read_bounded_json(&path, "managed bootstrap grant binding")?;
+        binding.validate()?;
+        Ok(Some(binding))
+    }
+
+    pub fn persist_for_receipt(&self, receipt_path: &Path) -> Result<(), DaemonError> {
+        self.validate()?;
+        let path = managed_bootstrap_grant_binding_path(receipt_path)?;
+        let bytes =
+            serde_json::to_vec_pretty(self).map_err(|error| state_error(&error.to_string()))?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(state_error("managed bootstrap grant binding is too large"));
+        }
+        write_private_file(&path, &bytes).map_err(|error| state_error(&error.to_string()))
+    }
+
+    fn validate(&self) -> Result<(), DaemonError> {
+        if !matches!(self.schema_version, 1 | RECEIPT_BINDING_SCHEMA)
+            || !matches!(self.envelope_schema_version, 3 | 4)
+            || !valid_digest(&self.grant_binding_digest)
+            || !valid_digest(&self.exchange_identity_digest)
+            || match (self.generation, self.receipt_binding_digest.as_deref()) {
+                (None, None) => false,
+                (Some(generation), Some(digest)) => {
+                    !(1..=i32::MAX as u64).contains(&generation) || !valid_digest(digest)
+                }
+                _ => true,
+            }
+        {
+            return Err(state_error("managed bootstrap grant binding is invalid"));
+        }
+        Ok(())
+    }
+}
+
+pub fn managed_bootstrap_grant_binding_path(
+    receipt_path: &Path,
+) -> Result<PathBuf, DaemonError> {
+    receipt_path
+        .parent()
+        .map(|parent| parent.join("bootstrap-grant-binding.json"))
+        .ok_or_else(|| state_error("managed bootstrap receipt has no state directory"))
+}
+
+fn exchange_identity_digest(
+    environment_id: &str,
+    machine_id: &str,
+    kernel_id: &str,
+    relay_public_key: &str,
+    runtime_release_digest: &str,
+) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"chariox/managed-bootstrap-exchange-identity/v1\0");
+    for component in [
+        environment_id.as_bytes(),
+        machine_id.as_bytes(),
+        kernel_id.as_bytes(),
+        relay_public_key.as_bytes(),
+        runtime_release_digest.as_bytes(),
+    ] {
+        update_binding_component(&mut digest, component);
+    }
+    format!("sha256:{:x}", digest.finalize())
+}
+
+/// Schema 2 binds the receipt's identity, not its installed release: a
+/// Cloud-coordinated in-place update changes the release of the same machine.
+const RECEIPT_BINDING_SCHEMA: u32 = 2;
+
+fn receipt_binding_digest(receipt: &BootstrapReceipt) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"chariox/managed-bootstrap-receipt-binding/v2\0");
+    update_binding_component(&mut digest, &receipt.schema_version.to_be_bytes());
+    update_binding_component(&mut digest, receipt.environment_id.as_bytes());
+    update_binding_component(&mut digest, receipt.machine_id.as_bytes());
+    update_binding_component(&mut digest, receipt.kernel_id.as_bytes());
+    update_binding_component(&mut digest, &receipt.generation.to_be_bytes());
+    update_binding_component(&mut digest, receipt.relay_public_key.as_bytes());
+    update_optional_binding_component(&mut digest, receipt.managed_repository_root.as_deref());
+    if let Some(purpose) = receipt.purpose {
+        update_binding_component(&mut digest, purpose.as_str().as_bytes());
+    }
+    format!("sha256:{:x}", digest.finalize())
+}
+
+impl BootstrapReceipt {
+    pub fn read(path: &Path) -> Result<Option<Self>, DaemonError> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let receipt: Self = read_bounded_json(path, "managed bootstrap receipt")?;
+        receipt.validate()?;
+        Ok(Some(receipt))
+    }
+
+    fn validate(&self) -> Result<(), DaemonError> {
+        let confirmation_is_valid = match (&self.status, self.confirmed_at.as_deref()) {
+            (BootstrapReceiptStatus::Exchanged, None) => true,
+            (BootstrapReceiptStatus::Confirmed, Some(value)) => {
+                DateTime::parse_from_rfc3339(value).is_ok()
+            }
+            _ => false,
+        };
+        if !matches!(self.schema_version, 1..=4)
+            || !valid_identifier(&self.environment_id)
+            || !valid_identifier(&self.machine_id)
+            || !valid_identifier(&self.kernel_id)
+            || !(1..=i32::MAX as u64).contains(&self.generation)
+            || self.relay_public_key.trim().is_empty()
+            || !valid_digest(&self.runtime_release_digest)
+            || managed_repository_root_for_schema(
+                self.schema_version,
+                self.managed_repository_root.as_deref(),
+            )
+            .is_err()
+            || self
+                .context_plan
+                .as_ref()
+                .is_some_and(|plan| plan.validate().is_err())
+            || !confirmation_is_valid
+        {
+            return Err(state_error("managed bootstrap receipt is invalid"));
+        }
+        Ok(())
+    }
+
+    pub fn managed_repository_root(&self) -> Result<String, DaemonError> {
+        managed_repository_root_for_schema(
+            self.schema_version,
+            self.managed_repository_root.as_deref(),
+        )
+    }
+
+    pub fn machine_purpose(&self) -> ManagedKernelPurpose {
+        self.purpose.unwrap_or(ManagedKernelPurpose::UserMachine)
+    }
+
+    pub fn persist(&self, path: &Path) -> Result<(), DaemonError> {
+        let bytes =
+            serde_json::to_vec_pretty(self).map_err(|error| state_error(&error.to_string()))?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(state_error("managed bootstrap receipt is too large"));
+        }
+        write_private_file(path, &bytes).map_err(|error| state_error(&error.to_string()))
+    }
+}
+
+pub fn managed_repository_root_for_schema(
+    schema_version: u32,
+    value: Option<&str>,
+) -> Result<String, DaemonError> {
+    match (schema_version, value) {
+        (1, None) => Ok(DEFAULT_MANAGED_REPOSITORY_ROOT.to_string()),
+        (2..=4, Some(value)) => {
+            let normalized = normalize_managed_repository_root(value)?;
+            if normalized != value {
+                return Err(state_error("managed repository root must be normalized"));
+            }
+            Ok(normalized)
+        }
+        _ => Err(state_error(
+            "managed repository root does not match the bootstrap schema",
+        )),
+    }
+}
+
+pub fn validate_protected_bootstrap_file(
+    path: &Path,
+    expected_path: &str,
+) -> Result<(), DaemonError> {
+    if path != Path::new(expected_path) {
+        return Err(state_error("protected bootstrap path is not canonical"));
+    }
+    let directory = Path::new(PROTECTED_BOOTSTRAP_DIRECTORY);
+    let root_directory = Path::new("/");
+    let root_metadata = fs::symlink_metadata(root_directory)
+        .map_err(|error| state_error(&format!("inspect / for protected bootstrap: {error}")))?;
+    let etc_metadata = fs::symlink_metadata("/etc")
+        .map_err(|error| state_error(&format!("inspect /etc for protected bootstrap: {error}")))?;
+    let chariox_directory = Path::new("/etc/chariox");
+    let chariox_metadata = fs::symlink_metadata(chariox_directory).map_err(|error| {
+        state_error(&format!(
+            "inspect /etc/chariox for protected bootstrap: {error}"
+        ))
+    })?;
+    let directory_metadata = fs::symlink_metadata(directory)
+        .map_err(|error| state_error(&format!("inspect protected bootstrap directory: {error}")))?;
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| state_error(&format!("inspect protected bootstrap file: {error}")))?;
+    let expected_gid = unsafe { libc::getegid() };
+    let root_mode = root_metadata.mode();
+    let etc_mode = etc_metadata.mode();
+    let chariox_mode = chariox_metadata.mode();
+    if root_metadata.file_type().is_symlink()
+        || !root_metadata.is_dir()
+        || root_metadata.uid() != 0
+        || root_mode & 0o022 != 0
+        || root_mode & 0o001 == 0
+        || etc_metadata.file_type().is_symlink()
+        || !etc_metadata.is_dir()
+        || etc_metadata.uid() != 0
+        || etc_mode & 0o022 != 0
+        || etc_mode & 0o001 == 0
+        || chariox_metadata.file_type().is_symlink()
+        || !chariox_metadata.is_dir()
+        || chariox_metadata.uid() != 0
+        || chariox_mode & 0o022 != 0
+        || !(chariox_metadata.gid() == expected_gid && chariox_mode & 0o010 != 0
+            || chariox_mode & 0o001 != 0)
+        || directory_metadata.file_type().is_symlink()
+        || !directory_metadata.is_dir()
+        || directory_metadata.uid() != 0
+        || directory_metadata.gid() != expected_gid
+        || directory_metadata.mode() & 0o7777 != 0o750
+        || metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.gid() != expected_gid
+        || metadata.mode() & 0o7777 != 0o640
+    {
+        return Err(state_error(
+            "protected bootstrap input must be root:chariox with directory mode 0750 and file mode 0640",
+        ));
+    }
+    Ok(())
+}
+
+pub fn normalize_managed_repository_root(value: &str) -> Result<String, DaemonError> {
+    if value.is_empty()
+        || value.len() > 4096
+        || value.trim() != value
+        || value.chars().any(char::is_control)
+        || !value.starts_with('/')
+        || value.starts_with("//")
+    {
+        return Err(state_error("managed repository root is invalid"));
+    }
+    let mut segments = Vec::new();
+    for segment in value.split('/').skip(1) {
+        if segment.is_empty() {
+            continue;
+        }
+        if matches!(segment, "." | "..") {
+            return Err(state_error("managed repository root is invalid"));
+        }
+        segments.push(segment);
+    }
+    let normalized = if segments.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segments.join("/"))
+    };
+    if overlaps_protected_managed_root(&normalized) {
+        return Err(state_error("managed repository root is protected"));
+    }
+    Ok(normalized)
+}
+
+pub fn overlaps_protected_managed_root(candidate: &str) -> bool {
+    ["/", "/var/lib/chariox", "/usr/lib/chariox"]
+        .iter()
+        .any(|protected| candidate == *protected || candidate.starts_with(&format!("{protected}/")))
+        || candidate == "/home/chariox/.chariox"
+        || candidate.starts_with("/home/chariox/.chariox/")
+}
+
+pub fn remove_envelope(path: &Path) -> Result<(), DaemonError> {
+    if path == Path::new(PROTECTED_MANAGED_BOOTSTRAP_PATH) {
+        // Cloud writes this root-owned input before systemd. Keep it available
+        // for root disk admission on every boot; the chariox supervisor cannot
+        // remove or replace files beneath the protected directory.
+        return Ok(());
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|error| state_error(&error.to_string()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(state_error(
+            "managed bootstrap envelope is not a regular file",
+        ));
+    }
+    fs::remove_file(path).map_err(|error| state_error(&error.to_string()))
+}
+
+pub fn read_bounded_json<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+) -> Result<T, DaemonError> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| state_error(&format!("{label}: {error}")))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > MAX_STATE_BYTES
+    {
+        return Err(state_error(&format!(
+            "{label} is not a bounded regular file"
+        )));
+    }
+    let bytes = fs::read(path).map_err(|error| state_error(&format!("{label}: {error}")))?;
+    serde_json::from_slice(&bytes).map_err(|_| state_error(&format!("{label} is invalid")))
+}
+
+pub fn validate_cloud_url(value: &str) -> Result<(), DaemonError> {
+    let url =
+        Url::parse(value).map_err(|_| state_error("managed bootstrap Cloud URL is invalid"))?;
+    if url.username() != ""
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(state_error(
+            "managed bootstrap Cloud URL contains forbidden components",
+        ));
+    }
+    let secure = url.scheme() == "https";
+    let loopback = url.scheme() == "http"
+        && url
+            .host_str()
+            .is_some_and(|host| matches!(host, "127.0.0.1" | "localhost" | "::1"));
+    if !secure && !loopback {
+        return Err(state_error("managed bootstrap Cloud URL must use HTTPS"));
+    }
+    Ok(())
+}
+
+pub fn valid_identifier(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    value.len() <= 128
+        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._:-".contains(&byte)
+        })
+}
+
+pub fn valid_secret(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() >= 40
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    })
+}
+
+pub fn valid_digest(value: &str) -> bool {
+    value.len() == 71
+        && value.starts_with("sha256:")
+        && value[7..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn update_binding_component(digest: &mut Sha256, value: &[u8]) {
+    digest.update((value.len() as u64).to_be_bytes());
+    digest.update(value);
+}
+
+fn update_optional_binding_component(digest: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            digest.update([1]);
+            update_binding_component(digest, value.as_bytes());
+        }
+        None => digest.update([0]),
+    }
+}
+
+fn required_absolute_env_path(name: &'static str) -> Result<PathBuf, DaemonError> {
+    let value = env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| state_error(&format!("{name} must be set for a managed kernel")))?;
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err(state_error(&format!("{name} must be absolute")));
+    }
+    Ok(path)
+}
+
+fn absolute_env_path(name: &'static str, default: &'static str) -> Result<PathBuf, DaemonError> {
+    let path = env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default));
+    if !path.is_absolute() {
+        return Err(state_error(&format!("{name} must be absolute")));
+    }
+    Ok(path)
+}
+
+fn state_error(message: &str) -> DaemonError {
+    DaemonError::LocalTransport {
+        operation: "managed kernel bootstrap state",
+        message: message.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::MANAGED_PROVIDER_TOPOLOGY_ENV;
+    use super::*;
+
+    fn restore_env(name: &str, value: Option<std::ffi::OsString>) {
+        match value {
+            Some(value) => env::set_var(name, value),
+            None => env::remove_var(name),
+        }
+    }
+
+    #[test]
+    fn managed_paths_keep_process_home_separate_from_chariox_state() {
+        crate::test_support::isolated_env_test!();
+        let _lock = crate::env_lock::lock();
+        let previous_home = env::var_os("HOME");
+        let previous_chariox_home = env::var_os("CHARIOX_HOME");
+        let previous_receipt = env::var_os("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT");
+        let previous_topology = env::var_os(MANAGED_PROVIDER_TOPOLOGY_ENV);
+        let root = env::temp_dir().join(format!(
+            "chariox-managed-home-paths-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let process_home = root.join("home");
+        let chariox_home = process_home.join(".chariox");
+        env::set_var("HOME", &process_home);
+        env::set_var("CHARIOX_HOME", &chariox_home);
+        env::set_var(MANAGED_PROVIDER_TOPOLOGY_ENV, "shared_host");
+        env::remove_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT");
+
+        let (observed_process_home, observed_chariox_home) =
+            managed_home_paths().expect("managed HOME relationship should be accepted");
+        assert_eq!(observed_process_home, process_home);
+        assert_eq!(observed_chariox_home, chariox_home);
+
+        let config = BootstrapConfig::from_env().expect("managed config should be accepted");
+        assert_eq!(config.process_home, process_home);
+        assert_eq!(config.chariox_home, chariox_home);
+        assert_eq!(
+            config.receipt_path,
+            PathBuf::from("/var/lib/chariox/managed/bootstrap-receipt.json")
+        );
+
+        let root_receipt = root.join("var/lib/chariox/managed/bootstrap-receipt.json");
+        env::set_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", &root_receipt);
+        assert_eq!(
+            BootstrapConfig::from_env()
+                .expect("explicit root-owned receipt should be accepted")
+                .receipt_path,
+            root_receipt
+        );
+
+        env::set_var(
+            "CHARIOX_MANAGED_BOOTSTRAP_RECEIPT",
+            root.join("../unsafe-receipt.json"),
+        );
+        assert!(BootstrapConfig::from_env().is_err());
+
+        env::set_var("CHARIOX_HOME", &process_home);
+        assert!(managed_home_paths().is_err());
+
+        restore_env("HOME", previous_home);
+        restore_env("CHARIOX_HOME", previous_chariox_home);
+        restore_env("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", previous_receipt);
+        restore_env(MANAGED_PROVIDER_TOPOLOGY_ENV, previous_topology);
+    }
+
+    #[test]
+    fn path1_requires_an_explicit_external_builder_key_path() {
+        crate::test_support::isolated_env_test!();
+        let _lock = crate::env_lock::lock();
+        let previous_topology = env::var_os(MANAGED_PROVIDER_TOPOLOGY_ENV);
+        let previous_key = env::var_os(TRUSTED_BUILDER_PUBLIC_KEY_ENV);
+        env::set_var(MANAGED_PROVIDER_TOPOLOGY_ENV, "path1");
+        env::remove_var(TRUSTED_BUILDER_PUBLIC_KEY_ENV);
+        assert!(trusted_builder_public_key_path().is_err());
+        env::set_var(TRUSTED_BUILDER_PUBLIC_KEY_ENV, "relative/key");
+        assert!(trusted_builder_public_key_path().is_err());
+        env::set_var(
+            TRUSTED_BUILDER_PUBLIC_KEY_ENV,
+            "/etc/chariox/trusted-builder-public-key",
+        );
+        assert_eq!(
+            trusted_builder_public_key_path().expect("Path-1 trust path"),
+            Some(PathBuf::from("/etc/chariox/trusted-builder-public-key"))
+        );
+        env::set_var(MANAGED_PROVIDER_TOPOLOGY_ENV, "shared_host");
+        env::remove_var(TRUSTED_BUILDER_PUBLIC_KEY_ENV);
+        assert_eq!(
+            trusted_builder_public_key_path().expect("shared host"),
+            None
+        );
+        restore_env(MANAGED_PROVIDER_TOPOLOGY_ENV, previous_topology);
+        restore_env(TRUSTED_BUILDER_PUBLIC_KEY_ENV, previous_key);
+    }
+
+    #[test]
+    fn managed_repository_root_matches_the_cloud_trust_boundary() {
+        for value in [
+            "/home",
+            "/home/chariox",
+            "/tmp",
+            "/var",
+            "/usr/lib",
+            "/srv/managed workspaces",
+            "/srv/$(literal);workspace",
+        ] {
+            assert_eq!(
+                normalize_managed_repository_root(value).unwrap(),
+                value,
+                "accepted root {value}"
+            );
+        }
+        assert_eq!(
+            normalize_managed_repository_root("/srv//managed/").unwrap(),
+            "/srv/managed"
+        );
+        for value in [
+            "",
+            "relative",
+            "//srv/workspaces",
+            "/srv/./workspaces",
+            "/srv/../workspaces",
+            "/",
+            "/var/lib/chariox",
+            "/var/lib/chariox/workspaces",
+            "/usr/lib/chariox",
+            "/usr/lib/chariox/releases/v1",
+            "/home/chariox/.chariox",
+            "/home/chariox/.chariox/workspaces",
+            "/srv/workspaces\nother",
+        ] {
+            assert!(
+                normalize_managed_repository_root(value).is_err(),
+                "rejected root {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_repository_root_is_bound_to_the_bootstrap_schema() {
+        assert_eq!(
+            managed_repository_root_for_schema(1, None).unwrap(),
+            DEFAULT_MANAGED_REPOSITORY_ROOT
+        );
+        assert_eq!(
+            managed_repository_root_for_schema(2, Some("/srv/workspaces")).unwrap(),
+            "/srv/workspaces"
+        );
+        assert!(managed_repository_root_for_schema(1, Some("/srv/workspaces")).is_err());
+        assert!(managed_repository_root_for_schema(2, None).is_err());
+        assert!(managed_repository_root_for_schema(2, Some("/srv//workspaces")).is_err());
+        assert_eq!(
+            managed_repository_root_for_schema(3, Some("/srv/workspaces")).unwrap(),
+            "/srv/workspaces"
+        );
+        assert!(managed_repository_root_for_schema(5, Some("/srv/workspaces")).is_err());
+    }
+}

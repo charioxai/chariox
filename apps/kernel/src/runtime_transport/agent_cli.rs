@@ -16,11 +16,7 @@ const LABEL: &[u8] = b"chariox-agent-cli-v1\0";
 const JOB_PREFIX: &str = "chx_job_";
 const JOB_LABEL: &[u8] = b"chariox-job-cli-v1\0";
 
-pub(crate) fn token_for_run(run: &RuntimeProviderRun) -> Option<String> {
-    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(authenticator(run)?.finalize().into_bytes());
-    Some(format!("{PREFIX}{}.{signature}", run.id()))
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::agent_cli_token_for_run as token_for_run;
 
 /// The credential of a job no agent run of this kernel stands behind: a job another
 /// kernel placed here. It is signed with this kernel's own key, so nothing about it
@@ -240,23 +236,7 @@ fn job_authenticator(key: &[u8], job: &LaunchIntent) -> Option<Hmac<Sha256>> {
     Some(mac)
 }
 
-fn authenticator(run: &RuntimeProviderRun) -> Option<Hmac<Sha256>> {
-    // Every run of an agent has its own credential, whatever the way the kernel
-    // talks to the provider (managed terminal or structured endpoint): the
-    // default Claude, Codex and OpenCode launches are structured endpoints.
-    if run.state() == ProviderRunState::Ended {
-        return None;
-    }
-    run.runtime_mcp_server_url()?;
-    let agent = run.agent_instance_id()?;
-    let key = run.runtime_mcp_auth_token()?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).ok()?;
-    // Separate this credential from the MCP bearer and bind it to the launch.
-    for component in [LABEL, run.id().as_bytes(), b"\0", agent.as_bytes()] {
-        mac.update(component);
-    }
-    Some(mac)
-}
+use chariox_kernel_base::boundary_helpers::agent_cli_authenticator as authenticator;
 
 fn caller(run: &RuntimeProviderRun) -> KernelCaller {
     let mut caller = KernelCaller::for_source(&KernelCommandSource::LocalCli)

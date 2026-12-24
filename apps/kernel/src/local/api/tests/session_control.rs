@@ -1920,7 +1920,7 @@ fn seed_codex_catalog(harness: &LocalRouterTestHarness) {
             ..Default::default()
         };
         let key =
-            crate::runtime::provider_catalog_control::provider_catalog_cache_key(owner, &request);
+            crate::boundary_helpers::provider_catalog_cache_key(owner, &request);
         let model = crate::provider::OpenCodeProviderModel {
             id: "gpt-6.1-sol".to_string(),
             name: "GPT-6.1 Sol".to_string(),

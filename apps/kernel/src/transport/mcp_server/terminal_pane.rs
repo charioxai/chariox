@@ -36,7 +36,7 @@ static DIALOGS: LazyLock<Mutex<HashMap<String, Dialog>>> = LazyLock::new(Default
 static RUN_PANES: LazyLock<Mutex<HashMap<String, RunPane>>> = LazyLock::new(Default::default);
 
 #[cfg(test)]
-pub(crate) mod test_pause;
+pub mod test_pause;
 
 struct RunPane {
     router: Weak<CommandRouter>,
@@ -143,7 +143,7 @@ impl PaneFiles {
 
 /// The pane's frames on the run's notification stream, or `None` when no provider terminal
 /// with a pane runs behind this token.
-pub(super) fn stream(
+pub fn stream(
     router: Arc<CommandRouter>,
     headers: &hyper::HeaderMap,
     shutdown: tokio::sync::watch::Receiver<()>,
@@ -525,7 +525,7 @@ fn sse_message(message: &Value) -> Vec<u8> {
 
 /// The pane in at most three status lines: who and how it runs; what it waits for; stripes
 /// and notices. Every word comes from the feed.
-pub(super) fn status_lines(feed: &PaneFeed) -> String {
+pub fn status_lines(feed: &PaneFeed) -> String {
     let settings = &feed.settings;
     let mut path = feed.identity.parents.clone();
     path.push(feed.identity.agent_name.clone());
@@ -692,7 +692,7 @@ fn answer_for(dialog: &Dialog, result: &Value) -> Option<RespondToInteractionReq
 }
 
 /// Whether a JSON-RPC message is Claude's answer to one of the pane's dialogs.
-pub(super) fn is_dialog_answer(payload: &Value) -> bool {
+pub fn is_dialog_answer(payload: &Value) -> bool {
     payload.get("method").is_none()
         && payload
             .get("id")
@@ -702,7 +702,7 @@ pub(super) fn is_dialog_answer(payload: &Value) -> bool {
 
 /// Takes the terminal's answer to a dialog and answers the card with it, as the person
 /// who runs the terminal.
-pub(super) async fn answer(router: Arc<CommandRouter>, token: &str, payload: &Value) {
+pub async fn answer(router: Arc<CommandRouter>, token: &str, payload: &Value) {
     let Some(request_id) = payload.get("id").and_then(Value::as_str) else {
         return;
     };

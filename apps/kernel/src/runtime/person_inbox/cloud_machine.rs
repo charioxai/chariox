@@ -49,7 +49,7 @@ pub(super) fn one_line(name: &str) -> String {
 }
 
 /// The Inbox card type of these notices; their wording is that type's registered copy.
-pub(crate) const CARD_TYPE: &str = "notify_person_notice_origin_agent";
+pub(crate) use chariox_kernel_base::boundary_constants::CLOUD_MACHINE_CARD_TYPE as CARD_TYPE;
 
 /// The registered title and body for `reason`, the machine's name in place of `{name}`.
 fn sentence(reason: MachineEventReason, name: &str) -> Option<(String, String)> {

@@ -1,4 +1,6 @@
 //! MP-08 / MP-10 / MP-11: exercise the actual off-lock profile sender budget.
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

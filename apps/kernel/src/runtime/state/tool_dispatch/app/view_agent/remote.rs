@@ -15,30 +15,7 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         off: &[String],
     ) -> Vec<RemoteExtensionTool> {
-        if agent.archived()
-            || !agent
-                .extension_grants()
-                .iter()
-                .any(|grant| grant.kind == ExtensionKind::App)
-        {
-            return Vec::new();
-        }
-        specs_naming(off)
-            .into_iter()
-            .map(|spec| RemoteExtensionTool {
-                kind: ExtensionKind::App,
-                name: REMOTE_NAME.into(),
-                tool_name: spec.name,
-                description: spec.description,
-                input_schema: spec.input_schema,
-                authority: crate::extension::ExtensionAuthority::Home,
-                definition_origin: crate::extension::ExtensionDefinitionOrigin::Home,
-                execution_location: crate::extension::ExtensionExecutionLocation::Home,
-                safety: None,
-                timeout_sec: None,
-                version_hash: Some("1".into()),
-            })
-            .collect()
+        chariox_kernel_base::boundary_helpers::remote_app_view_tools(agent, off)
     }
 
     pub(in crate::runtime::state::tool_dispatch::app) fn authorize_forwarded_app_view_tool(

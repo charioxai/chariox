@@ -1,6 +1,8 @@
 //! MP-08 / MP-09 / MP-10 / MP-11: a remote child keeps its working directory
 //! when its binding is renewed after the worker kernel restarted.
 //! Real local relay and worker kernel with the supplementary managed-dev-stub provider.
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use super::support::*;
 
 #[test]

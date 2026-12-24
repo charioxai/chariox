@@ -13,15 +13,15 @@ fn panes_history_508_range_steering_and_initial_content_snapshot() {
     );
     for (source, expected_hash) in [
         (
-            include_str!("../../../../session_history_page.rs"),
+            include_str!("../../../../../base/src/session_history_page.rs"),
             "732bdf072fe9483e319fe931aa6df21f8b6ee417f09c8787436ae6f8655739b8",
         ),
         (
-            include_str!("../../types/history.rs"),
+            include_str!("../../../../../base/src/local/api/types/history.rs"),
             "960ad3325c36f5644203564b4babcad85ec964faba1b65ecdff89ac2b9ff7854",
         ),
         (
-            include_str!("../../../../terminal/stream/records.rs"),
+            include_str!("../../../../../base/src/terminal/stream/records.rs"),
             "3bafac3a254a66e112f6c6373d370fdce14f238621d5b55d321a4c698ac0b4b3",
         ),
     ] {

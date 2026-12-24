@@ -14,22 +14,9 @@ use super::runtime_interaction_owned_state::{
 };
 use super::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum WaitingToolCallKind {
-    Popup {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        replaced: Option<String>,
-    },
-    BlockingSecret {
-        credential: Box<crate::config::UserCredentialConfig>,
-        overwrite: bool,
-    },
-    ActionCard {
-        owner_user_id: String,
-        request: Box<crate::local::LocalDaemonRequest>,
-    },
-}
+pub(crate) use chariox_kernel_base::boundary_types::WaitingToolCallKind;
+#[cfg(unix)]
+pub(crate) use chariox_kernel_base::boundary_types::WaitingToolCallHandover;
 
 /// Attached to a blocking card's `PendingInteraction` so a planned hot reload (`SIGUSR2`) can
 /// transfer the open MCP HTTP/1.1 connection and waiting card state to the successor kernel.
@@ -74,46 +61,6 @@ impl WaitingToolCallRegistration {
             mcp_call: crate::transport::mcp_server::current_mcp_call(),
         };
         (registration, handed_over)
-    }
-}
-
-/// Serialized into `hot_reload::Handover` for each waiting blocking card whose open MCP TCP
-/// connection is inherited by the successor kernel program.
-#[cfg(unix)]
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct WaitingToolCallHandover {
-    pub(crate) interaction_id: String,
-    pub(crate) session_id: String,
-    pub(crate) card_type: String,
-    pub(crate) interaction: crate::session::RuntimeInteraction,
-    pub(crate) kind: WaitingToolCallKind,
-    pub(crate) json_rpc_id: serde_json::Value,
-    pub(crate) tool_name: String,
-    pub(crate) socket_fd: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) deadline_unix_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) agent_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) prompt_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) native_turn_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) provider_run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) kernel_operation_owner: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) holder_agent_id: Option<String>,
-    #[serde(default)]
-    pub(crate) holder_tenure: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) goal_approval: Option<crate::provider::NativeApprovalGoal>,
-}
-
-#[cfg(unix)]
-impl WaitingToolCallHandover {
-    pub(crate) fn socket_fd(&self) -> i32 {
-        self.socket_fd
     }
 }
 

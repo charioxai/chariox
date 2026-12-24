@@ -1615,10 +1615,11 @@ mod device {
             std::fs::write(panel.join("max_brightness"), "200\n").unwrap();
             std::fs::write(panel.join("brightness"), "100\n").unwrap();
             brightness = panel.join("brightness");
-            app.device = Arc::new(DeviceServices::new(DeviceEnvironment {
+            use crate::app::DaemonAppUpperExt as _;
+            app.set_device_services(Arc::new(DeviceServices::new(DeviceEnvironment {
                 backlight_dir: root.join("backlight"),
                 ..DeviceEnvironment::without_buses(root)
-            }));
+            })));
         });
         (kernel, brightness)
     }
@@ -1713,7 +1714,8 @@ mod device {
         let mut bus = None;
         let kernel = Kernel::with(|app, root| {
             let system = PrivateBus::start(root, "system");
-            app.device = Arc::new(DeviceServices::new(system.environment(root)));
+            use crate::app::DaemonAppUpperExt as _;
+            app.set_device_services(Arc::new(DeviceServices::new(system.environment(root))));
             bus = Some(system);
         });
         let bus = bus.unwrap();
@@ -2016,7 +2018,8 @@ mod device {
         let mut bus = None;
         let kernel = Kernel::with(|app, root| {
             let system = PrivateBus::start(root, "system");
-            app.device = Arc::new(DeviceServices::new(system.environment(root)));
+            use crate::app::DaemonAppUpperExt as _;
+            app.set_device_services(Arc::new(DeviceServices::new(system.environment(root))));
             bus = Some(system);
         });
         let bus = bus.unwrap();
@@ -2052,7 +2055,8 @@ mod device {
             let system = PrivateBus::start(root, "system");
             let mut environment = system.environment(root);
             environment.waits.call = Duration::from_secs(3);
-            app.device = Arc::new(DeviceServices::new(environment));
+            use crate::app::DaemonAppUpperExt as _;
+            app.set_device_services(Arc::new(DeviceServices::new(environment)));
             bus = Some(system);
         });
         let bus = bus.unwrap();
@@ -3678,7 +3682,7 @@ fn all_feed_resources_and_local_read_commands_never_signal_resource_changes() {
 
     // 3. Exhaustive audit of every LocalDaemonRequest mapping in local_request_metadata.rs:
     // no read-verb variant and no read-suffixed command name may match may_change_resources().
-    const METADATA_SOURCE: &str = include_str!("../runtime/command/local_request_metadata.rs");
+    const METADATA_SOURCE: &str = include_str!("../../base/src/runtime/command/local_request_metadata.rs");
     let pairs = extract_local_request_metadata_pairs(METADATA_SOURCE);
     assert!(
         pairs.len() >= 200,

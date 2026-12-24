@@ -3,248 +3,41 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::app::{provider_runtime, DaemonApp, RemoteLeaseRuntime};
+use crate::app::{DaemonApp, DaemonAppUpperExt as _, RemoteLeaseRuntime};
 use crate::error::DaemonError;
 
 const REMOTE_EXECUTION_LEASE_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(5);
 
-impl DaemonApp {
-    pub fn startup_message(&self) -> String {
-        format!(
-            "chariox daemon {} ready on machine {} ({})",
-            self.config.daemon_id,
-            self.config.host_machine_id,
-            self.config.kernel_websocket_url()
-        )
+pub trait DaemonAppLifecycleExt {
+    fn run(self) -> impl std::future::Future<Output = Result<(), DaemonError>> + Send;
+
+    fn run_on_boot_listener(
+        self,
+        boot_listener: crate::runtime_transport::KernelBootListener,
+        unix_listener: crate::local::LocalIpcListener,
+    ) -> impl std::future::Future<Output = Result<(), DaemonError>> + Send;
+
+    #[cfg(test)]
+    fn run_until(
+        self,
+        listener: Option<TcpListener>,
+        stop: impl std::future::Future<Output = ()> + Send,
+        started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>) + Send,
+    ) -> impl std::future::Future<Output = Result<(), DaemonError>> + Send;
+}
+
+impl DaemonAppLifecycleExt for DaemonApp {
+    async fn run(self) -> Result<(), DaemonError> {
+        run_inner(self, None, None, None::<std::future::Pending<()>>, |_| {}).await
     }
 
-    pub fn shutdown_cleanup(&mut self) -> Result<(), DaemonError> {
-        #[cfg(unix)]
-        if crate::hot_reload::handing_over() {
-            crate::hot_reload::hand_over_leases(self.lease_handovers());
-        }
-        // The stop closed this when it began; callers that clean up without
-        // that stop need it before the runs are listed: a launch racing the
-        // cleanup either commits first and is ended below, or is refused.
-        self.providers.stop_launches_for_shutdown();
-        // Hidden Rooms (a leased agent's, a move's backing Room) run providers too.
-        let session_ids = self
-            .sessions
-            .list_non_ended_sessions_including_hidden()
-            .into_iter()
-            .map(|session| session.id().to_string())
-            .collect::<Vec<_>>();
-        let mut first_error = None;
-        let mut reaps = crate::pty::PtyShutdownReaps::default();
-        let mut offered_ptys = Vec::new();
-
-        for session_id in session_ids {
-            if let Err(error) =
-                self.shutdown_cleanup_session_runtime(&session_id, &mut offered_ptys, &mut reaps)
-            {
-                crate::logging::error_with_fields(
-                    "daemon.shutdown",
-                    "failed to clean session runtime during daemon shutdown",
-                    serde_json::json!({
-                        "session_id": session_id,
-                        "error": error.to_string(),
-                    }),
-                );
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
-        }
-
-        if let Err(error) = provider_runtime::ProviderProcessTracker::new(self)
-            .remove_remaining_provider_processes_for_shutdown(&offered_ptys, &mut reaps)
-        {
-            first_error.get_or_insert(error);
-        }
-
-        if let Err(error) = reaps.finish() {
-            first_error.get_or_insert(error);
-        }
-        crate::provider::shutdown_opencode_account_endpoints();
-        crate::provider::shutdown_codex_account_endpoints();
-
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-
-        Ok(())
-    }
-
-    /// While the kernel stops for a hot reload, the session's provider servers
-    /// that run in a kernel PTY stay up for their running turns to be handed over.
-    fn offer_provider_ptys_for_hot_reload(&self, session_id: &str) -> Vec<String> {
-        #[cfg(unix)]
-        if crate::hot_reload::handing_over() {
-            return self
-                .providers
-                .list_runs()
-                .into_iter()
-                .filter(|run| {
-                    run.session_id() == session_id
-                        && crate::provider::provider_descriptor(run.adapter_key()).is_some_and(
-                            |descriptor| descriptor.capabilities.hands_over_pty_on_hot_reload,
-                        )
-                })
-                .filter_map(|run| {
-                    let pty = self.pty.handover(run.id()).ok()?;
-                    crate::hot_reload::offer_provider_pty(run.id(), pty);
-                    Some(run.id().to_string())
-                })
-                .collect();
-        }
-        Vec::new()
-    }
-
-    /// Clients attached before a hot reload resume their subscriptions on the
-    /// same attachments, and their users keep their focus and grants.
-    #[cfg(unix)]
-    pub(crate) fn adopt_handed_over_clients(&self) {
-        for attachment in crate::hot_reload::take_attachments() {
-            let attachment_id = attachment.id().to_string();
-            if let Err(error) = self
-                .attachments
-                .adopt_attachment(&mut self.sessions.write(), attachment)
-            {
-                crate::logging::warn_with_fields(
-                    "hot_reload",
-                    "a handed-over attachment could not be restored",
-                    serde_json::json!({ "attachment_id": attachment_id, "error": error.to_string() }),
-                );
-            }
-        }
-        if let Some(access) = crate::hot_reload::take_user_domain() {
-            self.kernel_browser_host.adopt_loaded(access);
-        }
-    }
-
-    fn shutdown_cleanup_session_runtime(
-        &mut self,
-        session_id: &str,
-        offered_ptys: &mut Vec<String>,
-        reaps: &mut crate::pty::PtyShutdownReaps,
-    ) -> Result<(), DaemonError> {
-        let removed_attachments = self.attachments.remove_session_attachments(session_id);
-        #[cfg(unix)]
-        crate::hot_reload::hand_over_attachments(&removed_attachments);
-        for attachment in &removed_attachments {
-            match self
-                .sessions
-                .write()
-                .remove_attachment_from_session(session_id, attachment.id())
-            {
-                Ok(_) | Err(DaemonError::AttachmentNotInSession { .. }) => {}
-                Err(error) => return Err(error),
-            }
-        }
-
-        offered_ptys.extend(self.offer_provider_ptys_for_hot_reload(session_id));
-        // Only a kernel handing over to its replacement passes running turns on.
-        #[cfg(unix)]
-        let ending = if crate::hot_reload::handing_over() {
-            // Row 637: any run whose active prompt is already Cancelling must carry deferred_stop
-            // across handover so the replacement kernel ends it instead of adopting the stopped turn.
-            for run in self.providers.list_runs() {
-                if run.session_id() != session_id {
-                    continue;
-                }
-                let Some(agent_id) = run.agent_instance_id() else {
-                    continue;
-                };
-                if self
-                    .prompt_owner_active_prompt_for_agent(session_id, agent_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|prompt| {
-                        prompt.status() == crate::session::PromptStatus::Cancelling
-                    })
-                {
-                    crate::hot_reload::note_deferred_stop(run.id());
-                }
-            }
-            crate::provider::RunEnding::HandedOverToReload
-        } else {
-            crate::provider::RunEnding::Ended
-        };
-        #[cfg(not(unix))]
-        let ending = crate::provider::RunEnding::Ended;
-        let terminated_runs = self
-            .providers
-            .terminate_session_runs_provider_only(session_id, ending)?;
-        let terminated_run_ids = terminated_runs
-            .runs()
-            .iter()
-            .map(|outcome| outcome.run().id().to_string())
-            .collect::<Vec<_>>();
-        for outcome in terminated_runs.into_runs() {
-            let run = outcome.into_run();
-            if self
-                .sessions
-                .get_session(session_id)?
-                .active_provider_run_id()
-                == Some(run.id())
-            {
-                self.sessions.set_active_provider_run(session_id, None)?;
-            }
-            self.update_provider_run_projection(run.clone());
-            // A PTY offered to a hot reload ends before the swap unless its
-            // turn is handed over.
-            if !offered_ptys.iter().any(|run_id| run_id == run.id()) {
-                provider_runtime::ProviderProcessTracker::new(self)
-                    .remove_run_with_reaps(run.id(), Some(reaps))?;
-            }
-        }
-
-        for run in self.providers.list_runs() {
-            if run.session_id() == session_id {
-                crate::transport::flow_control::clear_prompt_activity(self, run.id());
-            }
-        }
-        self.prompt_owner_remove_session(session_id);
-
-        let mut session = self.sessions.get_session(session_id)?;
-        let reconciliation = session.interrupt_runtime_for_shutdown();
-        let agents = self.agents.get_session_agents(session_id);
-        session.set_agents(agents);
-        self.sessions.restore_session(session.clone());
-        self.update_session_projection(session.clone());
-
-        crate::logging::info_with_fields(
-            "daemon.shutdown",
-            "session runtime cleaned for daemon shutdown",
-            serde_json::json!({
-                "session_id": session_id,
-                "session_status": session.status(),
-                "removed_attachment_ids": removed_attachments
-                    .iter()
-                    .map(|attachment| attachment.id().to_string())
-                    .collect::<Vec<_>>(),
-                "terminated_provider_run_ids": terminated_run_ids,
-                "cleared_active_provider_run": reconciliation.cleared_active_provider_run,
-                "removed_orphaned_workflow_prompt_count": reconciliation.removed_orphaned_workflow_prompt_count,
-                "interrupted_prompt_count": reconciliation.interrupted_prompt_count,
-                "stopped_workflow_run_count": reconciliation.stopped_workflow_run_count,
-            }),
-        );
-
-        Ok(())
-    }
-
-    pub async fn run(self) -> Result<(), DaemonError> {
-        self.run_inner(None, None, None::<std::future::Pending<()>>, |_| {})
-            .await
-    }
-
-    pub async fn run_on_boot_listener(
+    async fn run_on_boot_listener(
         self,
         boot_listener: crate::runtime_transport::KernelBootListener,
         unix_listener: crate::local::LocalIpcListener,
     ) -> Result<(), DaemonError> {
-        self.run_inner(
+        run_inner(
+            self,
             Some(boot_listener),
             Some(unix_listener),
             None::<std::future::Pending<()>>,
@@ -255,26 +48,48 @@ impl DaemonApp {
 
     /// The kernel's lifecycle until `stop` (a signal for the real kernel); `started` sees its router once it exists.
     #[cfg(test)]
-    pub(crate) async fn run_until(
+    async fn run_until(
         self,
         listener: Option<TcpListener>,
-        stop: impl std::future::Future<Output = ()>,
-        started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
+        stop: impl std::future::Future<Output = ()> + Send,
+        started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>) + Send,
     ) -> Result<(), DaemonError> {
         let boot_listener = listener
             .map(crate::runtime_transport::KernelBootListener::from_std_listener)
             .transpose()?;
-        self.run_inner(boot_listener, None, Some(stop), started)
-            .await
+        run_inner(self, boot_listener, None, Some(stop), started).await
     }
+}
 
-    async fn run_inner(
-        self,
-        boot_listener: Option<crate::runtime_transport::KernelBootListener>,
-        unix_listener: Option<crate::local::LocalIpcListener>,
-        stop: Option<impl std::future::Future<Output = ()>>,
-        started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
-    ) -> Result<(), DaemonError> {
+/// Clients attached before a hot reload resume their subscriptions on the
+/// same attachments, and their users keep their focus and grants.
+#[cfg(unix)]
+pub(crate) fn adopt_handed_over_clients(app: &DaemonApp) {
+    for attachment in crate::hot_reload::take_attachments() {
+        let attachment_id = attachment.id().to_string();
+        if let Err(error) = app
+            .attachments
+            .adopt_attachment(&mut app.sessions.write(), attachment)
+        {
+            crate::logging::warn_with_fields(
+                "hot_reload",
+                "a handed-over attachment could not be restored",
+                serde_json::json!({ "attachment_id": attachment_id, "error": error.to_string() }),
+            );
+        }
+    }
+    if let Some(access) = crate::hot_reload::take_user_domain() {
+        app.kernel_browser_host().adopt_loaded(access);
+    }
+}
+
+async fn run_inner(
+    app: DaemonApp,
+    boot_listener: Option<crate::runtime_transport::KernelBootListener>,
+    unix_listener: Option<crate::local::LocalIpcListener>,
+    stop: Option<impl std::future::Future<Output = ()>>,
+    started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
+) -> Result<(), DaemonError> {
         // Before anything outside can see this kernel: a stop signal without a handler ends the
         // process on the spot, and a relay it had already joined would never hear why it left.
         #[cfg(unix)]
@@ -282,39 +97,39 @@ impl DaemonApp {
         // Row 497: once per kernel process, off every controller's start path.
         #[cfg(all(feature = "native-display", target_os = "linux"))]
         crate::runtime::browser_controller_process::native_codec::start_native_codec_probe();
-        let startup_probe = self
+        let startup_probe = app
             .managed_kernel_registration()
-            .map(|registration| (self.config().clone(), registration));
+            .map(|registration| (app.config().clone(), registration));
         let empty_context_completion =
             crate::managed_context::empty::EmptyManagedContextCompletion::prepare(
-                self.config(),
-                self.managed_kernel_registration().as_ref(),
+                app.config(),
+                app.managed_kernel_registration().as_ref(),
             )?;
         let managed_activity_reporter =
             crate::runtime::managed_kernel_activity::ManagedKernelActivityReporter::from_runtime(
-                self.config(),
-                self.managed_kernel_registration().as_ref(),
+                app.config(),
+                app.managed_kernel_registration().as_ref(),
             )?;
-        let legacy_workflow_history = self.legacy_workflow_history_store();
-        let history_migration_store = self.durable_state_store();
-        let history_migration_owner = self.config.daemon_id.clone();
+        let legacy_workflow_history = app.legacy_workflow_history_store();
+        let history_migration_store = app.durable_state_store();
+        let history_migration_owner = app.config().daemon_id.clone();
         let reap_remote_execution_leases =
-            self.config.kernel_runtime_role == crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+            app.config().kernel_runtime_role == crate::config::KernelRuntimeRole::RemoteLeaseWorker;
         #[cfg(unix)]
-        self.adopt_handed_over_clients();
+        adopt_handed_over_clients(&app);
         #[cfg(unix)]
         {
-            let mailbox = self.providers.read().run_actor_mailbox();
+            let mailbox = app.providers.read().run_actor_mailbox();
             crate::hot_reload::watch_busy_turns(move || mailbox.busy_runs());
         }
         #[cfg(unix)]
         let hot_reload = crate::hot_reload::requested(
-            self.room_terminals(),
-            self.config
+            app.room_terminals(),
+            app.config()
                 .private_runtime_state_root()
                 .join("handover.json"),
         );
-        let app = Arc::new(tokio::sync::Mutex::new(self));
+        let app = Arc::new(tokio::sync::Mutex::new(app));
         let router = std::sync::Arc::new(
             crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
                 Arc::clone(&app),
@@ -354,7 +169,10 @@ impl DaemonApp {
             ),
         );
         let empty_context_completion_task = empty_context_completion.map(|completion| {
-            tokio::spawn(completion.run(relay_state.clone(), shutdown_rx.clone()))
+            tokio::spawn(completion.run(
+                crate::transport::relay_client::relay_peer_port_for_state(relay_state.clone()),
+                shutdown_rx.clone(),
+            ))
         });
         let startup_probe_task = startup_probe.map(|(config, registration)| {
             tokio::spawn(crate::managed_context::startup_health::verify_and_report(
@@ -541,7 +359,6 @@ impl DaemonApp {
         #[cfg(unix)]
         crate::hot_reload::keep_until_exec(Box::new(app));
         result
-    }
 }
 
 async fn run_remote_execution_lease_reaper(
@@ -836,7 +653,8 @@ mod tests {
                 let listener =
                     crate::runtime_transport::KernelBootListener::from_std_listener(listener)
                         .unwrap();
-                app.run_inner(
+                run_inner(
+                    app,
                     Some(listener),
                     None,
                     None::<std::future::Pending<()>>,

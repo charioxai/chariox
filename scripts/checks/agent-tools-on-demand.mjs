@@ -9,7 +9,10 @@ import { messagesSince } from './perf-budget-tighten-only.mjs'
 // the catalog out of its start-up context through its own official tool search (Codex 0.170: the request names only the
 // namespace, 92 B for 137 tools); it holds no upfront tools. Cloud has no agent runtime tools: not applicable.
 const LIST = 'apps/kernel/agent_upfront_tools.json'
-const LOADER = 'apps/kernel/src/transport/mcp_server/tool_loading.rs'
+const LOADERS = [
+  'apps/kernel/src/transport/mcp_server/tool_loading.rs',
+  'apps/kernel/base/src/transport/mcp_server/tool_loading.rs',
+]
 const DEFERRED = 'deferred-by-provider'
 const RAISED = /^budget raised: (agent_upfront_tools\.[\w.-]+?):? /gm
 
@@ -40,10 +43,11 @@ export default {
     if (text === null) return [{ file: LIST, line: 0, what: 'the one list of upfront agent tools is missing' }]
     const now = lists(text)
     findings.push(...now.problems.map(what => ({ file: LIST, line: 0, what })))
-    const loader = ctx.read(LOADER) ?? ''
-    if (!loader.includes('agent_upfront_tools.json')) findings.push({ file: LOADER, line: 0, what: `does not read ${LIST}: the upfront list must be in one place` })
+    const loaderPath = LOADERS.find(path => ctx.read(path) !== null) ?? LOADERS[0]
+    const loader = ctx.read(loaderPath) ?? ''
+    if (!loader.includes('agent_upfront_tools.json')) findings.push({ file: loaderPath, line: 0, what: `does not read ${LIST}: the upfront list must be in one place` })
     for (const hit of ctx.grep('anthropic/alwaysLoad', { paths: ['apps', 'packages', 'adapters'] })) {
-      if (hit.file === LOADER || /(^|\/)tests?(\/|\.rs$)|_tests?\.rs$/.test(hit.file)) continue
+      if (hit.file === loaderPath || /(^|\/)tests?(\/|\.rs$)|_tests?\.rs$/.test(hit.file)) continue
       findings.push({ file: hit.file, line: hit.line, what: 'marks a tool load-upfront outside tool_loading.rs' })
     }
     if (!ctx.base) return findings

@@ -92,47 +92,7 @@ impl CallTexts {
     }
 }
 
-/// Whether a guest, or an agent of theirs, wrote in this turn.
-pub(super) fn a_guest_wrote(
-    turn: &crate::session::PromptQueueItem,
-    clients: &AttachmentServiceStore,
-    config: &crate::runtime::projection::DaemonConfigProjectionStore,
-) -> bool {
-    turn.a_guest_wrote()
-        || turn
-            .source_user_id()
-            .map(str::to_owned)
-            .or_else(|| {
-                let client = clients.get_attachment(turn.source_attachment_id()).ok()?;
-                Some(client.owner_user_id().to_owned())
-            })
-            .is_some_and(|user| !config.is_the_kernel_owners_login(&user))
-}
-
-/// Whether the agent that starts this one works for a guest now: the new agent then does for its whole life. Every way
-/// to create an agent asks here, before the agent is there.
-pub(crate) fn is_started_for_a_guest(
-    request: &crate::agent::CreateAgentRequest,
-    agents: &AgentServiceStore,
-    sessions: &SessionStateStore,
-    turns: &crate::runtime::prompt_state::PromptStateOwner,
-    clients: &AttachmentServiceStore,
-    config: &crate::runtime::projection::DaemonConfigProjectionStore,
-) -> bool {
-    request
-        .parent_agent_id
-        .as_ref()
-        .and_then(|parent| agents.get_agent(parent.agent_id()).ok())
-        .is_some_and(|parent| {
-            parent.works_for_a_guest()
-                || !config.is_the_kernel_owners_login(parent.owner_user_id())
-                || sessions
-                    .get_session(parent.session_id())
-                    .ok()
-                    .and_then(|session| turns.active_prompt_for_agent(&session, parent.id()))
-                    .is_some_and(|turn| a_guest_wrote(&turn, clients, config))
-        })
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::{a_guest_wrote, is_started_for_a_guest};
 
 impl KernelRuntimeOwnedState {
     /// The work of a turn that a guest wrote in stays the guest's when it goes on later.

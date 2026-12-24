@@ -26,7 +26,7 @@ enum McpConnectionState {
 }
 
 /// Coordinates handing off a live MCP HTTP/1.1 connection's TCP socket during `SIGUSR2`.
-pub(crate) struct McpConnectionHandover {
+pub struct McpConnectionHandover {
     #[cfg(unix)]
     state: Mutex<McpConnectionState>,
 }
@@ -41,21 +41,21 @@ impl std::fmt::Debug for McpConnectionHandover {
 
 impl McpConnectionHandover {
     #[cfg(unix)]
-    pub(crate) fn new(raw_fd: RawFd) -> Self {
+    pub fn new(raw_fd: RawFd) -> Self {
         Self {
             state: Mutex::new(McpConnectionState::Open(raw_fd)),
         }
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {}
     }
 
     /// Duplicates the live TCP socket fd under the state mutex so the OS socket stays open even
     /// after hyper drops its own descriptor during shutdown.
     #[cfg(unix)]
-    pub(crate) fn dup_for_handover(&self) -> Option<OwnedFd> {
+    pub fn dup_for_handover(&self) -> Option<OwnedFd> {
         let mut state = self
             .state
             .lock()
@@ -74,7 +74,7 @@ impl McpConnectionHandover {
         Some(unsafe { OwnedFd::from_raw_fd(copy) })
     }
 
-    pub(crate) fn is_handed_over(&self) -> bool {
+    pub fn is_handed_over(&self) -> bool {
         #[cfg(unix)]
         {
             matches!(
@@ -107,10 +107,10 @@ impl McpConnectionHandover {
 
 /// Must be declared *after* the `TcpStream` / hyper `connection` so Rust drops it *before* the
 /// socket fd closes, eliminating any fd-reuse race in `dup_for_handover`.
-pub(crate) struct ConnectionFdGuard(Arc<McpConnectionHandover>);
+pub struct ConnectionFdGuard(Arc<McpConnectionHandover>);
 
 impl ConnectionFdGuard {
-    pub(crate) fn new(connection: Arc<McpConnectionHandover>) -> Self {
+    pub fn new(connection: Arc<McpConnectionHandover>) -> Self {
         Self(connection)
     }
 }
@@ -123,24 +123,24 @@ impl Drop for ConnectionFdGuard {
 
 /// Active MCP `tools/call` context propagated into blocking card dispatch.
 #[derive(Clone, Debug)]
-pub(crate) struct McpCallContext {
-    pub(crate) connection: Arc<McpConnectionHandover>,
-    pub(crate) json_rpc_id: Value,
-    pub(crate) tool_name: String,
+pub struct McpCallContext {
+    pub connection: Arc<McpConnectionHandover>,
+    pub json_rpc_id: Value,
+    pub tool_name: String,
 }
 
 tokio::task_local! {
-    pub(super) static CURRENT_MCP_CALL: McpCallContext;
+    pub static CURRENT_MCP_CALL: McpCallContext;
 }
 
-pub(crate) fn current_mcp_call() -> Option<McpCallContext> {
+pub fn current_mcp_call() -> Option<McpCallContext> {
     CURRENT_MCP_CALL.try_with(Clone::clone).ok()
 }
 
 /// Writes the MCP JSON-RPC 2.0 HTTP/1.1 response for a blocking tool call adopted across a hot
 /// reload, using the same tool content encoding as live `mcp_server::handle_json_rpc_value`.
 #[cfg(unix)]
-pub(crate) async fn write_adopted_tool_call_response(
+pub async fn write_adopted_tool_call_response(
     stream: &mut tokio::net::TcpStream,
     json_rpc_id: Value,
     result: Result<RuntimeToolResult, DaemonError>,

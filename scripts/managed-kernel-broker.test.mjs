@@ -445,7 +445,7 @@ test("managed slice broker accepts only Chariox resources and shared host paths"
     "legacy",
   ]
   const localDockerSource = await readFile(
-    join(repositoryRoot, "apps/kernel/src/slice/local_docker.rs"),
+    join(repositoryRoot, "apps/kernel/base/src/slice/local_docker.rs"),
     "utf8",
   )
   const canonicalRuntimeLogScript = localDockerSource.match(

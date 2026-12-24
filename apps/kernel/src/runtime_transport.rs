@@ -85,8 +85,9 @@ const WEBSOCKET_PING_INTERVAL_MS: u64 = 5_000;
 pub(super) const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_KERNEL_LOCAL_AUTH_TOKEN_BYTES: u64 = 8 * 1024;
 pub const KERNEL_LOCAL_AUTH_TOKEN_ENV: &str = "CHARIOX_KERNEL_LOCAL_AUTH_TOKEN";
-pub const KERNEL_LOCAL_AUTH_TOKEN_FILE_ENV: &str = "CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE";
-pub const KERNEL_RUNTIME_THREAD_STACK_SIZE: usize = 16 * 1024 * 1024;
+pub use chariox_kernel_base::boundary_constants::{
+    KERNEL_LOCAL_AUTH_TOKEN_FILE_ENV, KERNEL_RUNTIME_THREAD_STACK_SIZE,
+};
 pub(crate) const RECENT_EVENT_LIMIT: usize = 256;
 const BACKPRESSURE_CLOSE_REASON: &str = "kernel transport overloaded; reconnecting";
 pub const CONNECTION_INBOUND_REQUEST_LIMIT: usize = 32;
@@ -100,7 +101,7 @@ const _: () = assert!(
     MIN_PROCESS_INBOUND_REQUEST_LIMIT - RESERVED_INTERACTIVE_REQUESTS
         > CONNECTION_INBOUND_REQUEST_LIMIT
 );
-static KERNEL_LOCAL_AUTH_TOKEN: OnceLock<Option<Arc<str>>> = OnceLock::new();
+use chariox_kernel_base::boundary_helpers::KERNEL_LOCAL_AUTH_TOKEN;
 
 /// Whether a periodic subscription refresh is due at `tick`. The tick advances by the ticks
 /// that really passed, so a slow loop or a wake-up can jump over any given multiple of the interval;
@@ -301,9 +302,7 @@ fn consume_opened_kernel_local_auth_token_path(
     })
 }
 
-pub(crate) fn configured_kernel_local_auth_token() -> Option<Arc<str>> {
-    KERNEL_LOCAL_AUTH_TOKEN.get().cloned().flatten()
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::configured_kernel_local_auth_token;
 
 #[cfg(target_os = "linux")]
 fn disable_kernel_process_dumpability() -> Result<(), DaemonError> {

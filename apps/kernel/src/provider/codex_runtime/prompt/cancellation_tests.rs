@@ -1,4 +1,8 @@
+use serde_json::json;
 use super::*;
+use crate::prompt_assembly::PromptEnvelope;
+use crate::provider::RuntimeProviderRun;
+use crate::provider::codex_runtime::interrupt::abort_codex_turn;
 use crate::prompt_assembly::PromptManifest;
 use crate::provider::{AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult};
 use std::collections::BTreeMap;
@@ -381,7 +385,7 @@ fn cancelled_codex_turn_continuity(through_kernel: bool, next_context: &str, idl
             )
         });
     } else {
-        super::abort_codex_turn(run.id(), &mut state).unwrap();
+        abort_codex_turn(run.id(), &mut state).unwrap();
         assert!(
             state
                 .tool_snapshots
@@ -411,7 +415,7 @@ fn cancelled_codex_turn_continuity(through_kernel: bool, next_context: &str, idl
                     &state.output_notifier
                 )
                 .is_empty());
-            super::abort_codex_turn(run.id(), &mut state).unwrap();
+            abort_codex_turn(run.id(), &mut state).unwrap();
             assert!(
                 state
                     .tool_snapshots

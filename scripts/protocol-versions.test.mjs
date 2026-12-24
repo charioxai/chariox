@@ -41,7 +41,7 @@ test("dictation603 keeps its allocated protocol floors", () => {
 // MP-08 / MP-09 / MP-10 / MP-11: the process-control drill names the combined pair.
 test("process-control snapshot covers the generated protocol pair", () => {
   const pair = JSON.parse(readFileSync(new URL("fixtures/protocol-versions.json", repositoryRoot), "utf8"))
-  const snapshot = JSON.parse(readFileSync(new URL("apps/kernel/src/local/api/tests/protocol_shapes/session-processes-954.json", repositoryRoot), "utf8"))
+  const snapshot = JSON.parse(readFileSync(new URL("apps/kernel/base/src/local/api/tests/protocol_shapes/session-processes-954.json", repositoryRoot), "utf8"))
   assert.equal(snapshot.protocol_version, pair.local)
   assert.equal(snapshot.relay_peer_protocol_version, pair.relayPeer)
   assert.ok(snapshot.shapes[0].processes.every(process => process.disk_io_bytes === 4096))
@@ -64,16 +64,16 @@ test("generate-protocol-versions updates voice-conversation-1041.json on a local
     "scripts/generate-protocol-versions.mjs",
     "scripts/lib/protocol-versions.mjs",
     "scripts/lib/protocol-hash-pins.mjs",
-    "apps/kernel/src/local/api/types.rs",
-    "apps/kernel/src/transport/relay_peer.rs",
-    "apps/kernel/src/agent_move/protocol-639-241.json",
-    "apps/kernel/src/local/api/tests/protocol_shapes",
+    "apps/kernel/base/src/local/api/types.rs",
+    "apps/kernel/base/src/transport/relay_peer.rs",
+    "apps/kernel/base/src/agent_move/protocol-639-241.json",
+    "apps/kernel/base/src/local/api/tests/protocol_shapes",
     "fixtures",
     "packages/kernel-client/src/kernel-types.ts",
     "docker/publication/Dockerfile",
   ]) copy(rel)
 
-  const voiceRel = "apps/kernel/src/local/api/tests/protocol_shapes/voice-conversation-1041.json"
+  const voiceRel = "apps/kernel/base/src/local/api/tests/protocol_shapes/voice-conversation-1041.json"
   const voicePath = join(tmp, voiceRel)
   const pair = JSON.parse(readFileSync(join(tmp, "fixtures/protocol-versions.json"), "utf8"))
   const bumped = pair.local + 1
@@ -86,7 +86,7 @@ test("generate-protocol-versions updates voice-conversation-1041.json on a local
   assert.match(staleCheck.stderr, /voice-conversation-1041\.json is stale/)
 
   // 2. Bumping LOCAL_DAEMON_PROTOCOL_VERSION and running generate-protocol-versions.mjs rewrites it.
-  const typesPath = join(tmp, "apps/kernel/src/local/api/types.rs")
+  const typesPath = join(tmp, "apps/kernel/base/src/local/api/types.rs")
   writeFileSync(
     typesPath,
     readFileSync(typesPath, "utf8").replace(

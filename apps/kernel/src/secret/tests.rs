@@ -1,4 +1,12 @@
 use super::*;
+use base64::Engine as _;
+use std::collections::BTreeMap;
+use crate::credential::CharioxCredentialRegistry;
+use crate::error::DaemonError;
+use std::path::PathBuf;
+use crate::config::UserCredentialConfig;
+use crate::config::UserCredentialVaultConfig;
+use chariox_kernel_base::secret::http_boundary::http_error;
 use crate::config::{
     CredentialVaultBackend, UserCredentialInjectionConfig, UserCredentialMetadataConfig,
     UserCredentialSourceConfig, UserCredentialUse,

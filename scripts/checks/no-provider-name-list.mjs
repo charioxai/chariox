@@ -1,15 +1,15 @@
-// One provider registry (row 906): the kernel provider table (apps/kernel/src/provider/descriptors.rs) is the only
+// One provider registry (row 906): the kernel provider table (apps/kernel/base/src/provider/descriptors.rs) is the only
 // list of providers. Production code and scripts read the registry instead of hand-writing lists or multi-provider gates.
 // A listed file may keep today's count (scripts/checks/no-provider-name-list.allow.json); a new list or gate anywhere is red.
-import { rustCode } from '../lib/rust-production-source.mjs'
+import { isTestOnlyAttribute, rustCode } from '../lib/rust-production-source.mjs'
 
-const PRODUCTION_SOURCE = /^(apps\/kernel\/src|apps\/cli\/src|packages\/kernel-client\/src|apps\/setup|apps\/server\/src|scripts)\//
+const PRODUCTION_SOURCE = /^(apps\/kernel\/(?:base\/)?src|apps\/cli\/src|packages\/kernel-client\/src|apps\/setup|apps\/server\/src|scripts)\//
 const SOURCE_EXT = /\.(rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|py|sh)$/
 const EXCLUDED = [
   /^scripts\/checks\//,
-  /^apps\/kernel\/src\/provider\/(claude|codex|opencode|antigravity)([_/.]|$)/,
-  /^apps\/kernel\/src\/app\/external_provider_session_discovery\/(claude|codex|opencode|antigravity)\.rs$/,
-  /^apps\/kernel\/src\/provider\/(descriptors|registry)\.rs$/,
+  /^apps\/kernel\/(?:base\/)?src\/provider\/(claude|codex|opencode|antigravity)([_/.]|$)/,
+  /^apps\/kernel\/(?:base\/)?src\/app\/external_provider_session_discovery\/(claude|codex|opencode|antigravity)\.rs$/,
+  /^apps\/kernel\/(?:base\/)?src\/provider\/(descriptors|registry)\.rs$/,
   /(\.test\.|\.bun-test\.|\.spec\.|\.browser-test\.|\.test-support\.|\.fixture\.|\/tests?\/|\/__tests__\/|\/fixtures?\/|\/test_support\/|_tests\.rs$|_tests\/|\/tests\.rs$|\/test_support\.rs$|(?:^|\/)test_[^/]+\.py$|_test\.py$)/,
 ]
 
@@ -64,9 +64,10 @@ function stripRustCommentsAndTests(source) {
   const masked = rustCode(source)
   const out = source.split('')
   const hide = (buf, from, to) => { for (let j = from; j < to; j++) if (buf[j] !== '\n') buf[j] = ' ' }
-  const attribute = /#\[\s*(?:test|(?:tokio::)?test(?:\([^\]]*\))?|cfg\(\s*(?:test\s*|all\(\s*test\b[^\]]*)\))\s*\]/g
-  for (const match of masked.matchAll(attribute)) {
-    let at = match.index + match[0].length
+  for (let i = 0; i < masked.length; i++) {
+    const len = isTestOnlyAttribute(source, masked, i)
+    if (!len) continue
+    let at = i + len
     while (/\s/.test(masked[at] ?? '') && at < masked.length) at++
     while (masked.startsWith('#[', at)) {
       at = masked.indexOf(']', at) + 1
@@ -78,7 +79,8 @@ function stripRustCommentsAndTests(source) {
       if (masked[end] === '}' && --depth === 0) { end++; break }
       if (masked[end] === ';' && depth === 0) { end++; break }
     }
-    hide(out, match.index, end)
+    hide(out, i, end)
+    i = Math.max(i, end - 1)
   }
   const text = out.join('')
   const res = text.split('')

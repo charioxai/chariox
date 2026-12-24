@@ -113,6 +113,25 @@ impl PrivateAssessmentDispatch {
     }
 }
 
+impl chariox_kernel_base::boundary_stores::PrivateAssessmentDispatcher
+    for PrivateAssessmentDispatch
+{
+    fn for_app_dispatch(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent: &str,
+        prompt: &str,
+        run: &str,
+        origin: crate::session::PromptOrigin,
+    ) -> Result<Option<crate::prompt_assembly::AssessmentEvidence>, crate::error::DaemonError> {
+        PrivateAssessmentDispatch::for_app_dispatch(self, session, agent, prompt, run, origin)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 impl KernelRuntimeOwnedState {
     pub(super) fn trace_assessment_waiting_result(
         &self,

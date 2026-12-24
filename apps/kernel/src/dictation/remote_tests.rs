@@ -1,5 +1,13 @@
 //! MP-08 / MP-10 / MP-11: the real service entry point, Vault lookup and HTTP adapter.
 use super::*;
+use crate::app::DaemonAppLifecycleExt as _;
+use crate::local::DICTATION_SAMPLE_RATE_HZ;
+use crate::error::DaemonError;
+use crate::local::DictationCommand;
+use crate::local::DictationKeyState;
+use crate::local::DictationResult;
+use crate::local::DictationStatus;
+use std::time::Duration;
 use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
 use crate::local::DictationProvider;
 
@@ -334,7 +342,7 @@ fn dictation_live_kernel_with_fake_speech_service() {
     crate::runtime_transport::initialize_kernel_local_auth_from_env().unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+        .thread_stack_size(crate::boundary_constants::KERNEL_RUNTIME_THREAD_STACK_SIZE)
         .build()
         .unwrap();
     runtime.block_on(async {
