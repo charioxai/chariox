@@ -360,9 +360,9 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   }
   const currentKey = current ? viewKey(current) : null
   const shownKey = shown ? viewKey(shown) : null
-  // Row 2253: while suspended (phone off-screen, locked, or dark), keep ONLY the single foreground page that was
-  // already mounted and painted when suspension began; never mount a different tab while suspended, and drop
-  // unmounted background tabs from paintedKeys so switching to them later shows loading until they repaint.
+  // Row 2253: while suspended (phone off-screen, locked, or dark), keep the pages that were already mounted and painted when
+  // suspension began, without a stream; never mount a tab while suspended. Row 2285: the tabs behind the shown one are kept
+  // too: dropped, each of them would be copied in full, all at the same moment, when the person comes back to one of them.
   const suspendedKeyRef = useRef<string | null>(null)
   const suspendedControllerRef = useRef(controller)
   if (suspendedControllerRef.current !== controller) {
@@ -376,9 +376,10 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   }
   const suspendedKept = suspendSurfaces && suspendedKeyRef.current && shown && shownKey === suspendedKeyRef.current ? shown : null
   // One stable DOM order (moving an iframe reloads it): oldest attachment first.
+  const oldestFirst = (a: BrowserView, b: BrowserView) => (a.attachmentRevision ?? 0) - (b.attachmentRevision ?? 0)
   const layers = suspendSurfaces
-    ? (suspendedKept ? [suspendedKept] : [])
-    : [...front, ...background].sort((a, b) => (a.attachmentRevision ?? 0) - (b.attachmentRevision ?? 0))
+    ? [...(suspendedKept ? [suspendedKept] : []), ...background.filter(view => paintedKeys.current.has(viewKey(view)))].sort(oldestFirst)
+    : [...front, ...background].sort(oldestFirst)
   const mountedKeys = new Set(layers.map(viewKey))
   for (const key of paintedKeys.current) {
     if (!mountedKeys.has(key)) paintedKeys.current.delete(key)
