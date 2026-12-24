@@ -959,7 +959,8 @@ build_standard_runtime_image() {
   fi
   # The release builder has nothing else to do; a person's machine has.
   local cargo_jobs=1
-  [[ "$SLICE_EXPLICIT_SOURCE_BUILD" != 1 ]] || cargo_jobs=2
+  [[ "$SLICE_EXPLICIT_SOURCE_BUILD" != 1 ]] || cargo_jobs="${CHARIOX_SLICE_CARGO_BUILD_JOBS:-2}"
+  case "$cargo_jobs" in 1|2) ;; *) echo "CHARIOX_SLICE_CARGO_BUILD_JOBS must be 1 or 2" >&2; return 2 ;; esac
   docker_build \
     --build-arg "TARGETARCH=$target_arch" \
     --build-arg "CHARIOX_CARGO_BUILD_JOBS=$cargo_jobs" \
