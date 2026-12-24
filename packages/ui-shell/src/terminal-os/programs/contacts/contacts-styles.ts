@@ -180,6 +180,11 @@ export const contactsProgramStyles = `
   display: grid;
   gap: calc(var(--px) * 2);
 }
+/* The menu opens into the window: to the right of a button at the left edge, to the left of one at the right edge. */
+.terminal-os .contacts-header-left .contacts-menu-popover {
+  right: auto;
+  left: 0;
+}
 .terminal-os .contacts-menu-item {
   display: flex;
   align-items: center;
