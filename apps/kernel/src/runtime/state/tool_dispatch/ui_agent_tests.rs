@@ -550,22 +550,39 @@ fn a_prompt_from_the_terminal_ui_leaves_the_turn_to_the_only_open_screen() {
 fn an_agent_cannot_press_run_on_a_vm_at_a_waiting_command() {
     run_in_large_stack(async {
         let world = world();
-        let (mut mine, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
+        let (mut mine, _) = world.surface_handling(
+            "sub-mine",
+            "relay-client-7",
+            &["app.open", "room.job"],
+            json!({"focused_at_ms": 1}),
+        );
+        world.person_prompts("relay-client-7").await;
         let vm = json!({"room": "r", "process_id": "job-1", "action": "run_remotely"});
-        for (tool, arguments) in [
+        for (call, (ok, refused)) in [
             (
                 "chariox.ui_invoke",
-                json!({"action": "room.job", "input": vm}),
+                world
+                    .tool(
+                        "chariox.ui_invoke",
+                        json!({"action": "room.job", "input": vm}),
+                    )
+                    .await,
             ),
             (
-                "chariox.ui_batch",
-                json!({"steps": [{"action": "room.job", "input": vm}]}),
+                "ui batch",
+                world
+                    .ui_command(
+                        "batch",
+                        json!({"steps": [{"action": "room.job", "input": vm}]}),
+                    )
+                    .await,
             ),
         ] {
-            let (_, refused) = world.tool(tool, arguments).await;
+            assert!(!ok, "{call}: {refused}");
+            assert_eq!(refused["code"], "person_only", "{call}: {refused}");
             let said = refused.to_string();
-            assert!(said.contains("person_only"), "{tool}: {said}");
-            assert!(said.contains("chariox.machines.acquire"), "{tool}: {said}");
+            assert!(said.contains("chariox.machines.acquire"), "{call}: {said}");
+            assert!(said.contains("chariox.jobs.run"), "{call}: {said}");
         }
         assert!(
             mine.events.try_recv().is_err(),
