@@ -293,7 +293,7 @@ pub(super) fn memory_limit_error(limits: &WorkflowCodeLimitsConfig) -> crate::Da
     crate::DaemonError::WorkflowCodeCompilerStopped {
         message: format!(
             "the workflow script went over its memory limit of {} MB; make it smaller, or raise workflow.code.script_memory_bytes in the settings",
-            limits.script_memory_bytes.div_ceil(1024 * 1024)
+            (limits.script_memory_bytes / (1024 * 1024)).max(1)
         ),
     }
 }
