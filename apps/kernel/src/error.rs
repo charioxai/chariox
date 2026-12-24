@@ -507,6 +507,12 @@ pub enum DaemonError {
         #[source]
         source: Box<DaemonError>,
     },
+    /// The turn a steer was meant for ended before the provider could take the steer.
+    #[error("active {provider} turn settled before steering delivery (run `{provider_run_id}`)")]
+    SteeredTurnEnded {
+        provider_run_id: String,
+        provider: &'static str,
+    },
     /// The provider holds the steer, but the outside event for it was not recorded.
     /// The caller must not send it again; the message carries only the kernel's own id.
     #[error(
@@ -644,6 +650,21 @@ impl DaemonError {
             }
         } else {
             self
+        }
+    }
+
+    /// Whether a steer was refused only because the turn it was meant for had ended. A worker's
+    /// refusal carries the reason in its text.
+    pub(crate) fn steered_turn_ended(&self) -> bool {
+        match self {
+            Self::SteeredTurnEnded { .. } => true,
+            Self::ProviderPromptSteerRejected { source } => source.steered_turn_ended(),
+            Self::RelayTransport { code, message, .. } => {
+                code == "no_active_prompt"
+                    || (code == "prompt_steer_rejected"
+                        && message.contains("turn settled before steering delivery"))
+            }
+            _ => false,
         }
     }
 

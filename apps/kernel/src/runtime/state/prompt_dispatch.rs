@@ -1449,6 +1449,74 @@ impl KernelRuntimeState {
         result
     }
 
+    /// A person's "Send now". When the turn it was meant for ends by itself in that moment, the
+    /// message was not steered but does what the person asked: it runs, or it is the next turn.
+    /// That is no refusal. The receipt's status says which: `Running` or `Queued`.
+    pub(crate) async fn send_queued_prompt_now(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        attachment_id: &str,
+        prompt_id: &str,
+        authority: Option<(&str, &crate::local::LocalDaemonRequest)>,
+    ) -> Result<crate::app::KernelQueuedPromptSteer, DaemonError> {
+        let owned = &self.owned;
+        let prompts = || {
+            let session = owned.session_store.get_session(session_id)?;
+            Ok::<_, DaemonError>(owned.prompt_state_owner.state_parts(&session, agent_id))
+        };
+        let steered_turn = prompts()?.0.map(|turn| turn.id().to_owned());
+        let refused = match self
+            .steer_queued_prompt_with_external_authority(
+                session_id,
+                agent_id,
+                attachment_id,
+                prompt_id,
+                authority,
+            )
+            .await
+        {
+            Ok(steered) => return Ok(steered),
+            Err(error) => error,
+        };
+        // The refusal may be one of permission: only who may send it now hears how it stands.
+        if self
+            .with_external_command_authority(authority)
+            .authorize_prompt_command(authority)
+            .is_err()
+            || owned
+                .ensure_attachment_in_session(session_id, attachment_id)
+                .is_err()
+        {
+            return Err(refused);
+        }
+        let (active, queued) = prompts()?;
+        let turn_is_over = match &active {
+            None => steered_turn.is_some(),
+            Some(turn) => {
+                Some(turn.id()) == steered_turn.as_deref() && refused.steered_turn_ended()
+            }
+        };
+        let runs = active.filter(|turn| turn.id() == prompt_id);
+        let next = queued
+            .front()
+            .filter(|next| turn_is_over && next.id() == prompt_id);
+        let Some(prompt) = runs.or_else(|| next.cloned()) else {
+            return Err(refused);
+        };
+        crate::logging::info_with_fields(
+            "daemon.prompt_steer",
+            "a message sent now met the end of the turn and runs as a turn of its own",
+            serde_json::json!({
+                "session_id": session_id, "agent_id": agent_id, "prompt_id": prompt_id,
+                "ended_turn": steered_turn, "status": prompt.status(),
+                "reason": refused.to_string(),
+            }),
+        );
+        let session = owned.session_snapshot(session_id)?;
+        Ok(crate::app::KernelQueuedPromptSteer { prompt, session })
+    }
+
     pub(crate) async fn steer_queued_prompt_with_external_authority(
         &self,
         session_id: &str,

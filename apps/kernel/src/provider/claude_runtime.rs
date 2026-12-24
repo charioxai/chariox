@@ -284,10 +284,9 @@ pub(crate) fn submit_claude_prompt(
     // Row 1788: a steer can wait for the runtime while its turn ends. Claude would answer it in a
     // turn Chariox does not know, whose tools have no turn to act for.
     if envelope.steering && state.active_turn_id.is_none() {
-        return Err(DaemonError::ProviderProtocol {
+        return Err(DaemonError::SteeredTurnEnded {
             provider_run_id: run.id().to_string(),
-            operation: "claude_steer",
-            message: "active Claude turn settled before steering delivery".to_string(),
+            provider: "Claude",
         }
         .steer_not_submitted(true));
     }

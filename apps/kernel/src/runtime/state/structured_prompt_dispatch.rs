@@ -214,6 +214,13 @@ impl KernelRuntimeState {
                         }),
                     });
                 }
+                Ok(crate::provider::ProviderPromptSubmitReceipt::SteeredTurnEnded(provider)) => {
+                    return Err(DaemonError::SteeredTurnEnded {
+                        provider_run_id: dispatch.provider_run_id.clone(),
+                        provider,
+                    }
+                    .steer_not_submitted(true));
+                }
                 Ok(crate::provider::ProviderPromptSubmitReceipt::OpenCodeConflict) => {
                     return Err(DaemonError::OpenCodeSteerConflict);
                 }
