@@ -27,7 +27,7 @@ defaults:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 330
     env:
       VERSION: 0.1.1
     steps:
