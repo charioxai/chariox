@@ -673,6 +673,24 @@ test("row 2249: home bar stays visible when Terminal keeps focus with keyboard c
   assert.equal(doc.activeElement, textarea, "Terminal still holds typing focus")
   assert.equal(edge.dataset.fieldFocused, undefined, "home bar stays available when keyboard is closed")
 
+  // Same rule for any ordinary text field (e.g. Contacts search): bar follows keyboard open state, not focus alone.
+  const search = doc.createElement("input")
+  search.type = "search"
+  search.setAttribute("aria-label", "Search contacts")
+  doc.querySelector(".shell")!.append(search)
+  t.after(() => { search.remove() })
+  await act(async () => {
+    search.focus()
+  })
+  assert.equal(doc.activeElement, search, "ordinary search input holds focus")
+  assert.equal(edge.dataset.fieldFocused, "true", "home bar hides while in-app keyboard opens for search input")
+  // Closing the keyboard without blurring the input (e.g. Escape / hardware typing) restores the home bar while focus remains.
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+  })
+  assert.equal(doc.activeElement, search, "search input still holds focus after keyboard closes")
+  assert.equal(edge.dataset.fieldFocused, undefined, "home bar returns when keyboard closes even while search input stays focused")
+
   assert.equal(doc.querySelector(".shell")!.getAttribute("data-phone-window"), "true")
   await act(async () => {
     doc.dispatchEvent(new doc.defaultView!.Event("chariox:phone-home"))

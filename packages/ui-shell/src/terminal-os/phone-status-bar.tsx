@@ -173,17 +173,16 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
     const sync = () => {
       const active = doc.activeElement
       const focused = active && active.isConnected && "matches" in active && active.matches("input, textarea, [contenteditable='true']") ? active : null
-      // Hide the home bar only while an on-screen keyboard is actually open:
-      // when the in-app keyboard owns input, follow its visibility so a Terminal keeping focus
-      // after the keyboard closes still shows the home bar (row 2249).
-      const terminalWithoutOsKeyboard = Boolean(
+      // Hide the home bar only while an on-screen keyboard is actually open, never on field focus alone:
+      // when the in-app keyboard owns input follow its visibility; otherwise follow visualViewport shrink
+      // so any focused field (Terminal, Contacts search, inputs) keeps the home bar when the keyboard is closed (row 2249).
+      const fieldWithoutOsKeyboard = Boolean(
         focused
         && !isPhoneKeyboardActive()
-        && focused.closest("[data-room-terminal-screen]")
         && view?.visualViewport
         && view.innerHeight - view.visualViewport.height <= 80,
       )
-      const hideEdge = Boolean(focused) && (!isPhoneKeyboardActive() || isPhoneKeyboardVisible()) && !terminalWithoutOsKeyboard
+      const hideEdge = Boolean(focused) && (!isPhoneKeyboardActive() || isPhoneKeyboardVisible()) && !fieldWithoutOsKeyboard
       if (hideEdge && focused) {
         if (edge.dataset.fieldFocused !== "true") edge.dataset.fieldFocused = "true"
         if (focused !== tracked) {
