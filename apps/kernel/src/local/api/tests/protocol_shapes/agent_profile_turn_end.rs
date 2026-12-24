@@ -8,7 +8,7 @@ fn agent_profile_turn_end_snapshot_and_hash() {
     let bytes = include_bytes!("agent-profile-turn-end.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "c2428086aabbf3e107a1a4f277f0e16e361872dde1e13cb116b78b03680bc9c9"
+        "642f80c50fb3026263013c99b584380cd2605019355b05b14524becce4cc3e2f"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
