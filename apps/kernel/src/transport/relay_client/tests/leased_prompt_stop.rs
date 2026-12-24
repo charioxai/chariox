@@ -1022,8 +1022,29 @@ impl StopWorld {
             .any(|entry| entry.text.contains(text))
     }
 
+    /// The person has the agent open and sees everything it has said so far.
+    async fn person_sees_the_agent(&self) {
+        let session = self
+            .app
+            .lock()
+            .await
+            .sessions()
+            .get_session(&self.session_id)
+            .unwrap();
+        self.router
+            .runtime_state()
+            .acknowledge_agent_output_seen(
+                &self.session_id,
+                &self.agent_id,
+                session.owner_user_id(),
+            )
+            .await
+            .expect("the output should be marked as seen");
+    }
+
     /// Waits for the late answer: it is there once, in the turn of `stopped` and not under the
-    /// next message, that turn is still a stopped one, and the answer is no new output.
+    /// next message, that turn is still a stopped one, and the answer is no new output for a person who saw the
+    /// turn end.
     async fn late_answer_stands_in(&self, stopped: &str, next: Option<&str>) {
         const ANSWER: &str = "late answer of the stopped turn";
         let start = Instant::now();
@@ -1276,6 +1297,8 @@ fn an_ending_on_its_way_while_the_home_ends_the_turn_still_counts() {
         }
 
         world.stop_turn(&first).await;
+        assert!(!world.home_shows("late answer of the stopped turn").await);
+        world.person_sees_the_agent().await;
         world.worker.lock().unwrap().holds_completion = false;
         world.waiting_message_runs(&waiting).await;
         world
@@ -1702,6 +1725,7 @@ fn a_worker_is_back_after_the_turn_ended(name: &'static str, meanwhile: Meanwhil
         world.recovers_after_restart().await;
         world.nothing_is_open_within(Duration::from_secs(5)).await;
         assert!(!world.home_shows("late answer of the stopped turn").await);
+        world.person_sees_the_agent().await;
 
         let mut next = None;
         match meanwhile {
