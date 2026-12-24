@@ -26,6 +26,20 @@ pub(super) enum RemotePromptRunBindingRecovery {
     Rejected,
 }
 
+/// A worker that is about to replace its program puts the readers of its sessions away before it
+/// closes its connections, and its next program brings them back. A read in between says nothing
+/// about the turn, which runs on (row 2087).
+fn worker_put_the_reader_away(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::RelayTransport {
+            operation: "read relay peer response" | "read temporary relay peer response",
+            code,
+            ..
+        } if code == "attachment_not_found"
+    )
+}
+
 impl KernelRuntimeState {
     pub(super) async fn drain_completed_remote_prompt_receipt_projection(
         &self,
@@ -201,7 +215,10 @@ impl KernelRuntimeState {
                         }
                         return;
                     }
-                    Err(error) if remote_prompt_error_should_retry_transport(&error) => {
+                    Err(error)
+                        if remote_prompt_error_should_retry_transport(&error)
+                            || worker_put_the_reader_away(&error) =>
+                    {
                         transport_retry_attempt = transport_retry_attempt.saturating_add(1);
                         if transport_retry_attempt == 1 || transport_retry_attempt % 12 == 0 {
                             crate::logging::warn_with_fields(
