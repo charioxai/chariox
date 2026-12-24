@@ -6,7 +6,8 @@
  * the incoming one that has to prepare included. A stream that feeds the element runs only while this is true.
  * Without IntersectionObserver (or a document) the viewport part stays true.
  * A `retain` element is the Tab a mounted view is showing: it stays watched while that view is hidden (another Desk, a
- * minimized window), so its stream keeps running and coming back shows the last frame at once. Only a hidden document stops it. */
+ * minimized window), so its stream keeps running and coming back shows the last frame at once. Only a hidden document stops
+ * it, or a sheet of the application that covers all of it (`covered`). */
 export interface Watched {
   readonly value: boolean
   subscribe(listener: (watched: boolean) => void): () => void
@@ -14,6 +15,8 @@ export interface Watched {
 export interface WatchOptions {
   /** True while the element belongs to the Tab its mounted view shows; read again on `refresh()`. */
   retain?: () => boolean
+  /** True while a sheet covers the whole element, which no observer reports; read again on `refresh()`. */
+  covered?: () => boolean
 }
 
 function hiddenByApp(element: Element): boolean {
@@ -28,7 +31,8 @@ export function watchElement(element: Element, options: WatchOptions = {}): Watc
   let shown = !document?.hidden, inView = true
   let shownByAppStale = Boolean(document && (!shown || options.retain?.()))
   let shownByApp = shownByAppStale ? true : !(document && hiddenByApp(element))
-  let value = shown && (!!options.retain?.() || inView && shownByApp)
+  const seen = () => shown && !options.covered?.() && (!!options.retain?.() || inView && shownByApp)
+  let value = seen()
   const refreshHiddenByApp = () => {
     if (closed || !shownByAppStale || !document || !shown || options.retain?.()) return
     shownByAppStale = false
@@ -36,7 +40,7 @@ export function watchElement(element: Element, options: WatchOptions = {}): Watc
   }
   const update = () => {
     if (closed) return
-    const next = shown && (!!options.retain?.() || inView && shownByApp)
+    const next = seen()
     if (next === value) return
     value = next
     for (const listener of [...listeners]) listener(next)

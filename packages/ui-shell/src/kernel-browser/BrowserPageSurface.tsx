@@ -84,13 +84,15 @@ export class SurfacePlayback {
   end():void{if(!this.last)return;this.last=false;this.onPlaying?.(this.view,false)}
 }
 
-export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
+export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,behindSheet=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
   /** "top": the page hangs from the Chrome band above it instead of floating centred in a taller panel. */
   view: BrowserView; anchor?: "center"|"top"
   /** The shown, interactive Tab: it takes the person's input and sizes the shared browser window; a retained Tab follows when it becomes current. */
   current?: boolean
   /** True while Chrome's native window layer temporarily covers this Tab layer with `inert`. */
   covered?: boolean
+  /** True while a sheet lies over the whole page: nobody sees it, so its picture streams stop. */
+  behindSheet?: boolean
   /** The layout around the page settled (Chrome's band painted or gave up). Sizing waits for it, the person's input does not:
    *  keys typed on the painted page while the band is still coming must reach the page (VF-R11). */
   layoutSettled?: boolean
@@ -142,6 +144,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   const [placed,setPlaced]=useState<{left:number;top:number;scale:number}|null>(null)
   const anchorRef=useRef(anchor);anchorRef.current=anchor
   const currentRef=useRef(current);currentRef.current=current
+  const behindSheetRef=useRef(behindSheet);behindSheetRef.current=behindSheet
   const settledRef=useRef(layoutSettled);settledRef.current=layoutSettled
   const reconcileSize=useRef<(()=>void)|null>(null),refreshWatch=useRef<(()=>void)|null>(null)
   const deactivateSize=useRef<(()=>void)|null>(null)
@@ -285,7 +288,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       }} : null
     })
     // The shown Tab keeps streaming while its mounted view is hidden (another Desk, a minimized window): coming back is instant (BUX-4).
-    const watch=watchElement(root,{retain:()=>currentRef.current});refreshWatch.current=watch.refresh
+    const watch=watchElement(root,{retain:()=>currentRef.current,covered:()=>behindSheetRef.current});refreshWatch.current=watch.refresh
     let lastPlacedMode: BrowserPaintMode | null = null, lastPlacedViewport = ""
     const viewportKey = () => { const vp = runtime.current?.viewport; return vp ? `${vp.width}x${vp.height}` : "" }
     const initialMirrorSubscription = view.initialMirrorSubscription
@@ -322,6 +325,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   const wasInteractive=useRef(current&&!covered)
   // A selected cached page must own its keyboard before its first visible frame.
   useLayoutEffect(()=>{refreshWatch.current?.();const interactive=current&&!covered;const activated=interactive&&!wasInteractive.current;wasInteractive.current=interactive;if(interactive)runtime.current?.restoreFocus(activated)},[current,covered,layoutSettled])
+  useLayoutEffect(()=>{refreshWatch.current?.()},[behindSheet])
   useEffect(()=>{refreshWatch.current?.();if(current&&layoutSettled)reconcileSize.current?.()},[current,layoutSettled])
   // BROWSER-UX-COLD-OPEN: a view that opens on a page it showed paints that page's last picture until the live page takes over.
   const picture=mode===null&&view.tab.document_id?lastBrowserPicture({tab_id:view.tab.tab_id,generation:view.generation,document_id:view.tab.document_id,url:view.tab.url}):null

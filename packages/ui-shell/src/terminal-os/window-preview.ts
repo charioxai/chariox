@@ -10,8 +10,9 @@ const mayHaveScrollOffset = (el: Element) =>
   el.namespaceURI === "http://www.w3.org/1999/xhtml" &&
   !nonScrollableTag.test(el.localName) &&
   (el.childElementCount > 0 || el.localName === "textarea" || el.localName === "pre")
-/** Copy only the presented DOM and media. The kernel's admitted mirror remains the sole browser viewer. */
-export function windowPreview(source: HTMLElement, surface: HTMLElement, options?: { readonly onRefresh?: () => void }) {
+/** Copy only the presented DOM and media. The kernel's admitted mirror remains the sole browser viewer.
+ * A `still` preview is one picture of the source as it is now; it follows no change and costs nothing afterwards. */
+export function windowPreview(source: HTMLElement, surface: HTMLElement, options?: { readonly onRefresh?: () => void; readonly still?: boolean }) {
   const view = source.ownerDocument.defaultView!
   const nodes = new Map<Node, Node>()
   const formNodes = new Map<HTMLElement, HTMLElement>()
@@ -344,24 +345,28 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
     paint(true, !needsAttach)
     if (notify) options?.onRefresh?.()
   }
+  const stopFollowing = () => {
+    closed = true; observer.disconnect()
+    source.removeEventListener("scroll", scroll, scrollOptions)
+    source.removeEventListener("input", onFormEvent, formEventOptions)
+    source.removeEventListener("change", onFormEvent, formEventOptions)
+    for (const root of roots) {
+      root.removeEventListener("scroll", scroll, scrollOptions)
+      root.removeEventListener("input", onFormEvent, formEventOptions)
+      root.removeEventListener("change", onFormEvent, formEventOptions)
+    }
+    for (const frame of frames) frame.removeEventListener("load", loaded)
+  }
   refresh()
+  if (options?.still) stopFollowing()
   // Only canvas and video paint frames without DOM mutations or form events.
   // Form controls sync via capture input/change listeners; stylesheets sync on refresh/mutations.
-  const needsFrameSync = () => canvasNodes.size > 0 || videoNodes.size > 0
+  const needsFrameSync = () => !options?.still && (canvasNodes.size > 0 || videoNodes.size > 0)
   return {
     paint: () => paint(false),
     needsFrameSync,
     close() {
-      closed = true; observer.disconnect()
-      source.removeEventListener("scroll", scroll, scrollOptions)
-      source.removeEventListener("input", onFormEvent, formEventOptions)
-      source.removeEventListener("change", onFormEvent, formEventOptions)
-      for (const root of roots) {
-        root.removeEventListener("scroll", scroll, scrollOptions)
-        root.removeEventListener("input", onFormEvent, formEventOptions)
-        root.removeEventListener("change", onFormEvent, formEventOptions)
-      }
-      for (const frame of frames) frame.removeEventListener("load", loaded)
+      stopFollowing()
       for (const copy of videoNodes.values()) copy.srcObject = null
       nodes.clear(); formNodes.clear(); canvasNodes.clear(); videoNodes.clear(); styleNodes.clear(); styleCache.clear(); scrolledNodes.clear()
       documents.clear(); roots.clear(); frames.clear(); sheets.clear()

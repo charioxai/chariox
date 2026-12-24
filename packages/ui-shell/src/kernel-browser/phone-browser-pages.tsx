@@ -226,6 +226,7 @@ export function PhoneBrowserPages({
   onNewTab,
   onSelectTab,
   onCloseTab,
+  onListShown,
 }: {
   addressRef: RefObject<HTMLInputElement | null>
   url: string
@@ -247,6 +248,8 @@ export function PhoneBrowserPages({
   onNewTab: () => void
   onSelectTab: (id: string) => void
   onCloseTab: (id: string) => void
+  /** The list covers the page while it is shown. */
+  onListShown: (shown: boolean) => void
 }) {
   const [open, setOpen] = useState(false)
   const anchorRef = useRef<HTMLSpanElement>(null)
@@ -327,30 +330,8 @@ export function PhoneBrowserPages({
     const grid = gridRef.current, view = grid?.ownerDocument.defaultView
     const browserWin = anchorRef.current?.closest<HTMLElement>(".kernel-browser-window")
     if (!grid || !view || !browserWin || !view.MutationObserver) return
-    const doc = grid.ownerDocument
+    // The list shows one picture per page: a page that nobody sees costs no drawing (row 2283).
     const previews: Array<ReturnType<typeof windowPreview>> = []
-    let frame = 0
-    let closed = false
-    const stopPaint = () => {
-      if (frame && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(frame)
-      frame = 0
-    }
-    const startPaint = () => {
-      if (closed || frame || doc.hidden || typeof view.requestAnimationFrame !== "function") return
-      if (!previews.some(preview => preview.needsFrameSync())) return
-      const paint = () => {
-        if (closed || doc.hidden) { frame = 0; return }
-        let keepRunning = false
-        for (const preview of previews) {
-          if (preview.needsFrameSync()) {
-            preview.paint()
-            keepRunning = true
-          }
-        }
-        frame = keepRunning ? view.requestAnimationFrame(paint) : 0
-      }
-      frame = view.requestAnimationFrame(paint)
-    }
     // Batch all layout reads before DOM/style writes so N browser tab previews never trigger N forced reflows.
     const sourcesByTab = new Map<string, HTMLElement>()
     for (const el of browserWin.querySelectorAll<HTMLElement>(".kernel-browser-page-surface[data-browser-tab]")) {
@@ -374,27 +355,24 @@ export function PhoneBrowserPages({
       item.surface.style.width = `${item.srcW}px`
       item.surface.style.height = `${item.srcH}px`
       item.surface.style.transform = `scale(${item.scale})`
-      previews.push(windowPreview(item.source, item.surface, { onRefresh: startPaint }))
+      previews.push(windowPreview(item.source, item.surface, { still: true }))
       if (item.box && item.surface.childNodes.length > 0) {
         item.box.dataset.hasPreview = "true"
         mountedBoxes.push(item.box)
       }
     }
     if (!previews.length) return
-    const onVisibilityChange = () => {
-      if (doc.hidden) stopPaint()
-      else startPaint()
-    }
-    doc.addEventListener("visibilitychange", onVisibilityChange)
-    startPaint()
     return () => {
-      closed = true
-      doc.removeEventListener("visibilitychange", onVisibilityChange)
-      stopPaint()
       previews.forEach(preview => preview.close())
       for (const box of mountedBoxes) delete box.dataset.hasPreview
     }
   }, [open, tabIdsKey])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    onListShown(true)
+    return () => onListShown(false)
+  }, [open, onListShown])
 
   useLayoutEffect(() => {
     if (!open) return
