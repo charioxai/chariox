@@ -711,46 +711,14 @@ fn a_linux_watch_lists_its_work_without_ps() {
 /// The sampler reads the process table five times a second while watches
 /// read it. Reading every stat file at every tick cost a kernel seconds of CPU
 /// a minute on a host of thousands of processes, so a process it already read
-/// is not read again. The bound counts the processes this test starts, not
-/// the host's: a small PID namespace lists only a few.
+/// is not read again. Only the reads of the processes this test starts count:
+/// what other programs start and end on the host does not matter.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_sampler_reads_a_process_it_knows_no_more() {
     const STARTED: u64 = 64;
     const TICKS: u64 = 10;
-    fn sampler_reads() -> u64 {
-        std::fs::read_dir("/proc/self/task")
-            .unwrap()
-            .flatten()
-            .filter(|task| {
-                std::fs::read_to_string(task.path().join("comm"))
-                    .is_ok_and(|name| name.trim() == "chariox-sampler")
-            })
-            .filter_map(|task| {
-                let io = std::fs::read_to_string(task.path().join("io")).ok()?;
-                io.lines()
-                    .find_map(|line| line.strip_prefix("syscr: "))?
-                    .parse::<u64>()
-                    .ok()
-            })
-            .sum()
-    }
     sampling::warm_up().unwrap();
-    // The sampler reads the whole host table: what it re-reads every tick anyway (kernel
-    // threads, zombies of other workloads) is measured first and is not this test's processes.
-    // Other workloads come and go, so each count is the quietest of a few windows: re-reading
-    // the started processes would show in every window.
-    let ticks = || {
-        let before = sampler_reads();
-        for _ in 0..TICKS {
-            std::thread::sleep(Duration::from_millis(200));
-            let _ = sampling::process_rows(std::process::id());
-        }
-        sampler_reads() - before
-    };
-    let _ = sampling::process_rows(std::process::id());
-    std::thread::sleep(Duration::from_millis(500));
-    let host = (0..2).map(|_| ticks()).min().unwrap();
     let mut started = (0..STARTED)
         .map(|_| {
             std::process::Command::new("sleep")
@@ -759,22 +727,41 @@ fn the_sampler_reads_a_process_it_knows_no_more() {
                 .unwrap()
         })
         .collect::<Vec<_>>();
-    // The sampler ticks on its own every 200 ms; the next tick reads the new
-    // processes once.
-    let _ = sampling::process_rows(std::process::id());
-    std::thread::sleep(Duration::from_millis(500));
-    let reads = (0..3).map(|_| ticks()).min().unwrap().saturating_sub(host);
-    for child in &mut started {
+    for child in &started {
+        sampling::table_reads::watch(child.id());
+    }
+    // The sampler ticks on its own every 200 ms while it is asked.
+    let ticks = |count: u64| {
+        for _ in 0..count {
+            let _ = sampling::process_rows(std::process::id());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    ticks(TICKS);
+    // One that starts now is read: the count sees the sampler's reads.
+    let mut late = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    sampling::table_reads::watch(late.id());
+    ticks(TICKS);
+    let reads = started
+        .iter()
+        .map(|child| sampling::table_reads::take(child.id()))
+        .sum::<u64>();
+    let late_reads = sampling::table_reads::take(late.id());
+    for child in started.iter_mut().chain([&mut late]) {
         let _ = child.kill();
         let _ = child.wait();
     }
-    // Reading the started processes again at every tick is at least
-    // STARTED reads a tick; what a tick reads anyway (/proc/uptime, a process
-    // the host started meanwhile) is a few.
+    // Reading the started processes at every tick is STARTED reads a tick;
+    // a process is read again only when Linux renews its /proc entry.
     assert!(
-        reads < TICKS * STARTED / 2,
-        "the sampler made {reads} reads beyond the host's {host} in {TICKS} ticks with {STARTED} processes it had read"
+        reads <= 3 * STARTED,
+        "the sampler read {STARTED} processes {reads} times in {} ticks",
+        2 * TICKS
     );
+    assert!(late_reads > 0, "the sampler never read a new process");
 }
 
 /// A tree whose `ps` fails does not make the trees of other tests (or other

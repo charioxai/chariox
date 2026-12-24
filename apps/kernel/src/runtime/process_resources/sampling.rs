@@ -26,6 +26,8 @@ pub(super) fn sample_cached_pids_for_test(
 
 #[cfg(target_os = "linux")]
 mod proc_table;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use proc_table::table_reads;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ProcessSample {
