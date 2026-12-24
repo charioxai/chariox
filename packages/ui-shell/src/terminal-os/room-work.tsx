@@ -139,7 +139,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
     const queued = banner.queuedPromptId
     const inspectProps = { type: "button" as const, className: "work-copy", "data-action": "inspect-work", "aria-haspopup": "dialog" as const, "aria-label": `${banner.label}: ${banner.text}`, onClick: (event: React.MouseEvent<HTMLButtonElement>) => { event.currentTarget.focus(); inspect(banner.id) } }
     return (
-      <div role="status" key={banner.id} className={`pane-work-status ${leaving ? "ap-leave" : "ap-enter"}`} inert={leaving} data-banner-id={banner.id} data-sending={!phone && banner.outcome === "Sending…" ? "true" : undefined}>
+      <div role="status" key={banner.id} className={`pane-work-status ${leaving ? "ap-leave" : "ap-enter"}`} inert={leaving} data-banner-id={banner.id} data-trigger-row={banner.triggerId ? "true" : undefined} data-sending={!phone && banner.outcome === "Sending…" ? "true" : undefined}>
         <span className="work-kind" data-tooltip={kind !== banner.label ? banner.label : undefined}>{kind}</span>
         {phone ? (
           queued || inQueue(banner) ? <ActionControl action="agent.queue"><button {...inspectProps}><span>{banner.text}</span></button></ActionControl>
@@ -159,9 +159,10 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
         ) : inQueue(banner) ? (
           <ActionControl action="agent.queue"><button type="button" className="work-copy" disabled aria-label={`${banner.label}: ${banner.text}`}><span>{banner.text}</span></button></ActionControl>
         ) : (
-          <span className="work-copy" title={banner.need} data-tooltip={banner.need ? undefined : (detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text)} data-tooltip-overflow={banner.need ? undefined : "span"}><span>{detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text}{banner.notice ? <span className="work-goal-reason" data-trigger-notice> — {banner.notice}</span> : null}</span></span>
+          <span className="work-copy" title={banner.need} data-tooltip={banner.need ? undefined : (detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text)} data-tooltip-overflow={banner.need ? undefined : "span"}><span>{detail && banner.nextRunAtMs === undefined ? `${detail}: ${banner.text}` : banner.text}</span></span>
         )}
         {!phone ? workActions(banner) : banner.outcome === "Sending…" ? <span className="work-actions"><span className="work-countdown">{banner.outcome}</span></span> : null}
+        {banner.notice ? <span className="work-notice" data-trigger-notice>{banner.notice}</span> : null}
       </div>
     )
   }

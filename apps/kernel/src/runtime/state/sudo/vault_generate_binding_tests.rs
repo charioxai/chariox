@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 556: `chariox.vault.generate` binds the generated value to one command use (environment,
 //! stdin or file) directly, through the real MCP router and real child processes. RED on main:
 //! `use_binding` is an unknown field there ("invalid Vault generation arguments").

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! One request an admitted origin sends to another kernel, with its audit. The Unix
 //! socket door and the agents' reach tools both end here.
 use super::{ledger, GatewayError, Origin};

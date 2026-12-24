@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A kernel that requires its host's token (managed and hosted workers) still
 //! starts the local HTTP gateway of an agent trigger: the gateway reads the
 //! credential the way its real client does and the kernel admits it.

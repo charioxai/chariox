@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::super::local_prompt_dispatch_runtime::tests::runtime_with_active_prompt;
 use super::workflow_notification_peers::VERSION;
 use super::*;

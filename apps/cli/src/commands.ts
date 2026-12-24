@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { parseTriggerAdd, TRIGGER_ADD_USAGE, type AddTriggerAction } from "./trigger-add-command.js"
 import { tokenizeShellLine } from "@chariox/kernel-client/shell-core"
 

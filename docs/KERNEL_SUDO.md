@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
 # Sudo windows (protocol 974)
 
 Row 405: the owner's agents no longer need `/sudo`. They act with the owner's authority on all the

@@ -264,6 +264,14 @@ export const prototypeStyles = `
 .terminal-os .work-copy { display: grid; min-width: 0; flex: 1; gap: 1px; padding: var(--density-pad-block); overflow: hidden; border: 0; border-radius: var(--density-pad-block); background: transparent; color: inherit; cursor: pointer; font: inherit; line-height: 1; white-space: nowrap; text-align: left; }
 .terminal-os :is(.agent-work-item, .pane-work-status) .work-copy { display: flex; height: 100%; align-items: center; padding: 0 var(--density-pad-block) 0 0; }
 .terminal-os :is(.agent-work-item, .pane-work-status) .work-kind { overflow: hidden; color: var(--muted); font-weight: 400; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
+/* What the person has to do about a trigger, whole and on its own line however narrow the row is. */
+.terminal-os .pane-work-status .work-notice { grid-column: 1 / -1; min-width: 0; color: var(--ink); line-height: 1.35; white-space: normal; overflow-wrap: anywhere; }
+/* A trigger has up to five actions. In a narrow row they go below its text and wrap, so none is cut off and the sentence stays first. */
+@container (max-width: 520px) {
+.terminal-os .pane-work-status[data-trigger-row] { grid-template-columns: auto minmax(0, 1fr); }
+.terminal-os .pane-work-status[data-trigger-row] .work-notice { order: 1; }
+.terminal-os .pane-work-status[data-trigger-row] .work-actions { order: 2; grid-column: 1 / -1; min-width: 0; flex-wrap: wrap; }
+}
 .terminal-os .work-copy:hover, .terminal-os .work-copy:focus-visible { background: var(--surface-hover); outline: 0; }
 .terminal-os .work-copy span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: inherit; overflow-wrap: inherit; color: var(--ink); font-weight: 400; line-height: inherit; }
 .terminal-os .work-actions { display: flex; flex: 0 0 auto; align-items: center; gap: var(--density-pad-block); padding-right: 0; }

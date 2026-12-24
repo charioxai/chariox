@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 mod agent_config;
 mod assistant;
 pub use assistant::SessionAssistant;

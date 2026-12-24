@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11: ordinary, exact-origin Vault generation. Only metadata and password
 //! policy enter the tool; the generated value goes from the kernel CSPRNG
 //! straight into the Vault and the model receives an opaque handle.

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::prompt_dispatch::TriggerSteerDelivery;
 use super::*;
 use crate::session::{

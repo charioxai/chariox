@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Agent triggers fire prompts into an agent's own conversation.
 //! `/wait-in` and `/wait-every` are schedule triggers.
 use serde::{Deserialize, Serialize};

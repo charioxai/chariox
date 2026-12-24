@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import type { SessionUsageReport } from "@chariox/kernel-client/kernel-types"
 import { formatSessionUsage } from "@chariox/kernel-client/usage-report"
 import type {

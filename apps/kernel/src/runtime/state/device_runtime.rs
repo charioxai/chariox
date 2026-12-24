@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Device requests. Only the runtime can ask the owner or resolve a Vault entry.
 //! NetworkManager selects the exact destination before either happens. Camera requests enforce
 //! the owner's agent access rule (`allow` / `ask` / `deny`) and record caller attribution for

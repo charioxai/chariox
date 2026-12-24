@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! OS admission and grant checks for the Unix websocket transport.
 use super::*;
 use crate::runtime::command::KernelCaller;

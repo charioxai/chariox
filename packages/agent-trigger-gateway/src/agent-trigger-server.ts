@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import Fastify from "fastify"
 import type { FastifyReply, FastifyRequest } from "fastify"
 import { timingSafeEqual } from "node:crypto"

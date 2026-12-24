@@ -40,7 +40,9 @@ test("row 2000: an agent's address is copied with one press, a new key is one pr
 
   const notice = "This address is new. Copy it again: programs that still use the old one are refused."
   row = await show({ ...banner, address: "http://127.0.0.1:4100/second-key/", notice })
-  assert.ok(row.querySelector("[data-trigger-notice]")!.textContent!.includes(notice))
+  const line = row.querySelector("[data-trigger-notice]")!
+  assert.equal(line.textContent, notice)
+  assert.equal(line.parentElement, row, "the sentence has a line of its own, not the rest of the one-line text")
   await press(row, "copy-trigger-address")
   assert.equal(copied.at(-1), "http://127.0.0.1:4100/second-key/")
 

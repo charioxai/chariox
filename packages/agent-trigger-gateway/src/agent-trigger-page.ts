@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import type { Conversation } from "./agent-trigger-client.js"
 import { unconfirmedHtml } from "./agent-trigger-unconfirmed.js"
 import { freeformMarkdownStyles, freeformStylesPart001, freeformStylesPart002, freeformStylesPart003, sharedPaletteStyles, sharedTooltipStyles } from "@chariox/transcript-view/styles"

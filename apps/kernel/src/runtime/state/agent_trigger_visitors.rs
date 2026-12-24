@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-10/MP-11: what one visitor of an HTTP trigger may read. Every read of the page and of
 //! a program's answer goes through here: their own requests and the answers to them, nothing else.
 use super::agent_trigger_http::http_error;
