@@ -26,6 +26,7 @@ use cloud::{
     ManagedCloudRelayProfile,
 };
 pub use context_plan::ManagedKernelContextPlan;
+pub(crate) use context_plan::MAX_PROVIDER_ACCOUNTS;
 use release::{verify_release, verify_release_evidence, VerifiedRelease};
 use runtime_identity::{capture_runtime_identity_report, ManagedKernelRuntimeIdentityReport};
 pub(crate) use state::ManagedKernelPurpose;

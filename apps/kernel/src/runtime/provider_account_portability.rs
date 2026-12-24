@@ -9,7 +9,7 @@ use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::local::{
     LocalDaemonResponse, PreflightProviderAccountPortabilityRequest,
-    ProviderAccountTransferProfile, ProviderAccountTransferSelection,
+    ProviderAccountTransferSelection,
 };
 use crate::managed_context::package::ManagedContextKernelSelection;
 use crate::runtime::claude_setup_token_login::{
@@ -81,17 +81,29 @@ fn check_preflight_selection(
     profiles: &ProviderAccountProfileRegistry,
     request: &PreflightProviderAccountPortabilityRequest,
 ) -> Result<bool, DaemonError> {
-    let owner = config
-        .cloud_relay
-        .as_ref()
-        .map(|cloud| cloud.user_id.as_str())
-        .unwrap_or(crate::session::DEFAULT_LOCAL_USER_ID);
-    let carries_vault_login =
-        preflight_selection(config, profiles, owner, &request.provider_accounts)?;
+    let carries_vault_login = preflight_selection(
+        config,
+        profiles,
+        runtime_owner(config),
+        &request.provider_accounts,
+    )?;
     Ok(
         carries_vault_login
             || request.kernel_context == ManagedContextKernelSelection::SourceKernel,
     )
+}
+
+fn runtime_owner(config: &DaemonConfig) -> &str {
+    config
+        .cloud_relay
+        .as_ref()
+        .map(|cloud| cloud.user_id.as_str())
+        .unwrap_or(crate::session::DEFAULT_LOCAL_USER_ID)
+}
+
+/// Whose logins this kernel copies to a machine it acquires.
+pub(crate) fn login_owner(config: &DaemonConfig) -> String {
+    provider_account_authority_owner_user_id(config, runtime_owner(config))
 }
 
 /// Whether every selected login can move. Answers `true` when one of them is a Vault credential,
@@ -106,29 +118,14 @@ pub(super) fn preflight_selection(
     let accounts = match selection {
         ProviderAccountTransferSelection::None => return Ok(false),
         ProviderAccountTransferSelection::Selected { accounts } => accounts.clone(),
-        ProviderAccountTransferSelection::All => all_owner_accounts(profiles, &owner)?
-            .into_iter()
-            .map(|account| ProviderAccountTransferProfile {
-                provider: account.provider,
-                account_profile: account.account_profile,
-            })
-            .collect(),
     };
-    let all = matches!(selection, ProviderAccountTransferSelection::All);
     let mut carries_vault_login = false;
     for account in &accounts {
         let unavailable = || {
-            if all {
-                error(format!(
-                    "your {} account `{}` cannot be copied as it is. Sign in to it again in Provider Accounts so its login can travel, then start again",
-                    account.provider, account.account_profile
-                ))
-            } else {
-                error(format!(
-                    "selected {} provider account `{}` has no transferable credentials",
-                    account.provider, account.account_profile
-                ))
-            }
+            error(format!(
+                "your {} account `{}` cannot be copied as it is. Sign in to it again in Provider Accounts so its login can travel, or leave it out, then start again",
+                account.provider, account.account_profile
+            ))
         };
         if profiles
             .login_is_vault_credential(&owner, &account.provider, &account.account_profile)

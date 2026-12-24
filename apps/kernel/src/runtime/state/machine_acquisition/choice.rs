@@ -51,8 +51,10 @@
 //! - Nothing writes another option into a row, so within its window a request_id never forgets
 //!   the option under which the service may hold an allocation; releasing it is the owner's
 //!   `chariox.machines.release` of the allocation_ref.
+use super::logins::login_reference;
 use super::*;
 use crate::durable_state::acquire_choices::{AcquireChoiceWrite, AcquireOption};
+use crate::local::MachineLogin;
 use crate::runtime::cloud_api_client::{
     acquire_failure, cloud_error_code, cloud_error_reason, AcquireFailure,
 };
@@ -228,7 +230,8 @@ pub(super) fn service_request_id(kernel_id: &str, agent_id: &str, request_id: &s
 }
 
 impl KernelRuntimeState {
-    /// The option this try of `request_id` asks for: the one an earlier try took, else a new one.
+    /// The option and the logins this try of `request_id` asks for: those of an earlier try, else new
+    /// ones.
     pub(super) fn acquire_option(
         &self,
         agent_id: &str,
@@ -236,7 +239,8 @@ impl KernelRuntimeState {
         capability: &MachineAllocationCapability,
         class_id: Option<String>,
         region: Option<String>,
-    ) -> Result<AcquireOption, DaemonError> {
+        logins: Option<Vec<MachineLogin>>,
+    ) -> Result<(AcquireOption, Vec<MachineLogin>), DaemonError> {
         let store = &self.owned.durable_state_store;
         loop {
             match store.acquire_choice(agent_id, request_id, crate::session::unix_epoch_ms())? {
@@ -254,19 +258,34 @@ impl KernelRuntimeState {
                             ),
                         ));
                     }
-                    return Ok(option);
+                    // The owner said yes to the first try's logins, so no retry adds or drops one.
+                    if let Some(named) = &logins {
+                        if self.logins_by_id(named.clone()) != choice.logins {
+                            let kept: Vec<_> = choice.logins.iter().map(login_reference).collect();
+                            return Err(acquisition_error(
+                                "invalid_request",
+                                &format!(
+                                    "request_id {request_id} already asked for {}; retry it without logins. Use a new request_id only when the service closes this one.",
+                                    if kept.is_empty() { "no logins".into() } else { kept.join(", ") }
+                                ),
+                            ));
+                        }
+                    }
+                    return Ok((option, choice.logins));
                 }
                 None => {
                     let option = acquire_choice(capability, class_id.clone(), region.clone())?;
+                    let logins = self.named_logins(logins.clone().unwrap_or_default())?;
                     if store.write_acquire_choice(
                         agent_id,
                         request_id,
                         AcquireChoiceWrite::Choose {
                             option: option.clone(),
+                            logins: logins.clone(),
                         },
                         crate::session::unix_epoch_ms(),
                     )? {
-                        return Ok(option);
+                        return Ok((option, logins));
                     }
                 }
             }
@@ -301,6 +320,7 @@ impl KernelRuntimeState {
         agent_id: &str,
         request_id: &str,
         option: &AcquireOption,
+        logins: &[MachineLogin],
         allocation_ref: &str,
     ) -> Result<(), DaemonError> {
         if self.owned.durable_state_store.write_acquire_choice(
@@ -308,6 +328,7 @@ impl KernelRuntimeState {
             request_id,
             AcquireChoiceWrite::Accept {
                 option: option.clone(),
+                logins: logins.to_vec(),
                 allocation_ref: allocation_ref.to_owned(),
             },
             crate::session::unix_epoch_ms(),

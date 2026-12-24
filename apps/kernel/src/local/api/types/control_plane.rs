@@ -17,6 +17,9 @@ pub enum ControlPlaneRequest {
         /// The machine's hard stop in seconds; the service stops the machine then. Absent keeps it until released.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_s: Option<u64>,
+        /// Row 1868: the owner's logins to copy to the machine, each one named. Empty copies none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        logins: Vec<super::MachineLogin>,
     },
     AcquireJob {
         capability_revision: String,

@@ -70,6 +70,15 @@ test("machine acquire without a region or request id leaves them to the kernel",
   assert.deepEqual(result.requests, [{ MachineAcquisition: { action: "acquire", class_id: "agent-small" } }])
 })
 
+test("machine acquire copies only the logins --logins names", async () => {
+  const result = await run(["machine", "acquire", "agent-small", "--logins", "codex/work, claude/default"], answer(rented))
+  assert.deepEqual(result.requests, [{ MachineAcquisition: { action: "acquire", class_id: "agent-small", logins: [{ provider: "codex", account_profile: "work" }, { provider: "claude", account_profile: "default" }] } }])
+  for (const wrong of ["all", "codex/", "codex/work/extra", "codex/work,"]) {
+    const refused = await run(["machine", "acquire", "agent-small", "--logins", wrong], answer(rented))
+    assert.deepEqual(refused.requests, [], `${wrong} rents nothing`)
+  }
+})
+
 test("machine acquire says it waits for the owner's card, then prints the allocation", async () => {
   let rentFrame: FakeKernelFrame | undefined
   const result = await run(["machine", "acquire", "agent-small"], (socket, frame) => {

@@ -139,7 +139,7 @@ fn provider_account_portability_websocket_drill() {
                         assert_eq!(frame["response"], serde_json::json!({"ProviderAccountPortabilityPreflightPassed":{}}));
                     } else {
                         assert!(frame["response"].is_null());
-                        assert!(frame["error"]["message"].as_str().unwrap().contains("no transferable credentials"));
+                        assert!(frame["error"]["message"].as_str().unwrap().contains("cannot be copied as it is"));
                         let text = frame.to_string();
                         for marker in ["synthetic-codex-only", "synthetic-claude-only", "synthetic-opencode-only"] {
                             assert!(!text.contains(marker));

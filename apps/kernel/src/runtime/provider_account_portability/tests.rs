@@ -157,7 +157,7 @@ fn preflight_rechecks_portability_and_keeps_export_errors_private() {
     )
     .unwrap_err()
     .to_string();
-    assert!(failure.contains("no transferable credentials"));
+    assert!(failure.contains("cannot be copied as it is"));
     assert!(!failure.contains("synthetic-portability-only"));
     assert!(!failure.contains(&fixture.root.to_string_lossy().to_string()));
     fixture.request.provider_accounts = ProviderAccountTransferSelection::None;
@@ -399,7 +399,7 @@ fn all_is_every_signed_in_login_of_every_provider_in_a_fixed_order() {
 }
 
 #[test]
-fn preflight_of_all_names_the_login_that_cannot_travel_and_the_one_step() {
+fn preflight_names_the_login_that_cannot_travel_and_the_one_step() {
     let fixture = Fixture::new();
     let owner = crate::session::DEFAULT_LOCAL_USER_ID;
     let codex = fixture
@@ -420,12 +420,18 @@ fn preflight_of_all_names_the_login_that_cannot_travel_and_the_one_step() {
             None,
         )
         .unwrap();
-    // The fixture's Codex login carries its auth file: `all` passes and reads no Vault.
+    let named = |profile_id: &str| ProviderAccountTransferSelection::Selected {
+        accounts: vec![ProviderAccountTransferProfile {
+            provider: "codex".into(),
+            account_profile: profile_id.into(),
+        }],
+    };
+    // The fixture's Codex login carries its auth file: it passes and reads no Vault.
     assert!(!preflight_selection(
         &fixture.config,
         &fixture.profiles,
         owner,
-        &ProviderAccountTransferSelection::All
+        &named(&codex.profile_id)
     )
     .unwrap());
     // A signed-in login with nothing to move is refused by name, never skipped.
@@ -450,7 +456,7 @@ fn preflight_of_all_names_the_login_that_cannot_travel_and_the_one_step() {
         &fixture.config,
         &fixture.profiles,
         owner,
-        &ProviderAccountTransferSelection::All,
+        &named(&bare.profile_id),
     )
     .unwrap_err()
     .to_string();

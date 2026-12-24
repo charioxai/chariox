@@ -8407,6 +8407,12 @@ list, so a change of stock or rate needs a fresh decision. Agents use the same l
 card names the chosen option, and its title names the requesting agent and the one-line purpose it gave
 (a kernel-local tool argument: no wire shape changes). The shape is pinned by the `machine_options_1011_shapes_and_hash` protocol test.
 
+Logins on a rented machine (local 1052, row 1868): an order copies only the logins it names. `acquire` takes
+`logins: [{provider, account_profile}]` (CLI: `--logins PROVIDER/ACCOUNT,...`); without them no login is copied. The
+owner's card says which logins are copied and marks a full Claude login, `Acquired` repeats the list, a login this
+kernel does not have is refused with the names it has, and a retry with the same `request_id` cannot change the list.
+The selection `{"kind":"all"}` is read only from the records of machines rented before; nothing is copied for it.
+
 ### Vault capture with env — relay peer 453 (local 1016, Landing 15)
 
 - relay peer 453 (local 1016): `CaptureForHomeVault` `Prepare` carries `env_uses`, the existing Vault entries the worker's `chariox.vault.capture_command` runs with (`origin` and `env`). The home checks each against its origin before it asks for an unlock, so an unknown entry or a wrong origin is refused at once.

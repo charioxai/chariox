@@ -39,6 +39,10 @@ pub enum MachineAcquisitionRequest {
         /// What the machine is for; the owner's card names it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         purpose: Option<String>,
+        /// The owner's logins to copy to the machine (row 1868). Left out on a first try, none is
+        /// copied; left out on a retry, the first try's list stands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logins: Option<Vec<MachineLogin>>,
     },
     /// One allocation's state by `allocation_ref`, one local acquire request's state by
     /// `request_id` (without contacting the remote machine service), or with neither, every
@@ -66,6 +70,14 @@ pub enum MachineAcquisitionRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spend_per_day_micros: Option<u64>,
     },
+}
+
+/// One of the owner's logins on this kernel, named so it is copied to a machine.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineLogin {
+    pub provider: String,
+    pub account_profile: String,
 }
 
 /// Which limits a change is about: the account's (the connected service holds them) or the owner's
@@ -136,6 +148,8 @@ pub enum MachineAcquisitionResult {
         #[serde(flatten)]
         chosen: MachineAcquisitionChoice,
         estimate: MachineAcquisitionEstimate,
+        /// The logins this request copies to the machine; empty when it names none.
+        logins: Vec<MachineLogin>,
     },
     /// The allocation's state after a status read or a release.
     Machine(ControlPlaneResponse),

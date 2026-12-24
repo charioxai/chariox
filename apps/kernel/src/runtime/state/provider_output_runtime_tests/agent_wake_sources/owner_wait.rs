@@ -27,6 +27,7 @@ fn request() -> ControlPlaneRequest {
         class_id: Some("small".into()),
         region: None,
         timeout_s: None,
+        logins: Vec::new(),
     }
 }
 

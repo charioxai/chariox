@@ -70,6 +70,7 @@ pub(super) struct AnonymousAcquireKey {
     pub(super) option_region: Option<String>,
     pub(super) timeout_s: Option<u64>,
     pub(super) purpose: Option<String>,
+    pub(super) logins: Option<Vec<crate::local::MachineLogin>>,
 }
 
 struct AnonymousAcquireEntry {
