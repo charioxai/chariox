@@ -2623,6 +2623,7 @@ fn callback_details_reach_the_assigned_agent_before_any_acknowledgement() {
 #[test]
 fn row_2269_the_hang_up_tool_goes_back_to_the_caller_once_and_then_ends_the_call() {
     crate::test_support::isolated_env_test!();
+    let log = crate::logging::capture::start();
     let rig = Rig::new("call-agent-goodbye");
     let ringing = rig.ring("+491701234567");
     rig.call(CallCommand::Answer {
@@ -2672,6 +2673,32 @@ fn row_2269_the_hang_up_tool_goes_back_to_the_caller_once_and_then_ends_the_call
     assert!(rig.open_calls().is_empty());
     drop(voice);
     talking.join().unwrap();
+
+    // The log alone tells an agent that never asked from one whose `hang_up` came back, without a word of the call.
+    let records = log.records();
+    let asked: Vec<&String> = records
+        .iter()
+        .filter(|line| line.starts_with("calls.agent.tool ") && line.contains("hang_up"))
+        .collect();
+    let expected = [
+        ("the agent asks", "null"),
+        ("the agent has its answer", "\"caller_still_talking\""),
+        ("the agent asks", "null"),
+        ("the agent has its answer", "\"ended\""),
+    ];
+    assert_eq!(asked.len(), expected.len(), "{asked:?}");
+    for (line, (message, event)) in asked.iter().zip(expected) {
+        assert!(line.contains(message), "{line}");
+        assert!(line.contains(&format!("\"event\":{event}")), "{line}");
+    }
+    for line in records
+        .iter()
+        .filter(|line| line.starts_with("calls.agent.tool "))
+    {
+        for words in ["what time", "oodbye", "call again", "back tomorrow"] {
+            assert!(!line.contains(words), "{line}");
+        }
+    }
 }
 
 #[test]

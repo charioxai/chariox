@@ -196,6 +196,60 @@ fn heard_payload(heard: Heard, spoken_chars: usize, voice: Vec<String>) -> serde
     payload
 }
 
+/// What the agent asks for on its call and what it gets back, one line each with no words of the call: without them
+/// nobody can tell an agent that never asked to hang up from one whose `hang_up` came back (row 2269).
+struct AgentAsked {
+    call_id: String,
+    tool: &'static str,
+    at: std::time::Instant,
+    answered: bool,
+}
+
+impl AgentAsked {
+    fn new(call_id: String, tool: &'static str) -> Self {
+        let asked = Self {
+            call_id,
+            tool,
+            at: std::time::Instant::now(),
+            answered: false,
+        };
+        asked.log("the agent asks", None);
+        asked
+    }
+
+    fn answered(mut self, result: &Result<serde_json::Value, DaemonError>) {
+        self.answered = true;
+        match result {
+            Ok(payload) => self.log("the agent has its answer", payload["event"].as_str()),
+            Err(DaemonError::RelayTransport { code, .. }) => {
+                self.log("the agent is refused", Some(code));
+            }
+            Err(_) => self.log("the agent is refused", None),
+        }
+    }
+
+    fn log(&self, message: &'static str, event: Option<&str>) {
+        crate::logging::info_with_fields(
+            "calls.agent.tool",
+            message,
+            serde_json::json!({
+                "call_id": self.call_id,
+                "tool": self.tool,
+                "event": event,
+                "after_ms": u64::try_from(self.at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            }),
+        );
+    }
+}
+
+impl Drop for AgentAsked {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.log("the agent's request was stopped", None);
+        }
+    }
+}
+
 /// The person's answer to a hand-over card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HandOver {
@@ -332,10 +386,29 @@ impl KernelRuntimeState {
             self.owned.provider_output_deadlines.clone(),
         );
         let agent = self.call_agent(token)?;
+        let mut asked = None;
         if IN_CALL.contains(&tool) {
-            let (_, conversation) = self.bound_call(&agent)?;
+            let (call_id, conversation) = self.bound_call(&agent)?;
             conversation.record_tool(tool);
+            asked = Some(AgentAsked::new(call_id, tool));
         }
+        let result = self.call_tool_payload(token, tool, &agent, arguments).await;
+        if let Some(asked) = asked {
+            asked.answered(&result);
+        }
+        Ok(RuntimeToolResult {
+            ok: true,
+            payload: result?,
+        })
+    }
+
+    async fn call_tool_payload(
+        &self,
+        token: &str,
+        tool: &str,
+        agent: &CallAgent,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, DaemonError> {
         let payload = match tool {
             CALL_STATUS => {
                 let _: NoArgs = args(arguments)?;
@@ -394,9 +467,9 @@ impl KernelRuntimeState {
                     arguments,
                 )?
             }
-            CALL_PLACE => self.agent_place(&agent, args(arguments)?).await?,
-            CALL_ANSWER => self.agent_answer(&agent, args(arguments)?).await?,
-            CALL_LET_AGENT_TAKE_OVER => self.let_agent_take_over(&agent, args(arguments)?).await?,
+            CALL_PLACE => self.agent_place(agent, args(arguments)?).await?,
+            CALL_ANSWER => self.agent_answer(agent, args(arguments)?).await?,
+            CALL_LET_AGENT_TAKE_OVER => self.let_agent_take_over(agent, args(arguments)?).await?,
             CALL_REQUEST => {
                 let PlaceArgs { number, goal } = args(arguments)?;
                 let requester = crate::local::CallRequester {
@@ -415,7 +488,7 @@ impl KernelRuntimeState {
             }
             CALL_SPEAK => {
                 let SpeakArgs { text, wait } = args(arguments)?;
-                let (_, conversation) = self.bound_call(&agent)?;
+                let (_, conversation) = self.bound_call(agent)?;
                 let (heard, spoken) = conversation.speak(&text, wait).await;
                 let not_said = spoken == 0 && !text.trim().is_empty();
                 let mut payload = heard_payload(heard, spoken, conversation.take_voice_lines());
@@ -424,7 +497,7 @@ impl KernelRuntimeState {
                 }
                 payload
             }
-            CALL_HANG_UP => self.agent_hang_up(token, &agent, args(arguments)?).await?,
+            CALL_HANG_UP => self.agent_hang_up(token, agent, args(arguments)?).await?,
             CALL_SEND_DTMF => {
                 let DtmfArgs { tones } = args(arguments)?;
                 if tones.chars().count() > MAX_AGENT_DTMF {
@@ -433,7 +506,7 @@ impl KernelRuntimeState {
                         "More than 6 tones are the person's to press; ask them.",
                     ));
                 }
-                let (call_id, conversation) = self.bound_call(&agent)?;
+                let (call_id, conversation) = self.bound_call(agent)?;
                 if conversation.has_agent_failed() || conversation.ended().is_some() {
                     return Err(refusal(
                         "call_not_active",
@@ -451,16 +524,16 @@ impl KernelRuntimeState {
                     .await?;
                 serde_json::json!({ "sent": tones })
             }
-            CALL_HAND_OVER => self.agent_hand_over(&agent, args(arguments)?).await?,
+            CALL_HAND_OVER => self.agent_hand_over(agent, args(arguments)?).await?,
             CALL_NOTE => {
                 let TextArgs { text } = args(arguments)?;
-                let (_, conversation) = self.bound_call(&agent)?;
+                let (_, conversation) = self.bound_call(agent)?;
                 conversation.note(&text);
                 serde_json::json!({ "noted": true })
             }
             _ => unreachable!("every call tool is matched"),
         };
-        Ok(RuntimeToolResult { ok: true, payload })
+        Ok(payload)
     }
 
     /// The agent dials for the person (asked by the person or by its instructions): no confirmation step; the call
