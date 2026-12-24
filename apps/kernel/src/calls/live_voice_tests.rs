@@ -2423,9 +2423,12 @@ async fn row_1845_a_quiet_caller_the_service_understood_gets_the_apology_when_it
     )
     .await;
     let call_id = phone.person_talks_with_words_ready().await;
-    let _conversation = phone.hand_over(&call_id).await;
-    until("the call's own connection is up", || {
+    let conversation = phone.hand_over(&call_id).await;
+    // The service gets nothing of the caller before the first words are over, so it understands nothing before.
+    until("the first words are over and the voice is there", || {
         voice.received("session.update").len() == 2
+            && phone.voice.sink.total_bytes_written() > 0
+            && !conversation.is_agent_speaking()
     })
     .await;
     voice
