@@ -134,6 +134,12 @@ test('the command runs cargo in a checkout whose path has a space, and records t
     mkdirSync(bin)
     writeFileSync(join(bin, 'cargo'), `#!/bin/sh\npwd > "${base}/cargo-cwd"\nexit 0\n`)
     chmodSync(join(bin, 'cargo'), 0o755)
+    for (const word of ['--help', 'anything']) {
+      const refused = spawnSync('node', [join(checkout, 'scripts/rehash-protocol-snapshots.mjs'), word], { cwd: base, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } })
+      assert.equal(refused.status, 2)
+      assert.match(refused.stderr, /takes no arguments/)
+      assert.ok(!existsSync(join(base, 'cargo-cwd')), 'a refused word must not start cargo')
+    }
     const run = spawnSync('node', [join(checkout, 'scripts/rehash-protocol-snapshots.mjs')], { cwd: base, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } })
     assert.equal(run.status, 0, run.stderr)
     assert.match(run.stdout, /protocol tests pass for 7\/3/)
