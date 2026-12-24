@@ -1,7 +1,7 @@
 // MP-07 / MP-08 / MP-11: target-side per-user installation. Enrollment is a separate gate.
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, rmdir, symlink, writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 import { userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -140,6 +140,26 @@ async function serviceState(serviceManager, service) {
   if (!["active", "inactive", "failed"].includes(fields.ActiveState) || !["enabled", "disabled", "not-found", ""].includes(fields.UnitFileState)) fail("cannot prove prior service state")
   return { active: fields.ActiveState === "active", enabled: fields.UnitFileState === "enabled" }
 }
+// The running kernel raises its own MemoryMin with `systemctl --user set-property --runtime`, and systemd keeps that in this
+// one file until the machine restarts. Setup accepts exactly that addition to its service, and no other.
+const userControl = () => `/run/user/${process.getuid()}/systemd/user.control`
+const ownMemoryMin = (control, service) => join(control, `${service}.d`, "50-MemoryMin.conf")
+async function onlyOwnMemoryMin(paths, control, service) {
+  if (!paths) return
+  const own = ownMemoryMin(control, service)
+  const accepted = paths === own && await (async () => {
+    await directory(control, false); await directory(dirname(own), false)
+    return /^(#[^\n\\]*\n)*\[Service\]\nMemoryMin=\d+\n+$/.test((await regular(own, 4096)).toString())
+  })().catch(() => false)
+  if (!accepted) fail(`${service} has settings that Setup did not write: ${paths}. Move them away, run "systemctl --user daemon-reload" and start Setup again`)
+}
+async function removeOwnMemoryMin(control, service) {
+  const own = ownMemoryMin(control, service)
+  if (!await metadata(own)) return
+  await onlyOwnMemoryMin(own, control, service)
+  await rm(own)
+  await rmdir(dirname(own)).catch(error => { if (error.code !== "ENOTEMPTY") throw error })
+}
 // A durable removal intent is written only after validating and stopping the owned install.
 async function pendingRemoval(root, marker, serviceManager) {
   const path = join(root, "removal.json")
@@ -150,7 +170,7 @@ async function pendingRemoval(root, marker, serviceManager) {
   return true
 }
 // MP-08 / MP-11: absence is a read-only target fact, never inferred from a connection failure.
-async function inspectMachine(r, home, stage, serviceManager) {
+async function inspectMachine(r, home, stage, serviceManager, control) {
   const parent = await existingTree(home, ".local/share/chariox/machines")
   if (parent && await metadata(join(parent, `.${r.installId}.lock`))) installLocked(join(parent, `.${r.installId}.lock`))
   const unitDir = await existingTree(home, ".config/systemd/user")
@@ -158,7 +178,8 @@ async function inspectMachine(r, home, stage, serviceManager) {
   const service = `chariox-machine-${r.installId}.service`, unit = unitDir ? join(unitDir, service) : null
   const info = await serviceManager(["show",service,"--property=LoadState","--property=FragmentPath","--property=DropInPaths"],true)
   const fields = Object.fromEntries(info.trim().split("\n").map(line => line.split(/=(.*)/s).slice(0,2)))
-  if (!Object.hasOwn(fields,"DropInPaths") || !Object.hasOwn(fields,"FragmentPath") || fields.DropInPaths) fail("cannot prove install ownership")
+  if (!Object.hasOwn(fields,"DropInPaths") || !Object.hasOwn(fields,"FragmentPath")) fail("cannot prove install ownership")
+  await onlyOwnMemoryMin(fields.DropInPaths, control, service)
   if (!root || !await metadata(root)) {
     if (fields.LoadState !== "not-found" || fields.FragmentPath || (unit && await metadata(unit))) foreignUnit()
     return { installId:r.installId,status:"absent" }
@@ -183,13 +204,13 @@ async function portsFree(r) {
   try { await portFree(r.port + 1) }
   catch (error) { if (error.exitCode === 76) error.exitCode = 78; throw error }
 }
-async function preflightMachine(r, home, stage, serviceManager) {
-  const prior = await inspectMachine(r, home, stage, serviceManager)
+async function preflightMachine(r, home, stage, serviceManager, control) {
+  const prior = await inspectMachine(r, home, stage, serviceManager, control)
   if (prior.status === "absent") await portsFree(r)
   return prior
 }
-// serviceManager is a test seam, never supplied by serialized requests or environment flags.
-export async function runMachine(r, { home = process.env.HOME, stage = here, enrollment, enrollKernel, kernelCommand, releaseAdapter, serviceDefinition, prepareServiceEnvironment, hostPreparation = prepareHost, serviceManager = (args, capture) => command("systemctl", ["--user", ...args], capture) } = {}) {
+// serviceManager and control are test seams, never supplied by serialized requests or environment flags.
+export async function runMachine(r, { home = process.env.HOME, stage = here, enrollment, enrollKernel, kernelCommand, releaseAdapter, serviceDefinition, prepareServiceEnvironment, hostPreparation = prepareHost, control = userControl(), serviceManager = (args, capture) => command("systemctl", ["--user", ...args], capture) } = {}) {
   validateRequest(r)
   const verify = releaseAdapter?.verify ?? verifyImage
   const kernelPath = releaseAdapter?.kernelPath ?? "usr/local/bin/chariox-kernel"
@@ -201,7 +222,7 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
   await directory(home, false)
   if (["inspect", "preflight"].includes(r.action)) {
     if (releaseAdapter || serviceDefinition) fail("inspection requires the original image/service contract")
-    return r.action === "preflight" ? preflightMachine(r, home, stage, serviceManager) : inspectMachine(r, home, stage, serviceManager)
+    return r.action === "preflight" ? preflightMachine(r, home, stage, serviceManager, control) : inspectMachine(r, home, stage, serviceManager, control)
   }
   if (!serviceDefinition && ["start", "upgrade", "repair"].includes(r.action)) {
     await hostPreparation()
@@ -230,7 +251,8 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
   try {
     const info = await serviceManager(["show", service, "--property=LoadState", "--property=FragmentPath", "--property=DropInPaths"], true)
     const fields = Object.fromEntries(info.trim().split("\n").map(line => line.split(/=(.*)/s).slice(0, 2)))
-    if (!["not-found", "loaded"].includes(fields.LoadState) || !Object.hasOwn(fields, "FragmentPath") || !Object.hasOwn(fields, "DropInPaths") || fields.DropInPaths) fail("working systemd --user with no unit overrides is required")
+    if (!["not-found", "loaded"].includes(fields.LoadState) || !Object.hasOwn(fields, "FragmentPath") || !Object.hasOwn(fields, "DropInPaths")) fail("a working systemd --user is required")
+    await onlyOwnMemoryMin(fields.DropInPaths, control, service)
     const rootMeta = await metadata(root)
     let marker, removing = false
     if (rootMeta) {
@@ -282,6 +304,7 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
           await writeFile(join(root, "removal.json"), JSON.stringify(marker), { mode: 0o600, flag: "wx" })
         }
         if (await metadata(unitPath)) await rm(unitPath)
+        await removeOwnMemoryMin(control, service)
         await serviceManager(["daemon-reload"])
         // This marked root contains release bytes/public pins only; mutable runtime state is separate and retained.
         await rm(root, { recursive: true })

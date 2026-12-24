@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { execFileSync, spawn } from "node:child_process"
 import { createHash, generateKeyPairSync } from "node:crypto"
-import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readlink, realpath, readdir, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readlink, realpath, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import test from "node:test"
@@ -514,4 +514,65 @@ test("Row 1164: Setup writes [store] url when --store-url is passed, preserves o
   await installLocal({ ...h2.options, installOnly: true })
   const cfgPath2 = join(h2.home, ".chariox/dev/machines/local/config.toml")
   await assert.rejects(readFile(cfgPath2, "utf8"), { code: "ENOENT" })
+})
+
+// Row 2300: what systemd writes when the running kernel raises its own MemoryMin.
+const ownMemoryMin = '# This is a drop-in unit file extension, created via "systemctl set-property"\n# or an equivalent operation. Do not edit.\n[Service]\nMemoryMin=2147483648\n'
+async function runningKernel(t) {
+  const h = await harness(t); await installLocal(h.options)
+  const control = join(h.dir, "user.control"), dir = join(control, "chariox-machine-local.service.d"), file = join(dir, "50-MemoryMin.conf")
+  const kernelRaises = async () => { await mkdir(dir, { recursive: true, mode: 0o755 }); await writeFile(file, ownMemoryMin, { mode: 0o644 }) }
+  await kernelRaises()
+  const nextDir = join(h.dir, "next"); await mkdir(nextDir)
+  const next = await setupFixture(nextDir, { version: "0.4.0", keys: h.f.keys }); await h.serve(next)
+  const calls = []
+  const serviceManager = async args => {
+    calls.push(args)
+    return `LoadState=not-found\nFragmentPath=\nDropInPaths=${(await readdir(dir).catch(() => [])).map(name => join(dir, name)).join(" ")}\nActiveState=inactive\nUnitFileState=disabled\n`
+  }
+  const options = { ...h.options, control, serviceManager, kernelCommand: async () => ({ connected: true }) }
+  const machine = { action: "inspect", installId: "local", port: 55139, releaseDigest: h.f.digest }
+  return { ...h, control, dir, file, kernelRaises, calls, serviceManager, next, options, inspect: () => runMachine(machine, { home: h.home, control, serviceManager }) }
+}
+test("row 2300: a kernel that raised its own MemoryMin can be repaired, upgraded, removed and installed again", async t => {
+  const h = await runningKernel(t)
+  assert.equal((await installLocal(h.options)).status, "installed")
+  assert.equal((await installLocal({ ...h.options, action: "repair" })).status, "installed")
+  const upgrade = { ...h.options, version: h.next.version, action: "upgrade" }
+  let readiness = 0
+  await assert.rejects(installLocal({ ...upgrade, kernelCommand: async () => { if (++readiness === 1) return { connected: true }; throw new Error("not ready") } }), /not ready/, "and the way back")
+  assert.equal((await installLocal(upgrade)).status, "upgraded")
+  assert.equal(await readFile(h.file, "utf8"), ownMemoryMin, "only the removal clears it")
+  assert.equal((await installLocal({ ...h.options, action: "remove" })).status, "removed")
+  assert.deepEqual(await readdir(h.control), [], "nothing of the service stays behind")
+  await h.kernelRaises() // as an older Setup leaves it
+  assert.equal((await h.inspect()).status, "absent")
+  assert.equal((await installLocal(h.options)).status, "installed")
+})
+test("row 2300: any other addition to the service is refused by name, before anything is changed", async t => {
+  const cases = {
+    "a second setting": h => writeFile(h.file, `${ownMemoryMin}ExecStartPre=/bin/false\n`),
+    "another setting": h => writeFile(h.file, ownMemoryMin.replace("MemoryMin=2147483648", "MemoryMax=1")),
+    "another section": h => writeFile(h.file, ownMemoryMin.replace("[Service]", "[Unit]")),
+    "a comment that continues": h => writeFile(h.file, ownMemoryMin.replace("Do not edit.", "\\")),
+    "a second file": h => writeFile(join(h.dir, "override.conf"), ownMemoryMin),
+    "another name": async h => { await rm(h.file); await writeFile(join(h.dir, "50-MemoryMax.conf"), ownMemoryMin) },
+    "a link": async h => { await rm(h.file); await writeFile(join(h.control, "elsewhere"), ownMemoryMin); await symlink("../elsewhere", h.file) },
+    "a file others may write": h => chmod(h.file, 0o666),
+  }
+  for (const [name, change] of Object.entries(cases)) await t.test(name, async t => {
+    const h = await runningKernel(t); await change(h)
+    const files = (await readdir(h.dir)).map(entry => join(h.dir, entry)), named = error => files.every(file => error.message.includes(file))
+    for (const [action, version] of [["install", h.f.version], ["repair", h.f.version], ["upgrade", h.next.version], ["remove", h.f.version]]) await assert.rejects(installLocal({ ...h.options, action, version }), named, action)
+    await assert.rejects(h.inspect(), named)
+    assert.ok(h.calls.every(args => args[0] === "show"), "the service is not touched")
+    assert.equal((await readdir(h.dir)).length, files.length)
+  })
+})
+test("row 2300: a removal that was cut off still clears the kernel's MemoryMin", async t => {
+  const h = await runningKernel(t)
+  await assert.rejects(installLocal({ ...h.options, action: "remove", serviceManager: async args => { if (args[0] === "daemon-reload") throw new Error("cut off"); return h.serviceManager(args) } }), /cut off/)
+  await h.kernelRaises()
+  assert.equal((await installLocal({ ...h.options, action: "remove" })).status, "removed")
+  assert.deepEqual(await readdir(h.control), [])
 })
