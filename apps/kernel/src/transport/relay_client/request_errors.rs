@@ -118,6 +118,15 @@ pub(super) fn map_relay_error(error: &DaemonError) -> RelayError {
                 false,
             )
         }
+        DaemonError::LocalTransport { operation, .. }
+            if *operation == crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION =>
+        {
+            relay_error(
+                crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_CODE,
+                &error.to_string(),
+                true,
+            )
+        }
         // The worker answered: the folder is not there, so a retry gets the same answer.
         DaemonError::LocalTransport {
             operation: "resolve leased agent working directory",
@@ -344,6 +353,19 @@ mod tests {
             mapped.code,
             crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_MISSING_CODE
         );
+    }
+
+    #[test]
+    fn a_worker_still_finishing_a_turn_answers_with_its_own_retryable_code() {
+        let mapped = map_relay_error(&DaemonError::LocalTransport {
+            operation: crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION,
+            message: "the last turn still runs".into(),
+        });
+        assert_eq!(
+            mapped.code,
+            crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_CODE
+        );
+        assert!(mapped.retryable);
     }
 
     #[test]

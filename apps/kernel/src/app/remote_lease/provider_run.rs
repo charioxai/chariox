@@ -22,6 +22,17 @@ fn native_runtime_catalog_refresh_pending_error() -> DaemonError {
     }
 }
 
+/// The next prompt needs another provider run than the one still finishing the last turn.
+/// The prompt stays open: the home sends it again until that turn has ended.
+pub(super) fn leased_turn_still_running_error(needs: &str) -> DaemonError {
+    DaemonError::LocalTransport {
+        operation: crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION,
+        message: format!(
+            "the worker still finishes the last turn and the next one needs {needs}; retry after that turn ends"
+        ),
+    }
+}
+
 impl<'a> RemoteLeaseRuntime<'a> {
     /// Rejects a prompt before admission while the leased agent's native
     /// provider run has not loaded `remote_extension_manifest`, the same
@@ -260,7 +271,12 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     &leased_agent.backing_agent_id,
                 )?
                 .is_some();
-            if !existing_profile_matches && (active || queued) {
+            if active && !existing_profile_matches {
+                return Err(leased_turn_still_running_error(
+                    "a provider run with the selected profile",
+                ));
+            }
+            if queued && !existing_profile_matches {
                 return Err(DaemonError::LocalTransport {
                     operation: "remote provider profile reconciliation",
                     message: "the worker provider run differs from the selected profile and still has pending work; settle or cancel it before retrying".to_string(),
@@ -273,32 +289,23 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 return Err(native_runtime_catalog_refresh_pending_error());
             }
             if active && !environment_matches {
-                return Err(DaemonError::LocalTransport {
-                    operation: "remote Project environment reload",
-                    message: "the worker provider run has an active turn and changed Project inputs; retry after the active turn completes so HOME can supply the next launch credential".into(),
-                });
+                return Err(leased_turn_still_running_error(
+                    "a provider run with the changed Project inputs",
+                ));
             }
             if active && !mcp_matches {
-                return Err(DaemonError::LocalTransport {
-                    operation: "remote MCP provider reload",
-                    message: format!(
-                        "remote worker provider run `{}` does not have the required MCP set and is currently busy; retry after the active turn completes",
-                        run.id()
-                    ),
-                });
+                return Err(leased_turn_still_running_error(
+                    "a provider run with the required MCP set",
+                ));
             }
             if active && !catalog_matches {
                 // Queue advance does not repeat provider admission. Accepting
                 // this prompt on the old run would promise a catalog that its
                 // provider has never loaded. Keep the current turn intact; the
                 // existing home dispatch handshake can retry once it is idle.
-                return Err(DaemonError::LocalTransport {
-                    operation: "remote runtime tool catalog reload",
-                    message: format!(
-                        "remote worker provider run `{}` has an active turn and a changed runtime tool catalog; retry after the active turn completes",
-                        run.id()
-                    ),
-                });
+                return Err(leased_turn_still_running_error(
+                    "a provider run with the changed runtime tool catalog",
+                ));
             }
             // Provider tools/list is a run-level snapshot. If only the
             // event capability differs, let a busy run finish its

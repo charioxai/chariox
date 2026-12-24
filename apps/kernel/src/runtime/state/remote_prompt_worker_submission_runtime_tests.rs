@@ -1960,6 +1960,25 @@ fn a_worker_that_lost_the_account_is_refused_before_admission_and_handed_it_agai
 }
 
 #[test]
+fn a_prompt_for_a_worker_still_finishing_a_turn_is_sent_again() {
+    let refused = classify_error(
+        DaemonError::RelayTransport {
+            operation: "read relay peer response",
+            code: crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_CODE.to_string(),
+            message: "the worker still finishes the last turn".to_string(),
+            retryable: true,
+        },
+        true,
+    );
+    assert!(matches!(
+        &refused,
+        RemotePromptSubmissionOutcome::RejectedBeforeAdmission(error)
+            if remote_prompt_error_should_retry_transport(error)
+                && !remote_prompt_error_should_refresh_binding(error)
+    ));
+}
+
+#[test]
 fn a_prompt_that_cannot_start_on_a_worker_says_why() {
     use super::super::remote_prompt_dispatch_settlement_runtime::remote_dispatch_failure_outcome;
     let missing_account = remote_dispatch_failure_outcome(

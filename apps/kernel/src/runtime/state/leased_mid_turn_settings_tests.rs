@@ -309,3 +309,104 @@ async fn a_leased_restart_continuation_moves_off_an_ended_run_to_a_leased_proces
     let replacement = owned.provider_store.get_run(&replacement_id).unwrap();
     assert_eq!(replacement.mcp_servers(), ended.mcp_servers());
 }
+
+impl RunningLeasedTurn {
+    /// The home's next step for the leased agent, as its bounded retry sends it: the same id each time.
+    async fn submit_next_step(
+        &self,
+        model: &str,
+    ) -> Result<(String, crate::session::PromptSubmissionOutcome), DaemonError> {
+        self.runtime
+            .submit_relay_leased_prompt(
+                &self.leased.id,
+                crate::transport::relay_peer::RelayAgentExecutionProfile {
+                    provider: self.leased.provider.clone(),
+                    account_profile: self.leased.account_profile.clone(),
+                    model: Some(model.into()),
+                    effort: self.leased.effort.clone(),
+                    service_tier: None,
+                },
+                None,
+                "Work on the next step",
+                "",
+                Vec::new(),
+                None,
+                Some(crate::transport::relay_peer::RemoteGitTurnContext {
+                    home_session_id: "home-session".into(),
+                    home_agent_id: "home-agent".into(),
+                    home_prompt_id: "home-next-step".into(),
+                    home_turn_id: "home-next-step".into(),
+                    source_attachment_id: None,
+                    workspace_live_sync_mode: None,
+                    prompt_origin: None,
+                    external_provider: None,
+                    external_provider_session_id: None,
+                    external_provider_turn_id: None,
+                    prompt_summary: "next step".into(),
+                }),
+                Vec::new(),
+                crate::extension::RemoteExtensionManifest::default(),
+                crate::transport::relay_peer::LeasedNativeSkills::default(),
+            )
+            .await
+    }
+
+    fn end_turn(&self) {
+        let session = self
+            .runtime
+            .owned
+            .session_store
+            .get_session(&self.leased.backing_session_id)
+            .unwrap();
+        self.runtime
+            .owned
+            .prompt_state_owner
+            .complete_active_prompt_only(&session, &self.leased.backing_agent_id)
+            .expect("the last turn ends");
+    }
+}
+
+/// Row 2139: the home has the last turn's answer and sends the next step while the worker still
+/// finishes that turn. A step that needs another provider run waits for the end; it does not fail.
+#[tokio::test]
+async fn the_next_step_waits_for_the_last_turn_when_it_needs_another_provider_run() {
+    for (case, model) in [
+        ("the home chose another model", NEXT_MODEL),
+        ("the provider reported another model", "first-model"),
+    ] {
+        let turn = running_leased_turn().await;
+        if model == "first-model" {
+            let mut run = turn.live_run();
+            run.set_model("reported-model");
+            turn.runtime
+                .owned
+                .provider_store
+                .write()
+                .insert_run_for_test(run);
+        }
+
+        for _ in 0..2 {
+            let refused = turn
+                .submit_next_step(model)
+                .await
+                .expect_err("the last turn still runs");
+            assert!(
+                !refused.to_string().contains("fences this home prompt"),
+                "{case}: {refused}"
+            );
+        }
+        assert_eq!(
+            turn.active_prompt_id().as_deref(),
+            Some(turn.prompt_id.as_str()),
+            "{case}: the last turn goes on"
+        );
+
+        turn.end_turn();
+        let (run_id, _) = turn
+            .submit_next_step(model)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: the step starts after the turn: {error}"));
+        assert_ne!(run_id, turn.run_id, "{case}: in a new provider run");
+        assert_eq!(turn.live_run().model(), model, "{case}");
+    }
+}

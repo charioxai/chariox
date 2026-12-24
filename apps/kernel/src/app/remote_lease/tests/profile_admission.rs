@@ -102,10 +102,13 @@ async fn assert_run_profile_reconciliation(field: &str, queued_work: Option<bool
         .await;
     let mut app = app.lock().await;
     if let Some(queued) = queued_work {
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("differs from the selected profile"));
+        let refusal = result.unwrap_err().to_string();
+        let expected = if queued {
+            "differs from the selected profile"
+        } else {
+            crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION
+        };
+        assert!(refusal.contains(expected), "{refusal}");
         assert_eq!(
             app.providers().get_run(stale.id()).unwrap().state(),
             stale.state()
@@ -636,7 +639,7 @@ async fn assert_leased_claude_home_credential(environment_changed: bool) {
             matches!(
                 busy,
                 Err(DaemonError::LocalTransport {
-                    operation: "remote Project environment reload",
+                    operation: crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION,
                     ..
                 })
             ),

@@ -323,6 +323,11 @@ pub const REMOTE_PROVIDER_ACCOUNT_MISSING_CODE: &str = "provider_account_missing
 pub(crate) const REMOTE_PROVIDER_ACCOUNT_MISSING_OPERATION: &str =
     "leased provider account missing";
 pub(crate) const ADMIT_LEASED_PROMPT_ACCOUNT_OPERATION: &str = "admit leased prompt account";
+/// The worker still finishes the leased agent's last turn, and the next prompt
+/// needs another provider run. Nothing was admitted: the home sends the same
+/// prompt again until that turn has ended.
+pub const LEASED_TURN_STILL_RUNNING_CODE: &str = "leased_turn_still_running";
+pub(crate) const LEASED_TURN_STILL_RUNNING_OPERATION: &str = "leased turn still running";
 pub(crate) const ENSURE_REMOTE_PROVIDER_ACCOUNT_OPERATION: &str = "ensure remote provider account";
 /// The worker refused a completion because the prompt it names is not the leased
 /// agent's current prompt (already finished, or replaced by a later one).

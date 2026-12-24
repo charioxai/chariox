@@ -745,6 +745,7 @@ pub(super) fn remote_prompt_error_is_known_pre_admission_rejection(error: &Daemo
             code.as_str(),
             crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_UNUSABLE_CODE
                 | crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_MISSING_CODE
+                | crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_CODE
                 | "leased_agent_not_found"
                 | "execution_lease_not_found"
                 | "target_not_connected"

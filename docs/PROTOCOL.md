@@ -1622,6 +1622,13 @@ as failed with the worker's message instead of reconciling it as indeterminate. 
 that predates the code treats it as an unknown error and reconciles through the
 worker's `Rejected` receipt.
 
+A worker also refuses a `SubmitLeasedPrompt` that needs another provider run (another
+profile, changed Project inputs, MCP set or tool catalog) while the last turn is still
+finishing on the current one. The code is the retryable `leased_turn_still_running`,
+additive in the same error field, without a peer protocol number. The worker stores no
+receipt for it, so the prompt stays open, and the home sends the same prompt again for
+up to 30 seconds until that turn has ended.
+
 Version 25 also removes the separate `ForwardWorkflowProviderFailure` request and
 its acknowledgement. Workers settle failed leased turns locally without waiting
 for a home RPC. The existing runtime projection carries the terminal diagnostic

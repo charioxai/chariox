@@ -70,6 +70,16 @@ fn failed_admission(error: &DaemonError) -> LeasedPromptRejection {
     }
 }
 
+/// The last turn is still finishing: the home sends the same prompt again, which a
+/// rejection receipt would fence.
+fn leased_turn_still_running(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::LocalTransport { operation, .. }
+            if *operation == crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_OPERATION
+    )
+}
+
 impl KernelRuntimeState {
     async fn update_relay_leased_prompt_admission_receipt(
         &self,
@@ -955,7 +965,11 @@ impl KernelRuntimeState {
                     );
                     if let Some(home_prompt_id) = profile_home_prompt_id
                         .as_deref()
-                        .filter(|_| profile_receipt_is_new && !account_missing)
+                        .filter(|_| {
+                            profile_receipt_is_new
+                                && !account_missing
+                                && !leased_turn_still_running(&error)
+                        })
                     {
                         // A permanent profile refusal needs a durable receipt.
                         runtime
@@ -1010,7 +1024,9 @@ impl KernelRuntimeState {
         {
             Ok(prepared) => prepared,
             Err(error) => {
-                if let Some(home_prompt_id) = context_for_prepare.as_deref().filter(|_| new_receipt)
+                if let Some(home_prompt_id) = context_for_prepare
+                    .as_deref()
+                    .filter(|_| new_receipt && !leased_turn_still_running(&error))
                 {
                     self.update_relay_leased_prompt_admission_receipt(
                         &leased_agent_id,
