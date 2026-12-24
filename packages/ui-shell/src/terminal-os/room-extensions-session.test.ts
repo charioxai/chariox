@@ -7,18 +7,21 @@ import { startRoomExtensions } from "./room-extensions-session.js"
 
 /** A machine that answers when the test says so. Without other words: one agent that may use `search`, with `search` and `mail` installed. */
 function machine(agents: Readonly<Record<string, readonly string[]>> = { a: ["search"] }, installed: readonly string[] = ["search", "mail"]) {
-  const waiting: (() => void)[] = []
+  const waiting: ((lost: boolean) => void)[] = []
+  let announce: (status: { readonly state: string }) => void = () => {}
   const answers: Record<string, unknown> = {
     GetRoomListSnapshot: { RoomListSnapshot: { snapshot: { schema_version: 14, inventory_version: "v", structural_version: "s", activity_revision: "a", sessions: [{ id: "r", status: "Active", directory: "/work", agents: Object.entries(agents).map(([id, may]) => ({ id, alias: `agent-${id}`, extension_grants: may.map(name => ({ kind: "mcp", name })) })) }] } } },
     ListMcpServers: { McpServersListed: { mcps: installed.map(name => ({ name })) } }, ListScripts: { ScriptsListed: { scripts: [] } }, ListConnectors: { ConnectorsListed: { connectors: [] } },
     ListEnvironments: { EnvironmentsListed: { environments: [] } }, ListCredentials: { CredentialsListed: { credentials: [] } },
   }
   const link = {
-    onStatus: () => () => {},
-    send: (request: unknown) => new Promise((resolve, reject) => waiting.push(() => { const name = typeof request === "string" ? request : Object.keys(request as object)[0]!; name in answers ? resolve(answers[name]) : reject(new Error(`no ${name}`)) })),
+    onStatus: (listen: typeof announce) => { announce = listen; return () => {} },
+    send: (request: unknown) => new Promise((resolve, reject) => waiting.push(lost => { const name = typeof request === "string" ? request : Object.keys(request as object)[0]!; name in answers && !lost ? resolve(answers[name]) : reject(new Error(`no ${name}`)) })),
   }
-  const answer = async () => { for (let i = 0; i < 20; i++) { waiting.splice(0).forEach(one => one()); await new Promise(resolve => setTimeout(resolve, 0)) } }
-  return { link: link as never, answer }
+  /** The questions that wait now are answered, or lost with the link. */
+  const once = async (lost = false) => { waiting.splice(0).forEach(one => one(lost)); await new Promise(resolve => setTimeout(resolve, 0)) }
+  const answer = async () => { for (let i = 0; i < 20; i++) await once() }
+  return { link: link as never, answer, once, ready: () => announce({ state: "ready" }) }
 }
 const memory = () => { const kept = new Map<string, RoomExtensions>(); return { kept, read: (agent: string) => kept.get(agent) ?? null, save: (agent: string, value: RoomExtensions) => { kept.set(agent, value) } } }
 
@@ -79,5 +82,30 @@ test("another agent can be chosen before the machine answers", async () => {
   session.toggle("mcp:search")
   await then.answer()
   assert.deepEqual(now(), { phase: "ready", agentId: "b", rows: ["search", "mail"], applied: ["mcp:mail"], draft: ["mcp:mail", "mcp:search"] })
+  session.close()
+})
+
+test("a tick made before the answer stays when the reads after it are lost with the link and made again", async () => {
+  const then = machine({ a: ["search"], b: ["mail"] }), { session, now } = await reopened(memory(), then)
+  session.toggle("mcp:mail")
+  await then.once()
+  await then.once(true)
+  assert.equal(now().phase, "failed")
+  then.ready()
+  await then.answer()
+  assert.deepEqual(now(), { phase: "ready", agentId: "a", rows: ["search", "mail"], applied: ["mcp:search"], draft: ["mcp:search", "mcp:mail"] })
+  session.close()
+})
+
+test("ticks made for one agent while its list is read do not go to the next one chosen", async () => {
+  const then = machine({ a: ["search"], b: ["mail"] }), { session, now } = await reopened(memory(), then)
+  await then.once()
+  session.toggle("mcp:mail")
+  session.chooseAgent("b")
+  session.toggle("mcp:search")
+  assert.deepEqual(now().draft, ["mcp:mail", "mcp:search"])
+  session.chooseAgent("a")
+  await then.answer()
+  assert.deepEqual(now(), { phase: "ready", agentId: "a", rows: ["search", "mail"], applied: ["mcp:search"], draft: ["mcp:search"] })
   session.close()
 })

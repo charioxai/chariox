@@ -102,7 +102,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
   let closed = false
   let agents: readonly ScopeAgent[] = []
   let generation = 0
-  /** The agent whose remembered list is on screen while the machine has not answered yet. */
+  /** The agent whose list the machine has not given yet: what the person ticks for it meanwhile stays, also when a read fails and is made again. */
   let unanswered = before ? preferredAgentId : null
   // Counts the times the link announced it is ready; a read that failed while one passed is read again.
   let readyAnnouncements = 0
@@ -124,7 +124,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
       ...initial.filter(key => !current.applied.includes(key) || current.draft.includes(key)),
       ...current.draft.filter(key => !current.applied.includes(key) && !initial.includes(key)),
     ]
-    unanswered = null
+    unanswered = agent.id
     set({ phase: "loading", reason: "", rows: known?.rows ?? [], listed: known !== null, applied: initial, draft, notice: null })
     try {
       if (agent.directory === "") throw new Error("The machine names no workspace for this agent, so its extensions cannot be listed.")
@@ -147,6 +147,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
       ]
       // A tick on something that is no longer installed has no row any more and cannot be applied.
       const { applied, draft } = state.get()
+      unanswered = null
       set({ phase: "ready", rows, listed: true, draft: draft.filter(key => applied.includes(key) || rows.some(row => row.key === key)) })
       keep(agent.id)
     } catch (error) {
