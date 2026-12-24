@@ -8,7 +8,7 @@
 //! `true` without changing the card profile or sink. Switching the card profile directly via
 //! `pactl` needs a settled output and microphone on the same card before reporting success.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::DaemonError;
 use crate::runtime::bounded_process::BoundedCommandExt as _;
@@ -165,23 +165,32 @@ impl SpeakerProfileSwitcher {
         change: impl FnOnce() -> Result<(), DaemonError>,
     ) -> Result<(), DaemonError> {
         let suspend = |on: &str| {
-            self.run_pactl(
+            self.run_pactl_within(
+                ROUTE_TIMEOUT,
                 &["suspend-sink", sink, on],
                 "pausing the call sound",
                 "calls_audio_sink_busy",
             )
             .map(drop)
         };
+        let until = Instant::now() + ROUTE_TIMEOUT;
         let changed = suspend("1")
-            .and_then(|()| self.wait_until_closed(sink))
+            .and_then(|()| self.wait_until_closed(sink, until))
             .and_then(|()| change());
         let given_back = suspend("0");
         changed.and(given_back)
     }
 
-    fn wait_until_closed(&self, sink: &str) -> Result<(), DaemonError> {
-        for attempt in 0..VERIFY_ATTEMPTS {
-            let sinks = self.run_pactl(
+    /// The server answers for its streams while the sound driver still holds one of them, so an answer that says "open" is
+    /// asked again until `until`.
+    fn wait_until_closed(&self, sink: &str, until: Instant) -> Result<(), DaemonError> {
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let sinks = self.run_pactl_within(
+                left,
                 &["list", "sinks", "short"],
                 "audio route inspection",
                 "calls_audio_sink_busy",
@@ -193,9 +202,7 @@ impl SpeakerProfileSwitcher {
             if closed {
                 return Ok(());
             }
-            if attempt + 1 < VERIFY_ATTEMPTS {
-                std::thread::sleep(VERIFY_STEP);
-            }
+            std::thread::sleep(VERIFY_STEP.min(left));
         }
         Err(super::refuse(
             "calls_audio_sink_busy",
