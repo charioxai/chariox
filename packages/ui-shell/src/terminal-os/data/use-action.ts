@@ -9,6 +9,7 @@ const recordKey = <T, P>(kernel: KernelId | null, resource: Resource<T, P>, para
   JSON.stringify([kernel, resource.name, resource.params.encode(params)])
 
 const internalIdentifier = /`[^`]*[0-9a-f]{8,}[^`]*`|\b[0-9a-f]{12,}\b/i
+const browserFetchError = /^(?:typeerror:\s*)?(?:failed to fetch|load failed|networkerror(?:\s+when\s+attempting\s+to\s+fetch\s+resource)?|the network connection was lost|network request failed)\.?$/i
 
 export interface RollbackNoticeDetails {
   readonly machineName?: string | null | undefined
@@ -36,13 +37,19 @@ function machineReason(error: unknown, machineName?: string | null): string {
 
 /**
  * Plain-language rollback notice for a failed person action (UI Rule 1 / Row 670):
- * always explains WHY from the machine's answer, avoids dead-end "Try again" text,
- * never leaks internal IDs or "kernel", and names what the visible value reverted to when given.
+ * explains WHY from the machine's answer, replaces raw browser fetch errors with
+ * clear next-step guidance, never leaks internal IDs or "kernel", and names what
+ * the visible value reverted to when given.
  */
 export function formatRollbackReason(fallback: string, error: unknown, details?: RollbackNoticeDetails): string {
   const summary = fallback.replace(/[.:\s]+$/, "")
-  const why = machineReason(error, details?.machineName)
+  const raw = (error instanceof Error ? error.message : typeof error === "string" ? error : "").trim()
   const back = details?.revertedTo?.trim()
+  if (browserFetchError.test(raw)) {
+    const base = `${summary}. Try again.`
+    return back ? `${base} It’s back to ${back}.` : base
+  }
+  const why = machineReason(error, details?.machineName)
   const base = why.toLowerCase() === `${summary.toLowerCase()}.` ? `${summary}.` : `${summary}: ${why}`
   return back ? `${base} It’s back to ${back}.` : base
 }
@@ -99,6 +106,7 @@ export function useOptimisticResourceAction<T, P, A extends readonly unknown[]>(
     readonly send: (...args: A) => Promise<T | void>
     readonly failureMessage?: string | ((...args: A) => string)
     readonly failureDetails?: (previous: T | undefined, ...args: A) => RollbackNoticeDetails | undefined
+    readonly onFailure?: (message: string, ...args: A) => void
     readonly notify?: ActionFailureNotifier
   },
 ) {
@@ -136,6 +144,7 @@ export function useOptimisticMultiResourceAction<T, P, A extends readonly unknow
     readonly reflected?: (confirmed: T | undefined, ...args: A) => boolean
     readonly failureMessage?: string | ((...args: A) => string)
     readonly failureDetails?: (previous: T | undefined, ...args: A) => RollbackNoticeDetails | undefined
+    readonly onFailure?: (message: string, ...args: A) => void
     readonly notify?: ActionFailureNotifier
   },
 ) {
@@ -156,7 +165,9 @@ export function useOptimisticMultiResourceAction<T, P, A extends readonly unknow
       } catch (error) {
         reportUiError(name, error)
         const fallback = typeof options.failureMessage === "function" ? options.failureMessage(...args) : (options.failureMessage ?? "Couldn’t save that change")
-        ;(options.notify ?? shellNotify)?.(formatRollbackReason(fallback, error, options.failureDetails?.(previous, ...args)))
+        const message = formatRollbackReason(fallback, error, options.failureDetails?.(previous, ...args))
+        options.onFailure?.(message, ...args)
+        ;(options.notify ?? shellNotify)?.(message)
         return false
       }
     },

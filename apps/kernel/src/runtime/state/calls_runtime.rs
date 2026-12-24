@@ -634,11 +634,12 @@ impl KernelRuntimeState {
                 call_id,
                 handler: CallHandlerChoice::Person,
             } => {
-                if from_the_phone(self.device_services(), command_context) {
-                    calls.answer(&call_id, actor).await?
+                let answered = if from_the_phone(self.device_services(), command_context) {
+                    calls.answer(&call_id, actor).await
                 } else {
-                    calls.answer_for_remote(&call_id, actor).await?
-                }
+                    calls.answer_for_remote(&call_id, actor).await
+                };
+                self.or_read_calls_again(answered).await?
             }
             CallCommand::Answer {
                 call_id,
@@ -657,9 +658,10 @@ impl KernelRuntimeState {
                 } else {
                     self.person_call_agent_binding(&instruction, context)?
                 };
-                let (call, _) = calls
+                let answered = calls
                     .answer_by_agent(&call_id, binding.clone(), actor)
-                    .await?;
+                    .await;
+                let (call, _) = self.or_read_calls_again(answered).await?;
                 self.submit_call_prompt(&binding, &call, None).await?;
                 call
             }
@@ -1752,6 +1754,22 @@ impl KernelRuntimeState {
         }
     }
 
+    /// While an answer runs, a call that may be the same one listed again gets no card. Once the answer is over the
+    /// modem is read again if it failed or such a call was held back, so that call is never lost.
+    pub(super) async fn or_read_calls_again<T>(
+        &self,
+        answered: Result<T, DaemonError>,
+    ) -> Result<T, DaemonError> {
+        if answered.is_err() {
+            self.reconcile_calls(ModemSignal::Calls).await;
+        } else if self.owned.calls.has_held_back() {
+            // The answered call does not wait for this.
+            let state = self.clone();
+            tokio::spawn(async move { state.reconcile_calls(ModemSignal::Calls).await });
+        }
+        answered
+    }
+
     /// Stores each changed call, rings for a new ringing one, closes the card of one that stopped ringing, and
     /// moves the `calls` resource.
     pub(crate) async fn publish_calls(&self, changed: Vec<CallSnapshot>) {
@@ -1974,8 +1992,13 @@ impl KernelRuntimeState {
                     };
                     log_card_closed(&call_id, reason);
                     state.publish_calls(vec![call]).await;
+                    if state.owned.calls.has_held_back() {
+                        state.reconcile_calls(ModemSignal::Calls).await;
+                    }
                 }
                 Err(error) => {
+                    let declined_first = matches!(&error, DaemonError::RelayTransport { code, .. }
+                        if code == crate::calls::answering::DECLINED_FIRST);
                     crate::logging::warn_with_fields(
                         "calls.card",
                         "incoming_call action failed",
@@ -1993,6 +2016,8 @@ impl KernelRuntimeState {
                     if let Some(still_ringing) = state.owned.calls.open_call(&call_id) {
                         if still_ringing.state == CallState::RingingIn {
                             let failed = match choice_name.as_deref() {
+                                // The decline is on its way to the modem; nothing went wrong.
+                                _ if declined_first => "message",
                                 Some("decline") => "decline_failed",
                                 Some("answer") => "answer_failed",
                                 _ => "action_failed",
@@ -2100,6 +2125,7 @@ impl KernelRuntimeState {
         let calls = &self.owned.calls;
         match calls.reconcile_for_watcher(minute_of_day_now()).await {
             Ok((mut changed, approved)) => {
+                let mut failed = Vec::new();
                 for ringing in approved {
                     let id = &ringing.call_id;
                     match self
@@ -2113,12 +2139,17 @@ impl KernelRuntimeState {
                                 "the assigned agent could not answer automatically",
                                 serde_json::json!({ "call_id": id, "error": error.to_string() }),
                             );
-                            // Another client may already have answered or declined.
-                            if let Some(current) = calls.open_call(id) {
-                                changed.push(current);
-                            }
+                            failed.push(id.clone());
                         }
                     }
+                }
+                if !failed.is_empty() || calls.has_held_back() {
+                    // The modem may have listed the call again, or another caller rang, while the agent's answer ran.
+                    if let Ok(mut again) = calls.reconcile(minute_of_day_now()).await {
+                        changed.append(&mut again);
+                    }
+                    // Another client may already have answered or declined.
+                    changed.extend(failed.iter().filter_map(|id| calls.open_call(id)));
                 }
                 self.publish_calls(changed).await;
                 // Only now that the ended calls are stored, and after the ringing card is up.

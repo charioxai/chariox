@@ -18,8 +18,20 @@ const sameQuestion = (card: PersonInbox["cards"][number], entry: InboxEntry) =>
   card.kind === "needs_you" && entry.card.kind === "needs_you" && card.cardId === entry.card.cardId
   && card.interaction.requestedAtMs === entry.card.interaction.requestedAtMs && card.interaction.message === entry.card.interaction.message
 
+function inboxAnswerFailureMessage(entry: InboxEntry, choiceId: string): string {
+  if (entry.card.kind === "needs_you" && entry.card.interaction.cardType === "incoming_call") {
+    if (choiceId === "answer") return "Couldn’t answer the call"
+    if (choiceId === "decline") return "Couldn’t decline the call"
+    if (choiceId === "agent_answers") return "Couldn’t hand the call to your agent"
+  }
+  return "Couldn’t send your answer"
+}
+
 /** Answers a card on its own machine: leaves the center at once and rolls back visibly if the machine refuses. */
-export function useInboxAnswer(navigator: Navigator) {
+export function useInboxAnswer(
+  navigator: Navigator,
+  options?: { readonly onFailure?: (message: string, entry: InboxEntry, choiceId: string, reply?: string) => void },
+) {
   return useOptimisticMultiResourceAction<PersonInbox, undefined, [InboxEntry, string, string?]>("inbox.answer", {
     resource: personInboxResource,
     target: entry => ({ kernel: entry.kernel.id, params: undefined }),
@@ -30,8 +42,9 @@ export function useInboxAnswer(navigator: Navigator) {
     // A card that only got a new title at the tap (a caller's name) is still the answered one.
     reflected: (confirmed, entry) => !confirmed?.cards.some(card => sameQuestion(card, entry)),
     send: (entry, choiceId, reply) => answerInboxCard(navigator, entry, choiceId, reply),
-    failureMessage: "Couldn’t send your answer",
+    failureMessage: inboxAnswerFailureMessage,
     failureDetails: (_previous, entry) => ({ machineName: entry.kernel.name }),
+    ...(options?.onFailure ? { onFailure: options.onFailure } : {}),
   })
 }
 

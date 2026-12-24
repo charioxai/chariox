@@ -6,6 +6,7 @@ mod agent_book;
 pub mod agent_call;
 pub mod agent_loop;
 pub mod alsa_bridge;
+pub(crate) mod answering;
 mod book;
 pub mod bridge;
 pub mod callaudiod;
@@ -37,6 +38,8 @@ pub mod watcher;
 mod agent_call_tests;
 #[cfg(test)]
 mod agent_loop_tests;
+#[cfg(test)]
+mod answering_tests;
 #[cfg(test)]
 mod book_tests;
 #[cfg(test)]
@@ -208,6 +211,9 @@ struct CallServiceState {
     modem_ended: BTreeSet<(String, String)>,
     /// Modem calls this kernel tracked and ended. Their ModemManager object is deleted once it reports them ended.
     kernel_ended: BTreeSet<(String, String)>,
+    /// New modem calls that got no card because an answer ran and they might be its call listed again. Looked at once
+    /// more when the answer is over.
+    held_back: BTreeMap<(String, String), ModemCall>,
 }
 
 /// Coordinates person-owned [`CallPolicy`], [`ModemBackend`], and [`CallAudioBridge`].
@@ -255,6 +261,8 @@ pub struct CallService {
     modem_searches: tokio::sync::watch::Sender<bool>,
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
+    /// Told whenever an action on a call is over, for a decline that waits for a running answer.
+    answer_over: tokio::sync::Notify,
     /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
     /// ends while its audio starts never keeps the audio.
     audio_ops: Arc<tokio::sync::Mutex<()>>,
@@ -579,6 +587,7 @@ impl CallService {
                 calls: BTreeMap::new(),
                 modem_ended: BTreeSet::new(),
                 kernel_ended: BTreeSet::new(),
+                held_back: BTreeMap::new(),
             }),
             changes: Default::default(),
             voice_kit: Arc::new(agent_call::NoCallVoice),
@@ -605,6 +614,7 @@ impl CallService {
             ending_unaccepted: tokio::sync::Mutex::new(()),
             modem_searches: tokio::sync::watch::Sender::new(false),
             reconciling: tokio::sync::Mutex::new(()),
+            answer_over: tokio::sync::Notify::new(),
             audio_ops: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             test_parts: None,
@@ -946,22 +956,46 @@ impl CallService {
             return Err(still_ending());
         }
 
-        let bridge = match audio_use {
-            CallAudioUse::Person => None,
-            CallAudioUse::KernelVoice => {
-                Some(self.start_bridge_blocking(call_id, audio_use).await?)
-            }
-        };
-        let mut accepted = match self.backend.accept_call(modem_id, call_id).await {
-            Ok(accepted) => accepted,
+        let bridge = self.audio_before_accept(call_id, audio_use).await?;
+        match self.backend.accept_call(modem_id, call_id).await {
+            Ok(accepted) => Ok(self
+                .start_answered(modem_id, call_id, accepted, bridge, audio_use)
+                .await),
             Err(error) => {
                 if let Some(bridge) = bridge {
                     self.give_back_unaccepted(modem_id, call_id, bridge, &error)
                         .await;
                 }
-                return Err(error);
+                Err(error)
             }
-        };
+        }
+    }
+
+    /// The call audio that has to stand before the modem accepts a call: for the kernel's call voice the phone's
+    /// microphone is off once this returns.
+    async fn audio_before_accept(
+        &self,
+        call_id: &str,
+        audio_use: CallAudioUse,
+    ) -> Result<Option<BridgeHandle>, DaemonError> {
+        match audio_use {
+            CallAudioUse::Person => Ok(None),
+            CallAudioUse::KernelVoice => self
+                .start_bridge_blocking(call_id, audio_use)
+                .await
+                .map(Some),
+        }
+    }
+
+    /// The entry of a call the modem just accepted, and the audio of a person's call.
+    async fn start_answered(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        mut accepted: ModemCall,
+        bridge: Option<BridgeHandle>,
+        audio_use: CallAudioUse,
+    ) -> (ModemCall, Option<BridgeHandle>) {
         let started_at_ms = accepted
             .started_at_ms
             .unwrap_or_else(crate::session::unix_epoch_ms);
@@ -980,7 +1014,7 @@ impl CallService {
         if matches!(audio_use, CallAudioUse::Person) {
             self.start_person_audio(modem_id, call_id).await;
         }
-        Ok((accepted, bridge))
+        (accepted, bridge)
     }
 
     /// The modem did not confirm that it accepted the call for the kernel's voice. It may have accepted it all the same,
@@ -1030,15 +1064,20 @@ impl CallService {
             self.settle_unaccepted(modem_id, call_id, false);
             return;
         }
+        self.stop_unaccepted_audio(call_id).await;
+        if ended {
+            self.settle_unaccepted(modem_id, call_id, true);
+        }
+    }
+
+    /// Gives the phone's microphone back after a call that is known not to be connected.
+    async fn stop_unaccepted_audio(&self, call_id: &str) {
         if let Err(error) = self.stop_bridge_blocking(call_id).await {
             crate::logging::warn_with_fields(
                 "calls.audio",
                 "the call audio of a call that was not accepted did not stop cleanly",
                 serde_json::json!({ "modem_call_id": call_id, "error": error.to_string() }),
             );
-        }
-        if ended {
-            self.settle_unaccepted(modem_id, call_id, true);
         }
     }
 
