@@ -9,8 +9,8 @@
 //! the length of a call the bridge owns three front ends no UCM verb of the phone uses during a call:
 //! MultiMedia6 records what the caller says, MultiMedia5 records what goes to the caller (the uplink, for echo
 //! checks), MultiMedia4 plays into the uplink. It cuts the phone's microphone at the codec, so the caller hears
-//! only what is played. While an agent talks, MultiMedia3 plays its voice on the earpiece or the loudspeaker as well,
-//! mixed by the DSP with the caller, so the person hears both at the call's volume. The bridge asks callaudiod for call mode; a refusal is logged and shown on the call, and the call
+//! only what is played. While an agent talks, the sound server's call sink (MultiMedia1) plays its voice on the
+//! earpiece or the loudspeaker as well, beside the caller, so the person hears both. The bridge asks callaudiod for call mode; a refusal is logged and shown on the call, and the call
 //! goes on. At the end it puts back every control it changed.
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -65,10 +65,11 @@ pub const CALL_ROUTES: [CallRoute; 3] = [
 /// The mixer switch that feeds agent playback (`MultiMedia4`) into the cellular uplink.
 pub const PLAYBACK_MIXER: &str = "VOICE_PLAYBACK_TX Audio Mixer MultiMedia4";
 
-/// The phone's own output of the agent's voice: a front end no "Voice Call" device uses, so PipeWire keeps its own.
-pub const PERSON_PLAYBACK_PCM: &str = "hw:0,2";
-pub const PERSON_EARPIECE: &str = "SLIMBUS_0_RX Audio Mixer MultiMedia3";
-pub const PERSON_SPEAKER: &str = "QUAT_MI2S_RX Audio Mixer MultiMedia3";
+/// The two outputs of the sound server's own call sound: MultiMedia1 is the PCM of every "Voice Call" sink. Only the
+/// sound server opens it. Before Linux 6.12.64 q6adm closes an output in the DSP with the first of its streams and keeps
+/// its dead entry, so two owners of one output silence every later stream, the caller's too, until the phone restarts.
+pub const PERSON_EARPIECE: &str = "SLIMBUS_0_RX Audio Mixer MultiMedia1";
+pub const PERSON_SPEAKER: &str = "QUAT_MI2S_RX Audio Mixer MultiMedia1";
 
 /// The codec channel of the bottom microphone, the one the UCM "Voice Call" verb sends to the modem.
 pub const MIC_MUX: &str = "CDC_IF TX7 MUX";
@@ -95,6 +96,8 @@ struct ActiveCallAudio {
 
 struct PersonOutput {
     sink: Arc<PersonCallOutput>,
+    /// The call it plays in.
+    handle: BridgeHandle,
     /// Its two routes as they were.
     saved: MixerValues,
 }
@@ -127,12 +130,11 @@ pub struct DspProfile {
     pub person_output: Option<DspPersonOutput>,
 }
 
-/// A playback front end and its switch to each of the phone's outputs. q6routing gives a front end one output at a
-/// time.
+/// The switches that send the sound server's call sound to each of the phone's outputs. q6routing gives a front end one
+/// output at a time.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DspPersonOutput {
-    pub pcm: String,
     pub earpiece: String,
     pub speaker: String,
 }
@@ -162,7 +164,6 @@ impl Default for DspProfile {
             mic_cut: MIC_CUT.into(),
             voice_stream_socket: Some(VOICE_STREAM_SOCKET.into()),
             person_output: Some(DspPersonOutput {
-                pcm: PERSON_PLAYBACK_PCM.into(),
                 earpiece: PERSON_EARPIECE.into(),
                 speaker: PERSON_SPEAKER.into(),
             }),
@@ -302,12 +303,13 @@ impl DspCallBridge {
         } else {
             (&names.earpiece, &names.speaker)
         };
-        match self
-            .mixer
-            .set(off, OFF)
-            .and_then(|()| self.mixer.set(on, ON))
-        {
-            Ok(()) => person.sink.resume(),
+        let wanted = MixerValues::from([(off.clone(), OFF.into()), (on.clone(), ON.into())]);
+        let routed = self.speaker_profile.call_sink(speaker).and_then(|sink| {
+            self.route_call_sound(Some(&sink), &wanted)?;
+            self.players.streams_into_sink(&person.handle, sink)
+        });
+        match routed {
+            Ok(streams) => person.sink.resume(streams),
             Err(error) => crate::logging::warn_with_fields(
                 "calls.audio",
                 "the person does not hear the agent on the phone",
@@ -316,23 +318,54 @@ impl DspCallBridge {
         }
     }
 
-    /// Ends the agent's voice on the phone's own output and gives its front end back.
+    fn call_sound_goes_to(&self, wanted: &MixerValues) -> Result<bool, DaemonError> {
+        let now = self.mixer.read()?;
+        Ok(wanted
+            .iter()
+            .all(|(control, value)| now.get(control) == Some(value)))
+    }
+
+    /// Sends the sound server's call sound to the outputs `wanted` names. A front end changes its output only while
+    /// nothing has it open; without a `sink` nothing has.
+    fn route_call_sound(
+        &self,
+        sink: Option<&str>,
+        wanted: &MixerValues,
+    ) -> Result<(), DaemonError> {
+        if self.call_sound_goes_to(wanted)? {
+            return Ok(());
+        }
+        let change = || {
+            // Off first: the front end goes to one output at a time.
+            for value in [OFF, ON] {
+                for (control, _) in wanted.iter().filter(|(_, wanted)| *wanted == value) {
+                    self.mixer.set(control, value)?;
+                }
+            }
+            Ok(())
+        };
+        match sink {
+            Some(sink) => self.speaker_profile.with_sink_closed(sink, change),
+            None => change(),
+        }
+    }
+
+    /// Ends the agent's voice on the phone's own output and gives the call sound its outputs back.
     fn close_person_output(&self, current: &mut ActiveCallAudio) {
         let Some(person) = current.person.take() else {
             return;
         };
         person.sink.end();
-        // Off first: the front end goes back to the output that had it.
-        for wanted in [OFF, ON] {
-            for (control, value) in person.saved.iter().filter(|(_, value)| *value == wanted) {
-                if let Err(error) = self.mixer.set(control, value) {
-                    crate::logging::warn_with_fields(
-                        "calls.audio",
-                        "the phone's own output of the agent was not put back",
-                        serde_json::json!({ "modem_call_id": current.call_id, "error": error.to_string() }),
-                    );
-                }
-            }
+        if matches!(self.call_sound_goes_to(&person.saved), Ok(true)) {
+            return;
+        }
+        let sink = self.speaker_profile.call_sink(current.route.speaker).ok();
+        if let Err(error) = self.route_call_sound(sink.as_deref(), &person.saved) {
+            crate::logging::warn_with_fields(
+                "calls.audio",
+                "the phone's own output of the agent was not put back",
+                serde_json::json!({ "modem_call_id": current.call_id, "error": error.to_string() }),
+            );
         }
     }
 
@@ -820,14 +853,10 @@ impl CallAudioBridge for DspCallBridge {
                 })?;
                 saved.insert(control.clone(), value.clone());
             }
-            let config = self.players.streams(&BridgeHandle {
-                playback_target: names.pcm.clone(),
-                ..handle.clone()
-            })?;
-            Ok((saved, config))
+            Ok(saved)
         });
-        let (saved, config) = match opened {
-            Ok(opened) => opened,
+        let saved = match opened {
+            Ok(saved) => saved,
             Err(error) => {
                 crate::logging::warn_with_fields(
                     "calls.audio",
@@ -837,9 +866,10 @@ impl CallAudioBridge for DspCallBridge {
                 return None;
             }
         };
-        let sink = Arc::new(PersonCallOutput::new(config, &current.call_id));
+        let sink = Arc::new(PersonCallOutput::new(&current.call_id));
         current.person = Some(PersonOutput {
             sink: Arc::clone(&sink),
+            handle: handle.clone(),
             saved,
         });
         self.route_person_output(current, current.route.speaker);

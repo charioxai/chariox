@@ -53,6 +53,16 @@ pub struct AlsaCallConfig {
     pub playback_start_delay_us: u32,
     pub arecord_binary: String,
     pub aplay_binary: String,
+    pub player: CallPlayer,
+}
+
+/// Who takes the sound of a call from the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallPlayer {
+    /// `aplay` on a PCM of the card that nothing else plays on.
+    Card,
+    /// The sound server, on the sink `playback_device` names: it alone holds the card's PCM behind that sink.
+    SoundServer { pacat_binary: String },
 }
 
 impl AlsaCallConfig {
@@ -127,6 +137,7 @@ impl CallAudioCapture for SliceCallAudioCapture {
 pub struct AlsaCallBridge {
     arecord_binary: String,
     aplay_binary: String,
+    pacat_binary: String,
     capture_period_us: u32,
     capture_buffer_us: u32,
     playback_period_us: u32,
@@ -149,12 +160,34 @@ impl AlsaCallBridge {
         Self {
             arecord_binary: arecord.into(),
             aplay_binary: aplay.into(),
+            pacat_binary: "pacat".to_string(),
             capture_period_us: DEFAULT_ALSA_PERIOD_US,
             capture_buffer_us: DEFAULT_ALSA_CAPTURE_BUFFER_US,
             playback_period_us: DEFAULT_ALSA_PERIOD_US,
             playback_buffer_us: DEFAULT_ALSA_PLAYBACK_BUFFER_US,
             playback_start_delay_us: DEFAULT_ALSA_PLAYBACK_START_DELAY_US,
         }
+    }
+
+    /// Plays into the sound server with this program instead of `pacat`.
+    pub fn with_sound_server_player(mut self, pacat: impl Into<String>) -> Self {
+        self.pacat_binary = pacat.into();
+        self
+    }
+
+    /// The same streams with their sound going to `sink` of the sound server.
+    pub(super) fn streams_into_sink(
+        &self,
+        handle: &BridgeHandle,
+        sink: String,
+    ) -> Result<AlsaCallConfig, DaemonError> {
+        let mut config = self.streams(handle)?;
+        config.playback_device = sink;
+        config.player = CallPlayer::SoundServer {
+            pacat_binary: self.pacat_binary.clone(),
+        };
+        config.validate()?;
+        Ok(config)
     }
 
     pub(super) fn streams(&self, handle: &BridgeHandle) -> Result<AlsaCallConfig, DaemonError> {
@@ -170,6 +203,7 @@ impl AlsaCallBridge {
             playback_start_delay_us: self.playback_start_delay_us,
             arecord_binary: self.arecord_binary.clone(),
             aplay_binary: self.aplay_binary.clone(),
+            player: CallPlayer::Card,
         };
         config.validate()?;
         Ok(config)
@@ -353,12 +387,25 @@ enum WriterCommand {
     Shutdown,
 }
 
-fn spawn_aplay_process(
-    config: &AlsaCallConfig,
-    underruns: &Arc<AtomicU64>,
-    pauses: &Arc<PlaybackPauses>,
-    epoch: Instant,
-) -> Result<ActivePlayback, DaemonError> {
+/// The program that plays, and its command: raw PCM from its standard input until that closes.
+fn player_command(config: &AlsaCallConfig) -> (&str, std::process::Command) {
+    if let CallPlayer::SoundServer { pacat_binary } = &config.player {
+        let mut command = crate::process_spawn::command(pacat_binary);
+        command
+            .arg("--playback")
+            .arg("--raw")
+            .arg("--format=s16le")
+            .arg(format!("--rate={}", config.sample_rate_hz))
+            .arg(format!("--channels={}", config.channels))
+            .arg(format!(
+                "--latency-msec={}",
+                config.playback_start_delay_us / 1_000
+            ))
+            .arg("--client-name=Chariox")
+            .arg("--stream-name=Agent in a phone call")
+            .arg(format!("--device={}", config.playback_device));
+        return (pacat_binary, command);
+    }
     let mut command = crate::process_spawn::command(&config.aplay_binary);
     command
         .arg("-D")
@@ -374,7 +421,18 @@ fn spawn_aplay_process(
         .arg(format!("--period-time={}", config.playback_period_us))
         .arg(format!("--buffer-time={}", config.playback_buffer_us))
         .arg(format!("--start-delay={}", config.playback_start_delay_us))
-        .arg("-")
+        .arg("-");
+    (&config.aplay_binary, command)
+}
+
+fn spawn_aplay_process(
+    config: &AlsaCallConfig,
+    underruns: &Arc<AtomicU64>,
+    pauses: &Arc<PlaybackPauses>,
+    epoch: Instant,
+) -> Result<ActivePlayback, DaemonError> {
+    let (player, mut command) = player_command(config);
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -382,8 +440,8 @@ fn spawn_aplay_process(
         super::refuse(
             "calls_audio_playback_failed",
             format!(
-                "Cannot start call audio playback `{}` on `{}`: {error}.",
-                config.aplay_binary, config.playback_device
+                "Cannot start call audio playback `{player}` on `{}`: {error}.",
+                config.playback_device
             ),
             true,
         )
