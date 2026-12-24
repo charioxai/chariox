@@ -51,11 +51,23 @@ pub(crate) struct ApprovedSend {
 
 const APPROVED_SENDS_KEPT: usize = 256;
 
+/// The modem's program runs and did not answer in time, so nothing is known.
+pub(crate) fn modem_was_silent(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::MachineRequest { code, .. } | DaemonError::RelayTransport { code, .. }
+            if code == "messages_modem_timeout"
+    )
+}
+
 /// Whether the modem does texts, as the newest reading of it says.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ModemAnswer {
     sms_capable: bool,
     read: u64,
+    /// A question since then got no answer. The next answer is news to whoever asked it, also when
+    /// it says the same.
+    pub(crate) silent: bool,
 }
 
 pub struct MessagesService {
@@ -85,6 +97,7 @@ impl MessagesService {
             modem_answer: watch::Sender::new(ModemAnswer {
                 sms_capable: initial_capable,
                 read: 0,
+                silent: false,
             }),
             modem_reads: AtomicU64::new(0),
             revision_tx,
@@ -182,7 +195,8 @@ impl MessagesService {
         next
     }
 
-    /// Moves each time a reading of the modem says another thing than the one before.
+    /// Moves each time a reading of the modem says another thing than the one before, when the modem
+    /// stops answering, and when it answers again.
     pub(crate) fn modem_answers(&self) -> watch::Receiver<ModemAnswer> {
         self.modem_answer.subscribe()
     }
@@ -190,14 +204,27 @@ impl MessagesService {
     /// Asks the modem. Whoever asks, a changed answer is a change for every client and agent.
     pub(crate) async fn read_modem(&self) -> Result<ModemSmsStatus, DaemonError> {
         let read = self.modem_reads.fetch_add(1, Ordering::Relaxed) + 1;
-        let modem = self.backend.status().await?;
-        let changed = self.modem_answer.send_if_modified(|answer| {
+        let modem = match self.backend.status().await {
+            Ok(modem) => modem,
+            Err(error) => {
+                if modem_was_silent(&error) {
+                    // Also after a newer answer: whoever asked this one did not hear that.
+                    self.modem_answer
+                        .send_if_modified(|answer| !std::mem::replace(&mut answer.silent, true));
+                }
+                return Err(error);
+            }
+        };
+        let mut changed = false;
+        self.modem_answer.send_if_modified(|answer| {
             // A slow reading that began before the newest one says nothing about now.
             if read < answer.read {
                 return false;
             }
             answer.read = read;
-            std::mem::replace(&mut answer.sms_capable, modem.sms_capable) != modem.sms_capable
+            changed =
+                std::mem::replace(&mut answer.sms_capable, modem.sms_capable) != modem.sms_capable;
+            std::mem::replace(&mut answer.silent, false) || changed
         });
         if changed {
             self.bump_revision();

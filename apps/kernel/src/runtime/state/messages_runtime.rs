@@ -9,7 +9,7 @@ use crate::local::{
 #[cfg(test)]
 use crate::messages::sms_backend::SmsBackend;
 use crate::messages::sms_backend::{ModemSmsItem, SmsSignal};
-use crate::messages::{IncomingSmsEvent, MessagesService};
+use crate::messages::{modem_was_silent, IncomingSmsEvent, MessagesService, ModemAnswer};
 use std::collections::BTreeMap;
 
 /// A modem that hung up or did not answer is asked again after this pause.
@@ -73,12 +73,13 @@ impl KernelRuntimeState {
     /// not ready yet. Returns at once on a machine without anything to follow (zero polling).
     pub(crate) async fn run_messages_watcher(&self) {
         let service = self.messages_service();
+        let mut answers = service.modem_answers();
         let mut followed = false;
         loop {
             match service.subscribe_modem().await {
                 Ok(Some(signals)) => {
                     followed = true;
-                    self.follow_sms_modem(&service, signals).await;
+                    self.follow_sms_modem(&service, signals, &mut answers).await;
                 }
                 Ok(None) if !followed => return,
                 Ok(None) | Err(_) => {}
@@ -89,29 +90,28 @@ impl KernelRuntimeState {
 
     /// Until the modem's signals end: takes in each text, and after every other signal asks the
     /// modem what it can do and which texts it holds. A restart that is over before anybody could
-    /// ask is one of those signals too. A modem that did not answer is asked again after a pause.
+    /// ask is one of those signals too. A modem that did not answer, whoever asked, is asked again
+    /// after a pause; pages only wait for the word that it answered.
     async fn follow_sms_modem(
         &self,
         service: &MessagesService,
         mut signals: tokio::sync::mpsc::Receiver<SmsSignal>,
+        answers: &mut tokio::sync::watch::Receiver<ModemAnswer>,
     ) {
-        let mut answers = service.modem_answers();
         let mut ask = true;
         loop {
             let mut unanswered = false;
             if std::mem::take(&mut ask) {
                 let modem = service.read_modem().await;
                 // Before the texts: reading those can take long.
-                if answers.has_changed().unwrap_or(false) {
-                    answers.mark_unchanged();
-                    self.notify_messages_changed();
-                }
+                self.pass_on_modem_answer(answers);
                 unanswered = match modem {
                     Ok(modem) if modem.sms_capable => !self.take_in_waiting_texts(service).await,
                     Ok(_) => false,
                     Err(_) => true,
                 };
             }
+            unanswered |= answers.borrow().silent;
             tokio::select! {
                 signal = signals.recv() => match signal {
                     Some(SmsSignal::Received(item)) => {
@@ -123,14 +123,21 @@ impl KernelRuntimeState {
                 },
                 // Another reader of the modem was the first to see it change.
                 Ok(()) = answers.changed() => {
-                    self.notify_messages_changed();
-                    ask = true;
+                    if !answers.borrow().silent {
+                        self.notify_messages_changed();
+                        ask = true;
+                    }
                 }
                 () = tokio::time::sleep(SMS_MODEM_RETRY), if unanswered => ask = true,
             }
         }
         let _ = service.read_modem().await;
-        if answers.has_changed().unwrap_or(false) {
+        self.pass_on_modem_answer(answers);
+    }
+
+    /// A silent modem is no news: reading it again would only make the pages wait too.
+    fn pass_on_modem_answer(&self, answers: &mut tokio::sync::watch::Receiver<ModemAnswer>) {
+        if answers.has_changed().unwrap_or(false) && !answers.borrow_and_update().silent {
             self.notify_messages_changed();
         }
     }
@@ -145,8 +152,7 @@ impl KernelRuntimeState {
                 }
                 true
             }
-            Err(DaemonError::RelayTransport { code, .. }) => code != "messages_modem_timeout",
-            Err(_) => true,
+            Err(error) => !modem_was_silent(&error),
         }
     }
 

@@ -113,6 +113,7 @@ struct MockSmsState {
     sent: Vec<(String, String, String)>,
     fail_next_send: Option<String>,
     signals_tx: Option<mpsc::Sender<SmsSignal>>,
+    silence: Option<std::time::Duration>,
 }
 
 impl MockSmsBackend {
@@ -136,6 +137,14 @@ impl MockSmsBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fail_next_send = Some(reason.into());
+    }
+
+    /// Leaves each question about the modem open, for this long or until the modem answers again.
+    pub fn set_silence(&self, silence: Option<std::time::Duration>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .silence = silence;
     }
 
     pub fn push_incoming(&self, number: &str, text: &str, timestamp_ms: u64) -> ModemSmsItem {
@@ -195,13 +204,31 @@ impl SmsBackend for MockSmsBackend {
     fn status(&self) -> SmsFuture<'_, ModemSmsStatus> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let guard = inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(ModemSmsStatus {
-                sms_capable: guard.sms_capable,
-                modem_name: guard.modem_name.clone(),
-            })
+            let asked = std::time::Instant::now();
+            loop {
+                {
+                    let guard = inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match guard.silence {
+                        None => {
+                            return Ok(ModemSmsStatus {
+                                sms_capable: guard.sms_capable,
+                                modem_name: guard.modem_name.clone(),
+                            })
+                        }
+                        Some(silence) if asked.elapsed() >= silence => {
+                            return Err(super::refuse(
+                                "messages_modem_timeout",
+                                "The phone's modem did not answer. Try again in a moment.",
+                                true,
+                            ))
+                        }
+                        Some(_) => {}
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
         })
     }
 

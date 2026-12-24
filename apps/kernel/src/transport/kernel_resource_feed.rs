@@ -303,6 +303,9 @@ struct Watched {
     /// True when `VaultStatus` currently reports unlocked (including one-time unlocks without expiry).
     vault_unlocked: bool,
     retry: bool,
+    /// The code and message of a late modem's refusal, for a page that sends its watches again
+    /// meanwhile: asking the modem once more would only make the page wait.
+    waits: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -408,6 +411,11 @@ impl Feed {
             let allowed_while_locked = Self::allowed_while_locked(&resource);
             if !locked_screen || allowed_while_locked {
                 if let Some(kept) = previous.remove(&resource) {
+                    if let Some((code, message)) = kept.waits.clone() {
+                        refused.push(refusal(watch, code, message));
+                        self.watched.insert(resource, kept);
+                        continue;
+                    }
                     if watch.known_revision.as_deref() == Some(kept.revision.as_str()) {
                         self.watched.insert(resource, kept);
                         continue;
@@ -437,11 +445,16 @@ impl Feed {
                             lease_refreshed_at_ms: None,
                             vault_unlocked: vault_unlocked(&data),
                             retry: false,
+                            waits: None,
                         },
                     );
                 }
                 Err(error) => {
-                    if let Some(retry) = kept_when_refused(&resource, &error) {
+                    let kept = kept_when_refused(&resource, &error);
+                    let error = crate::runtime::kernel_access::Refusal::exact(&error)
+                        .map(crate::runtime::kernel_access::Refusal::transport_error)
+                        .unwrap_or_else(|| map_kernel_error(&error));
+                    if kept {
                         // The page hears of the modem once it is there, without asking again.
                         self.watched.insert(
                             resource,
@@ -452,15 +465,13 @@ impl Feed {
                                 lease_ends_at_ms: None,
                                 lease_refreshed_at_ms: None,
                                 vault_unlocked: false,
-                                retry,
+                                retry: false,
+                                waits: Some((error.code.clone(), error.message.clone())),
                             },
                         );
                     } else {
                         self.following.remove(&resource);
                     }
-                    let error = crate::runtime::kernel_access::Refusal::exact(&error)
-                        .map(crate::runtime::kernel_access::Refusal::transport_error)
-                        .unwrap_or_else(|| map_kernel_error(&error));
                     refused.push(refusal(watch, error.code, error.message));
                 }
             }
@@ -562,9 +573,9 @@ impl Feed {
                 Err(error) => {
                     let kept = kept_when_refused(&resource, &error);
                     if let Some(watched) = self.watched.get_mut(&resource) {
-                        watched.retry = kept.unwrap_or(true);
+                        watched.retry = !kept;
                     }
-                    if kept == Some(false) {
+                    if kept {
                         continue;
                     }
                     crate::logging::warn_with_fields(
@@ -584,6 +595,7 @@ impl Feed {
                 watched.lease_refreshed_at_ms = None;
             }
             watched.retry = false;
+            watched.waits = None;
             watched.vault_unlocked = vault_unlocked(&data);
             if watched.revision == revision {
                 continue;
@@ -1030,25 +1042,20 @@ impl Feed {
     }
 }
 
-/// A phone's modem that is late refuses the first read, but its watch stays. The value says whether
-/// the feed itself asks again.
-fn kept_when_refused(resource: &FeedResource, error: &DaemonError) -> Option<bool> {
-    let (DaemonError::MachineRequest { code, .. } | DaemonError::RelayTransport { code, .. }) =
-        error
-    else {
-        return None;
-    };
-    match (resource, code.as_str()) {
-        // ModemManager answers and has no modem now. Its follower says when one comes.
-        (
-            FeedResource::DeviceArea {
-                area: DeviceArea::Modem,
-            },
-            "mobile_absent",
-        ) => Some(false),
-        // ModemManager is busy starting. An answer equal to its last one is no change, so nothing would tell.
-        (FeedResource::Messages, "messages_modem_timeout") => Some(true),
-        _ => None,
+/// A phone's modem that is late refuses a read, but the watch stays: its follower says when there is
+/// something to read. The feed itself does not ask again, because everything else waits for it.
+fn kept_when_refused(resource: &FeedResource, error: &DaemonError) -> bool {
+    match resource {
+        // ModemManager answers and has no modem now.
+        FeedResource::DeviceArea {
+            area: DeviceArea::Modem,
+        } => matches!(
+            error,
+            DaemonError::MachineRequest { code, .. } | DaemonError::RelayTransport { code, .. }
+                if code == "mobile_absent"
+        ),
+        FeedResource::Messages => crate::messages::modem_was_silent(error),
+        _ => false,
     }
 }
 

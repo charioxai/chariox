@@ -906,6 +906,7 @@ async fn expired_lease_refreshes_only_the_expired_resource_and_never_spins() {
             lease_refreshed_at_ms: None,
             vault_unlocked: false,
             retry: false,
+            waits: None,
         },
     );
     feed.watched.insert(
@@ -918,6 +919,7 @@ async fn expired_lease_refreshes_only_the_expired_resource_and_never_spins() {
             lease_refreshed_at_ms: None,
             vault_unlocked: false,
             retry: false,
+            waits: None,
         },
     );
 
@@ -1794,11 +1796,56 @@ mod device {
             // The general name of a refusal that is worth another try.
             assert_eq!(codes, ["local_transport_error"]);
             modems.silent.store(false, Ordering::SeqCst);
-            // The feed asks again every ten seconds.
+            // The kernel asks again after a pause and passes the answer on.
             let (_, body) = next_change_within(&mut events, Duration::from_secs(30)).await;
             assert_eq!(sms_status(&body)["sms_capable"], true);
             pages.push((inbox, events));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_modem_that_does_not_answer_holds_up_nothing_else_on_the_page() {
+        use crate::messages::sms_backend::MockSmsBackend;
+
+        let kernel = Kernel::new();
+        let state = kernel.router.runtime_state();
+        let modem = Arc::new(MockSmsBackend::capable("mock-modem"));
+        modem.set_silence(Some(Duration::from_millis(100)));
+        state.set_messages_backend(modem.clone());
+        tokio::spawn(async move { state.run_messages_watcher().await });
+        let (inbox, mut events) = kernel.feed();
+        let watches = vec![watch("messages", None), watch("vault_entries", None)];
+        let refused = submit_watch_set(&inbox, watches, owner()).await.unwrap();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        let (empty, body) = next_change(&mut events).await;
+        assert!(credential_ids(&body).is_empty());
+
+        // As long as a real modem's question stays open. The page has had time to ask again.
+        modem.set_silence(Some(Duration::from_secs(20)));
+        tokio::time::sleep(UNSIGNALLED_CHANGE_INTERVAL + Duration::from_secs(1)).await;
+        kernel.upsert_credential("login").await;
+        let (login, body) = next_change_within(&mut events, Duration::from_secs(5)).await;
+        assert_eq!(credential_ids(&body), ["login"]);
+        assert_ne!(login, empty);
+
+        // A window opens: the page sends all its watches again.
+        let watches = vec![
+            watch("messages", None),
+            watch("vault_entries", Some(&login)),
+            watch("folder_syncs", None),
+        ];
+        let sent = submit_watch_set(&inbox, watches, owner());
+        let again = tokio::time::timeout(Duration::from_secs(5), sent)
+            .await
+            .expect("the window does not wait for the modem")
+            .unwrap();
+        assert_eq!(again, refused);
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(body["snapshot"]["data"]["syncs"], json!([]));
+
+        modem.set_silence(None);
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(sms_status(&body)["sms_capable"], true);
     }
 
     /// The texts of the one conversation, once there are `count`; later ones would show too.
