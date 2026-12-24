@@ -514,7 +514,7 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
 // they are produced; the viewer acknowledges each presented sequence (plus a
 // heartbeat), which drives the kernel's ACK gate (after Selkies' frame ACK).
 function pushDisplay(presenter, transport, request, binding, actorCommand, options) {
-  const {onTiming = () => {}, idleMs = 400, heartbeatMs = 1000, gapMs = Math.min(250, heartbeatMs), quietMs = Math.min(250, heartbeatMs)} = options;
+  const {onTiming = () => {}, idleMs = 400, heartbeatMs = 1000, gapMs = Math.min(250, heartbeatMs), quietMs = Math.min(250, heartbeatMs), quietAgainMs = Math.min(500, heartbeatMs)} = options;
   const held = new Map(), unread = [], waiters = new Set();
   const presentationQueue=new PresentationQueue(presenter,frame=>!recovering||independent(frame));
   let nextSequence = presenter.sequence + 1, ackableSequence = presenter.sequence, heldBytes = 0, failure = null, running = false, closed = false, ackedAt = 0, predictionEpoch = 0;
@@ -542,14 +542,20 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
       });
   };
   // Only the reply to an acknowledgement says that the kernel has ended the stream. When pictures stop, or after an input, ask
-  // once soon: otherwise a page that changed just after the last acknowledgement stays on screen until the next heartbeat.
+  // soon and then every half second: otherwise a page that changed just after an answer stays on screen for up to two seconds
+  // (the heartbeat skips its turn when the last question is less than a second old), and what is clicked there is lost.
+  // Nobody clicks on a hidden page: there the heartbeat is enough.
   let quietTimer = null;
-  const askWhenQuiet = () => {
+  const askWhenQuiet = (afterMs = quietMs) => {
     clearTimeout(quietTimer);
-    quietTimer = setTimeout(() => { quietTimer = null; if (!closed && !failure && !paused) ack(currentAckSequence(), recovering); }, quietMs);
+    quietTimer = setTimeout(() => {
+      quietTimer = null;
+      if (closed || failure || paused || document?.hidden) return;
+      ack(currentAckSequence(), recovering); askWhenQuiet(quietAgainMs);
+    }, afterMs);
   };
   const currentAckSequence = () => options.beforeAck ? ackableSequence : presenter.sequence;
-  const visibilityChanged=()=>{if(!document.hidden&&!paused)ack(currentAckSequence(),queuedAck?.lost??false)};
+  const visibilityChanged=()=>{if(!document.hidden&&!paused){ack(currentAckSequence(),queuedAck?.lost??false);askWhenQuiet(quietAgainMs)}};
   document?.addEventListener('visibilitychange',visibilityChanged);
   // MP-08/MP-10 (1.5): a lost base, decode failure or receive gap keeps the
   // canvas, asks for an independent frame and drops dependent frames until

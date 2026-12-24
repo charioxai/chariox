@@ -217,7 +217,7 @@ for (const end of ['click', 'drag', 'embedded']) for (const swap of ['held copy 
 
 // The same with the page copy's own renderer: a button in an embedded frame at 300,400, and a link where its place counted from
 // the frame's corner would fall on the page.
-for (const covered of [false, true]) for (const inside of [true, false]) for (const end of ['click', 'drag']) test(`MP-08/MP-10 a button held ${inside ? 'in an embedded frame of' : 'on'} the page copy ${end === 'drag' ? 'and dragged is no click' : 'is one click on it'}, ${covered ? 'under the video' : 'on the held copy'}`, async t => {
+for (const now of ['on the held copy', 'under the video', 'on a copy that failed by itself']) for (const inside of [true, false]) for (const end of ['click', 'drag']) test(`MP-08/MP-10 a button held ${inside ? 'in an embedded frame of' : 'on'} the page copy ${end === 'drag' ? 'and dragged is no click' : 'is one click on it'}, ${now}`, async t => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 800, height: 600 } })
@@ -242,15 +242,20 @@ for (const covered of [false, true]) for (const inside of [true, false]) for (co
   await page.waitForTimeout(100)
   const [x, y] = inside ? [320, 410] : [40, 30]
   await page.mouse.move(x, y); await page.mouse.down()
-  await page.evaluate(covered => {
-    const { renderer, held } = window.state, off = View.captureRecoveryTyping(renderer.frame, document.getElementById('pane'), (action, pin, at, page) => {
+  await page.evaluate(now => {
+    const { renderer, held } = window.state
+    // A copy that fails with an error of its own is closed before the view hears of it.
+    const failed = now === 'on a copy that failed by itself'
+    if (failed) renderer.close({ preserveFrame: true })
+    const off = View.captureRecoveryTyping(renderer.frame, document.getElementById('pane'), (action, pin, at, page) => {
       const place = pin?.(locator => JSON.stringify(locator))
       held.push({ kind: action.kind, at: at && [Math.round(at.x * 800), Math.round(at.y * 600)], id: place?.node_id })
     }, { page: () => 'd1', pressedAt: () => renderer.pressedAt })
     window.state.live.length = 0
-    renderer.close({ preserveFrame: true }); renderer.frame.inert = true
-    if (covered) { document.getElementById('cover').hidden = false; off() }
-  }, covered)
+    if (!failed) renderer.close({ preserveFrame: true })
+    renderer.frame.inert = true
+    if (now === 'under the video') { document.getElementById('cover').hidden = false; off() }
+  }, now)
   if (end === 'drag') await page.mouse.move(x + 200, y, { steps: 5 })
   await page.mouse.up(); await page.waitForTimeout(100)
   const { held, live } = await page.evaluate(() => ({ held: window.state.held, live: window.state.live }))
