@@ -29,10 +29,10 @@ test("row 2135 a run that stopped because its Room was ended says so and starts 
   assert.match(card("r1").textContent ?? "", /Stopped because the Room was ended\./)
   assert.doesNotMatch(card("r1").textContent ?? "", /kernel words|room_ended/)
   assert.match(card("r2").textContent ?? "", /kernel words/)
-  assert.equal(card("r2").querySelector("[data-action='run-again']"), null)
+  assert.ok(!card("r2").querySelector("[data-action='run-again']"))
   await act(async () => { again()!.click() })
   assert.deepEqual(asked, [{ InvokeWorkflowEndpoint: { session_id: "room", workflow_ref: "w1", endpoint_ref: "e1", queue_ref: "q1", prompt: "Check r1" } }])
-  assert.equal(again(), null, "one press starts one run")
+  assert.ok(!again(), "one press starts one run")
   assert.match(card("r1").textContent ?? "", /Started again\./)
 })
 
@@ -57,7 +57,7 @@ test("row 2135 a run whose input went through an entry gate or came from a publi
   ]) {
     const { card, again } = await runs(t, async () => ({}), first)
     assert.match(card("r1").textContent ?? "", /Stopped because the Room was ended\./)
-    assert.equal(again(), null, JSON.stringify(first))
+    assert.ok(!again(), JSON.stringify(first))
   }
   const without = await runs(t, async () => ({ WorkflowRunInvoked: {} }), { invocation_prompt: null, messages: [] })
   assert.ok(without.again(), "a run that never had an input starts again without one")
@@ -76,7 +76,7 @@ test("row 2135 the card follows the queued run, also after its Runs were left an
   await show([], "live")
   await show()
   assert.match(card("r1").textContent ?? "", /Waiting to start\./)
-  assert.equal(again(), null, "a run already asked for is not offered a second time")
+  assert.ok(!again(), "a run already asked for is not offered a second time")
   await show([{ ...stopped("r3"), status: "Running", queue_item_id: "q-item" }])
   assert.match(card("r1").textContent ?? "", /Started again\./)
 })
