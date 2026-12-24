@@ -435,8 +435,6 @@ impl KernelRuntimeState {
         Ok(RuntimeToolResult { ok: true, payload })
     }
 
-    /// The agent dials for the person (asked by the person or by its instructions): no confirmation step; the call
-    /// shows on every client like any call, with Hang up and Take over. Never an emergency number.
     /// The numbers saved under a name, else under a nickname or what a note calls the person, such as "my brother".
     /// `None` when the address book did not answer.
     async fn saved_numbers_for(&self, said: &str) -> Option<Vec<crate::calls::NamedNumber>> {
@@ -487,6 +485,8 @@ impl KernelRuntimeState {
         }
     }
 
+    /// The agent dials for the person (asked by the person or by its instructions): no confirmation step; the call
+    /// shows on every client like any call, with Hang up and Take over. Never an emergency number.
     async fn agent_place(
         &self,
         agent: &CallAgent,
