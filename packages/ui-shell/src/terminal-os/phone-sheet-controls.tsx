@@ -32,7 +32,8 @@ function coverBackground() {
     for (let node: HTMLElement | undefined = modalBase; node && shell && node !== shell; node = node.parentElement ?? undefined) {
       for (const sibling of node.parentElement?.children ?? []) {
         const element = sibling as HTMLElement
-        if (element === node || element.tagName === "STYLE" || element.hasAttribute("data-phone-field-dictation") || element.hasAttribute("data-phone-keyboard") || element.hasAttribute("data-notification-banner-layer") || element.contains(top)) continue
+        // An open native dialog, such as a ringing call, lies above every sheet.
+        if (element === node || element.tagName === "STYLE" || element.matches("dialog[open]") || element.hasAttribute("data-phone-field-dictation") || element.hasAttribute("data-phone-keyboard") || element.hasAttribute("data-notification-banner-layer") || element.contains(top)) continue
         next.add(element)
       }
     }
@@ -161,11 +162,16 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
     viewport?.addEventListener("resize", resize)
     viewport?.addEventListener("scroll", resize, { passive: true })
     const focus = () => (sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })
+    // A native dialog above the sheet, such as a ringing call before it is modal, keeps its focus.
+    const underDialog = (target: EventTarget | null) => {
+      const dialog = (target as Element | null)?.closest?.("dialog[open]")
+      return Boolean(dialog && !dialog.contains(sheet))
+    }
     const contain = (event: FocusEvent) => {
-      if (sheets.at(-1) === sheet && sheet.isConnected && !sheet.closest(outOfReach) && !sheet.contains(event.target as Node) && !(event.target as Element | null)?.closest?.("[data-phone-field-dictation]")) focus()
+      if (!underDialog(event.target) && sheets.at(-1) === sheet && sheet.isConnected && !sheet.closest(outOfReach) && !sheet.contains(event.target as Node) && !(event.target as Element | null)?.closest?.("[data-phone-field-dictation]")) focus()
     }
     const tab = (event: KeyboardEvent) => {
-      if (event.key !== "Tab" || sheets.at(-1) !== sheet || sheet.closest(outOfReach)) return
+      if (event.key !== "Tab" || underDialog(event.target) || sheets.at(-1) !== sheet || sheet.closest(outOfReach)) return
       const items = [...sheet.querySelectorAll<HTMLElement>(controls)].filter(item => !item.closest("[inert], [hidden]") && item.checkVisibility?.() !== false)
       const index = items.indexOf(doc.activeElement as HTMLElement)
       event.preventDefault()

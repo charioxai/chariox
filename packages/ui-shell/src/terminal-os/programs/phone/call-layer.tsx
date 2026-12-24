@@ -4,10 +4,12 @@ import { memo, useLayoutEffect, useRef, useState, type ComponentProps, type Reac
 import { createPortal } from "react-dom"
 
 import { useOnGlass } from "../../glass-mark.js"
+import { openCallScreen, openRingingScreen } from "./open-call-screen.js"
 
 // A window's z-index cannot rise above a modal. Use the browser top layer and release it
 // before unmount so the browser can restore focus to the interrupted window.
-export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog">) {
+// A `ringing` screen is drawn before it becomes modal.
+export const CallScreen = memo(function CallScreen({ ringing = false, ...props }: ComponentProps<"dialog"> & { readonly ringing?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null)
   useOnGlass("call")
   useLayoutEffect(() => {
@@ -34,7 +36,7 @@ export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog
       if (!dialog.ownerDocument.hidden) fit()
     }
     fit()
-    dialog.showModal()
+    const close = ringing ? openRingingScreen(dialog) : openCallScreen(dialog)
     // Focus the call itself: one Enter or Space on the first button would decline or end it.
     if (dialog.matches("[data-incoming-call-fullscreen], [data-agent-call-fullscreen]")) dialog.focus({ preventScroll: true })
     viewport?.addEventListener("resize", fit)
@@ -44,7 +46,7 @@ export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog
       viewport?.removeEventListener("resize", fit)
       viewport?.removeEventListener("scroll", fit)
       dialog.ownerDocument.removeEventListener("visibilitychange", onVisibilityChange)
-      dialog.close()
+      close()
     }
   }, [])
   return <dialog tabIndex={-1} {...props} ref={ref} className={`call-layer ${props.className ?? ""}`} onCancel={event => event.preventDefault()} />
