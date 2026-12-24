@@ -1099,7 +1099,13 @@ struct AgentVoiceSink {
     line: Arc<dyn CallAudioSink>,
     person: Option<Arc<dyn CallAudioSink>>,
     muted: Arc<AtomicBool>,
+    /// The caller's side refused the agent's sound: the call's voice ends, and the transcript says why.
+    line_lost: Arc<AtomicBool>,
 }
+
+/// What the person and the agent read when the caller could no longer hear the agent.
+const LINE_LOST_NOTE: &str =
+    "The phone's sound output stopped working, so the caller could no longer hear the agent.";
 
 impl CallAudioSink for AgentVoiceSink {
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
@@ -1107,6 +1113,9 @@ impl CallAudioSink for AgentVoiceSink {
             Ok(())
         } else {
             let written = self.line.write_16khz_pcm(pcm_16khz_s16le);
+            if written.is_err() {
+                self.line_lost.store(true, Ordering::Release);
+            }
             // Muted meanwhile: these words may have reached the line after it was silenced.
             if self.muted.load(Ordering::Acquire) {
                 let _ = self.line.stop_playback();
@@ -1221,11 +1230,18 @@ pub fn start_voice(
                 tts,
                 ..
             } = parts;
+            let line_lost = Arc::new(AtomicBool::new(false));
             let sink: Arc<dyn CallAudioSink> = Arc::new(AgentVoiceSink {
                 line: sink,
                 person,
                 muted: Arc::clone(&conversation.muted),
+                line_lost: Arc::clone(&line_lost),
             });
+            let say_when_lost = |conversation: &AgentConversation| {
+                if line_lost.load(Ordering::Acquire) {
+                    conversation.note(LINE_LOST_NOTE);
+                }
+            };
             conversation.attach_sink(Some(Arc::clone(&sink)));
             let (capture, greeting) = match engine {
                 CallVoiceEngine::Cascade => (capture, Some(greeting)),
@@ -1241,6 +1257,7 @@ pub fn start_voice(
                         deadline,
                     )) {
                         LiveEnd::Ended => {
+                            say_when_lost(&conversation);
                             conversation.attach_sink(None);
                             conversation.lock().agent_speaking = false;
                             conversation.changed.notify_waiters();
@@ -1301,6 +1318,7 @@ pub fn start_voice(
                     serde_json::json!({ "call_id": conversation.call_id, "error": error.to_string() }),
                 );
             }
+            say_when_lost(&conversation);
             conversation.attach_sink(None);
             conversation.lock().agent_speaking = false;
             conversation.changed.notify_waiters();

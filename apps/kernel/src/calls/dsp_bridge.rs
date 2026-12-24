@@ -306,7 +306,8 @@ impl DspCallBridge {
         let wanted = MixerValues::from([(off.clone(), OFF.into()), (on.clone(), ON.into())]);
         let routed = self.speaker_profile.call_sink(speaker).and_then(|sink| {
             self.route_call_sound(Some(&sink), &wanted)?;
-            self.players.streams_into_sink(&person.handle, sink)
+            self.players
+                .streams_into_sink(&person.handle, sink, self.speaker_profile.pactl())
         });
         match routed {
             Ok(streams) => person.sink.resume(streams),

@@ -745,6 +745,56 @@ async fn a_broken_voice_ends_the_agents_call() {
         .await;
 }
 
+/// The caller's side of the line whose sound output stops working after a while.
+struct LostLine {
+    left: std::sync::atomic::AtomicUsize,
+}
+
+impl CallAudioSink for LostLine {
+    fn write_16khz_pcm(&self, _pcm: &[u8]) -> Result<(), crate::DaemonError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self
+            .left
+            .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+        {
+            return Ok(());
+        }
+        Err(super::refuse(
+            "calls_audio_playback_failed",
+            "The phone's sound output stopped working.",
+            true,
+        ))
+    }
+
+    fn stop_playback(&self) -> Result<(), crate::DaemonError> {
+        Ok(())
+    }
+}
+
+/// Row 2237: the caller can no longer hear the agent. The call does not go on in silence: it ends, and the person and
+/// the agent read why.
+#[tokio::test]
+async fn row_2237_a_lost_sound_output_ends_the_agents_call_and_says_why() {
+    let phone = Phone::new("calls-agent-line-lost").await;
+    phone.voice.set_sink_override(Arc::new(LostLine {
+        left: std::sync::atomic::AtomicUsize::new(3),
+    }));
+    let (call_id, modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+
+    phone
+        .assert_voice_stopped(&call_id, &modem_call, &conversation)
+        .await;
+    let said = conversation
+        .lines_after(0)
+        .into_iter()
+        .filter(|line| line.text.contains("could no longer hear the agent"))
+        .count();
+    assert_eq!(said, 1, "once, in the transcript both read");
+}
+
 #[tokio::test]
 async fn the_calls_time_limit_ends_the_agents_call() {
     let phone = Phone::new("calls-agent-time-limit").await;
