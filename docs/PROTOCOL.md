@@ -9513,6 +9513,9 @@ while its attention is open. `WorkflowFailureKind::StepNeedsHelp` (`step_needs_h
 ends a step whose agent could not go on: its task blocked, or it asked for a
 permission, an answer or the browser. A workflow run never raises a card or a Blocked
 row; the provider is refused at once and the run says why.
+A failure event of a run that stopped because its Room was ended carries
+`cause: "room_ended"` (local 1094); every other stop omits the field. Read it instead of
+the message, which is a sentence for people and may change.
 
 `SetWorkflowResponsible{session_id, workflow_ref, responsible}` answers
 `WorkflowResponsibleSet{workflow, session}`; the person may always set, an agent may
