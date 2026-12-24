@@ -511,6 +511,8 @@ pub(crate) fn restore_local_docker_slice_backup(
     mut reconcile_acknowledgement: impl FnMut(&SliceBackupRestoreTransactionRecord),
 ) -> Result<SliceSavedStateRecord, DaemonError> {
     validate_local_docker_slice_backup_with_fallbacks(record, backup, other_backups)?;
+    // Refused here, the slice is still untouched and needs no rollback.
+    super::ensure_local_docker_slice_ports_available(record)?;
 
     let rollback_name = format!("restore-rollback-{:016x}", rand::random::<u64>());
     let rollback = create_local_docker_slice_backup(record, options, Some(&rollback_name))?;
@@ -682,7 +684,7 @@ pub(super) fn restore_local_docker_slice_backup_with_rollback<T>(
                 Err(rollback_error) => Err(DaemonError::LocalTransport {
                     operation: "slice.backup.restore",
                     message: format!(
-                        "backup restore failed: {error}; automatic rollback also failed: {rollback_error}; rollback artifacts remain in `{}`",
+                        "backup restore failed: {error}; automatic rollback also failed: {rollback_error}; start the slice to try the rollback again; rollback artifacts remain in `{}`",
                         rollback.manifest_path
                     ),
                 }),
@@ -739,9 +741,7 @@ pub(super) fn recovered_rollback_generation(
         size_bytes: rollback.size_bytes,
         last_operation: Some("backup.restore.rolled_back".to_string()),
         last_operation_status: Some(crate::slice::SliceOperationStatus::Failed),
-        last_error: Some(
-            "interrupted backup restore rolled back during kernel startup".to_string(),
-        ),
+        last_error: Some("interrupted backup restore rolled back".to_string()),
     };
     write_state_manifest(&manifest, &state)?;
     Ok(LocalDockerSavedStateGeneration {

@@ -443,6 +443,11 @@ pub fn run_local_docker_slice_action(
         }
         return Ok(());
     }
+    // A restore starts the container for a moment. Name a taken port instead
+    // of the script's log; asking only now never refuses a possible rollback.
+    if action == LocalDockerSliceAction::RestoreState {
+        ensure_local_docker_slice_ports_available(record)?;
+    }
     Err(DaemonError::LocalTransport {
         operation: "slice.local_docker",
         message: format!(
