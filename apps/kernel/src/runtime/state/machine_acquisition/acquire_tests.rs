@@ -2217,6 +2217,35 @@ async fn an_unknown_login_is_refused_with_the_names_that_exist() {
     assert!(service.acquires.lock().unwrap().is_empty());
 }
 
+/// Rows 1868 and 1596: a normal Claude sign-in exists on this kernel, so the refusal says what it lacks
+/// instead of calling it unknown.
+#[tokio::test]
+async fn a_normal_claude_sign_in_is_refused_with_what_it_needs() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, _token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profiles = state.provider_account_profile_registry();
+    let plain = profiles.create_managed(owner, "claude", "Plain").unwrap();
+    crate::test_support::authenticate_provider_account(
+        profiles,
+        owner,
+        "claude",
+        &plain.profile_id,
+    )
+    .unwrap();
+    let error = acquisition(&state, rent_naming("r1", "claude", "Plain"), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!("claude/{}", plain.profile_id)),
+        "{error}"
+    );
+    assert!(error.contains("Create a Claude setup token"), "{error}");
+    assert!(!error.contains("no signed-in login"), "{error}");
+    assert!(service.acquires.lock().unwrap().is_empty());
+}
+
 /// The names a person sees order the login too: `default` and the account's label.
 #[tokio::test]
 async fn a_login_is_named_by_default_or_by_its_label() {
