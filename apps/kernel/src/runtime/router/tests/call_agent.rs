@@ -3277,23 +3277,26 @@ fn a_locked_phone_gets_the_request_to_take_over_without_its_reason_and_can_answe
     // Another decision waits for the person at the same time.
     let _other = rig
         .harness
-        .block_on_test_task(state.create_kernel_operation_interaction(
-            crate::runtime::state::InteractionSurface::named("vault_unlock"),
-            crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE,
-            crate::session::DEFAULT_LOCAL_USER_ID,
-            RuntimeInteraction::for_kernel_operation(
-                "vault-unlock-2279",
-                "test:2279",
-                "PRIVATE_TITLE_2279",
-                "PRIVATE_MESSAGE_2279",
-                vec![crate::session::RuntimeInteractionChoice::new(
-                    "take_over",
-                    "Allow",
-                    "take_over",
-                    None,
-                )],
+        .block_on_test_task(
+            state.create_kernel_operation_interaction(
+                crate::runtime::state::InteractionSurface::named("provider_native_permission"),
+                crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                RuntimeInteraction::for_kernel_operation(
+                    "access-2279",
+                    "access-grant:access-2279",
+                    "PRIVATE_TITLE_2279",
+                    "PRIVATE_MESSAGE_2279",
+                    vec![crate::session::RuntimeInteractionChoice::new(
+                        "take_over",
+                        "Allow",
+                        "take_over",
+                        None,
+                    )],
+                )
+                .with_timeout_sec(3_600),
             ),
-        ))
+        )
         .expect("the other card");
     lock(crate::local::LockCommand::SetPin {
         current_pin: None,
@@ -3308,7 +3311,7 @@ fn a_locked_phone_gets_the_request_to_take_over_without_its_reason_and_can_answe
     let (_, open) = rig.card("call_hand_over").unwrap();
     assert_eq!(open.id(), card_id);
     assert!(open.message().contains("reached its usage limit until"));
-    assert!(rig.card("vault_unlock").is_some());
+    assert!(rig.card("provider_native_permission").is_some());
 
     let LocalDaemonResponse::PersonInbox { cards, .. } =
         crate::runtime::person_inbox::locked_call_inbox_response(&state, &phone_screen)
@@ -3332,7 +3335,7 @@ fn a_locked_phone_gets_the_request_to_take_over_without_its_reason_and_can_answe
     let choices: Vec<_> = interaction.choices().iter().map(|c| c.id()).collect();
     assert_eq!(choices, ["take_over", "decline"]);
 
-    assert!(refused(answer("vault-unlock-2279", "take_over", None)));
+    assert!(refused(answer("access-2279", "take_over", None)));
     assert!(refused(answer(&card_id, "take_over", Some("words"))));
     assert!(refused(answer(&card_id, "answer", None)));
     answer(&card_id, "take_over", None).expect("the locked phone's own answer");
@@ -3341,7 +3344,10 @@ fn a_locked_phone_gets_the_request_to_take_over_without_its_reason_and_can_answe
             .iter()
             .any(|call| call.call_id == call_id && call.handler == CallHandler::Person)
     });
-    assert!(rig.card("vault_unlock").is_some(), "still waits");
+    assert!(
+        rig.card("provider_native_permission").is_some(),
+        "still waits"
+    );
 }
 
 #[test]

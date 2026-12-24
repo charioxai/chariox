@@ -2579,14 +2579,16 @@ test("active Agent Call row-2 Take over and Hang up buttons lock to identical 68
   // Take over must explicitly lock height + min-height to calc(68 * var(--px)), matching red Hang up.
   assert.match(
     css,
-    /\.terminal-os \.shell :is\(\.phone-incall,\s*\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-inverted\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
+    /\.terminal-os :is\(\.shell \.phone-incall, \.call-layer \.phone-incall, \.shell \[data-agent-call-fullscreen\], \.call-layer\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-inverted\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
     "Take over sets explicit 68px height + min-height matching red Hang up at container-scoped specificity",
   )
   assert.match(
     css,
-    /\.terminal-os \.shell :is\(\.phone-incall,\s*\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-danger\[data-solid=true\]\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
+    /\.terminal-os :is\(\.shell \.phone-incall, \.call-layer \.phone-incall, \.shell \[data-agent-call-fullscreen\], \.call-layer\[data-agent-call-fullscreen\]\) \.phone-conversation-actions\s*>\s*button\.button-danger\[data-solid=true\]\s*\{[^}]*height:\s*calc\(68 \* var\(--px\)\);[^}]*min-height:\s*calc\(68 \* var\(--px\)\);/,
     "Hang up sets matching 68px height + min-height at container-scoped specificity",
   )
+  // Row 2279: the two answers of the agent's request to take over are as large as Mute and Speaker below them.
+  assert.match(css, /dialog\.call-layer \.center-card-actions > button \{[^}]*height: auto; min-height: calc\(var\(--px\) \* 48\);/)
 })
 
 test("reconnecting call banners render a quiet Reconnecting badge and disable call actions across full-screen, desktop agent, remote audio, and person call banners", async t => {
