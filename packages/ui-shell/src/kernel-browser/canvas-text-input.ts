@@ -46,9 +46,23 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   const text = (value: string | null) => { if (value && value.length <= 16384) send({kind:"text",text:value}) }
   const letter = (value: string, shift?: boolean) => letterKeys ? browserLetterKey(value, shift) : null
   const typed = (value: string) => { for (const point of value) { const press = letter(point); if (press) send(press); else text(point) } }
+  // macOS offers a held key's other letters (é for e) and replaces the letter before the caret with the chosen one: the sink
+  // keeps the last letter it sent for that, and nothing else.
+  const mac = MAC_PLATFORM.test(canvas.ownerDocument.defaultView?.navigator.platform ?? "")
+  let last = ""
+  const keep = (value = "") => { last = value; sink.value = value }
+  const replaceLast = () => { if (last) send({ kind: "key", key: "Backspace" }) }
   let committed = "", commitTimer: ReturnType<typeof setTimeout> | undefined
-  const commit = () => { clearTimeout(commitTimer); const value = committed; committed = ""; if (value && ownsFocus()) text(value) }
-  const focus = () => { sink.value = ""; sink.focus({preventScroll:true}) }
+  let committedReplaces = false
+  const commit = () => {
+    clearTimeout(commitTimer)
+    const value = committed, replaces = committedReplaces; committed = ""; committedReplaces = false
+    if (value && ownsFocus()) { if (replaces) replaceLast(); text(value) }
+    if (value) keep()
+  }
+  const focus = () => { keep(); sink.focus({preventScroll:true}) }
+  /** What is composed took the place of the letter kept in the sink. */
+  const replacing = () => !!last && !sink.value.startsWith(last)
   const leavesPage = pageKeyExit()
   const keydown = (event: KeyboardEvent) => {
     if (!admitted(event)) return
@@ -61,7 +75,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key === "v" || event.key === "V")) return
     if (composing && event.key === "Enter") {
       // Enter commits the native IME candidate, without also submitting the page.
-      event.preventDefault(); composing = false; text(composition); composition = ""; sink.value = ""; return
+      event.preventDefault(); composing = false; if (replacing()) replaceLast(); text(composition); composition = ""; keep(); return
     }
     unnamed = event.key === "Unidentified" || event.keyCode === 229
     if (event.isComposing || composing || event.key === "Process" || event.keyCode === 229) return
@@ -74,24 +88,29 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
       ? browserKeyInput(key, modifiers)
       : browserKeyInput(key === "Tab" && event.shiftKey ? "Shift+Tab" : key)
     const press = input?.kind === "text" ? letter(key, event.shiftKey) : input
+    // While macOS shows those letters it types no repeats: only a repeat that it does type goes out (beforeinput).
+    if (mac && event.repeat && input?.kind === "text" && press) { unnamed = true; return }
     if (press?.kind === "key") { event.preventDefault(); send(press) }
+    if (event.key.length === 1 || press) keep(mac && input?.kind === "text" && press ? key : "")
   }
   const beforeinput = (event: InputEvent) => {
     commit()
     if (!admitted(event) || composing || event.isComposing) return
     if (event.inputType.startsWith("insert") && event.data !== null) {
       event.preventDefault()
+      if (last && sink.selectionStart === 0 && sink.selectionEnd === last.length) replaceLast()
       // A phone's own keyboard names no key for a letter it does not compose: the letter comes only here.
       const press = unnamed && event.inputType === "insertText" ? letter(event.data) : null
       if (press) send(press); else text(event.data)
+      keep(mac && press ? event.data : "")
     }
     else if (event.inputType === "deleteContentBackward" || event.inputType === "deleteContentForward") {
-      event.preventDefault(); send({kind:"key",key:event.inputType === "deleteContentBackward" ? "Backspace" : "Delete"})
+      event.preventDefault(); keep(); send({kind:"key",key:event.inputType === "deleteContentBackward" ? "Backspace" : "Delete"})
     }
   }
   const input = (event: Event) => {
     if (!admitted(event) || composing) return
-    text(sink.value); sink.value = ""
+    text(sink.value.startsWith(last) ? sink.value.slice(last.length) : sink.value); keep()
   }
   const start = (event: CompositionEvent) => { commit(); if (admitted(event)) {composing = true;composition = ""} }
   const update = (event: CompositionEvent) => { if (admitted(event) && composing && event.data.length <= 16384) composition = event.data }
@@ -100,26 +119,26 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     // Chrome does not mark the end of a composition as trusted when the input method commits it (é, 東京), nor when leaving
     // the page breaks it off. Only trusted events come this far, so what was composed last is what the person typed; it goes
     // out unless the focus leaves in the same moment.
+    const own = event.isTrusted || event.data === composition, replaced = own && replacing()
+    composing = false; composition = ""
     if (!event.isTrusted) {
-      if (event.data !== composition) return
-      composing = false; composition = ""; sink.value = ""
-      committed = event.data; commitTimer = setTimeout(commit, 0)
+      if (own) { committed = event.data; committedReplaces = replaced; commitTimer = setTimeout(commit, 0) }
+      if (!replaced) keep()
       return
     }
-    const stillFocused = ownsFocus()
-    composing = false; composition = ""; sink.value = ""
-    if (stillFocused) text(event.data)
+    if (ownsFocus()) { if (replaced) replaceLast(); text(event.data) }
+    keep()
   }
   const onSinkBlur = () => {
     if (!ownsFocus()) { committed = ""; clearTimeout(commitTimer) }
-    if (!composing || ownsFocus()) return
-    composing = false; composition = ""; sink.value = ""
+    if (ownsFocus()) return
+    composing = false; composition = ""; keep()
   }
   const paste = (event: ClipboardEvent) => {
     commit()
     if (!admitted(event) || composing) return
     event.preventDefault(); text(event.clipboardData?.getData("text/plain") ?? null)
-    sink.value = ""
+    keep()
   }
   const listeners: ReadonlyArray<readonly [string, EventListener]> = [
     ["keydown", keydown as EventListener],

@@ -2529,7 +2529,7 @@ export class BrowserMirror2Renderer {
     })
     on('scroll', this.scrolled)
     // An on-screen keyboard may report Shift while it only capitalises the next letter: there Shift+Enter needs a Shift key press.
-    let shiftPressed = false
+    let shiftPressed = false, repeated: ReturnType<typeof keyAction> = null
     on('keyup', event => { if ((event as KeyboardEvent).key === 'Shift') shiftPressed = false })
     on('keydown', event => {
       const { key, shiftKey, ctrlKey, metaKey, altKey, isComposing, keyCode } = event as KeyboardEvent
@@ -2539,6 +2539,7 @@ export class BrowserMirror2Renderer {
       }
       // Keys while composing belong to the viewer's IME (candidates, confirmation); its range is
       // not the kernel's either. The committed text travels on compositionend.
+      repeated = null
       if (isComposing || keyCode === 229) return
       this.clearSelectAllContextMenuSuppression()
       if (isPaneKey(event as KeyboardEvent)) { event.preventDefault(); leavePageByPaneKey(this.frame); return }
@@ -2577,6 +2578,8 @@ export class BrowserMirror2Renderer {
       // handlers (including deferred search widgets) run before insertion.
       // Paste and IME keep beforeinput/composition's committed text path.
       const action = keyAction(key, shiftKey && (key !== 'Enter' || shiftPressed || !touchFirst()))
+      // While macOS offers a held key's other letters (é for e) it types no repeats: only one that it does type goes out (beforeinput).
+      if (action?.kind === 'key' && (event as KeyboardEvent).repeat && [...key].length === 1 && key !== ' ' && (isTextRangeField(active) || isEditableElement(active)) && /Mac/.test(navigator.platform)) { repeated = action; return }
       if (action) {
         event.preventDefault()
         // Any forwarded key may scroll the kernel's page (Space, arrows, a focus jump): the kernel owns scroll from here.
@@ -2615,6 +2618,10 @@ export class BrowserMirror2Renderer {
       if (input.inputType === 'insertLineBreak' || input.inputType === 'insertParagraph') { this.flushRangeSync(); this.syncRange(); this.syncSelection(doc); this.rangeHold = null; this.supersedeLocalEcho(); this.enqueue({ kind: 'key', key: 'Enter' }); return }
       const data = input.data ?? (input.inputType.startsWith('insertFromPaste') || input.inputType === 'insertFromDrop' ? input.dataTransfer?.getData('text/plain') : null)
       if (data === composed || !data) return
+      if (repeated?.kind === 'key' && input.inputType === 'insertText' && data === repeated.key) {
+        this.handoffScrollToKernel(); this.rangeHold = null
+        this.enqueue(repeated, this.applyLocalEcho(this.active(), repeated)); return
+      }
       this.flushRangeSync(); this.syncRange(); this.syncSelection(doc); this.rangeHold = null
       const chunks = this.textChunks(data)
       const echoed = chunks.length ? this.applyLocalTextEcho(this.active(), data, chunks.length) : undefined
