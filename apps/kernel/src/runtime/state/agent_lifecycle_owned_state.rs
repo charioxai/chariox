@@ -5,6 +5,7 @@ impl KernelRuntimeOwnedState {
         &self,
         mut request: crate::agent::CreateAgentRequest,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        request.works_for_a_guest |= self.is_started_for_a_guest(&request);
         crate::runtime::agent_account_admission::resolve_spawn_account(
             &self.config_projection.snapshot(),
             &self.provider_account_profiles,
@@ -96,6 +97,7 @@ impl KernelRuntimeOwnedState {
         mut requests: Vec<crate::agent::CreateAgentRequest>,
     ) -> Result<Vec<crate::agent::AgentInstance>, DaemonError> {
         for request in &mut requests {
+            request.works_for_a_guest |= self.is_started_for_a_guest(request);
             crate::runtime::agent_account_admission::resolve_spawn_account(
                 &self.config_projection.snapshot(),
                 &self.provider_account_profiles,

@@ -6503,7 +6503,7 @@ async fn row_1936_a_message_sent_from_a_turn_a_guest_wrote_in_counts_as_the_gues
 }
 
 /// Decision 221: an agent started in a turn that a guest wrote in is the guest's for its whole life, and so is one that it
-/// starts itself. The person's own agents start agents of the person.
+/// starts itself or several at once. The person's own agents start agents of the person.
 #[tokio::test]
 async fn row_1936_an_agent_started_in_a_guests_turn_stays_the_guests() {
     for guest in [false, true] {
@@ -6520,13 +6520,23 @@ async fn row_1936_an_agent_started_in_a_guests_turn_stays_the_guests() {
             f.runtime.spawn_agent(request).await.unwrap()
         };
         let started = start(&f.agent).await;
+        let batch = || {
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
+                .with_parent_agent_id(&f.agent)
+        };
+        let user = crate::session::DEFAULT_LOCAL_USER_ID;
+        let together = f
+            .runtime
+            .spawn_agents(vec![batch(), batch()], user, &[None, None])
+            .await
+            .unwrap();
         f.runtime
             .owned
             .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
             .unwrap();
         let next = start(started.id()).await;
         let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
-        for agent in [&started, &next] {
+        for agent in [&started, &next].into_iter().chain(&together) {
             assert_eq!(
                 f.runtime.sends_for_a_guest(&session, agent),
                 guest,
