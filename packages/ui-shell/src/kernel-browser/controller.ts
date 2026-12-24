@@ -243,6 +243,8 @@ export class KernelBrowserController {
   private tabsSeen = false
   /** The last state read was answered "stopped": the browser may hold Tabs it restores once started. */
   private browserStopped = false
+  /** Why this machine cannot start its browser, until it does: the empty window says it, also where failures are only logged. */
+  cannotStart: string | null = null
   /** Tabs being closed: hidden from the strip while the neighbour takes over the view. */
   closing = new Set<string>()
   private revision = 0
@@ -591,7 +593,7 @@ export class KernelBrowserController {
       this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null
       this.releaseUnusedSubscription(this.current)
       this.clearPageCaches()
-      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.forgetKernelProcess(); this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
+      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.forgetKernelProcess(); this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
     }
     this.startRecovery()
   }
@@ -848,6 +850,7 @@ export class KernelBrowserController {
       this.targetDisconnected = false
       this.stateLoaded = true; this.browserStopped = false; this.stateApplied = issued; this.readFailures = 0; this.nextReadAt = 0
       if (this.stoppedNotice) { this.stoppedNotice = false; this.error = null }
+      if (this.cannotStart) this.cannotStart = this.error = null // it runs now, whoever started it
       const selected = this.tabs.find(tab => tab.tab_id === this.current?.tab.tab_id)
       const retired = !!this.current && (changedGeneration || !selected)
       // A popup closing hands the view back to the page that opened it, not to whatever Tab the browser makes active.
@@ -1047,7 +1050,7 @@ export class KernelBrowserController {
   /** A fresh, empty browser shows the home page once, like a new browser window. */
   /** The person asked again after the browser failed to open. */
   async retry(): Promise<void> {
-    this.readFailures = 0; this.nextReadAt = 0; this.error = null; this.homeOpened = false; this.homeRetry = false; this.publish()
+    this.readFailures = 0; this.nextReadAt = 0; this.cannotStart = this.error = null; this.homeOpened = false; this.homeRetry = false; this.publish()
     await this.refreshWindowAccess()
     await this.openHome()
   }
@@ -1080,10 +1083,11 @@ export class KernelBrowserController {
     if (!client) return "unsettled"
     try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) } catch (error) {
       // Row 2089: a machine that cannot start its browser says why; a lost connection is only tried again.
-      if (current() && browserCannotStart(browserFailureReason(error))) { this.error = this.failureMessage(error, "The browser didn't open. Try again."); this.publish() }
+      const why = browserCannotStart(browserFailureReason(error))
+      if (why && current()) { this.cannotStart = this.error = why; this.publish() }
       return "unsettled"
     }
-    if (current()) this.error = null
+    if (current() && this.cannotStart) this.cannotStart = this.error = null
     const startedAfter = this.accessIssued
     for (let wait = 0; wait < 20 && this.stateApplied <= startedAfter; wait++) {
       if (!current()) return "unsettled"

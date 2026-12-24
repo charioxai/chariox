@@ -341,7 +341,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const layers = suspendSurfaces ? [] : [...front, ...background].sort((a, b) => (a.attachmentRevision ?? 0) - (b.attachmentRevision ?? 0))
   // A fresh browser's first open (cold Chrome on a new machine takes seconds) shows the home
   // Tab opening, never an empty strip over a blank page (BROWSER-UX-01).
-  const waiting = !current && !controller.error && (controller.busy || !controller.stateLoaded || !controller.homeOpened)
+  const waiting = !current && !controller.error && !controller.cannotStart && (controller.busy || !controller.stateLoaded || !controller.homeOpened)
   // A browser that cannot start would otherwise keep the pane "opening" for ever: the wait is bounded, then Try again.
   // The bound counts the time the pane is open; mounted closed, it neither runs nor keeps an expired state.
   const [gaveUp, setGaveUp] = useState(false), [attempt, setAttempt] = useState(0)
@@ -552,7 +552,8 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
       </div>
       {opening && !layers.length ? <NewestPicture>{<BrowserPagePlaceholder role="status">Opening the home page…</BrowserPagePlaceholder>}</NewestPicture> : null}
       {!current && !opening && !layers.length ? <BrowserPagePlaceholder className="kernel-browser-empty">
-        {controller.failed || gaveUp || !!controller.error
+        {embedded && controller.cannotStart ? <p className="kernel-browser-empty-reason" role="alert">{controller.cannotStart}</p> : null}
+        {controller.failed || gaveUp || !!controller.error || !!controller.cannotStart
           ? <button type="button" className="kernel-browser-new-tab" aria-label="Try again" title="Try again" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); void controller.retry() }}>↻</button>
           : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy} onClick={() => { void controller.open() }}>+</button>}
       </BrowserPagePlaceholder> : null}

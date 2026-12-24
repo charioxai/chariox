@@ -27,7 +27,7 @@ test("row 2089: the first open names the program the machine's browser needs, an
   const { controller, repair } = machine(failure(missing))
   await controller.refreshWindowAccess(true)
   await controller.openHome()
-  assert.match(controller.error ?? "", /because the program pivot_root is missing on this machine \(package util-linux, on Ubuntu 26\.04 util-linux-extra\)/)
+  assert.match(controller.error ?? "", /^The browser cannot start because the program pivot_root is missing on this machine\. Install the package that has it: util-linux, on Ubuntu 26\.04 util-linux-extra\.$/)
   assert.doesNotMatch(controller.error ?? "", /MP-|kernel_browser|transport/)
   // the reads that follow keep the sentence while nothing changed
   await controller.refreshWindowAccess(true)

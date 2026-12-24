@@ -92,7 +92,8 @@ export const screenshotStyles = `
 .kernel-browser-page-surface { position: absolute; inset: 0; overflow: hidden; background: var(--paper); }
 .kernel-browser-page-placeholder { position: absolute; inset: 0; z-index: var(--z-raised); display: grid; place-items: center; background: var(--paper); color: var(--muted); pointer-events: none; }
 .kernel-browser-page-picture { position: absolute; inset: 0; z-index: var(--z-raised); display: block; width: 100%; height: 100%; pointer-events: none; user-select: none; }
-.kernel-browser-empty { pointer-events: auto; }
+.kernel-browser-empty { pointer-events: auto; align-content: center; gap: calc(var(--px) * 12); }
+.kernel-browser-empty-reason { max-width: 44ch; margin: 0; padding: 0 calc(var(--px) * 16); color: var(--ink); font-size: var(--ui-text); text-align: center; overflow-wrap: anywhere; }
 .kernel-browser-empty .kernel-browser-new-tab { width: calc(var(--px) * 56); height: calc(var(--px) * 56); margin: 0; font-size: var(--ui-text); }
 .kernel-browser-page-inputs, .kernel-browser-page-pointer { position: absolute; inset: 0; transform: var(--page-zoom, none); transform-origin: 0 0; }
 .kernel-browser-page-pointer { z-index: calc(var(--z-raised) + 3); pointer-events: none; }
