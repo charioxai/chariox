@@ -14,6 +14,9 @@ use crate::error::DaemonError;
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 
 const PACTL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A stream the sound server closes for a new route can hold it for the sound driver's own 5 s, and a route closes two
+/// (row 2238).
+pub(super) const ROUTE_TIMEOUT: Duration = Duration::from_secs(12);
 /// The agent's words wait for this answer.
 const VOLUME_TIMEOUT: Duration = Duration::from_secs(1);
 const VERIFY_ATTEMPTS: usize = 20;
@@ -93,7 +96,8 @@ impl SpeakerProfileSwitcher {
                 true,
             )
         })?;
-        self.run_pactl(
+        self.run_pactl_within(
+            ROUTE_TIMEOUT,
             &["set-card-profile", &route.card_name, route.profile(speaker)],
             route_label(speaker),
             "calls_audio_speaker_refused",
@@ -201,7 +205,8 @@ impl SpeakerProfileSwitcher {
     }
 
     fn list_cards(&self) -> Result<Vec<AudioCard>, DaemonError> {
-        let stdout = self.run_pactl(
+        let stdout = self.run_pactl_within(
+            ROUTE_TIMEOUT,
             &["list", "cards"],
             "card profile inspection",
             "calls_audio_speaker_refused",
@@ -210,7 +215,8 @@ impl SpeakerProfileSwitcher {
     }
 
     fn endpoints(&self, kind: &str) -> Result<Vec<String>, DaemonError> {
-        let stdout = self.run_pactl(
+        let stdout = self.run_pactl_within(
+            ROUTE_TIMEOUT,
             &["list", kind, "short"],
             "audio route inspection",
             "calls_audio_speaker_refused",
@@ -331,17 +337,25 @@ impl SpeakerProfileSwitcher {
         describe: &str,
         code: &'static str,
     ) -> Result<String, DaemonError> {
+        self.run_pactl_within(PACTL_TIMEOUT, args, describe, code)
+    }
+
+    fn run_pactl_within(
+        &self,
+        limit: Duration,
+        args: &[&str],
+        describe: &str,
+        code: &'static str,
+    ) -> Result<String, DaemonError> {
         let mut command = crate::process_spawn::command(&self.pactl);
         command.args(args).env("LC_ALL", "C");
-        let output = command
-            .output_with_deadline(PACTL_TIMEOUT)
-            .map_err(|error| {
-                super::refuse(
-                    code,
-                    format!("pactl could not perform {describe}: {error}."),
-                    true,
-                )
-            })?;
+        let output = command.output_with_deadline(limit).map_err(|error| {
+            super::refuse(
+                code,
+                format!("pactl could not perform {describe}: {error}."),
+                true,
+            )
+        })?;
         if !output.status.success() {
             return Err(super::refuse(
                 code,
