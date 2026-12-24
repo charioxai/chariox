@@ -6,11 +6,8 @@ export const savingStoppedCode = "saving_stopped"
 /** Said beside each refusal: the machine's one notice explains the state and what to do. */
 export const savingStoppedAdvice = "Its notice in the Notification center says what to do now."
 
-/** What the machine's own notice says of the state: `restart` only when the kernel knows that a restart clears it; null for any other card. */
-export function savingStoppedNotice(cardId: string): "restart" | "standing" | null {
-  const state = /^kernel-presence:.*:(saving_stopped(?:_restart)?):\d+$/.exec(cardId)?.[1]
-  return state === undefined ? null : state === "saving_stopped_restart" ? "restart" : "standing"
-}
+/** Whether an Inbox card is the machine's own notice of that state. */
+export const savingStoppedNotice = (cardId: string): boolean => /^kernel-presence:.*:saving_stopped:\d+$/.test(cardId)
 
 /** Whether the machine refused because it can no longer save: an error with the code, or the text the client made of it. */
 export function savingStopped(failure: unknown): boolean {

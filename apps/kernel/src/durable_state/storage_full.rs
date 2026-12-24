@@ -206,11 +206,6 @@ impl DurableKernelStateStore {
     pub(crate) fn writer_condition(&self) -> DurableWriterCondition {
         self.writer.health.condition()
     }
-    /// Whether a restart of this kernel clears what stopped its writer. Only then may anything offer
-    /// a restart. No cause is known to be cleared that way yet.
-    pub(crate) fn restart_clears_stop(&self) -> bool {
-        false
-    }
     pub(crate) fn take_writer_condition_change(&self) -> Option<DurableWriterCondition> {
         self.writer.health.take_condition_change()
     }

@@ -11,8 +11,6 @@ use std::sync::{Mutex, PoisonError};
 #[derive(Debug, Clone, Copy)]
 struct Raised {
     since_ms: u64,
-    /// The kernel knows that a restart clears the stop: only then the card offers one.
-    restart_clears: bool,
     seen_at_ms: Option<u64>,
 }
 
@@ -20,24 +18,14 @@ struct Raised {
 #[derive(Debug, Default)]
 pub(crate) struct SavingStoppedCard(Mutex<Option<Raised>>);
 
-/// The clients tell the two cards apart by the id alone: the one of a stop that a restart clears
-/// gets the button for it.
-fn card_id(kernel_id: &str, raised: &Raised) -> String {
-    let state = if raised.restart_clears {
-        "saving_stopped_restart"
-    } else {
-        "saving_stopped"
-    };
-    format!(
-        "{KERNEL_PRESENCE_NOTICE_PREFIX}{kernel_id}:{state}:{}",
-        raised.since_ms
-    )
+/// The clients know the card by this id: it stands first and cannot be read away or dismissed.
+fn card_id(kernel_id: &str, since_ms: u64) -> String {
+    format!("{KERNEL_PRESENCE_NOTICE_PREFIX}{kernel_id}:saving_stopped:{since_ms}")
 }
 
 /// Whether `card` is the notice of a kernel that can no longer save.
 pub(super) fn is_card(card: &str) -> bool {
-    card.starts_with(KERNEL_PRESENCE_NOTICE_PREFIX)
-        && (card.contains(":saving_stopped:") || card.contains(":saving_stopped_restart:"))
+    card.starts_with(KERNEL_PRESENCE_NOTICE_PREFIX) && card.contains(":saving_stopped:")
 }
 
 fn worded(part: &str) -> Option<String> {
@@ -49,25 +37,17 @@ fn worded(part: &str) -> Option<String> {
 }
 
 impl SavingStoppedCard {
-    /// Raises the card the first time the writer is seen stopped, and words it anew when what is
-    /// known about a restart changes. True when an open Inbox has something new to show.
-    fn raise(&self, now_ms: u64, restart_clears: bool) -> bool {
+    /// Raises the card the first time the writer is seen stopped. True when it was raised now.
+    fn raise(&self, now_ms: u64) -> bool {
         let mut raised = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match raised.as_mut() {
-            Some(raised) if raised.restart_clears == restart_clears => false,
-            Some(raised) => {
-                raised.restart_clears = restart_clears;
-                true
-            }
-            None => {
-                *raised = Some(Raised {
-                    since_ms: now_ms,
-                    restart_clears,
-                    seen_at_ms: None,
-                });
-                true
-            }
+        if raised.is_some() {
+            return false;
         }
+        *raised = Some(Raised {
+            since_ms: now_ms,
+            seen_at_ms: None,
+        });
+        true
     }
 
     /// Takes the card away once the writer saves again. True when it stood until now.
@@ -82,12 +62,7 @@ impl SavingStoppedCard {
     /// The card as the Inbox lists it.
     fn notice(&self, kernel_id: &str, owner_user_id: &str) -> Option<StoredNotice> {
         let raised = (*self.0.lock().unwrap_or_else(PoisonError::into_inner))?;
-        let body = if raised.restart_clears {
-            "restart_body"
-        } else {
-            "body"
-        };
-        let (Some(title), Some(body)) = (worded("title"), worded(body)) else {
+        let (Some(title), Some(body)) = (worded("title"), worded("body")) else {
             tracing::error!(
                 card_type = cloud_machine::CARD_TYPE,
                 "card refused: unregistered wording"
@@ -95,7 +70,7 @@ impl SavingStoppedCard {
             return None;
         };
         Some(StoredNotice {
-            card_id: card_id(kernel_id, &raised),
+            card_id: card_id(kernel_id, raised.since_ms),
             owner_user_id: owner_user_id.to_owned(),
             session_id: String::new(),
             agent_id: format!("{KERNEL_PRESENCE_NOTICE_PREFIX}{kernel_id}"),
@@ -116,7 +91,7 @@ impl SavingStoppedCard {
         let mut raised = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(raised) = raised
             .as_mut()
-            .filter(|raised| card_id(kernel_id, raised) == card)
+            .filter(|raised| card_id(kernel_id, raised.since_ms) == card)
         else {
             return false;
         };
@@ -131,11 +106,9 @@ impl KernelRuntimeState {
     /// Raises this machine's card once its writer stopped, takes it away once it saves again, and
     /// tells every open Inbox of either.
     pub(crate) fn observe_saving_stopped(&self) {
-        let (card, store) = (self.saving_stopped_card(), self.durable_state_store());
-        let changed = match store.writer_condition() {
-            DurableWriterCondition::Stopped => {
-                card.raise(unix_epoch_ms(), store.restart_clears_stop())
-            }
+        let card = self.saving_stopped_card();
+        let changed = match self.durable_state_store().writer_condition() {
+            DurableWriterCondition::Stopped => card.raise(unix_epoch_ms()),
             _ => card.clear(),
         };
         if changed {
@@ -171,24 +144,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_stop_that_a_restart_clears_offers_a_restart() {
+    fn the_card_stands_once_and_goes_when_the_kernel_saves_again() {
         let card = SavingStoppedCard::default();
-        assert!(card.raise(5, false));
-        assert!(!card.raise(6, false), "raised once");
-        let plain = card.notice("k1", "me").unwrap();
-        assert_eq!(plain.card_id, "kernel-presence:k1:saving_stopped:5");
-        assert_eq!(plain.body, worded("body"));
-        assert!(!plain.body.unwrap().contains("Restart"), "no promise");
-
-        assert!(card.raise(7, true), "an open Inbox is told");
-        let cleared = card.notice("k1", "me").unwrap();
-        assert_eq!(
-            cleared.card_id,
-            "kernel-presence:k1:saving_stopped_restart:5"
-        );
-        assert_eq!(cleared.body, worded("restart_body"));
-        assert!(is_card(&plain.card_id) && is_card(&cleared.card_id));
-        assert!(!is_card("kernel-presence:k1:degraded:5"));
+        assert!(card.raise(5));
+        assert!(!card.raise(6), "raised once");
+        let shown = card.notice("k1", "me").unwrap();
+        assert_eq!(shown.card_id, "kernel-presence:k1:saving_stopped:5");
+        assert!(is_card(&shown.card_id) && !is_card("kernel-presence:k1:degraded:5"));
+        let body = shown.body.unwrap().to_lowercase();
+        assert!(!body.contains("restart"), "no promise: {body}");
 
         assert!(card.clear(), "it goes once the kernel saves again");
         assert!(!card.clear() && card.notice("k1", "me").is_none());

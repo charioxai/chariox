@@ -64,7 +64,7 @@ export const unreadAppNotifications = (entries: readonly InboxEntry[]): readonly
 
 /** The notice of a machine that can no longer save (row 2135): it stands first until the machine saves again, whatever is pressed. */
 export const isSavingStopped = (entry: InboxEntry): boolean =>
-  entry.card.kind === "notice" && entry.card.notice.origin === "kernel" && savingStoppedNotice(entry.card.cardId) !== null
+  entry.card.kind === "notice" && entry.card.notice.origin === "kernel" && savingStoppedNotice(entry.card.cardId)
 
 /** A kernel notice that asks the person to act (sign in to an account, a machine that can no longer save): a person action, so it waits for them as a needs-you card does. */
 export const isPersonAction = (entry: InboxEntry): boolean =>

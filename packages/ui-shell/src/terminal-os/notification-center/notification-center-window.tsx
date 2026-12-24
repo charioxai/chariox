@@ -5,7 +5,7 @@
 // open (24h seen / 7d unseen), Clear per dismissible group + individual Dismiss, and per-App delivery settings.
 import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
-import { navigatorOutline, personInboxResource, savingStoppedNotice, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
+import { navigatorOutline, personInboxResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
 
 import { useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
@@ -31,8 +31,6 @@ import { InteractionCards } from "../interaction-cards.js"
 import type { InteractionActions } from "../interaction-stripes.js"
 import { machinesStyles } from "../machines/machines-styles.js"
 import { MachineRowMenu } from "../machines/row-menu.js"
-import { KernelRestartButton } from "../kernel-restart-button.js"
-import { restartKernelThrough } from "../data/restart-kernel-through.js"
 import { usePasskeyHub } from "../passkey-context.js"
 import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenMessagesContext, OpenPhoneContext } from "../pane-turn-info.js"
 import { PlaceholderView } from "../programs/program-window.js"
@@ -101,7 +99,6 @@ interface NotificationCenterCardActions {
   readonly openRoom: (entry: InboxEntry) => void
   readonly openPage: (entry: InboxEntry, page: RoomBrowserPage) => void
   readonly openTargetAndMarkRead: (entry: InboxEntry) => void
-  readonly restart: (id: KernelId) => Promise<void>
 }
 
 /** Memoized per-card wrapper so active toggles and progressive batch flushes skip already-mounted cards (Row 1394). */
@@ -133,9 +130,7 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
       originBadge={originBadge}
       held={!entry.answerable}
       onOpenLink={() => {}}
-      standing={{ action: savingStoppedNotice(entry.card.cardId) === "restart"
-        ? <KernelRestartButton kernel={entry.kernel} restart={id => actionsRef.current.restart(id)} label="Restart Chariox" className="work-icon-action work-choice primary" />
-        : null }}
+      standing
     />
     const agent = notice.agentName ?? "this agent"
     const isAppCard = entry.card.origin.kind === "app"
@@ -540,8 +535,8 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       void change.run([entry], { read: true })
     }
   }
-  const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, restart: restartKernelThrough(navigator) })
-  cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, restart: restartKernelThrough(navigator) }
+  const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead })
+  cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead }
   const hasOpenAssistant = Boolean(openAssistant)
 
   const card = (entry: InboxEntry) => (

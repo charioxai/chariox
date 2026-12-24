@@ -55,11 +55,11 @@ const notice = (cardId: string, more: Record<string, unknown> = {}): InboxEntry 
     notice: { cardType: "notify_person_notice_origin_agent", origin: "kernel", agentId: "kernel-presence:k1", agentName: null, title: "This machine can no longer save", body: "Nothing saved before is lost.", link: null, priority: "high", read: false, folded: 0, createdAtMs: 1_700_000_000_000, seenAtMs: 1_700_000_000_000, action: null, ...more },
   },
 }) as unknown as InboxEntry
-const standing = "kernel-presence:k1:saving_stopped:1700000000000", restart = "kernel-presence:k1:saving_stopped_restart:1700000000000"
+const standing = "kernel-presence:k1:saving_stopped:1700000000000"
 
 async function center(t: { after(fn: () => Promise<void>): void }, entries: readonly InboxEntry[]) {
   const asked: unknown[] = []
-  const navigator = { requestKernel: async (_id: string, request: unknown) => { asked.push(request); return "RestartKernel" in (request as object) ? { KernelRestarting: { hot_reload: true } } : { PersonInbox: { cards: [] } } }, watchKernelResource: () => () => {} }
+  const navigator = { requestKernel: async (_id: string, request: unknown) => { asked.push(request); return { PersonInbox: { cards: [] } } }, watchKernelResource: () => () => {} }
   const host = document.createElement("div")
   document.body.appendChild(host)
   const root = createRoot(host)
@@ -71,23 +71,13 @@ async function center(t: { after(fn: () => Promise<void>): void }, entries: read
   return { host, asked, press }
 }
 
-test("row 2135 the notice of a machine that can no longer save stands under Needs you, and offers nothing the kernel does not promise", async t => {
+test("row 2135 the notice of a machine that can no longer save stands under Needs you, and offers no button that would promise something", async t => {
   const { host } = await center(t, [notice(standing, { read: true })])
   const section = host.querySelector("section[aria-label='Needs you']")
   assert.ok(section?.querySelector(`[data-card-id='${standing}']`), "first of all, also when it was read")
   assert.equal(host.querySelector("section[aria-label='For your information']"), null)
   assert.doesNotMatch(host.textContent ?? "", /Nothing needs you/)
   assert.deepEqual([...section!.querySelectorAll(".center-card-foot button, [aria-label='More for this card']")].map(button => button.textContent), [])
-})
-
-test("row 2135 a restart is offered only when the kernel says that it helps, and asks first", async t => {
-  const { host, asked, press } = await center(t, [notice(restart)])
-  assert.deepEqual([...host.querySelectorAll(".center-card-foot button")].map(button => button.textContent), ["Restart Chariox"])
-  await press(button => button.textContent === "Restart Chariox")
-  assert.ok(!asked.some(request => "RestartKernel" in (request as object)), "the question comes first")
-  assert.match(document.querySelector("[data-action='confirm-restart-kernel']")?.closest(".app-popup-body")?.textContent ?? "", /^Restart studio\?/)
-  await press(button => button.dataset.action === "confirm-restart-kernel")
-  assert.equal(asked.filter(request => "RestartKernel" in (request as object)).length, 1)
 })
 
 test("row 2135 Clear and Mark all read leave the notice of a machine that can no longer save standing", async t => {
