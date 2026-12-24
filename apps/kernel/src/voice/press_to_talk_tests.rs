@@ -170,20 +170,110 @@ async fn the_voice_check_runs_while_the_phone_still_waits_for_the_end() {
     );
     assert_eq!(check.0.lock().unwrap().len(), 1);
 
-    // Who goes on after a pause is compared again, with everything that was said.
+    // Who goes on after a pause is compared again, with everything that was said in the first five seconds.
     let check = Arc::new(Counted(Mutex::default()));
     let (reader, _) = microphone(&[
         (ROOM, 500),
-        (VOICE, 2000),
+        (VOICE, 1500),
         (ROOM, 300),
-        (VOICE, 2000),
+        (VOICE, 1500),
         (ROOM, 5000),
     ]);
     let last = listen(reader, Arc::new(Words), Some(check.clone()), |_| {}).await;
     assert_eq!(last.state, LockTalkState::Heard);
     let sizes = check.0.lock().unwrap().clone();
     assert_eq!(sizes.len(), 2);
-    assert!(sizes[1] >= sizes[0] + 2 * SECOND_OF_SOUND, "{sizes:?}");
+    assert!(sizes[1] >= sizes[0] + 3 * SECOND_OF_SOUND / 2, "{sizes:?}");
+}
+
+/// Notes when each comparison began and how much it was given. Each takes a time; the first one can fail.
+struct Slow {
+    started: Instant,
+    takes: Duration,
+    fails_first: bool,
+    asked: Mutex<Vec<(Duration, usize)>>,
+}
+
+impl CallerVoiceCheck for Slow {
+    fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+        let mut asked = self.asked.lock().unwrap();
+        let (takes, fails) = (self.takes, self.fails_first && asked.is_empty());
+        asked.push((self.started.elapsed(), speech.len()));
+        Box::pin(async move {
+            tokio::time::sleep(takes).await;
+            if fails {
+                return Err(crate::voice::refuse("test", "no comparison", true));
+            }
+            Ok(VoiceMatch::Fits)
+        })
+    }
+}
+
+async fn slowly_compared(
+    takes: u64,
+    fails_first: bool,
+    parts: &[(i16, u64)],
+) -> (LockTalk, Vec<(Duration, usize)>, Duration) {
+    let check = Arc::new(Slow {
+        started: Instant::now(),
+        takes: Duration::from_millis(takes),
+        fails_first,
+        asked: Mutex::default(),
+    });
+    let (reader, _) = microphone(parts);
+    let last = listen(reader, Arc::new(Words), Some(check.clone()), |_| {}).await;
+    let asked = check.asked.lock().unwrap().clone();
+    (last, asked, check.started.elapsed())
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_1409_the_first_five_seconds_say_whose_voice_it_is_while_the_person_still_speaks() {
+    let long = [
+        (ROOM, 500),
+        (VOICE, 9000),
+        (ROOM, 400),
+        (VOICE, 2000),
+        (ROOM, 5000),
+    ];
+    let (last, asked, took) = slowly_compared(3000, false, &long).await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    // Once, without a pause, and never again.
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].1, 5 * SECOND_OF_SOUND);
+    assert!(asked[0].0 < Duration::from_millis(5300), "{asked:?}");
+    // The person ends at 11.9 s and the pause counts after 1.2 s: nothing waits for the voice.
+    assert!(took < Duration::from_millis(13_300), "{took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_1409_a_voice_check_waits_for_the_one_before_it() {
+    let pauses = [
+        (ROOM, 500),
+        (VOICE, 1000),
+        (ROOM, 300),
+        (VOICE, 700),
+        (ROOM, 300),
+        (VOICE, 700),
+        (ROOM, 5000),
+    ];
+    let (last, asked, _) = slowly_compared(1500, false, &pauses).await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    // The second pause passes while the first check works; the last one is compared as a whole.
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked[1].0 >= asked[0].0 + Duration::from_millis(1500),
+        "{asked:?}"
+    );
+    assert!(asked[1].1 >= 3 * SECOND_OF_SOUND, "{asked:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_1409_a_voice_check_that_failed_while_the_person_spoke_is_made_again() {
+    let long = [(ROOM, 500), (VOICE, 7000), (ROOM, 5000)];
+    let (last, asked, _) = slowly_compared(300, true, &long).await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked.iter().all(|(_, bytes)| *bytes == 5 * SECOND_OF_SOUND));
 }
 
 /// Fails once, as soon as it has heard this much.
