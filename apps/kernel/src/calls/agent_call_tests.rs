@@ -678,6 +678,12 @@ async fn row_2269_the_phones_own_voice_never_says_the_goodbye_of_a_stopped_hang_
     }
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
+    phone.until_spoken("call again then").await;
+    phone.voice.caller_says("Where are you?");
+    assert!(matches!(
+        conversation.speak("", true).await.0,
+        Heard::Reply(_) | Heard::Interrupted(_)
+    ));
     conversation
         .speak("The address is Lindenstrasse 5.", false)
         .await;
@@ -689,6 +695,44 @@ async fn row_2269_the_phones_own_voice_never_says_the_goodbye_of_a_stopped_hang_
     );
     assert!(!conversation.farewell_queued());
     assert_eq!(conversation.ended(), None);
+}
+
+/// The same while the agent is muted: none of its words began to play, so its next ones wait for no end.
+#[tokio::test]
+async fn row_2269_after_a_stopped_hang_up_on_a_muted_call_the_agent_can_speak_again() {
+    let phone = Phone::new("calls-agent-goodbye-muted").await;
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    conversation.set_muted(true);
+    conversation.speak("They are back tomorrow.", false).await;
+    let first = {
+        let (service, call_id) = (Arc::clone(&phone.service), call_id.clone());
+        tokio::spawn(async move {
+            service
+                .agent_says_goodbye(&call_id, Some("Thank you, goodbye."))
+                .await
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !conversation.farewell_queued() {
+        assert!(Instant::now() < deadline, "the goodbye never began");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    conversation.set_muted(false);
+    let (_, taken) = conversation
+        .speak("The address is Lindenstrasse 5.", false)
+        .await;
+    assert!(taken > 0, "the words were refused");
+    phone.until_spoken("Lindenstrasse").await;
+    let spoken = phone.voice.spoken();
+    assert!(
+        !spoken.iter().any(|said| said.contains("goodbye")),
+        "{spoken:?}"
+    );
 }
 
 #[tokio::test]

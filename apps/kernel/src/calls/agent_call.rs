@@ -962,6 +962,10 @@ impl ConversationState {
         self.speech_queued_at = None;
         self.farewell = false;
         self.goodbye_called_off = true;
+        // Words that never began to play have no end the next ones could wait for.
+        if !self.agent_speaking && matches!(self.reply, ReplyWindow::Playing) {
+            self.reply = ReplyWindow::Ready;
+        }
     }
 
     /// The goodbye waits for the caller. The kernel's own words, once the agent cannot go on, do not.
