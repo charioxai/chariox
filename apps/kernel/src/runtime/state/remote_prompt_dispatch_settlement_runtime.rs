@@ -234,11 +234,12 @@ impl KernelRuntimeState {
         );
         let provider_run_id = format!("remote-dispatch:{}", dispatch.prompt_id);
         let merge_key = Some(format!("remote-dispatch-uncertain:{}", dispatch.prompt_id));
+        let notice = super::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED_CONNECTION_REPLACED;
         self.owned.fan_out_remote_dispatch_error(
             dispatch,
             &provider_run_id,
             merge_key.clone(),
-            &message,
+            notice,
         );
         self.owned.append_operational_history_entry_with_context(
             &SessionHistoryEntry::provider_output(
@@ -247,7 +248,7 @@ impl KernelRuntimeState {
                 Some(&dispatch.agent_id),
                 crate::terminal::TerminalOutputKind::ProviderError,
                 merge_key,
-                message,
+                notice,
             )
             .with_prompt_origin(dispatch.prompt_origin)
             .with_source_attachment_id(Some(dispatch.source_attachment_id.clone())),

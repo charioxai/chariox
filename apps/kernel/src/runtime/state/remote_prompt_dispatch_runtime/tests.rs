@@ -3631,6 +3631,21 @@ mod receipt_reconciliation {
                 held.durable_delivery_phase(),
                 Some(crate::session::DurablePromptDeliveryPhase::Dispatching)
             );
+            let history = fixture
+                .runtime
+                .owned
+                .operational_history_store
+                .load_session_history_entries(&fixture.session_id, Some(&fixture.agent_id))
+                .expect("home history should load");
+            let key = format!("remote-dispatch-uncertain:{}", fixture.dispatch.prompt_id);
+            let notice = history
+                .iter()
+                .find(|entry| entry.merge_key.as_deref() == Some(key.as_str()))
+                .expect("a person sees that the message is not confirmed");
+            assert_eq!(
+                notice.text,
+                crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED
+            );
         }
         // The append that would drop the original prompt from durable state fails, once.
         let fault = fail_settlement_once.then(|| {
@@ -4789,9 +4804,10 @@ mod receipt_reconciliation {
             .into_iter()
             .filter(|record| record.kind == crate::terminal::TerminalOutputKind::ProviderError)
             .collect::<Vec<_>>();
+        let key = format!("remote-dispatch-uncertain:{}", dispatch.prompt_id);
+        let notice = crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED;
         assert!(errors.iter().any(|record| {
-            let message = String::from_utf8_lossy(&record.bytes);
-            message.contains(&dispatch.prompt_id) && message.contains("exact worker receipt")
+            record.merge_key.as_deref() == Some(key.as_str()) && record.bytes == notice.as_bytes()
         }));
     }
 }
@@ -7657,8 +7673,10 @@ mod dispatch_settlement {
                     == Some(format!("remote-dispatch-uncertain:{prompt_id}").as_str())
             })
             .expect("delivery-uncertain diagnostic must be durable");
-        assert!(warning.text.contains("remains pending"));
-        assert!(warning.text.contains("not replayed or cancelled"));
+        assert_eq!(
+            warning.text,
+            crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED_CONNECTION_REPLACED
+        );
         assert!(
             runtime
                 .owned

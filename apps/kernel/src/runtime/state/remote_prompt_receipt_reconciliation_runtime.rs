@@ -106,6 +106,16 @@ pub(super) fn remote_prompt_receipt_is_rejected(error: &DaemonError) -> bool {
     matches!(error, DaemonError::RemotePromptRejected { .. })
 }
 
+/// What a person reads while the other machine has not confirmed a message; the technical
+/// reason goes to the log. Stop ends the turn at home without the other machine's answer.
+pub(super) const REMOTE_PROMPT_UNCONFIRMED: &str = "The other machine has not confirmed this message yet. Chariox keeps asking it and will not send the message twice. If that machine is off or not connected, start it again. To end this turn without its answer, press Stop.";
+
+/// The connection the message went out on was replaced, so its answer can no longer arrive.
+pub(super) const REMOTE_PROMPT_UNCONFIRMED_CONNECTION_REPLACED: &str = "The connection to the other machine was replaced before that machine confirmed this message. Chariox does not send the message again, because the agent may already be working on it. To end this turn, press Stop. Then check what the agent has done before you send the message again.";
+
+/// The other machine confirmed, but this one could not save it.
+pub(super) const REMOTE_PROMPT_CONFIRMATION_UNSAVED: &str = "The other machine has this message, but this machine could not save that yet. Chariox keeps trying and will not send the message twice. To end this turn now, press Stop.";
+
 impl KernelRuntimeState {
     pub(super) async fn reconcile_remote_prompt_worker_receipt(
         &self,
@@ -513,7 +523,7 @@ impl KernelRuntimeState {
             dispatch,
             &provider_run_id,
             merge_key.clone(),
-            &message,
+            REMOTE_PROMPT_UNCONFIRMED,
         );
         let workflow_run_id = self
             .owned
@@ -545,7 +555,7 @@ impl KernelRuntimeState {
                 Some(&dispatch.agent_id),
                 crate::terminal::TerminalOutputKind::ProviderError,
                 merge_key,
-                message,
+                REMOTE_PROMPT_UNCONFIRMED,
             )
             .with_prompt_origin(dispatch.prompt_origin)
             .with_source_attachment_id(Some(dispatch.source_attachment_id.clone())),
