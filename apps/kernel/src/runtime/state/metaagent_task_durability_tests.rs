@@ -630,6 +630,7 @@ fn skill_meta_queue_commits_private_user_intent_and_restores_from_the_durable_ev
             crate::session::SkillIntent {
                 selections: vec![selection.clone()],
                 user_syntax: true,
+                by_a_guest: true,
             },
         )
         .unwrap();
@@ -658,4 +659,5 @@ fn skill_meta_queue_commits_private_user_intent_and_restores_from_the_durable_ev
     assert_eq!(queued.id(), task.id());
     assert_eq!(queued.skill_selections(), &[selection]);
     assert!(queued.user_skill_syntax());
+    assert!(queued.for_a_guest(), "a guest's task stays the guest's");
 }

@@ -77,12 +77,17 @@ impl AgentPromptCommandService {
     /// in this Room. The login that sent them decides first: a request can name the owner's client. `None`: an agent
     /// of the owner.
     fn writer(&self, attachment_id: &str) -> Option<PromptWriter> {
-        if self.from_a_guest || self.state.is_a_guests_client(attachment_id) {
+        if self.is_a_guests(attachment_id) {
             Some(PromptWriter::Guest)
         } else {
             (!self.from_an_agent && self.state.is_the_phone_owners_client(attachment_id))
                 .then_some(PromptWriter::Person)
         }
+    }
+
+    /// Whether a guest of the Room, or an agent of theirs, sent this.
+    pub(crate) fn is_a_guests(&self, attachment_id: &str) -> bool {
+        self.from_a_guest || self.state.is_a_guests_client(attachment_id)
     }
 
     pub(crate) fn with_external_authority(

@@ -995,6 +995,80 @@ async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
     }
 }
 
+/// Decision 221: a `/meta` task that a guest gave while another one ran starts later, as the guest's own turn. The
+/// owner who writes into it gets no words of a call there.
+#[tokio::test]
+async fn row_1936_a_waiting_meta_task_of_a_guest_starts_as_the_guests_turn() {
+    for (who, guest) in [(None, false), (Some(GUEST), true)] {
+        let room = setup_room(&format!("r1936-waiting-meta-{guest}"));
+        {
+            let app = room.app.lock().await;
+            let mut session = app.sessions().get_session(&room.session_id).unwrap();
+            session.add_member(GUEST, None, crate::session::CollaborationLevel::Full);
+            app.sessions_mut().restore_session(session.clone());
+            app.session_state_projection_store().update(session);
+        }
+        let first = starts_a_turn(&room, None, "/meta Say good morning.").await;
+        // The login decides, also when the request names a client of the owner.
+        let owners_client = attach(&room, None).await;
+        let waits = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: room.session_id.clone(),
+            attachment_id: owners_client.clone(),
+            target_agent_id: Some(room.agent_id.clone()),
+            prompt: "/meta Tell me what Mia said.".into(),
+            attachments: Vec::new(),
+        });
+        let submitted = send_as(&room, who, waits).await;
+        assert!(
+            matches!(
+                submitted,
+                LocalDaemonResponse::PromptSubmitted {
+                    outcome: crate::session::PromptSubmissionOutcome::Queued { .. },
+                    ..
+                }
+            ),
+            "{submitted:?}"
+        );
+        let ends =
+            LocalDaemonRequest::AbortMetaagentTask(crate::local::AbortMetaagentTaskRequest {
+                session_id: room.session_id.clone(),
+                metaagent_id: room.agent_id.clone(),
+                reason: None,
+            });
+        send_as(&room, None, ends).await;
+
+        let runtime = room.router.runtime_state();
+        let session = async || runtime.session_snapshot(&room.session_id).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while session()
+                .await
+                .active_prompt_for_agent(&room.agent_id)
+                .is_none_or(|active| active.id() == first)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the waiting task starts");
+        assert_eq!(
+            runtime.a_guest_wrote_in_the_turn(&session().await, &room.agent_id),
+            guest,
+            "guest {guest}"
+        );
+        let person = crate::session::PromptWriter::Person;
+        runtime
+            .note_someone_writes(&room.session_id, &room.agent_id, Ok((person, None)))
+            .expect("its turn runs");
+        assert_eq!(
+            runtime
+                .person_asked_at(&session().await, &room.agent_id)
+                .is_some(),
+            !guest,
+            "guest {guest}: the owner wrote into it"
+        );
+    }
+}
+
 /// Row 1936: the Inbox tells an agent that a call took place; what was said only when the person asked.
 #[tokio::test]
 async fn row_1936_the_inbox_says_that_a_call_took_place_without_the_summary() {

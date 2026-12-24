@@ -81,6 +81,8 @@ impl AgentRuntimeCommandExecutor {
                     crate::session::SkillIntent {
                         selections: skill_selections,
                         user_syntax: user_skill_syntax,
+                        // `submit_prompt` asks who sent it.
+                        by_a_guest: false,
                     },
                     trace_id,
                     operation_id,
@@ -134,6 +136,7 @@ impl AgentRuntimeCommandExecutor {
         let crate::session::SkillIntent {
             selections: skill_selections,
             user_syntax: user_skill_syntax,
+            by_a_guest: _,
         } = skill_intent;
         let mut timing = crate::runtime::perf_timing::Phases::new();
         let target_agent_id =
@@ -174,6 +177,7 @@ impl AgentRuntimeCommandExecutor {
                     crate::session::SkillIntent {
                         selections: skill_selections,
                         user_syntax: user_skill_syntax,
+                        by_a_guest: self.prompt_commands.is_a_guests(&request.attachment_id),
                     },
                 )?;
                 let queued_prompt = PromptQueueItem::new(

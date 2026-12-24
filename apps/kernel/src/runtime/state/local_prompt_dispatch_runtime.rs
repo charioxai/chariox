@@ -1899,7 +1899,7 @@ impl KernelRuntimeState {
         self.activate_meta_mode_for_prompt(&session_id, agent.id(), task.task_markdown())
             .await?;
         let task_attachment_id = self.ensure_metaagent_task_attachment(&session_id, &agent)?;
-        let prompt = crate::session::PromptQueueItem::new(
+        let mut prompt = crate::session::PromptQueueItem::new(
             format!("pending-draft:{}", task.id()),
             task_attachment_id,
             agent.id(),
@@ -1908,6 +1908,10 @@ impl KernelRuntimeState {
         )
         .with_hidden_system_context(Self::meta_mode_entered_hidden_context()?)
         .with_attachments(task.attachments().to_vec());
+        if task.for_a_guest() {
+            let guest = crate::session::PromptWriter::Guest;
+            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
+        }
         let mut submission = self
             .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
                 session_id: session_id.clone(),
