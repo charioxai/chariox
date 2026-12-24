@@ -48,7 +48,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell.variant-a, .terminal-os .shell.variant-a[data-has-toast="true"] {
     grid-template: "system" 0px "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
   }
-  .terminal-os .shell.variant-a[data-phone-window="true"] { background: var(--panel); }
+  .terminal-os .shell.variant-a[data-phone-window="true"]:not([data-desk-ground]) { background: var(--panel); }
   /* When a notice appears, keep the floating controls with the window below it. */
   .terminal-os .shell[data-phone-window="true"][data-has-toast="true"] > .phone-bar-host > .phone-controls { grid-area: desktop; }
   .terminal-os .shell:not([data-phone-window="true"]) > .toast { margin-top: var(--system-row-h); }

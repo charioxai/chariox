@@ -75,6 +75,8 @@ export function useEdgeSwipe(
         controls.style.removeProperty("transition")
         controls.style.removeProperty("opacity")
       }
+      const shell = (home ?? frame).closest<HTMLElement>(".shell")
+      if (shell) delete shell.dataset.deskGround
       // Not at the Desk after all: the Desk behind the window is out of use again.
       if (home?.closest("[data-phone-window='true']")) home.setAttribute("inert", "")
       if (dock) delete dock.dataset.homeDragging
@@ -184,6 +186,8 @@ export function useEdgeSwipe(
         if (upward <= 0 && !drag.engaged) return
         if (!drag.engaged) {
           drag.engaged = true
+          // The Desk's wallpaper is behind the window from its first movement on, not only once the window is gone.
+          drag.frame.closest<HTMLElement>(".shell")?.setAttribute("data-desk-ground", "true")
           drag.frame.style.transition = "none"
           drag.frame.style.transformOrigin = "50% 100%"
           if (drag.controls) drag.controls.style.transition = "none"

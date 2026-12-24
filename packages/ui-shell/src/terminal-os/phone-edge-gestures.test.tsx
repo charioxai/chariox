@@ -557,6 +557,8 @@ test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk
     fire("touchstart", 216, 904, 100)
     fire("touchmove", 216, 840, 220)
   })
+  const ground = () => shell.dataset.deskGround
+  assert.equal(ground(), "true", "row 1394: the wallpaper is behind the window as soon as it moves")
   assert.equal(activeHome.hasAttribute("inert"), false, "row 1394: the Desk is in use from the touch on, so it is not worked out a second time at the change to it")
   assert.equal(activeFrame.dataset.homeDragging, "true", "active Desk 2 frame must enter dragging state")
   assert.match(activeFrame.style.transform, /translate3d\(0, -\d+px, 0\) scale\(0\.\d+\)/)
@@ -577,8 +579,12 @@ test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk
   })
   assert.equal(shell.getAttribute("data-phone-window"), "true", "a swipe taken back keeps the window")
   assert.equal(activeHome.hasAttribute("inert"), true, "and the Desk behind it is out of use again")
+  assert.equal(ground(), undefined, "with the plain ground of a window")
   await act(async () => {
     fire("touchstart", 216, 904, 700)
+  })
+  assert.equal(ground(), undefined, "a touch that does not move changes nothing one can see")
+  await act(async () => {
     fire("touchmove", 216, 800, 780)
   })
   const frames = { requestAnimationFrame: window.requestAnimationFrame, cancelAnimationFrame: window.cancelAnimationFrame }
@@ -597,6 +603,7 @@ test("1394 Wave 24: PhoneStatusBar bottom home-edge drag targets the active Desk
   assert.deepEqual(bars(), ["", "", ""], "the Desk's own rules hold the bars again")
   assert.equal(activeHome.hasAttribute("inert"), false)
   assert.equal(activeFrame.dataset.homeDragging, undefined)
+  assert.equal(ground(), undefined)
 })
 
 test("Location settings offers the keep-off retry only for a failed save, never under a GPS issue", async t => {
