@@ -86,6 +86,11 @@ async fn told_about(f: &Fixture, task: &AgentTaskExecution) -> serde_json::Value
 #[tokio::test]
 async fn row1892_the_parent_hears_what_goes_on_in_which_task_and_its_real_end() {
     let f = child_fixture("row1892-taken-over").await;
+    // The end of a last wait is told by the kernel's publisher, which always runs.
+    let publisher = {
+        let runtime = f.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
     let first = f.begin(&f.prompt_id);
     let long = start_command(&f, &first, "long", "build of 40 s");
     end_turn_waiting(&f, &first, &long);
@@ -131,6 +136,7 @@ async fn row1892_the_parent_hears_what_goes_on_in_which_task_and_its_real_end() 
     );
     assert!(told.get("continues_in_task").is_none(), "{told}");
     assert_eq!(told["other_tasks_unfinished"], false, "{told}");
+    publisher.abort();
 }
 
 /// A task that nothing took over is told as before.
