@@ -136,10 +136,12 @@ async function stopKernelSlice(navigator: Navigator, kernelId: KernelId, sliceRe
 /** How long a failure may wait for the slice's own state before the person reads about it. */
 const SETTLED_STATE_MS = 1_500
 
-/** The slice as it stands after a refusal; null when the machine is away or does not say it in time. */
+/**
+ * The slice as it stands after a refusal; null when the machine is away or does not say it in time. Only a machine that is away is not
+ * asked: a refusal the machine gave itself can speak of a timeout too, when a worker did not come up or a download did not end.
+ */
 async function settledSlice(navigator: Navigator, kernelId: KernelId, sliceRef: string, error: unknown): Promise<SliceRecord | null> {
-  const message = error instanceof Error ? error.message : String(error)
-  if (isKernelAwayMessage(message) || /\b(?:timed out|timeout|offline|disconnected|not connected)\b/i.test(message)) return null
+  if (isKernelAwayMessage(error instanceof Error ? error.message : String(error))) return null
   let timer: ReturnType<typeof setTimeout> | undefined
   const late = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), SETTLED_STATE_MS) })
   try { return await Promise.race([readKernelSlice(navigator, kernelId, sliceRef).catch(() => null), late]) }
@@ -181,6 +183,7 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
   const [pendingById, setPendingById] = useState<Readonly<Record<string, "starting" | "stopping">>>({})
   const [inspection, setInspection] = useState<SliceInspection | null>(null)
   const inspectSeq = useRef(0)
+  const confirmedAfterRefusal = useRef(new Map<string, SliceRecord["status"]>())
   const activeKernelRef = useRef(kernelId)
   activeKernelRef.current = kernelId
   const mountedRef = useRef(true)
@@ -309,6 +312,8 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
       } catch (error) {
         // A refused start can leave the slice in another state than before, so the machine says which one it is.
         const now = await settledSlice(navigator, targetKernel, sliceId, error)
+        if (now) confirmedAfterRefusal.current.set(sliceId, now.status)
+        else confirmedAfterRefusal.current.delete(sliceId)
         const entry = now ?? priorEntry
         if (entry) {
           const latest = store.view(slicesResource, targetKernel, undefined)
@@ -337,12 +342,12 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
   }
   const sliceLabel = (sliceId: string) => currentSliceEntry(sliceId)?.name ?? "this slice"
   const sliceFailure = (sliceId: string) => {
-    const entry = currentSliceEntry(sliceId)
+    const confirmed = confirmedAfterRefusal.current.get(sliceId)
     return {
       machineName: kernelId ? navigator.kernels?.get().byId[kernelId]?.name : undefined,
       reason: sliceFailureReason,
-      // An unhealthy slice is not back to anything: its row says so.
-      revertedTo: entry && entry.status !== "unhealthy" ? revertedStatusText[entry.status] : undefined,
+      // Only a state the machine has confirmed, and one the slice rests in; the row shows every other.
+      revertedTo: confirmed === "stopped" || confirmed === "running" ? revertedStatusText[confirmed] : undefined,
     }
   }
 
