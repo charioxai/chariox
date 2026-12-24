@@ -5,6 +5,7 @@
 // and desktop keyboard users keep textarea focus across window switches.
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import { tmpdir } from "node:os"
@@ -269,31 +270,73 @@ const getBundle = () => bundlePromise ??= build({
   define: { "import.meta.url": JSON.stringify("http://127.0.0.1:4173/client.js"), "process.env.NODE_ENV": '"production"' },
 }).then(result => result.outputFiles[0].text)
 
-async function startX11Session(t) {
-  if (process.env.DISPLAY) return { display: process.env.DISPLAY }
-  const displayNum = 80 + Math.floor(Math.random() * 15)
+const stopChild = async child => {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return
+  const exited = new Promise(resolve => {
+    child.once("exit", resolve)
+    child.once("close", resolve)
+  })
+  try { child.kill("SIGTERM") } catch {}
+  const escalate = setTimeout(() => { try { child.kill("SIGKILL") } catch {} }, 3000)
+  await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 5000))])
+  clearTimeout(escalate)
+}
+
+let nextDisplayNum = 50 + (process.pid % 50)
+let nextDebugPort = 19200 + (process.pid % 500)
+
+function allocateDisplayNum() {
+  for (let i = 0; i < 150; i++) {
+    const candidate = nextDisplayNum++
+    if (!existsSync(`/tmp/.X${candidate}-lock`) && !existsSync(`/tmp/.X11-unix/X${candidate}`)) {
+      return candidate
+    }
+  }
+  throw new Error("Could not allocate a free Xvfb display number")
+}
+
+async function startX11Session() {
+  if (process.env.DISPLAY) return { display: process.env.DISPLAY, stop: async () => {} }
+  const displayNum = allocateDisplayNum()
   const display = `:${displayNum}`
   const xvfb = spawn("Xvfb", [display, "-screen", "0", "1920x1080x24"], { stdio: "ignore" })
   let openbox
-  t.after(() => {
-    try { openbox?.kill("SIGTERM") } catch {}
-    try { xvfb.kill("SIGTERM") } catch {}
-  })
-  await new Promise(resolve => setTimeout(resolve, 400))
+  for (let i = 0; i < 40; i++) {
+    if (existsSync(`/tmp/.X11-unix/X${displayNum}`)) break
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
   openbox = spawn("openbox", [], { env: { ...process.env, DISPLAY: display }, stdio: "ignore" })
   await new Promise(resolve => setTimeout(resolve, 400))
-  return { display }
+  return {
+    display,
+    stop: async () => {
+      await stopChild(openbox)
+      await stopChild(xvfb)
+    },
+  }
 }
 
 async function openTwoWindows(t, { width, height, theme = "dark", ownKeyboard = false, touch = true }) {
-  const { display } = await startX11Session(t)
+  const { display, stop: stopX11 } = await startX11Session()
+  let ws, pA, pB, srv, dirA, dirB
+  t.after(async () => {
+    try { ws?.close() } catch {}
+    await Promise.all([stopChild(pA), stopChild(pB)])
+    if (srv) await new Promise(resolve => srv.close(() => resolve()))
+    if (dirA) rmSync(dirA, { recursive: true, force: true })
+    if (dirB) rmSync(dirB, { recursive: true, force: true })
+    await stopX11()
+  })
   const env = { ...process.env, DISPLAY: display }
   const xdo = (...args) => execFileSync("xdotool", args, { env }).toString().trim()
   const bundle = await getBundle()
+  const runTag = randomUUID().slice(0, 8)
+  const titleA = `WIN_A_CHARIOX_${runTag}`
+  const titleB = `WIN_B_OTHER_${runTag}`
   const htmlA = `<!doctype html>
 <html data-theme="${theme}">
 <head>
-  <title>WIN_A_CHARIOX</title>
+  <title>${titleA}</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <style>html, body, #app { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }</style>
 </head>
@@ -337,46 +380,37 @@ async function openTwoWindows(t, { width, height, theme = "dark", ownKeyboard = 
 </body>
 </html>`
 
-  const srv = http.createServer((req, res) => {
+  srv = http.createServer((req, res) => {
     if (req.url === "/harness.js") {
       res.writeHead(200, { "content-type": "application/javascript; charset=utf-8" })
       res.end(bundle)
       return
     }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" })
-    res.end(req.url === "/b" ? "<!doctype html><title>WIN_B_OTHER</title><input id=x autofocus>" : htmlA)
+    res.end(req.url === "/b" ? `<!doctype html><title>${titleB}</title><input id=x autofocus>` : htmlA)
   })
   await new Promise(resolve => srv.listen(0, "127.0.0.1", resolve))
   const port = srv.address().port
-  const debugPort = 19200 + Math.floor(Math.random() * 600)
-  const dirA = mkdtempSync(join(tmpdir(), "chariox-r2275-a-"))
-  const dirB = mkdtempSync(join(tmpdir(), "chariox-r2275-b-"))
+  const debugPort = nextDebugPort++
+  dirA = mkdtempSync(join(tmpdir(), "chariox-r2275-a-"))
+  dirB = mkdtempSync(join(tmpdir(), "chariox-r2275-b-"))
   const winBX = Math.min(width + 60, 1500)
 
-  const pA = spawn(executablePath, [
+  pA = spawn(executablePath, [
     "--no-sandbox", "--no-first-run", "--disable-dev-shm-usage",
     `--remote-debugging-port=${debugPort}`,
     `--user-data-dir=${dirA}`,
     `--app=http://127.0.0.1:${port}/a`,
     `--window-size=${width},${height}`, "--window-position=0,0",
     ...(touch ? ["--touch-events=enabled"] : []),
-  ], { env, stdio: "ignore" })
-  const pB = spawn(executablePath, [
+  ], { env: { ...env, TMPDIR: dirA }, stdio: "ignore" })
+  pB = spawn(executablePath, [
     "--no-sandbox", "--no-first-run", "--disable-dev-shm-usage",
+    "--remote-debugging-port=0",
     `--user-data-dir=${dirB}`,
     `--app=http://127.0.0.1:${port}/b`,
     "--window-size=360,360", `--window-position=${winBX},0`,
-  ], { env, stdio: "ignore" })
-
-  let ws
-  t.after(() => {
-    try { ws?.close() } catch {}
-    try { pA.kill("SIGTERM") } catch {}
-    try { pB.kill("SIGTERM") } catch {}
-    try { srv.close() } catch {}
-    try { rmSync(dirA, { recursive: true, force: true }) } catch {}
-    try { rmSync(dirB, { recursive: true, force: true }) } catch {}
-  })
+  ], { env: { ...env, TMPDIR: dirB }, stdio: "ignore" })
 
   let target
   for (let i = 0; i < 60; i++) {
@@ -418,8 +452,18 @@ async function openTwoWindows(t, { width, height, theme = "dark", ownKeyboard = 
   }
   await new Promise(resolve => setTimeout(resolve, 350))
 
-  const winA = xdo("search", "--onlyvisible", "--name", "WIN_A_CHARIOX").split("\n").at(-1)
-  const winB = xdo("search", "--onlyvisible", "--name", "WIN_B_OTHER").split("\n").at(-1)
+  const waitForWindow = async title => {
+    for (let i = 0; i < 60; i++) {
+      try {
+        const found = xdo("search", "--onlyvisible", "--name", title).split("\n").filter(Boolean).at(-1)
+        if (found) return found
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    return null
+  }
+  const winA = await waitForWindow(titleA)
+  const winB = await waitForWindow(titleB)
   assert.ok(winA && winB, "both X11 windows visible")
 
   const focusA = async () => {
@@ -589,24 +633,23 @@ test("row 2275: phone unfocused window tap on Send (short and 2-line), text, +, 
   await w.evalJson(`document.querySelector(".phone-floating button[aria-label^='Close']")?.click(); window.__voiceOps.length = 0; return true;`)
   await new Promise(resolve => setTimeout(resolve, 200))
   const talkBox = await w.evalJson(`const b = document.querySelector("[data-tooltip='Talk'], [aria-label='Talk']"); const r = b?.getBoundingClientRect(); return r ? { cx: r.left + r.width / 2, cy: r.top + r.height / 2 } : null`)
-  if (talkBox) {
-    await w.touchPress(talkBox.cx, talkBox.cy, 60)
-    await new Promise(resolve => setTimeout(resolve, 200))
-    await w.evalJson(`document.querySelector("[data-prompt-input]").focus(); return true;`)
-    await new Promise(resolve => setTimeout(resolve, 150))
-    await w.focusB()
-    const endBox = await w.evalJson(`
-      window.__resetTrace();
-      const b = document.querySelector("[data-action='voice-conversation-end']");
-      const r = b?.getBoundingClientRect();
-      return r ? { cx: r.left + r.width / 2, cy: r.top + r.height / 2, top: Math.round(r.top), hit: document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.getAttribute?.("data-action") ?? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.tagName } : null
-    `)
-    assert.ok(endBox, "voice pill End / Hang up button visible")
-    await w.touchPress(endBox.cx, endBox.cy, 70)
-    const afterEnd = await w.evalJson(`return { ops: window.__voiceOps, exp: document.querySelector("[data-prompt-bar]").getAttribute("data-phone-expanded"), pillGone: !document.querySelector("[data-voice-conversation-pill]"), trace: window.__trace }`)
-    assert.ok(afterEnd.ops.includes("end") && afterEnd.pillGone, `Hang up / End must fire on first press: endBox=${JSON.stringify(endBox)} after=${JSON.stringify(afterEnd)}`)
-    assert.equal(afterEnd.exp, "false", "Hang up press must not expand prompt bar")
-  }
+  assert.ok(talkBox, "Talk button visible")
+  await w.touchPress(talkBox.cx, talkBox.cy, 60)
+  await new Promise(resolve => setTimeout(resolve, 200))
+  await w.evalJson(`document.querySelector("[data-prompt-input]").focus(); return true;`)
+  await new Promise(resolve => setTimeout(resolve, 150))
+  await w.focusB()
+  const endBox = await w.evalJson(`
+    window.__resetTrace();
+    const b = document.querySelector("[data-action='voice-conversation-end']");
+    const r = b?.getBoundingClientRect();
+    return r ? { cx: r.left + r.width / 2, cy: r.top + r.height / 2, top: Math.round(r.top), hit: document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.getAttribute?.("data-action") ?? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.tagName } : null
+  `)
+  assert.ok(endBox, "voice pill End / Hang up button visible")
+  await w.touchPress(endBox.cx, endBox.cy, 70)
+  const afterEnd = await w.evalJson(`return { ops: window.__voiceOps, exp: document.querySelector("[data-prompt-bar]").getAttribute("data-phone-expanded"), pillGone: !document.querySelector("[data-voice-conversation-pill]"), trace: window.__trace }`)
+  assert.ok(afterEnd.ops.includes("end") && afterEnd.pillGone, `Hang up / End must fire on first press: endBox=${JSON.stringify(endBox)} after=${JSON.stringify(afterEnd)}`)
+  assert.equal(afterEnd.exp, "false", "Hang up press must not expand prompt bar")
 })
 
 test("row 2275: phone light theme renders cleanly and sends on first touch from unfocused window", { timeout: 60_000 }, async t => {
