@@ -170,7 +170,7 @@ export function startBrowserPage(options: {
   // Without the video lane there is no transition object, but the renderer still holds the previous page inert until the next one paints.
   const heldClicks=options.videoFallback===false?new HeldClickKeeper(options.container,()=>true,state=>diagnostic('held_click',state),()=>mirror2?.renderer.releaseTypeAhead?.()):undefined
   let mirrorSelection:boolean|undefined
-  type Mirror2Outcome = { failure: unknown; painted: boolean; completed?: boolean; kernelFallback?: boolean }
+  type Mirror2Outcome = { failure: unknown; painted: boolean; completed?: boolean; kernelFallback?: boolean; stoodMs?: number; askedLong?: boolean }
   // (protocol 503): pushed snapshot + compact deltas. The renderer keeps
   // credits outstanding; a labelled kernel fallback selects protected video.
   let stopMirror2=()=>{}
@@ -324,6 +324,8 @@ export function startBrowserPage(options: {
       restartMirror=(reason="link resumed")=>settle(new Error(reason))
     }
     let first=true, current=true, failure:unknown, kernelFallback=false
+    // For row 2018: how long the copy stood with answers coming in, and whether the subscription asked again for long itself before it gave up.
+    let paintedAt=0, answeredAt=0, askedLong=false
     let own:Mirror2|undefined
     let pendingBgPacket:Mirror2Packet|undefined
     let paintedFrame: HTMLIFrameElement | undefined
@@ -440,7 +442,8 @@ export function startBrowserPage(options: {
       // ring), or else its document, takes the keys. Focus anywhere else (the composer, another pane, a text field) stays.
       // A copy still held for its navigation's handover cannot take focus yet: the handover gives it (page-navigation.ts).
       if(first&&!mirror2?.renderer.frame?.inert){const chrome=browserChromeFocus(options.canvas);if(chrome){chrome.blur();if(packet.focused)mirror2?.renderer.setInteractive?.(true,true);else mirror2?.renderer.frame?.focus()}}
-      if(first){first=false;parked=false;probe.noteAnswer();if(!typingWaiting)probe.stop();preloadDisplayOnce();diagnostic("mirror_first_paint","painted",{wire:2,sequence:packet.sequence,detail:`layout=${appliedLayout.layout_width??0}x${appliedLayout.layout_height??0};css=${packet.css_width}x${packet.css_height}`});if(recovering){recovering=false;options.onError("")};if(options.prefetch&&!watched.value){clearTimeout(hideTimer);hideTimer=setTimeout(()=>{hideTimer=undefined;restartMirror?.(UNWATCHED)},Math.min(options.hideGraceMs??10_000,1_000))}}
+      answeredAt=performance.now()
+      if(first){first=false;paintedAt=answeredAt;parked=false;probe.noteAnswer();if(!typingWaiting)probe.stop();preloadDisplayOnce();diagnostic("mirror_first_paint","painted",{wire:2,sequence:packet.sequence,detail:`layout=${appliedLayout.layout_width??0}x${appliedLayout.layout_height??0};css=${packet.css_width}x${packet.css_height}`});if(recovering){recovering=false;options.onError("")};if(options.prefetch&&!watched.value){clearTimeout(hideTimer);hideTimer=setTimeout(()=>{hideTimer=undefined;restartMirror?.(UNWATCHED)},Math.min(options.hideGraceMs??10_000,1_000))}}
       if(packet.snapshot_complete){snapshotComplete=true;scheduleWarm()}
       mirrorViewport=transition?.mirrorViewport(packet)??{width:packet.css_width,height:packet.css_height}
       mirrorPixels={width:mirrorViewport.width*packet.device_scale_factor,height:mirrorViewport.height*packet.device_scale_factor}
@@ -495,7 +498,7 @@ export function startBrowserPage(options: {
         linkPress:()=>{if(active&&current)options.onNavigation?.("link")},
         ...(regions ? { regions: slots => regions.update(slots), regionInput: (id, action) => options.inputAllowed?.()!==false&&(action.kind === 'click' || action.kind === 'scroll') ? regions.input(id, action) : false } : {}),
         timing:sample=>{if(sample.stage==='mirror_navigation_paint'&&active&&current)heldClicks?.replay(()=>mirror2?.renderer.frame,()=>mirror2?.renderer.acceptsInput!==false);if(active&&current&&['apply_validate','apply_prepare','apply_build','apply_ops','apply_resources','apply_state','apply_scroll','apply_fonts','apply_present','apply_layout','apply_reset','mirror_navigation_paint','handover_wait_content','handover_wait_slices','handover_wait_image','handover_wait_fonts','handover_wait_fonts_unknown','handover_wait_fonts_missing','handover_wait_fonts_loading','handover_wait_css_image','handover_wait_decode','handover_wait_document','handover_ready'].includes(sample.stage)) diagnostic(sample.stage,'timing',{wire:2,duration_ms:sample.duration_ms,ended_ms:sample.ended_ms})},
-        diagnostic:(stage,error,sequence)=>{if(active&&current){
+        diagnostic:(stage,error,sequence)=>{if(stage==='mirror_failing_streak')askedLong=true;if(active&&current){
           // Keep the last frame, but take typing before the renderer's bounded
           // credit retry can retire its input queue or make its iframe inert.
           if(stage==='mirror_credit_retry'&&isTypingLinkFailure(error)&&!first&&mirror2&&!isBrowserUnavailableError(error)){typingPaused=true;handOverTyping(mirror2);captureKeys(mirror2.renderer);if(displayReady?.value!==false){probe.start(true);options.onError("Reconnecting… what you type is kept")}}
@@ -552,7 +555,7 @@ export function startBrowserPage(options: {
         await bounded(Promise.allSettled(closing),teardownMs)
       }
     }
-    return {failure,painted:!first,completed,kernelFallback}
+    return {failure,painted:!first,completed,kernelFallback,stoodMs:answeredAt-paintedAt,askedLong}
   }
   // (plan 5.1): a fallback is never permanent. Video shows while
   // the mirror is retried after 30 s, doubling to 10 min.
@@ -571,7 +574,7 @@ export function startBrowserPage(options: {
       // queue, so the retry waits longer each time instead of the short ladder of an ordinary refusal.
       const busyStart=options.mirrorBusyRetryMs??8000
       let busyWait=busyStart
-      let refusals=0,refusedAt=-Infinity
+      let refusals=0
       for (let backoff=options.mirrorRetryMs??250; active; backoff=Math.min(4000,backoff*2)) {
         if(!promotedMirrorRun){
           if(displayReady&&!displayReady.value){await waitForReadiness(displayReady,retryAbort.signal);if(!active)return;backoff=options.mirrorRetryMs??250}
@@ -603,13 +606,11 @@ export function startBrowserPage(options: {
         // DOM mirror + region video and retry rather than flipping to whole-page "Video fallback".
         // An explicit kernel fallback still selects video for non-DOM content.
         const linkRecovery=isTypingLinkFailure(ended.failure)||Boolean(heldMirror&&ended.failure instanceof Error&&/^(link resumed|layout changed)$/.test(ended.failure.message))
-        // Row 2018: such a refusal says nothing against the page's copy, so it is asked for again before video takes the view.
-        // At most twice, and again only after ten seconds without one; no word is said and the last picture stays.
-        // A renderer that did not answer in time is busy: the next try waits for seconds, so video shows the page meanwhile.
-        if(!ended.kernelFallback&&refusedForNow(ended.failure)&&!/browser_cdp_timeout/.test((ended.failure as Error).message)){
-          const now=performance.now()
-          if(now-refusedAt>10_000)refusals=0
-          refusedAt=now
+        // Row 2018: such a refusal says nothing against the page's copy, so it is asked for again before video takes the view: at most
+        // twice until a copy has stood for ten seconds. No word is said and the last picture stays. Video takes the view at once when
+        // that would last: the subscription asked again for long itself, or a busy renderer makes the next try wait for seconds.
+        if(!ended.kernelFallback&&!ended.askedLong&&refusedForNow(ended.failure)&&!/browser_cdp_timeout/.test((ended.failure as Error).message)){
+          if((ended.stoodMs??0)>=10_000)refusals=0
           if(++refusals<=2){diagnostic("mirror_refused_retry",ended.failure,{wire:2});await visibleAfter(options.canvas.ownerDocument,backoff,()=>active,retrySignal());continue}
         }
         if (options.videoFallback !== false && (!linkRecovery || ended.kernelFallback)) {

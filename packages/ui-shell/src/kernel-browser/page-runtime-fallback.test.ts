@@ -417,7 +417,10 @@ const staleReference = () => new BrowserKernelRequestError({ message: "stale ref
 const busyRenderer = () => new BrowserKernelRequestError({ message: "browser controller `host.browser` failed with kernel_browser_failed: MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_cdp_timeout browser-controller-cdp.mjs:500:10)", code: "local_transport_error" })
 const noObserver = () => new Error("mirror renderer unavailable")
 
-async function refusedView(refuse: () => Error, times: number, paintsFirst: boolean) {
+// `each`: what every try does before it is refused: ask in vain for long, or show the copy and let it stand for so many seconds.
+async function refusedView(refuse: () => Error, times: number, paintsFirst: boolean, each: { askedForS?: number; streak?: boolean; standsS?: number } = {}) {
+  const now = performance.now.bind(performance); let ahead = 0
+  performance.now = () => now() + ahead
   const { container, canvas } = fakeSurface()
   const modes: string[] = [], errors: string[] = []
   // Behind the video the copy is asked for again, so what counts is how often it was asked for when video took the view.
@@ -434,7 +437,9 @@ async function refusedView(refuse: () => Error, times: number, paintsFirst: bool
       mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
         const index = attached++
         const paint = () => h.packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, device_scale_factor: 1 })
-        if (paintsFirst && index === 0) setTimeout(() => { paint(); setTimeout(() => h.failure(refuse()), 2) }, 1)
+        if (index < times && each.standsS !== undefined) setTimeout(() => { paint(); ahead += each.standsS! * 1000; paint(); h.failure(refuse()) }, 1)
+        else if (index < times && each.askedForS) setTimeout(() => { ahead += each.askedForS! * 1000; if (each.streak) h.diagnostic("mirror_failing_streak", refuse(), 0); h.failure(refuse()) }, 1)
+        else if (paintsFirst && index === 0) setTimeout(() => { paint(); setTimeout(() => h.failure(refuse()), 2) }, 1)
         else if (index < times) throw refuse()
         else setTimeout(paint, 1)
         return { renderer: { frame: {}, painted: true }, close: async () => {} }
@@ -450,7 +455,7 @@ async function refusedView(refuse: () => Error, times: number, paintsFirst: bool
     const until = Date.now() + 1500
     while (Date.now() < until && !(attached > times && modes.at(-1) === "mirror") && !modes.includes("video")) await new Promise(resolve => setTimeout(resolve, 2))
     return { modes: [...modes], errors, attached, displays, askedBeforeVideo }
-  } finally { await runtime.close() }
+  } finally { await runtime.close(); performance.now = now }
 }
 
 for (const [name, refuse] of [["a tab that had just changed", hostRefusal], ["a stale reference", staleReference]] as const) {
@@ -466,6 +471,23 @@ for (const [name, refuse] of [["a tab that had just changed", hostRefusal], ["a 
     assert.deepEqual([seen.modes[0], seen.askedBeforeVideo], ["video", 3])
   })
 }
+
+test("row 2018: a page whose subscription was refused for fifteen seconds goes to video at once", async () => {
+  const seen = await refusedView(hostRefusal, 99, false, { askedForS: 16, streak: true })
+  assert.deepEqual([seen.modes[0], seen.askedBeforeVideo], ["video", 1])
+})
+
+test("row 2018: time alone gives no new tries: a page refused slowly every time is shown as video", async () => {
+  const seen = await refusedView(hostRefusal, 99, false, { askedForS: 12 })
+  assert.deepEqual([seen.modes[0], seen.askedBeforeVideo], ["video", 3])
+})
+
+test("row 2018: a copy that is refused again soon after each paint gives way to video, one that stood for ten seconds is asked for again", async () => {
+  const short = await refusedView(hostRefusal, 99, false, { standsS: 1 })
+  assert.ok(short.modes.includes("video"), short.modes.join()); assert.equal(short.askedBeforeVideo, 3)
+  const long = await refusedView(hostRefusal, 6, false, { standsS: 11 })
+  assert.deepEqual([long.modes.includes("video"), long.modes.at(-1), long.errors, long.attached], [false, "mirror", [], 7])
+})
 
 for (const [name, refuse] of [["whose copy cannot be made", noObserver], ["whose renderer is busy", busyRenderer]] as const) {
   test(`row 2018: a page ${name} goes to video at once`, async () => {
