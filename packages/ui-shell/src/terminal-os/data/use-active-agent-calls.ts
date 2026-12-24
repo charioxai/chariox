@@ -486,5 +486,8 @@ export function useActiveAgentCalls(
     },
   )
 
-  return { entries, answered, remoteCalls, voiceCapable, nonVoice, pending, run: actOnCall.run, setAudioRoute: setAudioRoute.run, guide: guideCall.run }
+  // A ringing call counts too: its card goes a moment before its call is active.
+  const open = kernels.some(kernel => !kernel.shared && kernel.connectivity.state === "connected"
+    && byKernel.get(kernel.id)?.open_calls.some(call => call.state !== "ended"))
+  return { entries, answered, remoteCalls, open, voiceCapable, nonVoice, pending, run: actOnCall.run, setAudioRoute: setAudioRoute.run, guide: guideCall.run }
 }

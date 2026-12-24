@@ -56,11 +56,16 @@ function joinOrigin(senderLabel: string, machineLabel: string | null): string {
     : senderLabel
 }
 
+/** What the owner's phones do: a call rings, a call goes on, or neither. Every device reads it from the same kernel cards and calls. */
+export type BannerCall = "rings" | "runs" | null
+
 export interface BannerQueueState {
   readonly baselinedKernels: ReadonlySet<string>
   /** Each arrival this terminal has seen (`arrivalOf`), and the key of each card it has seen; the queue holds card keys. */
   readonly seenArrivals: ReadonlySet<string>
   readonly queue: readonly string[]
+  /** The queued cards that waited while a call rang: they come once the call is over, without a sound. */
+  readonly waited: ReadonlySet<string>
 }
 
 /**
@@ -69,9 +74,11 @@ export interface BannerQueueState {
  * again. Each new event gets a new `createdAtMs` (a needs-you card a new `requestedAtMs`), while read, dismiss, snooze and rewording keep it.
  */
 function arrivalOf(entry: InboxEntry): string {
-  const raisedAtMs = entry.card.kind === "notice" ? entry.card.notice.createdAtMs : entry.card.interaction.requestedAtMs
-  return `${entry.key}\u0000${raisedAtMs}`
+  return `${entry.key}\u0000${raisedAtMs(entry)}`
 }
+
+const raisedAtMs = (entry: InboxEntry): number =>
+  entry.card.kind === "notice" ? entry.card.notice.createdAtMs : entry.card.interaction.requestedAtMs
 
 /**
  * Whether this terminal has seen this arrival. A folded notice (`folded > 0`) is the kernel's rate limit at work: past five notices a minute an
@@ -84,7 +91,7 @@ function seenArrival(entry: InboxEntry, seen: ReadonlySet<string>): boolean {
 }
 
 export function emptyBannerQueueState(): BannerQueueState {
-  return { baselinedKernels: new Set(), seenArrivals: new Set(), queue: [] }
+  return { baselinedKernels: new Set(), seenArrivals: new Set(), queue: [], waited: new Set() }
 }
 
 function explicitAppMode(
@@ -311,6 +318,9 @@ export function bannerContent(entry: InboxEntry, options?: { readonly locked?: b
  * - Enqueues each genuinely new arrival of a banner-worthy card once per terminal (`seenArrivals`, `arrivalOf`).
  * - Drops any queued banner whose card left the Inbox (answered/withdrawn/handled on any client).
  * - Suppresses banners during Do Not Disturb (this device's, or the card's machine's) without replaying them later.
+ * - Raises nothing for what came while this screen was locked (`hidden`), also when the unlocked phone gets to read it only now
+ *   (`shownSinceMs`): the locked phone has lit up and sounded for it already, and it stands in the Notification center.
+ * - Notes which cards waited while a call rang (`waited`).
  */
 export function reconcileBannerQueue(
   state: BannerQueueState,
@@ -321,9 +331,13 @@ export function reconcileBannerQueue(
     readonly quietKernels?: ReadonlySet<string>
     readonly appModes?: ReadonlyMap<string, AppNotificationMode>
     readonly preferences?: NotificationDeliveryPreferences
+    readonly call?: BannerCall
+    readonly hidden?: boolean
+    readonly shownSinceMs?: number
   },
 ): BannerQueueState {
-  const quiet = (entry: InboxEntry) => isQuietEntry(entry, options)
+  const quiet = (entry: InboxEntry) => options.hidden === true || isQuietEntry(entry, options)
+  const shownSinceMs = options.shownSinceMs ?? 0
   const worthyKeys = new Set(
     entries
       .filter(entry => !quiet(entry) && isBannerWorthyEntry(entry, options.appModes, options.preferences))
@@ -368,7 +382,7 @@ export function reconcileBannerQueue(
   for (const entry of entries) {
     if (!baselinedKernels.has(entry.kernel.id)) continue
     if (seenArrival(entry, seenArrivals)) continue
-    if (quiet(entry)) {
+    if (quiet(entry) || raisedAtMs(entry) < shownSinceMs) {
       markSeen(entry)
       changed = true
       continue
@@ -383,7 +397,15 @@ export function reconcileBannerQueue(
   }
 
   if (additions.length > 0) queue = [...queue, ...additions]
-  return changed ? { baselinedKernels, seenArrivals, queue } : state
+  const waited = new Set(options.call === "rings" ? queue : queue.filter(key => state.waited.has(key)))
+  if (!changed && waited.size === state.waited.size) return state
+  return { baselinedKernels, seenArrivals, queue, waited }
+}
+
+/** The queued card whose banner may show now. While a call rings there is none: the first thing a person sees and hears is the call. */
+export function bannerKeyNow(state: BannerQueueState, call: BannerCall): string | undefined {
+  if (call === "rings") return undefined
+  return state.queue.find(key => call === null || !state.waited.has(key))
 }
 
 /**
@@ -440,5 +462,6 @@ export function dismissBannerKey(state: BannerQueueState, key: string): BannerQu
     baselinedKernels: state.baselinedKernels,
     seenArrivals: state.seenArrivals,
     queue: state.queue.filter(item => item !== key),
+    waited: state.waited,
   }
 }

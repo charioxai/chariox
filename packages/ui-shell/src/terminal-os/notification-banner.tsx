@@ -8,7 +8,7 @@ import type { KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { Icon } from "./icon.js"
-import { BANNER_AUTO_HIDE_MS, bannerContent, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound } from "./notification-banner-state.js"
+import { BANNER_AUTO_HIDE_MS, bannerContent, bannerKeyNow, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound, type BannerCall } from "./notification-banner-state.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { notificationBannerStyles } from "./notification-banner-styles.js"
 
@@ -143,7 +143,7 @@ function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
 
 /**
  * This terminal's banner queue: first the Inbox changes that came while the chunk loaded (`waiting`), in order, then the live Inbox.
- * It keeps following the Inbox while the lock screen or a pop-out hides it (`hidden`), so a banner hidden there is not raised again.
+ * It keeps following the Inbox while the lock screen or a pop-out hides it (`hidden`), so what came there raises no banner afterwards.
  */
 /** Short two-tone chime via Web Audio; closes its AudioContext when done and fails silently if audio is unavailable. */
 export function playNotificationChime(closeFallbackMs = 600): void {
@@ -186,13 +186,14 @@ export function playNotificationChime(closeFallbackMs = 600): void {
   }
 }
 
-export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, hidden, compact, targets }: {
+export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, call, hidden, compact, targets }: {
   readonly waiting: readonly InboxSnapshot[]
   readonly entries: readonly InboxEntry[]
   readonly loadedKernels: ReadonlySet<KernelId>
   readonly doNotDisturb: boolean
   readonly quietKernels: ReadonlySet<KernelId>
   readonly preferences?: NotificationDeliveryPreferences
+  readonly call: BannerCall
   readonly hidden: boolean
   readonly compact: boolean
   readonly targets: BannerTargets
@@ -201,13 +202,17 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     (state, change) => reconcileBannerQueue(state, change.entries, change.loadedKernels, { doNotDisturb: change.doNotDisturb, quietKernels: change.quietKernels, preferences: change.preferences }),
     emptyBannerQueueState(),
   ))
+  const shownSinceMs = useRef(0)
   useEffect(() => {
-    setQueue(previous => reconcileBannerQueue(previous, entries, loadedKernels, { doNotDisturb, quietKernels, preferences }))
-  }, [entries, loadedKernels, doNotDisturb, quietKernels, preferences])
+    if (hidden) return () => { shownSinceMs.current = Date.now() }
+  }, [hidden])
+  useEffect(() => {
+    setQueue(previous => reconcileBannerQueue(previous, entries, loadedKernels, { doNotDisturb, quietKernels, preferences, call, hidden, shownSinceMs: shownSinceMs.current }))
+  }, [entries, loadedKernels, doNotDisturb, quietKernels, preferences, call, hidden])
   const dismiss = useCallback((key: string) => { setQueue(previous => dismissBannerKey(previous, key)) }, [])
-  const entry = entries.find(item => item.key === queue.queue[0])
+  const entry = entries.find(item => item.key === bannerKeyNow(queue, call))
   const quiet = !entry || isQuietEntry(entry, { doNotDisturb, quietKernels })
-  const audible = Boolean(entry && !hidden && !quiet && shouldPlayNotificationSound(entry, preferences, { doNotDisturb, quietKernels }))
+  const audible = Boolean(entry && call === null && !hidden && !quiet && !queue.waited.has(entry.key) && shouldPlayNotificationSound(entry, preferences, { doNotDisturb, quietKernels }))
   const soundedArrivals = useRef<Set<string>>(new Set())
   useEffect(() => {
     if (hidden || !entry || quiet) return
