@@ -51,7 +51,10 @@ cset)
 	found=0
 	: > "$dir/controls.new"
 	while IFS=$'\t' read -r cname type value items; do
-		if [ "$cname" = "$name" ]; then
+		if [[ "$name" == *" Voice Mixer VoiceMMode1" && "$cname" == *" Voice Mixer VoiceMMode1" ]]; then
+			# The real chip has one voice output: any write to its switch selects it, "off" too.
+			[ "$cname" = "$name" ] && { found=1; value=on; } || value=off
+		elif [ "$cname" = "$name" ]; then
 			found=1
 			if [ "$type" = ENUMERATED ]; then
 				IFS=, read -ra it <<<"$items"
@@ -1010,7 +1013,6 @@ async fn row_2238_the_loudspeaker_comes_on_and_goes_off_without_the_sound_server
                 format!("{MIC_MUX}=ZERO"),
                 "Speaker Volume=0".into(),
                 "Digital Volume=0".into(),
-                format!("{VOICE_EARPIECE}=off"),
                 format!("{VOICE_SPEAKER}=on"),
                 format!("{VOICE_SPEAKER_AMP}=on"),
                 format!("{MIC_MUX}=DEC7"),
@@ -1023,9 +1025,8 @@ async fn row_2238_the_loudspeaker_comes_on_and_goes_off_without_the_sound_server
             changes_since(&phone, &mut seen),
             [
                 format!("{MIC_MUX}=ZERO"),
-                format!("{VOICE_SPEAKER}=off"),
-                format!("{VOICE_SPEAKER_AMP}=off"),
                 format!("{VOICE_EARPIECE}=on"),
+                format!("{VOICE_SPEAKER_AMP}=off"),
                 "Speaker Volume=5".into(),
                 "Digital Volume=56".into(),
                 format!("{MIC_MUX}=DEC7"),
@@ -1061,13 +1062,23 @@ async fn row_2238_the_loudspeaker_comes_on_and_goes_off_without_the_sound_server
 
 #[tokio::test]
 async fn row_2238_a_call_that_ends_on_the_loudspeaker_gives_the_outputs_back() {
-    let phone = phone_that_moves_calls_itself("q6-voice-end");
-    let before = phone.mixer();
-    let (service, backend) = phone.service();
-    let id = answer_person(&service, &backend).await;
-    service.set_audio_route(&id, false, true).await.unwrap();
-    service.hangup(&id, person()).await.unwrap();
-    assert_eq!(phone.mixer(), before);
+    // The amplifier can already be on at the ear, as on the phone between calls.
+    for amp in ["off", "on"] {
+        let phone = phone_that_moves_calls_itself("q6-voice-end");
+        let table = phone.dir.path().join("controls.tsv");
+        let set = std::fs::read_to_string(&table).unwrap().replace(
+            &format!("{VOICE_SPEAKER_AMP}\tBOOLEAN\toff"),
+            &format!("{VOICE_SPEAKER_AMP}\tBOOLEAN\t{amp}"),
+        );
+        std::fs::write(&table, set).unwrap();
+        let before = phone.mixer();
+        assert_eq!(before[VOICE_SPEAKER_AMP], amp);
+        let (service, backend) = phone.service();
+        let id = answer_person(&service, &backend).await;
+        service.set_audio_route(&id, false, true).await.unwrap();
+        service.hangup(&id, person()).await.unwrap();
+        assert_eq!(phone.mixer(), before);
+    }
 }
 
 #[tokio::test]
