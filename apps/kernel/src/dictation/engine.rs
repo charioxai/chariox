@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! whisper.cpp behind a small trait so the service can be tested without a model.
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
