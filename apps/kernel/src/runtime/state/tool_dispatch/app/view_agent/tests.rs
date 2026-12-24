@@ -177,6 +177,17 @@ impl Rig {
         actions: &[UiActionDeclaration],
         update: bool,
     ) -> u64 {
+        self.install_signed_v2_app_with_groups(app_id, version, actions, groups(actions), update)
+    }
+
+    fn install_signed_v2_app_with_groups(
+        &self,
+        app_id: &str,
+        version: &str,
+        actions: &[UiActionDeclaration],
+        agent_groups: Vec<AgentActionGroup>,
+        update: bool,
+    ) -> u64 {
         use crate::durable_state::{
             app_installation_staging::AppVerifiedInstallationMutation,
             app_publishers::AppPublisherMutation,
@@ -252,7 +263,7 @@ impl Rig {
             "ui": {"entry": "ui/index.html"},
             "tools": "schemas/tools.json",
             "uiActions": "schemas/ui-actions.json",
-            "agentActions": groups(actions),
+            "agentActions": agent_groups,
             "capabilities": {}
         }))
         .unwrap();
@@ -411,7 +422,7 @@ fn groups(declared: &[UiActionDeclaration]) -> Vec<AgentActionGroup> {
         .partition(|name| ["wipe", "pay", "leave"].contains(name));
     [
         json!({"id": "add", "name": "Add to lists", "does": "change", "actions": runs}),
-        json!({"id": "clear", "name": "Clear lists", "does": "change", "labels": ["permanent"],
+        json!({"id": "clear", "name": "Clear lists", "does": "change", "labels": ["spends"],
             "per": ["list"], "actions": asks}),
     ]
     .into_iter()

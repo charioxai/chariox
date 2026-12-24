@@ -633,7 +633,8 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
     crate::runtime::external_response::project_response_value(&mut reply)
         .expect("the CLI must return the authorized Messages reply");
     assert_eq!(reply["Messages"]["result"]["status"]["sms_capable"], true);
-    // Without standing send the agent's text waits on the person's card (row 1336).
+    // When the person sets Ask without standing send, the agent's text waits on a card (row 1336).
+    crate::runtime::state::agent_texts::set_for_test(&harness.runtime_state(), AgentSwitch::Ask);
     let LocalDaemonResponse::Messages {
         result: MessagesResult::ApprovalRequested { .. },
     } = dispatch(
@@ -1011,21 +1012,19 @@ fn row_1628_the_persons_switch_decides_what_an_agents_text_does() {
         rig.text(to).unwrap()["kind"] == "approval_requested" && sent() == before
     };
 
-    // Nobody set anything: the person is asked.
-    assert_eq!(rig.agent_texts(), AgentSwitch::Ask);
+    // Nobody set anything: the start value is Allow, sending regular unlocked texts directly.
+    assert_eq!(rig.agent_texts(), AgentSwitch::Allow);
     assert_eq!(offered(), 2);
-    assert_eq!(
-        rig.text("+12025550601").unwrap()["kind"],
-        "approval_requested"
-    );
-    assert_eq!(sent(), 0);
-
-    rig.set_agent_texts(AgentSwitch::Allow);
     assert_eq!(rig.text("+12025550601").unwrap()["kind"], "sent");
     assert_eq!(sent(), 1);
     if !asked("+18765550100") {
         gave_way.push("a number that costs extra keeps the person's card under Allow");
     }
+    rig.set_agent_texts(AgentSwitch::Ask);
+    if !asked("+12025550601") {
+        gave_way.push("Ask holds a text for the person");
+    }
+    rig.set_agent_texts(AgentSwitch::Allow);
     rig.harness
         .block_on_test_task(async {
             state
@@ -1081,6 +1080,60 @@ fn row_1628_the_persons_switch_decides_what_an_agents_text_does() {
         },
     );
     assert!(matches!(own, MessagesResult::Sent { .. }));
+}
+
+#[test]
+fn card_276_agent_text_sends_by_default_while_paid_locked_and_stored_rules_hold() {
+    let rig = SendPreviewRig::new_local();
+    let (_run, _token) = rig.launch_agent(&rig.agent);
+    let state = rig.harness.runtime_state();
+
+    // Start value is Allow: a normal text on an unlocked phone sends with no card.
+    assert_eq!(rig.agent_texts(), AgentSwitch::Allow);
+    assert_eq!(rig.text("+12025550601").unwrap()["kind"], "sent");
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    // Paid number still asks under Allow.
+    assert_eq!(
+        rig.text("+18765550100").unwrap()["kind"],
+        "approval_requested"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    // Stored Ask rule holds texts for the person.
+    rig.set_agent_texts(AgentSwitch::Ask);
+    assert_eq!(
+        rig.text("+12025550601").unwrap()["kind"],
+        "approval_requested"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    // Locked phone still asks under Allow.
+    rig.set_agent_texts(AgentSwitch::Allow);
+    rig.harness
+        .block_on_test_task(async {
+            state
+                .device_services()
+                .handle(crate::local::DeviceCommand::Lock(
+                    crate::local::LockCommand::Lock,
+                ))
+                .await
+        })
+        .expect("the phone locks");
+    assert_eq!(
+        rig.text("+12025550601").unwrap()["kind"],
+        "approval_requested"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    // Stored Off rule refuses with who turned it off.
+    rig.set_agent_texts(AgentSwitch::Off);
+    let err = rig.text("+12025550601").unwrap_err();
+    assert!(
+        err.contains("Turned off by the person: Send texts"),
+        "{err}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
 }
 
 /// Every way an agent can send a change of the switch, none of which may loosen it.
@@ -1275,6 +1328,7 @@ fn row_1628_an_outside_agents_text_waits_for_the_person_unless_they_let_agents_t
 #[test]
 fn row_1628_an_outside_agents_card_needs_no_closed_room() {
     let rig = SendPreviewRig::new_local();
+    rig.set_agent_texts(AgentSwitch::Ask);
     let grant = rig
         .harness
         .runtime_state()
@@ -1340,6 +1394,10 @@ fn row_1628_an_outside_agents_card_needs_no_closed_room() {
 #[test]
 fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send() {
     let rig = SendPreviewRig::new();
+    crate::runtime::state::agent_texts::set_for_test(
+        &rig.harness.runtime_state(),
+        AgentSwitch::Ask,
+    );
 
     // An agent's text to a number nobody texted yet raises the person's card and sends nothing.
     let waiting = rig
@@ -1459,6 +1517,10 @@ fn messages_agent_send_to_a_new_number_waits_for_the_person_unless_standing_send
 #[test]
 fn messages_agent_cannot_grant_itself_standing_send() {
     let rig = SendPreviewRig::new();
+    crate::runtime::state::agent_texts::set_for_test(
+        &rig.harness.runtime_state(),
+        AgentSwitch::Ask,
+    );
     let refused = rig
         .tool(
             MESSAGES_SET_RULES,
@@ -1504,6 +1566,7 @@ fn messages_sms_send_preview_card_is_person_only_across_all_agent_paths() {
     use crate::runtime::command::KernelCaller;
 
     let rig = SendPreviewRig::new_local();
+    rig.set_agent_texts(AgentSwitch::Ask);
     let sibling = rig.harness.with_app_mut(|app| {
         let spawned = crate::app::KernelSessionService::new(app)
             .spawn_agent(
@@ -1722,6 +1785,10 @@ fn an_approved_external_agent_texts_under_the_persons_switch_until_its_grant_end
 #[test]
 fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
     let rig = SendPreviewRig::new();
+    crate::runtime::state::agent_texts::set_for_test(
+        &rig.harness.runtime_state(),
+        AgentSwitch::Ask,
+    );
     // Create existing threads with two opted-out numbers and one non-opted-out number.
     for number in ["+12025550707", "+12025550708", "+12025550710"] {
         let _ = messages(
@@ -1882,6 +1949,7 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
     // 1. Send wakes the idle agent immediately (no 30s sweep).
     {
         let rig = SendPreviewRig::new_local();
+        rig.set_agent_texts(AgentSwitch::Ask);
         let _ = rig.launch_agent(&rig.agent);
         let waiting = rig
             .tool(
@@ -1902,6 +1970,7 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
     // 2. Cancel wakes the idle agent immediately with 0 sends.
     {
         let rig = SendPreviewRig::new_local();
+        rig.set_agent_texts(AgentSwitch::Ask);
         let _ = rig.launch_agent(&rig.agent);
         let waiting = rig
             .tool(
@@ -1922,6 +1991,7 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
     // 3. Modem failure wakes the idle agent immediately with status=failed.
     {
         let rig = SendPreviewRig::new_local();
+        rig.set_agent_texts(AgentSwitch::Ask);
         let _ = rig.launch_agent(&rig.agent);
         rig.backend.fail_next_send("modem rejected test");
         let waiting = rig
@@ -1943,6 +2013,7 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
     // 4. Deleting the existing thread before tapping Send still sends cleanly to the peer.
     {
         let rig = SendPreviewRig::new_local();
+        rig.set_agent_texts(AgentSwitch::Ask);
         let _ = rig.launch_agent(&rig.agent);
         let MessagesResult::Sent { thread, .. } = messages(
             &rig.harness,

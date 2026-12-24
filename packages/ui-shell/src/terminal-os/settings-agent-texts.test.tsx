@@ -29,7 +29,7 @@ function scriptKernel(kernel: FakeKernel, state: { value: Switch; sendsTexts?: b
       if (state.unknown) return { AppRequestFailed: { code: "not_found" } } as T
       if (asked.change && state.refuse) throw new Error("The machine is busy.")
       state.value = asked.change?.switch?.value ?? state.value
-      return { AppAgentRules: { installation_id: "chariox:texts", groups: [{ id: "send", name: "Send texts", does: "change", labels: ["reaches_people"], start: "ask", value: state.value }], exceptions: [] } } as T
+      return { AppAgentRules: { installation_id: "chariox:texts", groups: [{ id: "send", name: "Send texts", does: "change", labels: ["reaches_people"], start: "allow", value: state.value }], exceptions: [] } } as T
     }
     return original<T>(request)
   }

@@ -174,8 +174,7 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
   the App cannot undo it; `security` changes accounts, access or secrets. An action that only
   prepares something which later goes out by itself carries the labels of what goes out.
   A label an update adds to a group asks the person again, also when another group had it before.
-  Optional: `"start": "ask"` when people should be asked at first (an App can suggest nothing
-  looser), and `per`, the text inputs that limit a lasting permission, for example to one
+  Optional: `per`, the text inputs that limit a lasting permission, for example to one
   account. Functions with different facts go into different groups. An App never writes when
   to ask, and nothing about devices. `view_actions`, `view_state`, `view_changes`,
   `view_account` and the functions named as `confirmationView` are Chariox's own and stand in
@@ -245,9 +244,8 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
   person's agents (Settings > Apps, `/app agents <id>`, `ListAppAgentRules` and
   `SetAppAgentRule`). It decides every way an agent can call the App: a direct
   tool call, a view action, a batch, an assistant and an agent on another
-  machine. Until the person sets one, a group with `spends`, `permanent` or
-  `security`, or with `"start": "ask"`, stands on Ask and every other one on
-  Allow. An agent may make a switch stricter and never looser (`person_only`).
+  machine. Until the person sets one, only a group with `spends` stands on Ask
+  and every other one on Allow. An agent may make a switch stricter and never looser (`person_only`).
   - **Allow** runs the action. **Off** refuses it with `TURNED_OFF`; the
     functions also leave the agent's tool list, one sentence in
     `chariox.app_view_catalog` says what is off, and the agent's pane says

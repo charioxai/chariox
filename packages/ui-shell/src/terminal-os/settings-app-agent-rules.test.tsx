@@ -12,8 +12,8 @@ type Switch = "allow" | "ask" | "off"
 type Group = { id: string; name: string; does: "read" | "change"; labels?: string[]; start: Switch; value: Switch }
 const mailGroups = (): Group[] => [
   { id: "read", name: "Read mail", does: "read", labels: ["private"], start: "allow", value: "allow" },
-  { id: "send", name: "Send mail", does: "change", labels: ["reaches_people"], start: "ask", value: "ask" },
-  { id: "erase", name: "Delete mail for good", does: "change", labels: ["permanent"], start: "ask", value: "ask" },
+  { id: "send", name: "Send mail", does: "change", labels: ["reaches_people"], start: "allow", value: "ask" },
+  { id: "erase", name: "Delete mail for good", does: "change", labels: ["permanent"], start: "allow", value: "ask" },
 ]
 const installation = (installation_id: string, app_id: string, display_name: string, agent_groups: Group[]) => ({
   channel: "release", dev_room_id: null, installation_id, app_id, generation: "2", display_name, agent_groups,

@@ -5,7 +5,7 @@ use super::KernelRuntimeState;
 use crate::durable_state::app_agent_rules::AgentSwitch;
 use crate::error::DaemonError;
 use crate::messages::{paid, OutboundTarget, StandingSend};
-use chariox_app_package::v2::{ActionDoes, ActionLabel, AgentActionGroup, SuggestedStart};
+use chariox_app_package::v2::{ActionDoes, ActionLabel, AgentActionGroup};
 
 pub(crate) const AGENT_TEXTS_ID: &str = "chariox:texts";
 const SEND_TEXTS: &str = "Send texts";
@@ -16,7 +16,6 @@ pub(super) fn groups() -> Vec<AgentActionGroup> {
         name: SEND_TEXTS.into(),
         does: ActionDoes::Change,
         labels: [ActionLabel::ReachesPeople].into(),
-        start: Some(SuggestedStart::Ask),
         per: Vec::new(),
         actions: vec!["send".into()],
     }]
@@ -172,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn row_1628_agents_ask_until_the_person_says_otherwise() {
-        assert_eq!(AgentSwitch::at_first(&groups()[0]), AgentSwitch::Ask);
+    fn card_276_agent_texts_starts_at_allow() {
+        assert_eq!(AgentSwitch::at_first(&groups()[0]), AgentSwitch::Allow);
     }
 }

@@ -50,17 +50,30 @@ fn signed_groups_say_what_each_action_does_in_the_developers_order() {
     assert_eq!(group_of(signed, "create_todo").unwrap().id, "change");
     assert!(group_of(signed, "unknown").is_none());
     let asks: Vec<_> = signed.iter().map(AgentActionGroup::asks_at_first).collect();
-    assert_eq!(asks, [false, false, true]);
+    assert_eq!(asks, [false, false, false]);
 }
 
 #[test]
-fn an_app_can_only_suggest_to_ask() {
-    let mut value = groups();
-    value[1]["start"] = json!("ask");
-    assert!(with(value).manifest.agent_actions[1].asks_at_first());
-    let mut value = groups();
-    value[2]["start"] = json!("allow");
-    assert!(serde_json::from_value::<Vec<AgentActionGroup>>(value).is_err());
+fn card_276_only_spends_asks_at_first_and_start_field_is_rejected() {
+    let groups_val = json!([
+        {"id": "read", "name": "Read", "does": "read", "labels": ["private"], "actions": ["a"]},
+        {"id": "send", "name": "Send", "does": "change", "labels": ["reaches_people"], "actions": ["b"]},
+        {"id": "erase", "name": "Erase", "does": "change", "labels": ["permanent"], "actions": ["c"]},
+        {"id": "acct", "name": "Accounts", "does": "change", "labels": ["security"], "actions": ["d"]},
+        {"id": "pay", "name": "Pay", "does": "change", "labels": ["spends"], "actions": ["e"]}
+    ]);
+    let parsed: Vec<AgentActionGroup> = serde_json::from_value(groups_val).unwrap();
+    let asks: Vec<_> = parsed.iter().map(AgentActionGroup::asks_at_first).collect();
+    assert_eq!(asks, [false, false, false, false, true]);
+
+    for suggested in ["ask", "allow"] {
+        let mut with_start = groups();
+        with_start[1]["start"] = json!(suggested);
+        assert!(
+            serde_json::from_value::<Vec<AgentActionGroup>>(with_start).is_err(),
+            "an App manifest may no longer carry start={suggested}"
+        );
+    }
 }
 
 #[test]
@@ -165,5 +178,40 @@ fn our_own_apps_say_what_all_their_actions_do() {
             .collect();
         super::super::package::read_documents(&manifest, &borrowed, &limits)
             .unwrap_or_else(|error| panic!("{app}: {error}"));
+    }
+}
+
+#[test]
+fn card_276_no_builtin_app_group_starts_at_ask() {
+    let apps = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps");
+    let mut checked = Vec::new();
+    for entry in fs::read_dir(&apps).unwrap() {
+        let dir = entry.unwrap().path();
+        let manifest_path = dir.join("app.json");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let manifest: ManifestV2 =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        if manifest.agent_actions.is_empty() {
+            continue;
+        }
+        let app = dir.file_name().unwrap().to_string_lossy().into_owned();
+        for group in &manifest.agent_actions {
+            assert!(
+                !group.asks_at_first(),
+                "built-in App {app} group {} ({:?}) must start at Allow, not Ask",
+                group.id,
+                group.labels
+            );
+        }
+        checked.push(app);
+    }
+    checked.sort();
+    for expected in ["calendar", "camera", "mail"] {
+        assert!(
+            checked.iter().any(|name| name == expected),
+            "expected built-in App {expected} in {checked:?}"
+        );
     }
 }

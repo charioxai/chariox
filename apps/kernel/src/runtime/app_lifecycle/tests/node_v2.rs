@@ -52,7 +52,6 @@ fn one_group(actions: &[&str]) -> Vec<chariox_app_package::v2::AgentActionGroup>
         name: "Use this App".into(),
         does: chariox_app_package::v2::ActionDoes::Change,
         labels: Default::default(),
-        start: None,
         per: Vec::new(),
         actions: actions.iter().map(|name| name.to_string()).collect(),
     }]

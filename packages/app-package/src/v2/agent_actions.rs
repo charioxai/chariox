@@ -48,15 +48,8 @@ impl ActionLabel {
     }
 
     fn asks_at_first(self) -> bool {
-        matches!(self, Self::Spends | Self::Permanent | Self::Security)
+        matches!(self, Self::Spends)
     }
-}
-
-/// An App can only suggest something stricter than Chariox's own start value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SuggestedStart {
-    Ask,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,8 +62,6 @@ pub struct AgentActionGroup {
     pub does: ActionDoes,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub labels: BTreeSet<ActionLabel>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start: Option<SuggestedStart>,
     /// Input fields that limit a lasting permission, for example to one account.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per: Vec<String>,
@@ -90,14 +81,13 @@ impl AgentActionGroup {
             name: "Everything this App does".into(),
             does: ActionDoes::Change,
             labels: BTreeSet::new(),
-            start: None,
             per: Vec::new(),
             actions,
         }]
     }
 
     pub fn asks_at_first(&self) -> bool {
-        self.start.is_some() || self.labels.iter().any(|label| label.asks_at_first())
+        self.labels.iter().any(|label| label.asks_at_first())
     }
 }
 

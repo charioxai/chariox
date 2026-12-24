@@ -36,7 +36,7 @@
   "agentActions": [
     {"id": "read", "name": "See the calendar", "does": "read", "actions": ["calendar_list", "calendar_events", "calendar_search", "calendar_availability", "calendar_inbox"]},
     {"id": "change", "name": "Add and change own events", "does": "change", "actions": ["calendar_create", "calendar_edit", "calendar_delete", "calendar_undo", "calendar_sync", "calendar_set_visibility"]},
-    {"id": "invite", "name": "Invite and answer people", "does": "change", "labels": ["reaches_people"], "start": "ask", "actions": ["calendar_invite", "calendar_update_meeting", "calendar_cancel_meeting", "calendar_respond"]}
+    {"id": "invite", "name": "Invite and answer people", "does": "change", "labels": ["reaches_people"], "actions": ["calendar_invite", "calendar_update_meeting", "calendar_cancel_meeting", "calendar_respond"]}
   ],
   "capabilities": {
     "tcp": {

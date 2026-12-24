@@ -197,7 +197,9 @@ mod tests {
                 {"id": "read", "name": "Read mail", "does": "read", "labels": ["private"], "actions": ["search"]},
                 {"id": "rules", "name": "See rules", "does": "read", "actions": ["rules"]},
                 {"id": "send", "name": "Send mail", "does": "change", "labels": ["reaches_people"],
-                 "start": "ask", "per": ["account"], "actions": ["send"]}
+                 "per": ["account"], "actions": ["send"]},
+                {"id": "pay", "name": "Buy stamps", "does": "change", "labels": ["spends"],
+                 "per": ["account"], "actions": ["pay"]}
             ]))
             .unwrap(),
             declared: serde_json::from_value(json!([
@@ -241,7 +243,9 @@ mod tests {
             said(facts.decide(&rules(switches), "agent-2", action, &json!({})))
         };
         assert_eq!(decide(&[], "search"), "run StartsAllowed");
-        assert_eq!(decide(&[], "send"), "ask send");
+        assert_eq!(decide(&[], "send"), "run StartsAllowed");
+        assert_eq!(decide(&[], "pay"), "ask pay");
+        assert_eq!(decide(&[("send", AgentSwitch::Ask)], "send"), "ask send");
         assert_eq!(decide(&[("read", AgentSwitch::Ask)], "search"), "ask read");
         assert_eq!(decide(&[("read", AgentSwitch::Off)], "search"), "off read");
         assert_eq!(
@@ -258,8 +262,9 @@ mod tests {
     #[test]
     fn an_exception_covers_only_its_agent_and_its_account() {
         let facts = facts();
-        let decide =
-            |agent: &str, input: Value| said(facts.decide(&rules(&[]), agent, "send", &input));
+        let decide = |agent: &str, input: Value| {
+            said(facts.decide(&rules(&[("send", AgentSwitch::Ask)]), agent, "send", &input))
+        };
         let covered = "run Exception(\"e1\")";
         assert_eq!(decide("agent-1", json!({"account": "work"})), covered);
         assert_eq!(decide("agent-1", json!({"account": "home"})), "ask send");

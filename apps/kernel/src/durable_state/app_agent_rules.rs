@@ -4,10 +4,12 @@
 //! They end with the installation's active release, an exception also with the account it names.
 use super::{DurableKernelStateStore, DurableWriterRequest};
 use chariox_app_package::v2::{group_of, AgentActionGroup};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::Duration;
 
 /// Exceptions per installation. The oldest makes room: its agent is asked again.
 const MAX_EXCEPTIONS: i64 = 200;
@@ -96,6 +98,7 @@ pub(crate) enum AgentRuleCommand {
     /// The active release says something else about its actions than the one before it.
     CarryOver {
         groups: Vec<AgentActionGroup>,
+        db_path: PathBuf,
     },
 }
 
@@ -172,6 +175,7 @@ impl DurableKernelStateStore {
                 installation,
                 AgentRuleCommand::CarryOver {
                     groups: groups.to_vec(),
+                    db_path: self.path().to_path_buf(),
                 },
             )?;
         }
@@ -353,8 +357,8 @@ fn apply(
                 params![owner, installation, id, now_ms as i64],
             )
             .map_err(storage)?,
-        AgentRuleCommand::CarryOver { groups } => {
-            carry_over(&transaction, owner, installation, &groups).map_err(storage)?;
+        AgentRuleCommand::CarryOver { groups, db_path } => {
+            carry_over(&transaction, owner, installation, &groups, &db_path).map_err(storage)?;
             1
         }
     };
@@ -417,6 +421,7 @@ fn carry_over(
     owner: &str,
     installation: &str,
     groups: &[AgentActionGroup],
+    db_path: &Path,
 ) -> rusqlite::Result<()> {
     if let Some(before) = known_groups(connection, owner, installation)? {
         let rules = read(connection, owner, installation)?;
@@ -457,6 +462,8 @@ fn carry_over(
                 )?;
             }
         }
+    } else {
+        carry_over_v010_mail_disabled(connection, owner, installation, groups, db_path)?;
     }
     connection.execute(
         "INSERT OR REPLACE INTO app_agent_groups(owner_id, installation_id, groups_json)
@@ -492,3 +499,104 @@ fn carried_switch(
 
 #[cfg(test)]
 mod tests;
+
+const MAIL_APP_ID: &str = "com.chariox.mail";
+
+/// v0.1.0 Mail stored turned-off agent actions in `mail.db`'s `preferences` table under
+/// `disabledAgentActions`. Carry them over once on the first read after updating so anything the
+/// person turned off stays Off; nothing turned off stays Allow.
+fn carry_over_v010_mail_disabled(
+    connection: &Connection,
+    owner: &str,
+    installation: &str,
+    groups: &[AgentActionGroup],
+    db_path: &Path,
+) -> rusqlite::Result<()> {
+    let app_id: Option<String> = connection
+        .query_row(
+            "SELECT app_id FROM app_installations WHERE owner_id=?1 AND installation_id=?2",
+            params![owner, installation],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if app_id.as_deref() != Some(MAIL_APP_ID) {
+        return Ok(());
+    }
+    let Ok(root) = chariox_app_runtime::worker_process::wasm::storage::root(db_path) else {
+        return Ok(());
+    };
+    let mail_db = root
+        .join(chariox_app_runtime::worker_process::wasm::storage::installation(installation))
+        .join("data")
+        .join("mail.db");
+    if !mail_db.is_file() {
+        return Ok(());
+    }
+    let Some(disabled) = read_v010_mail_disabled_actions(&mail_db) else {
+        // An unreadable v0.1.0 preference record fails closed: never looser than before.
+        for group in groups {
+            connection.execute(
+                "INSERT OR IGNORE INTO app_agent_rules(owner_id, installation_id, group_id, value)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![owner, installation, group.id, AgentSwitch::Off.word()],
+            )?;
+        }
+        return Ok(());
+    };
+    for action in disabled {
+        if let Some(group) = group_of(groups, &action) {
+            connection.execute(
+                "INSERT OR IGNORE INTO app_agent_rules(owner_id, installation_id, group_id, value)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![owner, installation, group.id, AgentSwitch::Off.word()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns `Some(actions)` when `mail.db` has a valid (or absent) `preferences` row, or `None`
+/// if an existing `mail.db` cannot be read or parsed.
+fn read_v010_mail_disabled_actions(mail_db: &Path) -> Option<Vec<String>> {
+    let mail_conn = Connection::open_with_flags(
+        mail_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .or_else(|_| {
+        Connection::open_with_flags(
+            mail_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+    })
+    .ok()?;
+    let _ = mail_conn.busy_timeout(Duration::from_millis(500));
+    let value_json: Option<String> = match mail_conn
+        .query_row(
+            "SELECT value_json FROM preferences WHERE key = 'global'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+    {
+        Ok(value) => value,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
+            return Some(Vec::new());
+        }
+        Err(_) => return None,
+    };
+    let Some(raw) = value_json else {
+        return Some(Vec::new());
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    match parsed.get("disabledAgentActions") {
+        None | Some(serde_json::Value::Null) => Some(Vec::new()),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(item.as_str()?.to_owned());
+            }
+            Some(out)
+        }
+        Some(_) => None,
+    }
+}

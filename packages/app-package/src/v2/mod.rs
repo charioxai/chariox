@@ -16,9 +16,7 @@ mod world;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use agent_actions::{
-    group_of, ActionDoes, ActionLabel, AgentActionGroup, SuggestedStart, VIEW_TOOLS,
-};
+pub use agent_actions::{group_of, ActionDoes, ActionLabel, AgentActionGroup, VIEW_TOOLS};
 pub use display::{icon_data_url, MAX_DISPLAY_NAME_CHARS, MAX_ICON_BYTES, MAX_ICON_PIXELS};
 pub use identity::{
     registration_outcome, AppId, Namespace, RegistrationOutcome, RegistrationRefusal,

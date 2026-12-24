@@ -63,20 +63,34 @@ fn a_switch_starts_from_the_facts_until_the_person_sets_it() {
         group("sort", &["move"], &[]),
         group("send", &["send"], &["reaches_people"]),
         group("erase", &["erase"], &["permanent"]),
+        group("accounts", &["setup"], &["security"]),
+        group("pay", &["pay"], &["spends"]),
     ];
     let rules = store.app_agent_rules(OWNER, APP, &groups).unwrap();
     let values: Vec<_> = groups.iter().map(|group| rules.switch(group)).collect();
     assert_eq!(
         values,
-        [AgentSwitch::Allow, AgentSwitch::Allow, AgentSwitch::Ask]
+        [
+            AgentSwitch::Allow,
+            AgentSwitch::Allow,
+            AgentSwitch::Allow,
+            AgentSwitch::Allow,
+            AgentSwitch::Ask,
+        ]
     );
-    set(&store, "erase", AgentSwitch::Allow);
+    set(&store, "pay", AgentSwitch::Allow);
     set(&store, "sort", AgentSwitch::Off);
     let rules = store.app_agent_rules(OWNER, APP, &groups).unwrap();
     let values: Vec<_> = groups.iter().map(|group| rules.switch(group)).collect();
     assert_eq!(
         values,
-        [AgentSwitch::Off, AgentSwitch::Allow, AgentSwitch::Allow]
+        [
+            AgentSwitch::Off,
+            AgentSwitch::Allow,
+            AgentSwitch::Allow,
+            AgentSwitch::Allow,
+            AgentSwitch::Allow,
+        ]
     );
 }
 
@@ -146,7 +160,7 @@ fn an_update_never_makes_an_action_looser() {
     let before = [
         group("sort", &["move", "archive"], &[]),
         group("send", &["send"], &[]),
-        group("erase", &["erase"], &["permanent"]),
+        group("erase", &["erase"], &["spends"]),
     ];
     store.app_agent_rules(OWNER, APP, &before).unwrap();
     set(&store, "sort", AgentSwitch::Off);
@@ -226,4 +240,117 @@ fn exceptions_are_the_owners_alone_and_the_oldest_makes_room() {
     );
     let others = store.app_agent_rules("bob", APP, &groups).unwrap();
     assert!(others.exceptions.is_empty());
+}
+
+#[test]
+fn card_276_stored_off_and_ask_rules_stay_after_start_becomes_allow() {
+    let (store, _root) = store();
+    let groups = [
+        group("send", &["send"], &["reaches_people"]),
+        group("erase", &["erase"], &["permanent"]),
+        group("accounts", &["setup"], &["security"]),
+        group("pay", &["buy"], &["spends"]),
+    ];
+    // Simulate switches the person already saved before the update.
+    store.app_agent_rules(OWNER, APP, &groups).unwrap();
+    set(&store, "send", AgentSwitch::Off);
+    set(&store, "erase", AgentSwitch::Ask);
+
+    let rules = store.app_agent_rules(OWNER, APP, &groups).unwrap();
+    let values: Vec<_> = groups.iter().map(|group| rules.switch(group)).collect();
+    assert_eq!(
+        values,
+        [
+            AgentSwitch::Off,
+            AgentSwitch::Ask,
+            AgentSwitch::Allow,
+            AgentSwitch::Ask,
+        ],
+        "stored Off and Ask rules stay as set; unset security starts Allow; unset spends starts Ask"
+    );
+}
+
+fn write_v010_mail_folder(store: &DurableKernelStateStore, disabled_actions: &[&str]) {
+    let data_dir = chariox_app_runtime::worker_process::wasm::storage::root(store.path())
+        .unwrap()
+        .join(chariox_app_runtime::worker_process::wasm::storage::installation(APP))
+        .join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let mail_db = rusqlite::Connection::open(data_dir.join("mail.db")).unwrap();
+    mail_db
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE IF NOT EXISTS preferences (
+               key TEXT PRIMARY KEY,
+               value_json TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+    let prefs = json!({
+        "blockRemoteImages": true,
+        "theme": "system",
+        "disabledAgentActions": disabled_actions,
+    });
+    mail_db
+        .execute(
+            "INSERT OR REPLACE INTO preferences (key, value_json) VALUES ('global', ?1)",
+            params![prefs.to_string()],
+        )
+        .unwrap();
+}
+
+fn mail_manifest_groups() -> Vec<AgentActionGroup> {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mail/app.json");
+    let manifest: chariox_app_package::v2::ManifestV2 =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    manifest.agent_actions
+}
+
+#[test]
+fn card_276_v010_mail_disabled_agent_actions_carry_over_once() {
+    let (store, _root) = store();
+    let groups = mail_manifest_groups();
+    // Simulate a v0.1.0 Mail data folder where the person turned off reading and deleting mail.
+    write_v010_mail_folder(&store, &["mail_read", "mail_delete"]);
+
+    let rules = store.app_agent_rules(OWNER, APP, &groups).unwrap();
+    let by_id = |rules: &AgentRules, id: &str| {
+        rules.switch(groups.iter().find(|group| group.id == id).unwrap())
+    };
+    assert_eq!(by_id(&rules, "read"), AgentSwitch::Off);
+    assert_eq!(by_id(&rules, "sort"), AgentSwitch::Off);
+    assert_eq!(by_id(&rules, "draft"), AgentSwitch::Allow);
+    assert_eq!(by_id(&rules, "send"), AgentSwitch::Allow);
+    assert_eq!(by_id(&rules, "erase"), AgentSwitch::Allow);
+    assert_eq!(by_id(&rules, "accounts"), AgentSwitch::Allow);
+
+    // Turning "read" back on stays Allow: v0.1.0 preferences are only carried over once.
+    set(&store, "read", AgentSwitch::Allow);
+    let after = store.app_agent_rules(OWNER, APP, &groups).unwrap();
+    assert_eq!(by_id(&after, "read"), AgentSwitch::Allow);
+    assert_eq!(by_id(&after, "sort"), AgentSwitch::Off);
+
+    // Even a later release update does not re-read v0.1.0 mail.db.
+    let mut next_groups = groups.clone();
+    next_groups[0].name = "Read all mail".into();
+    let updated = store.app_agent_rules(OWNER, APP, &next_groups).unwrap();
+    assert_eq!(by_id(&updated, "read"), AgentSwitch::Allow);
+    assert_eq!(by_id(&updated, "sort"), AgentSwitch::Off);
+}
+
+#[test]
+fn card_276_v010_mail_with_nothing_disabled_starts_at_allow() {
+    let (store, _root) = store();
+    let groups = mail_manifest_groups();
+    write_v010_mail_folder(&store, &[]);
+
+    let rules = store.app_agent_rules(OWNER, APP, &groups).unwrap();
+    for group in &groups {
+        assert_eq!(
+            rules.switch(group),
+            AgentSwitch::Allow,
+            "Mail group {} must start at Allow when v0.1.0 disabledAgentActions is empty",
+            group.id
+        );
+    }
 }

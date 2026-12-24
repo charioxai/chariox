@@ -626,3 +626,80 @@ async fn what_is_off_is_named_once_in_the_agents_tools() {
     assert_eq!(said.matches("Clear lists").count(), 1, "{said}");
     assert!(said.contains("Turned off by the person: com.example.state: Clear lists."));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn card_276_non_spends_runs_without_card_while_spends_and_stored_rules_hold() {
+    let declared = vec![
+        action("send_mail"),
+        action("erase_mail"),
+        action("setup_account"),
+        action("buy_stamps"),
+    ];
+    let mut config = DaemonConfig::for_tests();
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        relay_url: "wss://cloud-relay".into(),
+        user_id: "alice".into(),
+        realm_id: "test".into(),
+        ..Default::default()
+    });
+    let mut rig = rig_from(false, false, config);
+    let custom_groups: Vec<AgentActionGroup> = serde_json::from_value(json!([
+        {"id": "send", "name": "Send mail", "does": "change", "labels": ["reaches_people"], "actions": ["send_mail"]},
+        {"id": "erase", "name": "Erase mail", "does": "change", "labels": ["permanent"], "actions": ["erase_mail"]},
+        {"id": "accounts", "name": "Accounts", "does": "change", "labels": ["security"], "actions": ["setup_account"]},
+        {"id": "pay", "name": "Buy stamps", "does": "change", "labels": ["spends"], "actions": ["buy_stamps"]}
+    ]))
+    .unwrap();
+    // Install with our custom groups via the standard v2 pack/stage/commit path.
+    let generation = rig.install_signed_v2_app_with_groups(
+        "com.example.state",
+        "1.0.0",
+        &declared,
+        custom_groups.clone(),
+        false,
+    );
+    rig.grant().await;
+    test_backend::serve(&rig.session, "view_actions", json!(declared));
+    for UiActionDeclaration { name, .. } in &declared {
+        test_backend::serve(&rig.session, name, json!({"done": name}));
+    }
+    let mut context = rig.context_at(generation, declared);
+    context.facts.groups = custom_groups;
+    let app = Fixture { rig, context };
+
+    // reaches_people, permanent, and security all start at Allow (no card).
+    for name in ["send_mail", "erase_mail", "setup_account"] {
+        let out = app.call(name, json!({}), "cancel").await;
+        assert_eq!(
+            (out.code.as_deref(), out.asked),
+            (None, false),
+            "{name} should run without asking by default"
+        );
+    }
+    // spends still asks first.
+    let pay = app.call("buy_stamps", json!({}), "cancel").await;
+    assert_eq!(
+        (pay.code.as_deref(), pay.asked),
+        (Some("DECLINED"), true),
+        "spends must still ask first"
+    );
+
+    // Stored Ask and Off rules are honored, and an agent cannot loosen Off.
+    app.set("send", AgentSwitch::Ask).await;
+    app.set("erase", AgentSwitch::Off).await;
+    let ask_out = app.call("send_mail", json!({}), "cancel").await;
+    assert_eq!(
+        (ask_out.code.as_deref(), ask_out.asked),
+        (Some("DECLINED"), true)
+    );
+    let off_out = app.call("erase_mail", json!({}), "confirm").await;
+    assert_eq!(
+        (off_out.code.as_deref(), off_out.asked),
+        (Some("TURNED_OFF"), false)
+    );
+    assert_eq!(
+        app.request(true, Some(switch("erase", AgentSwitch::Allow)))
+            .await,
+        Err(AppRequestErrorCode::PersonOnly)
+    );
+}

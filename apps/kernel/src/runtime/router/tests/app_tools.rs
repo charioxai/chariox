@@ -813,7 +813,7 @@ fn row_1769_a_direct_app_call_follows_the_persons_switch() {
         "tools": "schemas/tools.json",
         "uiActions": "schemas/ui-actions.json",
         "agentActions": [
-            {"id": "send", "name": "Send mail", "does": "change", "labels": ["reaches_people"], "start": "ask", "actions": ["echo"]}
+            {"id": "send", "name": "Send mail", "does": "change", "labels": ["reaches_people"], "actions": ["echo"]}
         ],
         "capabilities": {}
     }))
@@ -1100,6 +1100,23 @@ fn row_1769_a_direct_app_call_follows_the_persons_switch() {
     };
 
     assert!(listed());
+    // Default is Allow: runs without a card.
+    let (default_run, asked) = call("cancel");
+    assert_eq!((default_run.unwrap().ok, asked), (true, None));
+
+    let set = |value| {
+        store
+            .app_agent_rule_command(
+                "alice",
+                "mail",
+                crate::durable_state::app_agent_rules::AgentRuleCommand::SetSwitch {
+                    group: "send".into(),
+                    value,
+                },
+            )
+            .unwrap()
+    };
+    set(crate::durable_state::app_agent_rules::AgentSwitch::Ask);
     let (no, asked) = call("cancel");
     assert_eq!(
         asked.as_deref(),
@@ -1114,18 +1131,6 @@ fn row_1769_a_direct_app_call_follows_the_persons_switch() {
         "the App's worker ran the call the person allowed"
     );
 
-    let set = |value| {
-        store
-            .app_agent_rule_command(
-                "alice",
-                "mail",
-                crate::durable_state::app_agent_rules::AgentRuleCommand::SetSwitch {
-                    group: "send".into(),
-                    value,
-                },
-            )
-            .unwrap()
-    };
     set(crate::durable_state::app_agent_rules::AgentSwitch::Allow);
     let (allowed, asked) = call("cancel");
     assert_eq!((allowed.unwrap().ok, asked), (true, None));

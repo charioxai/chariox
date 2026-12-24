@@ -45,7 +45,6 @@ pub fn create_scaffold(
         name: "Greet someone".into(),
         does: ActionDoes::Read,
         labels: Default::default(),
-        start: None,
         per: Vec::new(),
         actions: vec!["greet".into()],
     }];

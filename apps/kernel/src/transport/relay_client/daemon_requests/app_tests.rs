@@ -2129,8 +2129,12 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
         },
     });
 
-    // Target half (dispatch_on_behalf_of): while the person is asked, an owner's agent without
+    // Target half (dispatch_on_behalf_of): while the person sets Ask, an owner's agent without
     // /sudo sends nothing, and no forwarded agent proposes a text or changes the rules.
+    crate::runtime::state::agent_texts::set_for_test(
+        &state,
+        crate::durable_state::app_agent_rules::AgentSwitch::Ask,
+    );
     for grant_id in [
         "reach:remote-run-1",
         "sudo:remote-window-1",
