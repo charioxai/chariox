@@ -184,8 +184,10 @@ async fn row1892_the_real_end_is_told_when_the_newer_task_ends_first() {
                 .agent_inbox(&f.room, &f.agent, 0)
                 .unwrap()
                 .into_iter()
-                .find(|event| event.occurrence_id.contains("long") && event.state == "accepted");
-            if let Some(turn) = woken.and_then(|event| event.prompt_id) {
+                .find(|event| event.occurrence_id.contains("long"));
+            // A wake that quotes the whole end settles it as it is delivered.
+            let taken = woken.filter(|event| ["accepted", "handled"].contains(&&*event.state));
+            if let Some(turn) = taken.and_then(|event| event.prompt_id) {
                 return turn;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
