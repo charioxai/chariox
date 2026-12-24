@@ -280,7 +280,11 @@ impl ProviderAccountProfileRegistry {
                 .find(|(name, _)| *name == crate::provider::CLAUDE_OAUTH_TOKEN_ENV)
                 .map(|(_, value)| value.to_string())
                 .ok_or_else(|| failure("provider_account_copy_profile"))?;
-            return Ok(ProviderAccountCopyCredential::new(value));
+            // The copy ends its year on the same day as the token it was made from.
+            let issued_at_ms =
+                crate::provider::provider_account_credential_issued_at_ms(owner, provider, &source)
+                    .map_err(|_| failure("provider_account_copy_profile"))?;
+            return Ok(ProviderAccountCopyCredential::new(value).issued_at(issued_at_ms));
         }
         Err(crate::provider_account_copy::unsupported_provider_copy(
             provider,
@@ -423,13 +427,14 @@ impl ProviderAccountProfileRegistry {
         // has no registered profile and therefore cannot be selected for launch.
         // Native Codex, OpenCode and Antigravity logins live only in their own stores and need no Vault.
         if crate::provider_account_copy::copy_uses_target_vault(&binding.provider) {
-            crate::provider::store_provider_account_credential(
+            crate::provider::store_provider_account_credential_with_issued_at(
                 config,
                 owner,
                 &binding.provider,
                 &profile_id,
                 credential.value(),
                 true,
+                credential.token_issued_at_ms(),
             )
             .map_err(|error| vault_store_failure(&error))?;
         }

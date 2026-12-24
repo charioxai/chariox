@@ -28,6 +28,8 @@ pub(crate) mod kernel_presence;
 pub(crate) mod listing;
 pub(crate) mod phone;
 mod provider_account;
+#[cfg(test)]
+pub(crate) use provider_account::reconcile_claude_setup_token_expiry_notices;
 mod sms;
 
 /// What an agent sends with `chariox.notify_person`.
@@ -484,19 +486,28 @@ impl OwnedInbox {
                 }
             }
         }
+        let config_snapshot = runtime_state.config_projection_snapshot();
+        provider_account::reconcile_claude_setup_token_expiry_notices(
+            runtime_state,
+            &config_snapshot,
+            &account_owner,
+            now_ms,
+        );
         let mut state = PersonInboxState::default();
         let mut cleared_stale = false;
         let mut authority_app_rules = BTreeMap::<String, AppNotificationRule>::new();
         for owner in owners {
-            let owned = store.person_inbox_state(&owner, now_ms)?;
-            for notice in owned.notices {
+            // A dismissed one too: when the account breaks again, that is news.
+            for notice in store.person_inbox_all_notices(&owner, now_ms)? {
                 if provider_account::is_sign_in_notice(&notice)
                     && !provider_account::notice_still_applies(runtime_state, &notice)
                 {
                     let _ = store.remove_person_notice(&notice.owner_user_id, &notice.card_id);
                     cleared_stale = true;
-                    continue;
                 }
+            }
+            let owned = store.person_inbox_state(&owner, now_ms)?;
+            for notice in owned.notices {
                 let room_owner = room_owners.get(notice.session_id.as_str());
                 let keep = room_owner == Some(&owner)
                     || ((owner == user || owner == account_owner)

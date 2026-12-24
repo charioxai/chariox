@@ -41,6 +41,9 @@ pub(crate) const APP_NOTICE_PREFIX: &str = "app:";
 const SMS_NOTICE_PATTERN: &str = "sms:*";
 const PHONE_NOTICE_PATTERN: &str = "phone:*";
 const APP_NOTICE_PATTERN: &str = "app:*";
+/// The kernel's own requests about a provider account's sign-in. They leave when the account no
+/// longer needs one, so a dismissed one is remembered for as long as its reason lasts.
+const PROVIDER_ACCOUNT_NOTICE_PATTERN: &str = "provider-account:*";
 /// Seen notices leave after 24 hours; unseen notices leave after 7 days (row 1225 / plan 17.2).
 pub(crate) const SEEN_NOTICE_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 /// The kernel's existing retention for unseen notices and finished records (7 days).
@@ -418,15 +421,16 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
 }
 
 /// Drops expired and excess notices. Seen notices expire after 24 hours; unseen notices expire
-/// after 7 days (row 1225). Refused workflow starts, device alerts, and App notifications leave
-/// by explicit resolution instead of the notice clock.
+/// after 7 days (row 1225). Refused workflow starts, device alerts, App notifications and
+/// account sign-in notices leave by explicit resolution instead of the notice clock.
 fn prune(tx: &Transaction<'_>, owner_user_id: &str, now_ms: u64) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM person_inbox_notices
          WHERE owner_user_id = ?1
            AND (created_at_ms < ?2 OR (seen_at_ms IS NOT NULL AND seen_at_ms < ?3))
            AND card_id NOT GLOB ?4 AND card_id NOT GLOB ?5
-           AND card_id NOT GLOB ?6 AND card_id NOT GLOB ?7 AND card_id NOT GLOB ?8",
+           AND card_id NOT GLOB ?6 AND card_id NOT GLOB ?7 AND card_id NOT GLOB ?8
+           AND card_id NOT GLOB ?9",
         params![
             owner_user_id,
             now_ms.saturating_sub(RETENTION_MS) as i64,
@@ -436,6 +440,7 @@ fn prune(tx: &Transaction<'_>, owner_user_id: &str, now_ms: u64) -> rusqlite::Re
             SMS_NOTICE_PATTERN,
             PHONE_NOTICE_PATTERN,
             APP_NOTICE_PATTERN,
+            PROVIDER_ACCOUNT_NOTICE_PATTERN,
         ],
     )?;
     tx.execute(
@@ -447,10 +452,12 @@ fn prune(tx: &Transaction<'_>, owner_user_id: &str, now_ms: u64) -> rusqlite::Re
             SELECT card_id FROM person_inbox_notices WHERE owner_user_id = ?1
                 AND card_id NOT GLOB ?3 AND card_id NOT GLOB ?4
                 AND card_id NOT GLOB ?5 AND card_id NOT GLOB ?6 AND card_id NOT GLOB ?7
+                AND card_id NOT GLOB ?8
             ORDER BY dismissed DESC, read DESC, created_at_ms ASC, card_id ASC
             LIMIT max(0, (SELECT count(*) FROM person_inbox_notices WHERE owner_user_id = ?1
                 AND card_id NOT GLOB ?3 AND card_id NOT GLOB ?4
-                AND card_id NOT GLOB ?5 AND card_id NOT GLOB ?6 AND card_id NOT GLOB ?7) - ?2)
+                AND card_id NOT GLOB ?5 AND card_id NOT GLOB ?6 AND card_id NOT GLOB ?7
+                AND card_id NOT GLOB ?8) - ?2)
         )",
         params![
             owner_user_id,
@@ -460,6 +467,7 @@ fn prune(tx: &Transaction<'_>, owner_user_id: &str, now_ms: u64) -> rusqlite::Re
             SMS_NOTICE_PATTERN,
             PHONE_NOTICE_PATTERN,
             APP_NOTICE_PATTERN,
+            PROVIDER_ACCOUNT_NOTICE_PATTERN,
         ],
     )?;
     Ok(())
@@ -717,6 +725,7 @@ fn read_notices(
               (created_at_ms >= ?2 AND (seen_at_ms IS NULL OR seen_at_ms >= ?3))
               OR card_id GLOB ?4 OR card_id GLOB ?5
               OR card_id GLOB ?6 OR card_id GLOB ?7 OR card_id GLOB ?8
+              OR card_id GLOB ?9
           )
         ORDER BY created_at_ms DESC, card_id ASC"
     } else {
@@ -728,6 +737,7 @@ fn read_notices(
               (created_at_ms >= ?2 AND (seen_at_ms IS NULL OR seen_at_ms >= ?3))
               OR card_id GLOB ?4 OR card_id GLOB ?5
               OR card_id GLOB ?6 OR card_id GLOB ?7 OR card_id GLOB ?8
+              OR card_id GLOB ?9
           )
         ORDER BY created_at_ms DESC, card_id ASC"
     };
@@ -743,6 +753,7 @@ fn read_notices(
                 SMS_NOTICE_PATTERN,
                 PHONE_NOTICE_PATTERN,
                 APP_NOTICE_PATTERN,
+                PROVIDER_ACCOUNT_NOTICE_PATTERN,
             ],
             |row| {
                 Ok(StoredNotice {
@@ -1220,5 +1231,46 @@ mod tests {
             .unwrap()
             .notices
             .is_empty());
+    }
+
+    #[test]
+    fn a_dismissed_account_sign_in_notice_is_remembered_until_it_is_removed() {
+        let dir = crate::test_support::TestWorktree::new("person-inbox-account-notice");
+        let store = DurableKernelStateStore::open(dir.path().join("state.sqlite3")).unwrap();
+        let base = 10 * RETENTION_MS;
+        let id = "provider-account:owner:claude:work";
+        let mut account = notice(id, base);
+        account.priority = PersonInboxPriority::High;
+        store.replace_person_notice(account).unwrap();
+        for change in [InboxCardChange::Seen {}, InboxCardChange::Dismiss {}] {
+            store
+                .set_person_inbox_card_state("owner", vec![id.into()], change, base + 1)
+                .unwrap();
+        }
+        // A later notice prunes what is past retention.
+        let later = base + 4 * RETENTION_MS;
+        store.record_person_notice(notice("later", later)).unwrap();
+        let known = |at| {
+            store
+                .person_inbox_all_notices("owner", at)
+                .unwrap()
+                .iter()
+                .any(|notice| notice.card_id == id)
+        };
+        assert!(known(later), "the dismissal holds past both retentions");
+        assert!(
+            !store
+                .person_inbox_state("owner", later)
+                .unwrap()
+                .notices
+                .iter()
+                .any(|notice| notice.card_id == id),
+            "it stays dismissed"
+        );
+        store.remove_person_notice("owner", id).unwrap();
+        assert!(
+            !known(later),
+            "the account needs nothing more: nothing is kept"
+        );
     }
 }

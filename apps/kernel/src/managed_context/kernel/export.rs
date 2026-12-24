@@ -211,7 +211,12 @@ fn export_kernel_context_mode(
         &referenced_connector_adapters,
     )?;
     if !without_credentials {
-        export_credentials(&sources.credential_root, &mut dependencies, &mut budget)?;
+        export_credentials(
+            &sources.credential_root,
+            request.allowed_claude_provider_credential_ids.as_ref(),
+            &mut dependencies,
+            &mut budget,
+        )?;
     }
     let payload = KernelContextPayload {
         schema_version: KERNEL_CONTEXT_SCHEMA_VERSION,
@@ -802,13 +807,44 @@ fn export_connector_adapters(
     Ok(())
 }
 
+fn is_claude_provider_account_credential(credential: &crate::config::UserCredentialConfig) -> bool {
+    if credential.id.starts_with("provider-account-claude-") {
+        return true;
+    }
+    if let UserCredentialSourceConfig::Vault { key } = &credential.source {
+        if key.starts_with("provider-account-claude-") {
+            return true;
+        }
+    }
+    credential.metadata.as_ref().is_some_and(|metadata| {
+        metadata.created_by_kind.as_deref() == Some("provider_account_profile")
+            && metadata
+                .provider
+                .as_deref()
+                .and_then(crate::provider::canonical_provider_family)
+                == Some("claude")
+    })
+}
+
 fn export_credentials(
     root: &Path,
+    allowed_claude_ids: Option<&BTreeSet<String>>,
     dependencies: &mut Vec<KernelExtensionDependency>,
     budget: &mut SnapshotMemoryBudget,
 ) -> Result<(), DaemonError> {
     let registry = crate::credential::CharioxCredentialRegistry::new(root.to_path_buf());
     for mut credential in registry.list()? {
+        if let Some(allowed) = allowed_claude_ids {
+            if is_claude_provider_account_credential(&credential) {
+                let vault_key_allowed = match &credential.source {
+                    UserCredentialSourceConfig::Vault { key } => allowed.contains(key),
+                    _ => false,
+                };
+                if !allowed.contains(&credential.id) && !vault_key_allowed {
+                    continue;
+                }
+            }
+        }
         if !matches!(credential.source, UserCredentialSourceConfig::Vault { .. }) {
             return Err(kernel_context_error(format!(
                 "credential `{}` uses a nonportable env or file source",

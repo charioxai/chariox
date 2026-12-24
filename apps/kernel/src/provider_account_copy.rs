@@ -217,14 +217,30 @@ impl ProviderAccountCopyReceipt {
 /// versioned bundle of native login files.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ProviderAccountCopyCredential(String);
+pub struct ProviderAccountCopyCredential {
+    value: String,
+    /// When a setup token was issued. The request carries it beside the credential
+    /// (`token_issued_at_ms`), because the credential itself is one opaque string.
+    #[serde(skip)]
+    token_issued_at_ms: Option<u64>,
+}
 
 impl ProviderAccountCopyCredential {
     pub(crate) fn new(value: String) -> Self {
-        Self(value)
+        Self {
+            value,
+            token_issued_at_ms: None,
+        }
+    }
+    pub(crate) fn issued_at(mut self, token_issued_at_ms: Option<u64>) -> Self {
+        self.token_issued_at_ms = token_issued_at_ms;
+        self
     }
     pub(crate) fn value(&self) -> &str {
-        &self.0
+        &self.value
+    }
+    pub(crate) fn token_issued_at_ms(&self) -> Option<u64> {
+        self.token_issued_at_ms
     }
 }
 impl std::fmt::Debug for ProviderAccountCopyCredential {
@@ -234,7 +250,7 @@ impl std::fmt::Debug for ProviderAccountCopyCredential {
 }
 impl Drop for ProviderAccountCopyCredential {
     fn drop(&mut self) {
-        self.0.zeroize();
+        self.value.zeroize();
     }
 }
 

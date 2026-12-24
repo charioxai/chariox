@@ -30,6 +30,10 @@ pub struct VaultLoginMaterialization {
     pub profile: ProviderAccountReplicaMetadata,
     pub sealed: SealedVaultLogin,
     pub generated_at_ms: u64,
+    /// When the underlying token (e.g. a 1-year Claude setup token) was issued, so the receiving
+    /// machine keeps the same expiry deadline instead of resetting the clock on copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_issued_at_ms: Option<u64>,
 }
 
 /// What a seal is bound to. The target builds it from its own expected binding, never from the item.
@@ -56,6 +60,24 @@ pub(crate) fn seal(
     profile: ProviderAccountReplicaMetadata,
     secret: &str,
 ) -> Result<VaultLoginMaterialization, DaemonError> {
+    seal_with_issued_at(
+        source_private_key,
+        target_public_key,
+        binding,
+        profile,
+        secret,
+        None,
+    )
+}
+
+pub(crate) fn seal_with_issued_at(
+    source_private_key: &str,
+    target_public_key: &str,
+    binding: &VaultLoginBinding,
+    profile: ProviderAccountReplicaMetadata,
+    secret: &str,
+    token_issued_at_ms: Option<u64>,
+) -> Result<VaultLoginMaterialization, DaemonError> {
     if profile.provider != binding.provider || profile.profile_id != binding.profile_id {
         return Err(error("the Vault login names another profile"));
     }
@@ -71,6 +93,7 @@ pub(crate) fn seal(
         profile,
         sealed: SealedVaultLogin(sealed),
         generated_at_ms: crate::session::unix_epoch_ms(),
+        token_issued_at_ms,
     })
 }
 

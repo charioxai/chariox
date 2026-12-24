@@ -283,7 +283,8 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// one owner (`JoinFolderSyncPeer`, `GetFolderSyncManifest`, `FolderSyncNotify`).
 /// Peer 464 (local 1041, row 507): `VaultUseTarget::MachineLogin { kernel_id }` carried in home Vault workspace-secret requests.
 /// Peer 469 (L22 union, o#2918 MH-4): binds sealed direct WebRTC offers (466) and ICE gathering phase (468) to the peer version.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 469;
+/// Peer 481 (row 1596): a transferred Vault login and an account copy (`InstallProviderAccountCopy`) carry when the token was issued (`token_issued_at_ms`).
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 481;
 /// Protocol 1041 / Peer 464: one file or tombstone entry exchanged in a generic folder-sync
 /// manifest between paired kernels of the same owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1663,6 +1664,9 @@ pub enum RelayPeerRequest {
     InstallProviderAccountCopy {
         binding: crate::provider_account_copy::ProviderAccountCopyBinding,
         credential: crate::provider_account_copy::ProviderAccountCopyCredential,
+        /// When a copied setup token was issued, so its one-year end stays right on the copy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_issued_at_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         resume_after_unlock: bool,
     },
@@ -2510,7 +2514,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "796b26bc4b9c755cbcf1b1366125c3a50f19fa95a4a9ec21d7a0e17413ff57aa",
+            "e725bfb4f89b8986d93820ab10c8233550a353a24226fb8d71d775439b96e4c2",
         );
     }
 

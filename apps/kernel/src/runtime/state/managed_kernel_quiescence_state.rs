@@ -544,6 +544,23 @@ impl ManagedKernelQuiescenceGate {
 }
 
 impl super::KernelRuntimeState {
+    /// Whether this kernel runs on a rented machine, by its confirmed registration at start.
+    pub(crate) fn runs_on_rented_machine(&self) -> bool {
+        self.owned.managed_kernel_quiescence.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_rented_machine_for_test(&mut self) {
+        self.owned.managed_kernel_quiescence = Some(
+            ManagedKernelQuiescenceGate::restore(
+                self.owned.durable_state_store.clone(),
+                "rented-machine-test".into(),
+                self.owned.managed_activity_mutation_lock.clone(),
+            )
+            .unwrap(),
+        );
+    }
+
     pub(crate) fn spawn_managed_kernel_quiescence(
         &self,
         shutdown: tokio::sync::watch::Receiver<bool>,

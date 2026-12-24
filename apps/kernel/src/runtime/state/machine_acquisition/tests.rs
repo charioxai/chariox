@@ -849,3 +849,13 @@ fn the_status_tool_lists_the_owners_allocations_within_its_byte_cap() {
     assert!(status.input_schema["properties"]["allocation_ref"].is_object());
     assert!(status.input_schema["properties"]["request_id"].is_object());
 }
+
+#[test]
+fn the_renting_note_names_the_claude_accounts_that_stayed_behind() {
+    let note = omitted_claude_note(&["Work".into(), "Private".into()]);
+    assert!(
+        note.starts_with("Not brought to this machine: \"Work\", \"Private\"."),
+        "another Claude account may have come along: {note}"
+    );
+    assert!(note.contains("Create a one-year Claude setup token"));
+}

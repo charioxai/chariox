@@ -384,7 +384,12 @@ impl KernelRuntimeState {
                     crate::transport::relay_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
                         &transport, &relay_state,
                         ClientTarget { daemon_id: Some(binding.target_kernel_id.clone()), daemon_alias: None }, &public_key,
-                        RelayPeerRequest::InstallProviderAccountCopy { binding, credential, resume_after_unlock },
+                        RelayPeerRequest::InstallProviderAccountCopy {
+                            binding,
+                            token_issued_at_ms: credential.token_issued_at_ms(),
+                            credential,
+                            resume_after_unlock,
+                        },
                         Duration::from_secs(90),
                     ).await.map_err(|error| {
                         crate::provider_account_copy::peer_request_failure(

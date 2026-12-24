@@ -291,6 +291,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns"
                         binding.source_profile_id
                     ),
                 ),
+                token_issued_at_ms: None,
                 resume_after_unlock: resume,
             },
         )
@@ -775,6 +776,9 @@ enum CopyScenario {
     SourceExpiredReceipt,
 }
 
+/// The copied token is older than the copy, so a date reset by the copy is visible.
+const COPIED_TOKEN_ISSUED_AT_MS: u64 = 1_700_000_000_000;
+
 fn run_account_copy_drill(scenario: CopyScenario) {
     let drill = move || async move {
         let _relay = relay_client_test_guard().await;
@@ -1065,13 +1069,14 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
             .expect("the setup-token login must be offered as copyable");
             // The native refresh-token login stays: the home kernel keeps sending it with a remote launch.
         } else {
-            crate::provider::store_provider_account_credential(
+            crate::provider::store_provider_account_credential_with_issued_at(
                 &source,
                 "local",
                 "claude",
                 &profile.profile_id,
                 canary,
                 false,
+                Some(COPIED_TOKEN_ISSUED_AT_MS),
             )
             .unwrap();
             source_profiles
@@ -1770,6 +1775,16 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
             .unwrap()
             .to_string();
         assert_ne!(target_id, profile.profile_id);
+        if scenario != CopyScenario::Recipient {
+            assert_eq!(
+                crate::provider::provider_account_credential_issued_at_ms(
+                    "local", "claude", &target_id
+                )
+                .unwrap(),
+                Some(COPIED_TOKEN_ISSUED_AT_MS),
+                "the copy keeps the day its token was issued, so its year ends on time"
+            );
+        }
         let target_handle =
             crate::provider::provider_account_credential_id("local", "claude", &target_id);
         assert_ne!(

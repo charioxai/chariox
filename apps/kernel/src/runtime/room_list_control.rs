@@ -191,9 +191,16 @@ async fn projected_room_list_full_snapshot(
         .list(&account_owner_user_id, None)?;
     crate::runtime::provider_account_portability::mark_context_transfer(
         &account_owner_user_id,
+        runtime_state.provider_account_profile_registry(),
         &config_projection.snapshot().user_config.credential_vault,
         &mut accounts,
     )?;
+    crate::runtime::provider_account_portability::mark_preferred_login_method(
+        &account_owner_user_id,
+        runtime_state.provider_account_profile_registry(),
+        runtime_state.runs_on_rented_machine(),
+        &mut accounts,
+    );
     let github_credential_available =
         match crate::managed_context::scm::GitCredentialCommandContext::inventory_from_process() {
             Ok(context) => tokio::task::spawn_blocking(move || {

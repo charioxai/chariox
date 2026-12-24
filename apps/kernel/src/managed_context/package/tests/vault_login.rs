@@ -1966,3 +1966,49 @@ fn provider_check_distinguishes_rejected_login_from_inconclusive_check() {
         Some(FIRST_TOKEN)
     );
 }
+
+#[test]
+fn vault_login_transfer_preserves_setup_token_issued_at_timestamp() {
+    crate::test_support::isolated_env_test!();
+    let transfer = Transfer::new("vault-login-preserves-issued-at");
+    transfer.source.enter();
+    let profile = transfer
+        .source
+        .registry
+        .create_managed(OWNER, "claude", "Work")
+        .expect("create profile");
+    crate::test_support::authenticate_provider_account(
+        &transfer.source.registry,
+        OWNER,
+        "claude",
+        &profile.profile_id,
+    )
+    .expect("authenticate profile");
+    let original_issued_at = 1_700_000_000_000u64;
+    crate::provider::store_provider_account_credential_with_issued_at(
+        &transfer.source.config,
+        OWNER,
+        "claude",
+        &profile.profile_id,
+        FIRST_TOKEN,
+        false,
+        Some(original_issued_at),
+    )
+    .expect("store Vault credential with original timestamp");
+
+    let exported = transfer.export("ctx-issued-at", &[&profile.profile_id]);
+    transfer
+        .apply(&exported)
+        .expect("target should install transferred Vault login");
+    transfer.target.enter();
+    assert_eq!(
+        crate::provider::provider_account_credential_issued_at_ms(
+            OWNER,
+            "claude",
+            &profile.profile_id,
+        )
+        .unwrap(),
+        Some(original_issued_at),
+        "rented machine must keep the setup token's original issuance date so the 1-year warning stays accurate"
+    );
+}

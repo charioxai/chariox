@@ -124,9 +124,16 @@ pub(crate) async fn execute_provider_account_request(
             let mut profiles = registry.list(&owner_user_id, request.provider.as_deref())?;
             crate::runtime::provider_account_portability::mark_context_transfer(
                 &owner_user_id,
+                &registry,
                 &config.user_config.credential_vault,
                 &mut profiles,
             )?;
+            crate::runtime::provider_account_portability::mark_preferred_login_method(
+                &owner_user_id,
+                &registry,
+                runtime_for_checks.runs_on_rented_machine(),
+                &mut profiles,
+            );
             Ok(LocalDaemonResponse::ProviderAccountProfilesListed {
                 profiles,
                 copies: runtime_for_checks.provider_account_copy_progress(&owner_user_id),
