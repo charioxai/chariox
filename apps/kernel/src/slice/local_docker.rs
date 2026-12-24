@@ -229,6 +229,19 @@ pub fn run_local_docker_slice_action(
             ),
         });
     }
+    // The log tells of this run only: a run refused before the provisioner starts must not leave the one before it.
+    let log_path = local_docker_slice_action_log_path(&options.root, record, action);
+    if let Err(error) = std::fs::remove_file(&log_path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(DaemonError::LocalTransport {
+                operation: "slice.local_docker",
+                message: format!(
+                    "failed to clear slice provisioner log {}: {error}",
+                    log_path.display()
+                ),
+            });
+        }
+    }
     let disk_quota_limits = if matches!(
         action,
         LocalDockerSliceAction::Provision
@@ -341,7 +354,6 @@ pub fn run_local_docker_slice_action(
         }
     }
 
-    let log_path = local_docker_slice_action_log_path(&options.root, record, action);
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| DaemonError::LocalTransport {
             operation: "slice.local_docker",

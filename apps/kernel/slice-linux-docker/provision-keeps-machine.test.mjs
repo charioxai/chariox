@@ -168,6 +168,18 @@ test("a copy that outlived its start is ended by the next one", async t => {
   assertPersonKeepsAll(slice)
 })
 
+test("a worker that cannot be verified leaves the machine as it is and no copy in it", t => {
+  const slice = machine(); t.after(slice.remove)
+  // A managed host without a proof of the new image.
+  const result = slice.start({ CHARIOX_SLICE_PRIVATE_HOST_ROOT: slice.path("no-proof") })
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr.trim().split("\n").at(-1), /^\[slice-image\] error: .*could not be verified for it\. Nothing in it was changed/)
+  assert.equal(existsSync(slice.path("opt/.chariox-next")), false)
+  assert.doesNotMatch(result.calls, /STOPPED-OWN/)
+  for (const path of owned) assert.equal(slice.read(path), "old", path)
+  assertPersonKeepsAll(slice)
+})
+
 test("an exchange that breaks off is finished by the next start", t => {
   const slice = machine(); t.after(slice.remove)
   const broken = slice.start({ BREAK_EXCHANGE: "1" })

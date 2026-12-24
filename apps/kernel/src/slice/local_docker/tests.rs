@@ -3949,4 +3949,19 @@ fn a_slice_update_is_read_from_the_provisioners_own_line() {
     )
     .unwrap();
     assert!(updated());
+
+    // A start that is refused before the provisioner runs tells nothing about an update.
+    let mut options = test_options();
+    options.root = root.path().to_path_buf();
+    options.disk_layer_mb = Some(0);
+    run_local_docker_slice_action(
+        &record,
+        LocalDockerSliceAction::Provision,
+        None,
+        None,
+        None,
+        &options,
+    )
+    .unwrap_err();
+    assert!(!updated());
 }

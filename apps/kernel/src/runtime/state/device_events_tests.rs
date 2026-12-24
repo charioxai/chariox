@@ -327,7 +327,7 @@ async fn an_updated_virtual_computer_is_one_notice_in_registered_words() {
     raise();
     let notices = rig.notices("slice-updated:");
     assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].title, "work was updated");
+    assert_eq!(notices[0].title, "Virtual computer work was updated");
     assert_eq!(
         notices[0].body.as_deref(),
         Some("Chariox in this virtual computer is new. The programs you installed and your files are still there.")

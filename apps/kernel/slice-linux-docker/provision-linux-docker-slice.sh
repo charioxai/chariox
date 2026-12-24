@@ -1028,6 +1028,11 @@ fail_slice_update() {
   exit 1
 }
 
+# Gives the space of a copy back that will not be used. The next start clears what is left all the same.
+drop_slice_copy() {
+  run_with_timeout 60 docker exec -u root "$SLICE_NAME" rm -rf /opt/.chariox-next >/dev/null 2>&1 || true
+}
+
 # Runs in the new image: names the Debian packages it has and the slice (its list comes on stdin) has not, then
 # prints the size of all that has to be copied (`size`) or the files themselves as a tar stream (`copy`).
 SLICE_UPDATE_SOURCE='
@@ -1120,7 +1125,7 @@ renew_chariox_folders() {
       "${docker[@]}" "$@" | "${docker[@]}" exec -i -u root "$slice" \
         sh -c "mkdir -m 700 /opt/.chariox-next && cd /opt/.chariox-next && exec tar -xpf -"' \
       bash "${#docker_command[@]}" "${docker_command[@]}" "$SLICE_NAME" "${source[@]}" copy "${SLICE_CHARIOX_FOLDERS[@]}" <<< "$packages"; then
-    run_with_timeout 60 docker exec -u root "$SLICE_NAME" rm -rf /opt/.chariox-next >/dev/null 2>&1 || true
+    drop_slice_copy
     fail_slice_update "This virtual computer was not updated: copying the new version of Chariox into it did not finish. Nothing in it was changed. Start it again; the update goes on by itself."
   fi
 
@@ -1129,7 +1134,7 @@ renew_chariox_folders() {
   if [[ -n "${CHARIOX_SLICE_PRIVATE_HOST_ROOT:-}" ]]; then
     node "$REPO_ROOT/apps/kernel/slice-linux-docker/protected-image-proof.mjs" --carry-to-updated-slice \
       "$(docker container inspect -f '{{.Image}}' "$SLICE_NAME")" "$(docker image inspect -f '{{.Id}}' "$source_image")" \
-      || fail_slice_update "This virtual computer was not updated: the new version of Chariox could not be verified for it. Nothing in it was changed."
+      || { drop_slice_copy; fail_slice_update "This virtual computer was not updated: the new version of Chariox could not be verified for it. Nothing in it was changed."; }
   fi
 
   # Only Chariox's own processes end; a service the person runs in the slice goes on.
