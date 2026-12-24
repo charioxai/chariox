@@ -4,15 +4,15 @@
 use super::support::*;
 use crate::skill::{storage::SkillCatalogStorage, v2::*};
 
-struct StaleLeaseFixture {
-    home: Arc<Mutex<DaemonApp>>,
+pub(super) struct StaleLeaseFixture {
+    pub(super) home: Arc<Mutex<DaemonApp>>,
     worker: Arc<Mutex<DaemonApp>>,
-    router: crate::runtime::router::CommandRouter,
-    session_id: String,
+    pub(super) router: crate::runtime::router::CommandRouter,
+    pub(super) session_id: String,
     project_id: String,
-    attachment_id: String,
-    agent_id: String,
-    stale_leased_agent_id: String,
+    pub(super) attachment_id: String,
+    pub(super) agent_id: String,
+    pub(super) stale_leased_agent_id: String,
     skill: SkillRecord,
     revision: u64,
     stop_relay: oneshot::Sender<()>,
@@ -24,6 +24,11 @@ struct StaleLeaseFixture {
 
 impl StaleLeaseFixture {
     async fn new() -> Self {
+        Self::leased(true).await
+    }
+
+    /// A genuine lease on the worker, which then restarts and forgets it, or keeps it.
+    pub(super) async fn leased(worker_forgets: bool) -> Self {
         let worktree = crate::test_support::TestWorktree::new("skills-stale-lease");
         // Only the managed stub is part of this fixture. Ignore host provider installations.
         for key in [
@@ -130,12 +135,13 @@ impl StaleLeaseFixture {
                 },
             )
             .unwrap();
-        // A genuine lease, then the worker restarts and forgets it.
         let bound = home
             .refresh_remote_agent_binding_to_worker_kernel(agent.id(), &presence)
             .unwrap();
         let stale_leased_agent_id = bound.remote_execution().unwrap().leased_agent_id.clone();
-        RemoteLeaseRuntime::new(&mut *worker.lock().await).forget_live_leases_for_test();
+        if worker_forgets {
+            RemoteLeaseRuntime::new(&mut *worker.lock().await).forget_live_leases_for_test();
+        }
         let session_id = session.id().to_string();
         let project_id = session.project_id().to_string();
         let home = Arc::new(Mutex::new(home));
@@ -178,7 +184,7 @@ impl StaleLeaseFixture {
         self.router.dispatch(command, request).await
     }
 
-    async fn leased_agent_id(&self) -> String {
+    pub(super) async fn leased_agent_id(&self) -> String {
         self.home
             .lock()
             .await
@@ -191,7 +197,7 @@ impl StaleLeaseFixture {
             .clone()
     }
 
-    async fn finish(self) {
+    pub(super) async fn finish(self) {
         let _ = self.stop_worker.send(true);
         self.worker_task.await.unwrap();
         self.worker
