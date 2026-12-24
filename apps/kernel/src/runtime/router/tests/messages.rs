@@ -250,6 +250,78 @@ fn row_1968_the_notice_forgets_a_deleted_message() {
     assert_eq!(kept(), "");
 }
 
+/// Row 1968: when "deleted" is answered, the file has no word of the text any more, also not in a notice, whether it was
+/// dismissed or not.
+#[test]
+fn row_1968_deleted_is_answered_when_the_file_has_no_word_of_it() {
+    let config = crate::config::DaemonConfig::for_tests();
+    let file = config.durable_state_path();
+    let harness = LocalRouterTestHarness::with_config(config);
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    harness
+        .runtime_state()
+        .set_messages_backend(Arc::clone(&backend) as _);
+    let receive = |peer: &str, body: &str, at_ms: u64| {
+        let item = backend.push_incoming(peer, body, at_ms);
+        harness.block_on_test_task(async {
+            let state = harness.runtime_state();
+            let event = state
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("event");
+            state.handle_incoming_sms_event(event.clone()).await;
+            event.message
+        })
+    };
+    let holds = |words: &str| {
+        let mut log = file.clone().into_os_string();
+        log.push("-wal");
+        [file.clone(), log.into()].iter().any(|file| {
+            std::fs::read(file).is_ok_and(|bytes| {
+                bytes
+                    .windows(words.len())
+                    .any(|part| part == words.as_bytes())
+            })
+        })
+    };
+    let delete = |command| messages(&harness, "alice", command);
+
+    receive("+15550000101", "STAYSWORDS", 1_700_000_010_000);
+    let last = receive("+15550000101", "GONEWORDS one", 1_700_000_020_000);
+    let other = receive("+15550000102", "GONEWORDS two", 1_700_000_030_000);
+    assert!(holds("GONEWORDS one") && holds("GONEWORDS two"));
+    delete(MessagesCommand::DeleteMessage {
+        message_id: last.message_id,
+    });
+    assert!(!holds("GONEWORDS one"), "a message, its notice shown");
+    assert!(holds("STAYSWORDS"));
+    delete(MessagesCommand::DeleteThread {
+        thread_id: other.thread_id,
+    });
+    assert!(!holds("GONEWORDS two"), "a conversation, its notice shown");
+
+    let dismissed = receive("+15550000102", "GONEWORDS three", 1_700_000_040_000);
+    let notices = harness
+        .runtime_state()
+        .durable_state_store()
+        .person_inbox_all_notices("alice", crate::session::unix_epoch_ms())
+        .unwrap();
+    let change = LocalDaemonRequest::SetInboxCardState(crate::local::SetInboxCardStateRequest {
+        card_ids: notices.into_iter().map(|notice| notice.card_id).collect(),
+        change: crate::local::InboxCardChange::Dismiss {},
+    });
+    harness.dispatch_as_user("alice", change).unwrap();
+    delete(MessagesCommand::DeleteThread {
+        thread_id: dismissed.thread_id,
+    });
+    assert!(
+        !holds("GONEWORDS three"),
+        "a conversation, its notice dismissed"
+    );
+}
+
 #[test]
 fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests() {
     let mut config = crate::config::DaemonConfig::for_tests();

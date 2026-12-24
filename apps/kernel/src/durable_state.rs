@@ -2398,7 +2398,11 @@ fn empty_write_ahead_log(connection: &Connection) {
 fn clean_after_commit(connection: &Connection, batch: &[DurableWriteRequest]) {
     let deletes_for_good = batch.iter().any(|request| match &request.operation {
         DurableWriteOperation::Call(calls::CallWrite::Delete { .. }) => true,
-        DurableWriteOperation::Event { kind, .. } => messages::deletes(kind),
+        DurableWriteOperation::Event {
+            kind, subject_id, ..
+        } => {
+            messages::deletes(kind) || person_inbox::changes_sms_notice(kind, subject_id.as_deref())
+        }
         _ => false,
     });
     if deletes_for_good {
