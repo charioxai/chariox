@@ -50,11 +50,11 @@ test('Row 1449: a live region cut from the screen shows a layer of the page once
       for (let i = 0; i < frames; i += 1) { surface.present(source, { x: 0, y: 0, width: 320, height: 180, scale: 1, ...(layered ? { layered: true } : {}) }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) }); await new Promise(r => setTimeout(r, 60)) }
       if (lateLayer) video.insertAdjacentHTML('afterend', lateLayer)
       if (frames < 12) await new Promise(r => setTimeout(r, 500))
-      return { live: video.readyState, filter: video.style.filter }
+      return { live: video.readyState, filter: getComputedStyle(video).filter.replace('none', '') }
     }, { frame, layered, frames, lateLayer })
     const at = await page.evaluate(async shot => { const image = new Image(); image.src = `data:image/png;base64,${shot}`; await image.decode(); const c = document.createElement('canvas'); c.width = 1; c.height = 1; const x = c.getContext('2d'); x.drawImage(image, -160, -90); return [...x.getImageData(0, 0, 1, 1).data].slice(0, 3) },
       (await page.screenshot({ clip: { x: 0, y: 0, width: 320, height: 180 } })).toString('base64'))
-    const left = await page.evaluate(() => { window.surface.close(); return document.querySelector('video').style.filter })
+    const left = await page.evaluate(() => { window.surface.close(); return getComputedStyle(document.querySelector('video')).filter.replace('none', '') })
     await page.close()
     return { at, left, ...styles }
   }
@@ -83,11 +83,11 @@ test('Row 1449: a live region cut from the screen shows a layer of the page once
       const surface = await RegionSurface.openMirror2RegionSurface(video, [320, 180], document, () => () => {}, undefined, false)
       const writer = surface.sinkFactory?.().getWriter(), writeFrame = writer && (image => { void writer.write(image) })
       for (let i = 0; i < 12; i += 1) { surface.present(source, { x: 0, y: 0, width: 320, height: 180, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) }); await new Promise(done => setTimeout(done, 40)) }
-      const filter = video.style.filter; surface.close(); return filter
+      const filter = getComputedStyle(video).filter.replace('none', ''); surface.close(); return filter
     })
     assert.match(filter, /^brightness\(2\)/); await page.close()
   })
-  for (const transition of ['', 'transition:all .3s', 'transition:opacity .4s,filter 1s .2s']) await t.test(`the filter does not make the video a patch: a change of the page keeps the same slot, a filter of the page does not (${transition || 'no transition'})`, async () => {
+  for (const transition of ['', 'transition:all .3s', 'transition:opacity .4s,filter 1s .2s']) await t.test(`the filter does not make the video a patch: a change of the page keeps the same slot, a filter of the page does not (${transition || 'transition: all 0s'})`, async () => {
     const page = await browser.newPage({ viewport: { width: 500, height: 400 }, deviceScaleFactor: 1 })
     await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><style>body{margin:0}.grey video{filter:grayscale(1)}video{${transition}}</style><div id="main" style="position:relative;width:320px;height:180px"><video style="position:absolute;inset:0;width:320px;height:180px"></video>${CASES.dark.over}</div>` }))
     await page.goto('https://viewer.invalid/')
@@ -103,20 +103,18 @@ test('Row 1449: a live region cut from the screen shows a layer of the page once
       const source = document.createElement('canvas'); source.width = 320; source.height = 180; source.getContext('2d').fillRect(0, 0, 320, 180)
       const writer = surface.sinkFactory?.().getWriter(), writeFrame = writer && (image => { void writer.write(image) })
       for (let i = 0; i < 12; i += 1) { surface.present(source, { x: 0, y: 0, width: 320, height: 180, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) }); await new Promise(done => setTimeout(done, 40)) }
-      const on = video.style.filter, atOnce = getComputedStyle(video).filter === on, same = await change([{ op: 'attr', id: 'n1', name: 'class', value: 'x' }]) === first, still = video.style.filter === on
+      const shown = () => getComputedStyle(video).filter, on = shown()
+      const same = await change([{ op: 'attr', id: 'n1', name: 'class', value: 'x' }]) === first, still = shown() === on
+      // The page rewrites the element's own style while the video plays, as a player that moves or fades it does.
+      const rewrite = style => { video.setAttribute('style', style); return change([{ op: 'attr', id: 'n2', name: 'style', value: style }]) }
+      const own = await rewrite('z-index:1;outline:0px solid red') === first && await rewrite(video.getAttribute('style') + ';left:0') === first, kept = shown() === on
       main.className = 'grey'
       const other = await change([{ op: 'attr', id: 'n1', name: 'class', value: 'grey' }]) !== first
-      // The page writes the element's own style, with a filter: that one is the author's from now on.
-      main.className = ''; video.style.filter = 'sepia(1)'
-      surface.close()
-      const author = video.style.filter
-      video.style.filter = ''; const second = await RegionSurface.openMirror2RegionSurface(video, [320, 180], document, () => () => {}, undefined, false)
-      const writer2 = second.sinkFactory?.().getWriter(), writeFrame2 = writer2 && (image => { void writer2.write(image) })
-      for (let i = 0; i < 12; i += 1) { second.present(source, { x: 0, y: 0, width: 320, height: 180, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame2 ? { writeFrame: writeFrame2 } : {}) }); await new Promise(done => setTimeout(done, 40)) }
-      const again = video.style.filter !== ''; second.close()
-      return { on: on !== '', atOnce, same, still, other, author, again, left: video.style.filter, after: getComputedStyle(video).filter, transition: video.style.transition }
+      // Neither the class nor the inline style is lost when the surface closes, and the filter goes at once.
+      main.className = ''; surface.close()
+      return { on: on !== 'none', same, still, own, kept, other, after: shown(), style: video.getAttribute('style') }
     })
-    assert.deepEqual(got, { on: true, atOnce: true, same: true, still: true, other: true, author: 'sepia(1)', again: true, left: '', after: 'none', transition: '' }); await page.close()
+    assert.deepEqual(got, { on: true, same: true, still: true, own: true, kept: true, other: true, after: 'none', style: 'z-index:1;outline:0px solid red;left:0' }); await page.close()
   })
   await t.test('own pixels of the video, and layers that are not even, stay as they were', async () => {
     const own = await run(CASES.dark.over, '', [136, 153, 170], false)
