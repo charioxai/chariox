@@ -105,7 +105,8 @@ export async function validateSliceImage(directory, architecture) {
   return descriptor;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+// The compiled Setup carries this module too, and there every module has the program's own URL.
+if (typeof Bun === 'undefined' && process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     const [command, ...rest] = process.argv.slice(2);
     const options = Object.fromEntries(rest.map((value, index) => [value, rest[index + 1]]).filter((_pair, index) => index % 2 === 0));
