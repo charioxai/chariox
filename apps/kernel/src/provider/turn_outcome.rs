@@ -283,6 +283,17 @@ impl TurnOutcome {
         Self::of(kind, retryable, reason)
     }
 
+    /// The provider's process ran but answered no request, so the kernel ended the reply.
+    pub(crate) fn provider_unresponsive(provider: &str) -> Self {
+        let name = super::descriptors::provider_descriptor_for_launch_id(provider)
+            .map_or("The provider", |descriptor| descriptor.display_name);
+        Self::of(
+            TurnOutcomeKind::StreamEnded,
+            true,
+            &format!("{name} stopped responding, so Chariox stopped this reply."),
+        )
+    }
+
     /// Types a prompt admission failure (before a turn starts) into a public,
     /// bounded, redacted `TurnOutcome`.
     pub(crate) fn from_admission_error(
@@ -307,10 +318,8 @@ impl TurnOutcome {
             DaemonError::ProviderRefusal { message } => {
                 Self::classify(adapter_key, &redact_local_paths(message))
             }
-            DaemonError::ProviderProtocol { .. }
-                if is_opencode_server_stall_error(adapter_key, error) =>
-            {
-                Self::provider_failure(TurnOutcomeKind::ProviderCrashed, true)
+            DaemonError::ProviderProtocol { .. } if is_unresponsive_provider_error(error) => {
+                Self::provider_unresponsive(adapter_key)
             }
             DaemonError::ProviderProtocol { .. } => Self::provider_failure_for_message(
                 TurnOutcomeKind::Other,
@@ -429,7 +438,7 @@ impl TurnOutcome {
         ]) {
             (TurnOutcomeKind::StreamEnded, true)
         } else if is_opencode_local_server_stall(adapter_key, &normalized) {
-            return Self::provider_failure(TurnOutcomeKind::ProviderCrashed, true);
+            return Self::provider_unresponsive(adapter_key);
         } else if has(&[
             "exited before",
             "exited unexpectedly",
@@ -620,10 +629,10 @@ fn is_opencode_local_server_stall(adapter_key: &str, normalized: &str) -> bool {
     adapter_key == "opencode"
         && (normalized.contains("provider protocol `")
             || normalized.contains("opencode request failed"))
-        && is_opencode_server_stall_text(normalized)
+        && is_provider_stall_text(normalized)
 }
 
-fn is_opencode_server_stall_text(normalized: &str) -> bool {
+fn is_provider_stall_text(normalized: &str) -> bool {
     [
         "resource temporarily unavailable",
         "os error 11",
@@ -650,32 +659,18 @@ fn is_local_transport_disconnect_text(normalized: &str) -> bool {
     .any(|needle| normalized.contains(needle))
 }
 
-/// A local `opencode serve` protocol request timed out without answering.
-pub(crate) fn is_opencode_server_stall_error(
-    adapter_key: &str,
-    error: &crate::error::DaemonError,
-) -> bool {
-    adapter_key == "opencode"
-        && matches!(
-            error,
-            crate::error::DaemonError::ProviderProtocol { message, .. }
-                if is_opencode_server_stall_text(&message.to_lowercase())
-        )
-}
-
-/// Any provider's local server or transport stopped answering requests (Row 1509).
+/// A provider's own server or process left a request unanswered. A tool server that did not
+/// connect in time is not the provider's silence.
 pub(crate) fn is_unresponsive_provider_error(error: &crate::error::DaemonError) -> bool {
-    match error {
-        crate::error::DaemonError::ProviderProtocol { message, .. }
-        | crate::error::DaemonError::LocalTransport { message, .. } => {
+    matches!(
+        error,
+        crate::error::DaemonError::ProviderProtocol { message, .. } if {
             let normalized = message.to_lowercase();
-            is_opencode_server_stall_text(&normalized)
-                || normalized.contains("stopped responding")
-                || normalized.contains("not responding")
-                || normalized.contains("no longer answers")
+            !normalized.contains("mcp server")
+                && (is_provider_stall_text(&normalized)
+                    || normalized.contains("stopped responding"))
         }
-        _ => false,
-    }
+    )
 }
 
 /// Before a prompt is written, a stalled or vanished local `opencode serve`
@@ -685,7 +680,7 @@ pub(crate) fn is_opencode_idle_prewrite_transport_error(error: &crate::error::Da
         error,
         crate::error::DaemonError::ProviderProtocol { message, .. } if {
             let normalized = message.to_lowercase();
-            is_opencode_server_stall_text(&normalized)
+            is_provider_stall_text(&normalized)
                 || is_local_transport_disconnect_text(&normalized)
         }
     )
@@ -952,6 +947,55 @@ mod tests {
             .expect("typed network loss");
         assert_eq!(failure.kind, TurnOutcomeKind::Network);
         assert!(failure.retryable);
+    }
+
+    /// Row 1509: the kernel ends a reply whose provider answers nothing, and says so in the
+    /// provider's own name with one next step. A tool server that stayed away is not that.
+    #[test]
+    fn a_silent_provider_is_named_and_a_missing_tool_server_is_not_called_silent() {
+        let protocol = |message: &str| crate::error::DaemonError::ProviderProtocol {
+            provider_run_id: "run-1".into(),
+            operation: "turn/start",
+            message: message.into(),
+        };
+        for (provider, name, message) in [
+            (
+                "opencode",
+                "OpenCode",
+                "Resource temporarily unavailable (os error 11)",
+            ),
+            (
+                "codex",
+                "Codex",
+                "timed out waiting for Codex app-server after 30s",
+            ),
+        ] {
+            let error = protocol(message);
+            assert!(is_unresponsive_provider_error(&error), "{message}");
+            let told = crate::terminal::provider_dispatch_failure(provider, &error)
+                .expect("the person is told");
+            assert_eq!(
+                (told.kind, told.retryable, told.notice()),
+                (
+                    TurnOutcomeKind::StreamEnded,
+                    true,
+                    format!("{name} stopped responding, so Chariox stopped this reply. Send the request again.")
+                )
+            );
+            assert_eq!(told, TurnOutcome::from_admission_error(provider, &error));
+            assert_eq!(
+                ProviderRunTermination::unresponsive_provider(provider, "poll timed out", 1)
+                    .failure,
+                Some(told)
+            );
+        }
+        for message in [
+            "timed out waiting for OpenCode MCP server `files` to become connected",
+            "required MCP servers failed to initialize: files: timed out handshaking with MCP server",
+            "OpenCode returned HTTP 500",
+        ] {
+            assert!(!is_unresponsive_provider_error(&protocol(message)), "{message}");
+        }
     }
 
     #[test]

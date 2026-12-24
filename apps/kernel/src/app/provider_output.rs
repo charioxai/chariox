@@ -1215,7 +1215,7 @@ impl<'a> ProviderOutputPumpContext<'a> {
         let run = self.provider_store.get_run(provider_run_id)?;
         let adapter_key = run.adapter_key().to_string();
         let termination = if crate::provider::is_unresponsive_provider_error(error) {
-            crate::provider::ProviderRunTermination::unresponsive_provider_for(
+            crate::provider::ProviderRunTermination::unresponsive_provider(
                 run.provider(),
                 &diagnostic,
                 crate::session::unix_epoch_ms(),

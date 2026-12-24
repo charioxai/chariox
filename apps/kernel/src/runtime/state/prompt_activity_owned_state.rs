@@ -530,7 +530,7 @@ impl KernelRuntimeOwnedState {
             crate::provider::is_unresponsive_provider_error(&error).then(|| {
                 let reason =
                     self.scrub_room_provider_diagnostic(&finished.session_id, diagnostic.clone());
-                crate::provider::ProviderRunTermination::unresponsive_provider_for(
+                crate::provider::ProviderRunTermination::unresponsive_provider(
                     provider_name,
                     &reason,
                     crate::session::unix_epoch_ms(),

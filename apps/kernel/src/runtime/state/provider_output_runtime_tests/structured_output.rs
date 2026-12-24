@@ -2788,7 +2788,7 @@ fn submit_opencode_stall_test_prompt(
 }
 
 #[tokio::test]
-async fn repeated_stalled_opencode_session_status_settles_as_retryable_provider_crashed() {
+async fn repeated_stalled_opencode_session_status_settles_as_an_unresponsive_provider() {
     let worktree = crate::test_support::TestWorktree::new("opencode-stall-poll-settle");
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
         .expect("daemon bootstrap should succeed");
@@ -2881,10 +2881,7 @@ async fn repeated_stalled_opencode_session_status_settles_as_retryable_provider_
         "stalled OpenCode poll must settle as retryable stream_ended, got: {failure:?}"
     );
     assert!(
-        failure.reason.contains("OpenCode stopped responding")
-            && failure
-                .reason
-                .contains("Send your message again to continue."),
+        failure.notice() == "OpenCode stopped responding, so Chariox stopped this reply. Send the request again.",
         "stalled OpenCode poll must tell the conversation in plain words with next step, got: {failure:?}"
     );
     let run_after = runtime
@@ -2900,7 +2897,7 @@ async fn repeated_stalled_opencode_session_status_settles_as_retryable_provider_
 }
 
 #[tokio::test]
-async fn stalled_opencode_prompt_dispatch_settles_as_provider_crashed_not_cancelled() {
+async fn stalled_opencode_prompt_dispatch_settles_as_an_unresponsive_provider_not_cancelled() {
     let worktree = crate::test_support::TestWorktree::new("opencode-stall-dispatch-settle");
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
         .expect("daemon bootstrap should succeed");
@@ -2986,17 +2983,14 @@ async fn stalled_opencode_prompt_dispatch_settles_as_provider_crashed_not_cancel
         .provider_termination
         .as_ref()
         .and_then(|termination| termination.failure.as_ref())
-        .expect("stalled dispatch must record provider_crashed failure outcome");
+        .expect("stalled dispatch must record its failure outcome");
     assert_eq!(
         (failure.kind, failure.retryable),
         (crate::provider::TurnOutcomeKind::StreamEnded, true),
         "stalled OpenCode dispatch must classify as retryable stream_ended, got: {failure:?}"
     );
     assert!(
-        failure.reason.contains("OpenCode stopped responding")
-            && failure
-                .reason
-                .contains("Send your message again to continue."),
+        failure.notice() == "OpenCode stopped responding, so Chariox stopped this reply. Send the request again.",
         "stalled OpenCode dispatch must tell the conversation in plain words with next step, got: {failure:?}"
     );
     let run_after = runtime

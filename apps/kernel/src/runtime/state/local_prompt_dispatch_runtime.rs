@@ -1424,7 +1424,7 @@ impl KernelRuntimeState {
             .flatten()
             .filter(|run| {
                 claude_headless_dispatch_failure_requires_provider_retirement(run, &error)
-                    || crate::provider::is_opencode_server_stall_error(run.adapter_key(), &error)
+                    || crate::provider::is_unresponsive_provider_error(&error)
             });
         let retire_failed_provider = failed_provider_run.is_some();
         let mut _delivery_settlement_claim = None;
@@ -1590,7 +1590,7 @@ impl KernelRuntimeState {
                         &dispatch.session_id,
                         format!("Provider prompt dispatch failed: {error}"),
                     );
-                    crate::provider::ProviderRunTermination::unresponsive_provider_for(
+                    crate::provider::ProviderRunTermination::unresponsive_provider(
                         &provider_name,
                         &reason,
                         crate::session::unix_epoch_ms(),

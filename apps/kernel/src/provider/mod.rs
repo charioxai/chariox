@@ -283,8 +283,7 @@ pub(crate) use termination::{
 };
 pub use termination::{ProviderRunTermination, ProviderRunTerminationCategory};
 pub(crate) use turn_outcome::{
-    is_opencode_idle_prewrite_transport_error, is_opencode_server_stall_error,
-    is_unresponsive_provider_error,
+    is_opencode_idle_prewrite_transport_error, is_unresponsive_provider_error,
 };
 pub use turn_outcome::{AnsweredTurnReceipt, TurnOutcome, TurnOutcomeKind};
 pub(crate) use types::provider_workspace_live_sync_mode_for_session;

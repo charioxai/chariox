@@ -83,7 +83,7 @@ impl Drop for HangingHttpServer {
 }
 
 #[test]
-fn stalled_session_status_reports_retryable_provider_crashed_outcome() {
+fn stalled_session_status_reports_a_retryable_unresponsive_provider() {
     let server = HangingHttpServer::start();
     let (_tx, rx) = mpsc::channel();
     let mut state = OpenCodeRuntimeState::new(
@@ -107,8 +107,8 @@ fn stalled_session_status_reports_retryable_provider_crashed_outcome() {
     let outcome = TurnOutcome::classify("opencode", &error.to_string());
     assert_eq!(
         (outcome.kind, outcome.retryable),
-        (TurnOutcomeKind::ProviderCrashed, true),
-        "stalled OpenCode server must classify as retryable provider_crashed, got {outcome:?} for `{error}`"
+        (TurnOutcomeKind::StreamEnded, true),
+        "stalled OpenCode server must classify as a retryable unresponsive provider, got {outcome:?} for `{error}`"
     );
 }
 
@@ -159,8 +159,8 @@ fn fresh_run_stalled_before_first_prompt_does_not_loop_redispatch() {
     let outcome = TurnOutcome::classify("opencode", &error.to_string());
     assert_eq!(
         (outcome.kind, outcome.retryable),
-        (TurnOutcomeKind::ProviderCrashed, true),
-        "stalled first-prompt dispatch must classify as retryable provider_crashed, got {outcome:?} for `{error}`"
+        (TurnOutcomeKind::StreamEnded, true),
+        "stalled first-prompt dispatch must classify as a retryable unresponsive provider, got {outcome:?} for `{error}`"
     );
 }
 
