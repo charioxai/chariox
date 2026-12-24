@@ -3,13 +3,13 @@
 // The shell's actions an agent may run (UI plan part C, C0). Each one is the function the person's button calls: the dock tile's opener,
 // the panel's pin, a window's minimize. Names, inputs and effects are the kernel's `shell-ui-actions.json`; the kernel checked the input
 // against its schema before the call arrives, so a handler reads it as declared.
-import { desktopAppsResource, noAgentsPanelFilters, ownerViewResource, placeKey, roomAppsResource, type AgentRef, type AgentsPanelChoices, type AppWindowMode, type CollaborationLevel, type DesktopApp, type ExtensionKind, type Navigator, type AgentsPanelGroup, type KernelId, type OffloadPolicy, type OutlineKernel, type OutlineProject, type OutlineRoom, type OwnerViewStatus, type RoomApp, type RoomChange, type UsageLimitAction } from "@chariox/terminal-domain"
+import { desktopAppsResource, noAgentsPanelFilters, visitorPermissions, ownerViewResource, placeKey, roomAppsResource, type AgentRef, type AgentsPanelChoices, type AppWindowMode, type CollaborationLevel, type DesktopApp, type ExtensionKind, type Navigator, type AgentsPanelGroup, type KernelId, type OffloadPolicy, type OutlineKernel, type OutlineProject, type OutlineRoom, type OwnerViewStatus, type RoomApp, type RoomChange, type UsageLimitAction } from "@chariox/terminal-domain"
 // Imported from its own module, not the package index: only the UI surface's chunks load the hub.
 import { UiActionFailure } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
 import { archivedRoomsResource, restoreArchivedRoom, type ArchivedRoom } from "@chariox/terminal-domain/dist/room/archived-rooms.js"
 import { endOwnerViewSession } from "@chariox/terminal-domain/dist/data/owner-view-end.js"
 import { setRoomAgentExtension, setRoomRemoteJobPolicy } from "@chariox/terminal-domain/dist/data/room-ui-actions.js"
-import { answerRoomInteraction, changeAgentTrigger, decideAgentUsageLimit, revokeRoomSudo, stopRoomProcess } from "@chariox/terminal-domain/dist/data/pane-ui-actions.js"
+import { answerRoomInteraction, changeAgentTrigger, changeVisitorAccess, decideAgentUsageLimit, revokeRoomSudo, stopRoomProcess } from "@chariox/terminal-domain/dist/data/pane-ui-actions.js"
 import {
   activeDesk, activeTabForFrame, arrangeWindowTabs, assignWindowToSlot, closeWindowTab, focusWindow, makeArrangementDraft, minimizeWindow, moveWindowInTiling, openRoomView, removeDesk, removeRoomView, resizeCustomArrangement, revealWindow, runDeskShortcut, selectArrangement, selectRoomView, selectWindowPromptTarget, selectWindowTab, settingsSections, shortcutLabels, switchDesk, addDesk, tabArrangementOf, tabsForFrame, toggleWindowMaximized,
   type RoomCatalogView, type SettingsSection, type ShellState, type ShortcutAction, type WindowFrame, type WindowTab,
@@ -1115,7 +1115,14 @@ export function runShellUiAction(context: ShellUiContext, action: string, input:
     }
     case "agent.trigger": {
       const { kernel, entry } = roomNamed(context, text(input, "machine"), required(input, "room"))
-      const triggerId = required(input, "trigger_id"), actionArg = required(input, "action") as "enable" | "disable" | "delete"
+      const triggerId = required(input, "trigger_id"), actionArg = required(input, "action") as "enable" | "disable" | "delete" | "allow_visitors" | "refuse_visitors"
+      if (actionArg === "allow_visitors" || actionArg === "refuse_visitors") {
+        const permission = visitorPermissions.find(name => name === text(input, "permission")) ?? fail("invalid_input", `permission is required when action is ${actionArg}: ${visitorPermissions.join(", ")}`)
+        return changeVisitorAccess(context.navigator, kernel.id, entry.room.id, triggerId, permission, actionArg === "allow_visitors").then(result => {
+          if (!result.ok) fail(result.code, result.reason)
+          return { room: entry.room.title, trigger_id: triggerId, action: actionArg, permission }
+        })
+      }
       return changeAgentTrigger(context.navigator, kernel.id, entry.room.id, triggerId, actionArg).then(result => {
         if (!result.ok) fail(result.code, result.reason)
         return { room: entry.room.title, trigger_id: triggerId, action: actionArg }

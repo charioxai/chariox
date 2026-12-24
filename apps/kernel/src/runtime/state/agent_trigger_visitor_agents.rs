@@ -5,8 +5,8 @@
 use super::*;
 use crate::agent::AgentInstance;
 use crate::durable_state::trigger_visitors::TriggerVisitor;
-use crate::provider::visitor_place::VisitorPlace;
-use crate::session::AgentTrigger;
+use crate::provider::visitor_place::{started_with, VisitorPlace};
+use crate::session::{AgentTrigger, VisitorAccess};
 
 /// How many visitors of one trigger have an agent at a time; the one unused the longest makes room.
 pub(super) const VISITOR_AGENTS: usize = 20;
@@ -86,6 +86,55 @@ impl KernelRuntimeOwnedState {
             .map(|_| ())
     }
 
+    /// What the owner allows this trigger's visitors at this moment; a deleted trigger allows nothing.
+    fn visitor_access_now(
+        &self,
+        session_id: &str,
+        trigger_id: &str,
+    ) -> Result<VisitorAccess, DaemonError> {
+        Ok(self
+            .session_store
+            .get_session(session_id)?
+            .agent_triggers()
+            .iter()
+            .find(|trigger| trigger.id() == trigger_id)
+            .and_then(AgentTrigger::visitor_access)
+            .unwrap_or_default())
+    }
+
+    fn live_runs_of(&self, agent: &AgentInstance) -> Vec<crate::provider::RuntimeProviderRun> {
+        let mut runs = self.provider_store.list_runs();
+        runs.retain(|run| {
+            run.session_id() == agent.session_id()
+                && run.agent_instance_id() == Some(agent.id())
+                && run.state() != crate::provider::ProviderRunState::Ended
+        });
+        runs
+    }
+
+    /// Before a visitor's turn: an idle process ends when its sign-in ends too soon or when it was
+    /// started with more or less than the owner allows now. The turn then starts a new one.
+    fn ready_visitor_agent(
+        &self,
+        agent: &AgentInstance,
+        trigger_id: &str,
+        sign_in_ends: Option<u64>,
+        now: u64,
+    ) -> Result<(), DaemonError> {
+        let access = self.visitor_access_now(agent.session_id(), trigger_id)?;
+        let place = VisitorPlace::of(agent.session_id(), agent.id());
+        place.allow(access)?;
+        let outdated = place.sign_in_is_outlived(sign_in_ends, now)
+            || self
+                .live_runs_of(agent)
+                .iter()
+                .any(|run| started_with(run.provider_config_overrides()) != access);
+        if outdated && self.visitor_agent_is_idle(agent)? {
+            self.stop_idle_visitor_agent(agent)?;
+        }
+        Ok(())
+    }
+
     fn visitor_agent_is_idle(&self, agent: &AgentInstance) -> Result<bool, DaemonError> {
         let session = self.session_store.get_session(agent.session_id())?;
         let (active, queued) = self.prompt_state_owner.state_parts(&session, agent.id());
@@ -140,13 +189,8 @@ impl KernelRuntimeState {
             match self.owned.agent_store.get_agent(&agent_id) {
                 Ok(agent) if !agent.archived() => {
                     store.visitor_agent_used(&agent_id, now)?;
-                    // Its next turn starts the program again, with a sign-in that lasts.
-                    if VisitorPlace::of(session_id, &agent_id)
-                        .sign_in_is_outlived(sign_in_ends, now)
-                        && self.owned.visitor_agent_is_idle(&agent)?
-                    {
-                        self.owned.stop_idle_visitor_agent(&agent)?;
-                    }
+                    self.owned
+                        .ready_visitor_agent(&agent, trigger.id(), sign_in_ends, now)?;
                     return Ok(VisitorAnswerer::Own(agent_id));
                 }
                 // The owner deleted it: the visitor starts over.
@@ -161,7 +205,97 @@ impl KernelRuntimeState {
         }
         let agent = self.start_visitor_agent(&source, trigger).await?;
         store.record_visitor_agent(session_id, trigger.id(), visitor, agent.id(), now)?;
+        self.owned
+            .ready_visitor_agent(&agent, trigger.id(), sign_in_ends, now)?;
         Ok(VisitorAnswerer::Own(agent.id().to_string()))
+    }
+
+    /// The owner changed what this trigger's visitors' agents may use. What is taken away ends at
+    /// once, also in the middle of an answer; what is given comes with the next request to an idle agent.
+    pub(super) async fn keep_visitors_agents_to_the_owners_choice(
+        &self,
+        session_id: &str,
+        trigger_id: &str,
+    ) -> Result<(), DaemonError> {
+        // A visitor's request that is starting an agent reads the choice under the same lock.
+        let _one_at_a_time = self.trigger_firings.visitor_agents.lock().await;
+        let access = self.owned.visitor_access_now(session_id, trigger_id)?;
+        let mut failed = None;
+        for (agent_id, _) in self
+            .owned
+            .durable_state_store
+            .every_visitor_agent(session_id, trigger_id)?
+        {
+            // One that fails must not leave the others with what was taken away.
+            if let Err(error) = self
+                .keep_visitor_agent_to(session_id, &agent_id, access)
+                .await
+            {
+                failed.get_or_insert(error);
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    async fn keep_visitor_agent_to(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        access: VisitorAccess,
+    ) -> Result<(), DaemonError> {
+        let place = VisitorPlace::of(session_id, agent_id);
+        if !place.exists() {
+            return Ok(());
+        }
+        let before = place.allowed();
+        // From here on no turn reaches a process that was started with more.
+        place.allow(access)?;
+        let owned = &self.owned;
+        let agent = match owned.agent_store.get_agent(agent_id) {
+            Ok(agent) => agent,
+            Err(DaemonError::AgentNotFound { .. }) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let runs = owned.live_runs_of(&agent);
+        let taken_away = if runs.is_empty() {
+            // A process may be starting with the old choice.
+            access.allows_less_than(before)
+        } else {
+            runs.iter()
+                .any(|run| access.allows_less_than(started_with(run.provider_config_overrides())))
+        };
+        if !taken_away {
+            return Ok(());
+        }
+        // The process ends before its turn is settled, so a waiting request starts a new one.
+        for run in runs {
+            let (_, key) = self.finish_provider_process_retirement(run.id()).await?;
+            owned.remove_provider_process_tracking_for_run(run.id(), key);
+            let outcome = owned
+                .provider_store
+                .terminate_run_provider_only(session_id, run.id())?;
+            owned.clear_active_provider_run_session_pointer(session_id, run.id())?;
+            owned.provider_run_projection.update(outcome.into_run());
+        }
+        let session = owned.session_store.get_session(session_id)?;
+        let Some(active) = owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+        else {
+            return Ok(());
+        };
+        match self
+            .cancel_local_prompt_without_provider(
+                session_id,
+                agent_id,
+                active.id(),
+                crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
+            )
+            .await
+        {
+            Ok(_) | Err(DaemonError::NoActivePrompt { .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn make_room_for_a_visitor(

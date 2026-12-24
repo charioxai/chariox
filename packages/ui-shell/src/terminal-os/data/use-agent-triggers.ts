@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useMemo, useState } from "react"
-import type { AgentRef, Navigator, RoomBanner } from "@chariox/terminal-domain"
+import { requestVisitorAccess, type AgentRef, type Navigator, type RoomBanner, type VisitorPermission } from "@chariox/terminal-domain"
 import { useOptimisticAction } from "./use-action.js"
 
 type TriggerPrediction = { readonly kind: "toggle"; readonly enabled: boolean } | { readonly kind: "delete" }
@@ -12,6 +12,8 @@ type TriggerPrediction = { readonly kind: "toggle"; readonly enabled: boolean } 
  */
 export function useAgentTriggers(navigator: Navigator, agent: AgentRef, banners: readonly RoomBanner[]) {
   const [predictions, setPredictions] = useState<ReadonlyMap<string, TriggerPrediction>>(() => new Map())
+  // What visitors' agents may use, one entry for each switch: two switches pressed quickly do not undo each other.
+  const [allowed, setAllowed] = useState<ReadonlyMap<string, boolean>>(() => new Map())
 
   // Once the machine's banner list matches a predicted toggle or deletion, drop the local overlay.
   useEffect(() => {
@@ -27,6 +29,14 @@ export function useAgentTriggers(navigator: Navigator, agent: AgentRef, banners:
         }
       }
       return changed ? next : current
+    })
+    setAllowed(current => {
+      const waiting = [...current].filter(([key, on]) => {
+        const [triggerId, permission] = key.split("\n") as [string, VisitorPermission]
+        const access = banners.find(item => item.triggerId === triggerId)?.visitorAccess
+        return access !== undefined && access[permission] !== on
+      })
+      return waiting.length === current.size ? current : new Map(waiting)
     })
   }, [banners])
 
@@ -70,16 +80,32 @@ export function useAgentTriggers(navigator: Navigator, agent: AgentRef, banners:
     failureDetails: () => ({ machineName: navigator.kernels?.get().byId[agent.kernelId]?.name }),
   })
 
+  const allow = useOptimisticAction<[string, VisitorPermission, boolean]>("room-work.trigger.visitors", {
+    key: (triggerId, permission) => `${triggerId}\n${permission}`,
+    apply: (triggerId, permission, on) => {
+      const key = `${triggerId}\n${permission}`
+      setAllowed(current => new Map(current).set(key, on))
+      return () => setAllowed(current => { const next = new Map(current); next.delete(key); return next })
+    },
+    send: (triggerId, permission, on) => requestVisitorAccess(navigator, agent.kernelId, agent.sessionId, triggerId, permission, on),
+    failureMessage: "Couldn’t change what visitors’ agents may use",
+    failureDetails: (_triggerId, _permission, on) => ({
+      machineName: navigator.kernels?.get().byId[agent.kernelId]?.name,
+      revertedTo: on ? "Off" : "On",
+    }),
+  })
+
   const shownBanners = useMemo(() => {
-    if (predictions.size === 0) return banners
+    if (predictions.size === 0 && allowed.size === 0) return banners
     return banners.flatMap(banner => {
       if (!banner.triggerId) return [banner]
       const prediction = predictions.get(banner.triggerId)
-      if (!prediction) return [banner]
-      if (prediction.kind === "delete") return []
-      return [{ ...banner, triggerEnabled: prediction.enabled }]
+      if (prediction?.kind === "delete") return []
+      const shown = prediction ? { ...banner, triggerEnabled: prediction.enabled } : banner
+      const pressed = banner.visitorAccess ? [...allowed].filter(([key]) => key.startsWith(`${banner.triggerId}\n`)) : []
+      return [pressed.length ? { ...shown, visitorAccess: { ...banner.visitorAccess, ...Object.fromEntries(pressed.map(([key, on]) => [key.split("\n")[1], on])) } } : shown]
     })
-  }, [banners, predictions])
+  }, [banners, predictions, allowed])
 
-  return { banners: shownBanners, toggle: toggle.run, remove: remove.run }
+  return { banners: shownBanners, toggle: toggle.run, remove: remove.run, allow: allow.run }
 }

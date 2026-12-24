@@ -604,6 +604,7 @@ fn opening_an_address_to_everybody_is_kept_from_agents_and_closing_it_is_not() {
                 prompt: None,
                 enabled: None,
                 open_to_everybody: open,
+                visitor_access: None,
             });
         assert_eq!(restricted_request(&request), restricted, "{open:?}");
     }

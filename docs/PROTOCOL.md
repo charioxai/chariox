@@ -6444,6 +6444,18 @@ turn `new_conversation`: the agent that got this request knows nothing of the on
 page's `agent_id` is the visitor's own agent once they have one. The shapes are pinned by
 `local_daemon_protocol_http_agent_trigger_shape_is_versioned`.
 
+Allocated 1091 (relay peer unchanged, row 1997) lets the owner choose what the agents of an HTTP
+trigger's visitors may use beyond reading the shared folder. A stored `http` source carries
+`visitor_access`, a map of name to bool that names only what this kernel keeps to. Everything is
+`false` in a new trigger and in one stored before 1091. `UpdateAgentTrigger` takes `visitor_access?`
+with the names to change; an unknown name, or a trigger that is not `http`, refuses the whole
+request. The first name is `change_files`: the visitors' agents may change files of the shared
+folder, except those that set up programs and agents there (`.git`, `AGENTS.md`, `.mcp.json` and
+the like). What is turned off ends at once, also in the middle of an answer; what is turned on comes
+with the next request an idle agent gets, so one already waiting behind an answer runs without it.
+The shapes are pinned by
+`local_daemon_protocol_http_agent_trigger_shape_is_versioned`.
+
 Allocated 1006 (relay peer 445) gives agent triggers the Workflows panel's trigger options. A
 `schedule` source is `{"kind": "schedule", "trigger": {"kind": "interval", "every_seconds"} |
 {"kind": "cron", "expression", "timezone"}, "repeat": "once"|"every", "overlap_policy"?:

@@ -104,6 +104,7 @@ async fn set(
             prompt: prompt.map(str::to_string),
             enabled: None,
             open_to_everybody: Some(open),
+            visitor_access: None,
         },
         "local",
     );

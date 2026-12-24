@@ -926,6 +926,7 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
+///
 /// Local 1070 (row 1855, relay peer unchanged): a visitor of an agent's HTTP trigger sees their own requests and
 /// the answers to them. `OpenAgentTriggerVisitor` -> `AgentTriggerVisitorOpened`, `visitor` on `InvokeAgentTrigger`,
 /// `ReadAgentTriggerReply` and `ResendTriggerDelivery`, `AgentTriggerTranscript {page}`, `ReadAgentTriggerPicture`
@@ -933,6 +934,9 @@ pub use workspace::*;
 /// Local 1079 (row 1860, relay peer unchanged): every visitor of a trigger's page has an agent of their own.
 /// `ReadAgentVisitorAccess` -> `AgentVisitorAccessRead {refused}`, the invocation `visitors_refused`,
 /// `takes_visitors` on the visitor's page and `new_conversation` on its turns.
+/// Local 1091 (row 1997, relay peer unchanged): the owner chooses what visitors' agents may use beyond reading the
+/// shared folder. `visitor_access` of an HTTP trigger's `source` names what this kernel offers (`change_files`), all
+/// off at first; `UpdateAgentTriggerRequest.visitor_access` changes the names it carries.
 /// Local 1095 (row 2091, relay peer unchanged): strangers at an agent's public address. A relay ticket of the
 /// kind `visitor` (capability `agent_trigger_visitor_v1`), `open_to_everybody` on `UpdateAgentTrigger` and on a
 /// trigger (off, left out while off), the invocation `limit_reached`.

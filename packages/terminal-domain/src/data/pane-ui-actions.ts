@@ -6,6 +6,7 @@
 import { updateAgentConfigRequest } from "@chariox/kernel-transport/agent-configuration"
 import { respondToInteractionRequest } from "@chariox/kernel-transport/interaction"
 import type { KernelId, Navigator, UsageLimitAction } from "../index.js"
+import { requestVisitorAccess, type VisitorPermission } from "../requests/agent-trigger-requests.js"
 import { isPaymentCardInteraction } from "../passkeys/passkey-prompts.js"
 import { isAppConfirmationInteraction } from "../room/app-confirmation.js"
 
@@ -111,6 +112,23 @@ export async function changeAgentTrigger(
     const expected = action === "delete" ? "AgentTriggerDeleted" : "AgentTriggerUpdated"
     if (!(expected in reply)) return { ok: false, code: "trigger_change_failed", reason: "The kernel did not confirm the trigger change." }
     return { ok: true, detail: { trigger_id: triggerId, action } }
+  } catch (error) {
+    return { ok: false, code: "trigger_change_failed", reason: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** Lets the agents of an address's visitors use one more thing, or no longer, as the address's Visitors menu does. */
+export async function changeVisitorAccess(
+  navigator: Pick<Navigator, "requestKernel">,
+  kernelId: KernelId,
+  sessionId: string,
+  triggerId: string,
+  permission: VisitorPermission,
+  allowed: boolean,
+): Promise<ActionOutcome> {
+  try {
+    await requestVisitorAccess(navigator, kernelId, sessionId, triggerId, permission, allowed)
+    return { ok: true, detail: { trigger_id: triggerId, permission, allowed } }
   } catch (error) {
     return { ok: false, code: "trigger_change_failed", reason: error instanceof Error ? error.message : String(error) }
   }

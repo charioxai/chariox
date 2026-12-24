@@ -120,6 +120,10 @@ pub struct UpdateAgentTriggerRequest {
     /// their own client opens it; anyone who may change the trigger can shut it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_to_everybody: Option<bool>,
+    /// Protocol 1091: what the agents of an HTTP trigger's visitors may use, by name. Only the
+    /// names here change; an unknown one refuses the whole request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visitor_access: Option<std::collections::BTreeMap<String, bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
