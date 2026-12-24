@@ -865,6 +865,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
         return (
           <CallScreen
             key={interaction.id}
+            ringing
             className="incoming-call-screen"
             role="dialog"
             aria-modal="true"
