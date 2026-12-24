@@ -85,6 +85,14 @@ impl CallOutput {
 impl Drop for CallOutput {
     fn drop(&mut self) {
         self.rest();
+        // The thread works in the test's directory, which is removed next.
+        #[cfg(test)]
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.shared.lock().working && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
     }
 }
 

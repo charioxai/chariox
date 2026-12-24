@@ -302,9 +302,7 @@ impl DspCallBridge {
         };
         self.mixer.set(wanted, ON)?;
         let now = self.mixer.read()?;
-        let is =
-            |control: &String, value: &str| now.get(control).map(String::as_str) == Some(value);
-        if is(wanted, ON) && is(left, OFF) {
+        if only_on(&now, wanted, left) {
             return Ok(());
         }
         Err(super::refuse(
@@ -319,6 +317,20 @@ impl DspCallBridge {
             ),
             true,
         ))
+    }
+
+    /// Where the chip's two switches say a call is; `None` when they cannot be read or do not name one output.
+    fn call_on_loudspeaker(&self) -> Option<bool> {
+        let names = &self.profile.voice_outputs;
+        let now = self.mixer.read().ok()?;
+        match (
+            only_on(&now, &names.speaker, &names.earpiece),
+            only_on(&now, &names.earpiece, &names.speaker),
+        ) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        }
     }
 
     /// Moves a call with the card's profile, on a card without the call's own switches. `moved` once the profile changed.
@@ -424,7 +436,12 @@ impl DspCallBridge {
             speaker_now = if there {
                 target
             } else {
-                attempt.speaker || previous.speaker
+                let shown = attempt.speaker || previous.speaker;
+                if current.moves_itself {
+                    self.call_on_loudspeaker().unwrap_or(shown)
+                } else {
+                    shown
+                }
             };
         }
         let kernel_voice = current.audio_use == CallAudioUse::KernelVoice;
@@ -453,7 +470,11 @@ impl DspCallBridge {
                 .unwrap_or(false)
         };
         let mut daemon_muted = attempt.daemon_muted;
-        if !kernel_voice && daemon_muted != muted_now && self.call_audio.mute_mic(muted_now).is_ok()
+        // As in `set_audio_route`: where the bridge moves the call, the sound service is not asked.
+        if !kernel_voice
+            && !current.moves_itself
+            && daemon_muted != muted_now
+            && self.call_audio.mute_mic(muted_now).is_ok()
         {
             daemon_muted = muted_now;
         }
@@ -462,6 +483,9 @@ impl DspCallBridge {
             speaker: speaker_now,
         };
         current.daemon_muted = daemon_muted;
+        if current.moves_itself && speaker_now != previous.speaker {
+            self.output.follow(speaker_now);
+        }
         if !cut || !path_ok {
             return super::refuse(
                 "calls_audio_not_restored",
@@ -571,6 +595,12 @@ fn plan(
         saved.insert(control.to_string(), before[control].clone());
     }
     Ok((saved, displaced))
+}
+
+/// The first of two switches is on and the second off.
+fn only_on(values: &MixerValues, on: &str, off: &str) -> bool {
+    let is = |control: &str, value: &str| values.get(control).map(String::as_str) == Some(value);
+    is(on, ON) && is(off, OFF)
 }
 
 /// q6routing names a capture route `MultiMediaN Mixer <back end>` and a playback route `<back end> [Audio ]Mixer
