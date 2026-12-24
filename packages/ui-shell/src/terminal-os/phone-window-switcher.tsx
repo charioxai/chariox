@@ -9,7 +9,9 @@ import { Overlay } from "./overlay.js"
 import { StartButton } from "./start-button.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
+import { leaveMoving } from "./phone-leave.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import { afterPicture } from "./after-picture.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { isDeliberateSwipeUp, isUpwardSwipeLock, SWIPE_CANCEL_X_PX, useOverviewSwipeClose } from "./use-overview-swipe-close.js"
 
@@ -24,7 +26,6 @@ const PhoneWindowSwitcherActiveEffects = memo(function PhoneWindowSwitcherActive
   readonly swallowed: RefObject<boolean>
 }) {
   usePhoneScreenBack(dismiss)
-  useWindowPreviews(track, desk, { defer: true })
   useLayoutEffect(() => {
     const shell = surface.current?.closest<HTMLElement>(".shell")
     if (!shell) return
@@ -56,14 +57,25 @@ const PhoneWindowSwitcherActiveEffects = memo(function PhoneWindowSwitcherActive
   return null
 })
 
+const PhoneWindowSwitcherPreviews = memo(function PhoneWindowSwitcherPreviews({ track, desk, still }: { readonly track: RefObject<HTMLDivElement | null>; readonly desk: Desk; readonly still: RefObject<boolean> }) {
+  useWindowPreviews(track, desk, { defer: true, still })
+  return null
+})
+
 export type PhoneWindowSwitcherProps = {
   desk: Desk; name: string; onDesk: () => void; onChoose: (id: string, tab: string) => void; closeWindow: (id: string) => void
   dismiss: () => void; start: () => void; totals: PersonAgentTotals; status: (tab: WindowTab) => string | undefined; prewarm?: boolean
+  /** A window was chosen: the list lets everything go at once but is taken away later, when that holds no movement up. */
+  leaving?: boolean
 }
 
-export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow, dismiss, start, totals, status, prewarm = false }: PhoneWindowSwitcherProps) {
+export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk: current, name, onDesk, onChoose, closeWindow, dismiss, start, totals, status, prewarm = false, leaving = false }: PhoneWindowSwitcherProps) {
   const surface = useRef<HTMLDivElement>(null)
   const track = useRef<HTMLDivElement>(null)
+  // The leaving list stays as it was: with the chosen window's Desk it would copy every page again.
+  const deskRef = useRef(current)
+  if (!leaving) deskRef.current = current
+  const desk = deskRef.current
   const windows = visibleDeskWindows(desk)
   const initial = useRef(windows.find(win => win.id === desk.focusedWindowId)?.id ?? windows[0]?.id ?? null)
   const [selected, setSelected] = useState<string | null>(initial.current)
@@ -83,6 +95,7 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
   }, [])
   const chooseCard = (winId: string, tabId: string, cardEl: HTMLElement | null) => {
     if (closingRef.current) return
+    closingRef.current = true
     const layer = surface.current?.closest<HTMLElement>(".phone-switcher-layer") ?? null
     const view = layer?.ownerDocument.defaultView
     const motion = Boolean(
@@ -97,23 +110,9 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
       onChoose(winId, tabId)
       return
     }
-    closingRef.current = true
-    let done = false
-    const finish = () => {
-      if (done) return
-      done = true
-      closeCleanupRef.current?.()
-      closeCleanupRef.current = null
-      onChoose(winId, tabId)
-    }
     const ZOOM_MS = 115
-    const onEnd = (event: TransitionEvent) => { if (event.target === layer && event.propertyName === "opacity") finish() }
-    layer.addEventListener("transitionend", onEnd)
-    const timer = setTimeout(finish, ZOOM_MS + 25)
-    closeCleanupRef.current = () => {
-      layer.removeEventListener("transitionend", onEnd)
-      clearTimeout(timer)
-    }
+    // From its first picture on the zoom runs by itself: the window is built meanwhile and comes in below it.
+    closeCleanupRef.current = afterPicture(view ?? null, () => onChoose(winId, tabId))
     cardEl.style.transition = `transform ${ZOOM_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`
     cardEl.style.transform = "scale(1.22)"
     layer.style.transition = `opacity ${ZOOM_MS}ms ease-out`
@@ -140,6 +139,11 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
     }
     return { card: best, index: bestIndex }
   }
+  // Where the list was opened from may be gone by now: a key must not reach a card nobody sees.
+  useLayoutEffect(() => {
+    const focused = surface.current?.ownerDocument.activeElement as HTMLElement | null | undefined
+    if (leaving && focused && surface.current?.contains(focused)) focused.blur()
+  }, [leaving])
   const hasOpenPhoneWindow = Boolean(desk.focusedWindowId && !desk.windows.find(win => win.id === desk.focusedWindowId)?.minimized)
   useLayoutEffect(() => {
     const row = track.current
@@ -174,6 +178,16 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
       setSelected(centered()?.card.dataset.phoneCard ?? null)
     }
   }, [windows, selected, prewarm])
+  // A chosen card has already moved into its window.
+  useLayoutEffect(() => {
+    const layer = prewarm ? null : surface.current?.closest<HTMLElement>(".phone-switcher-layer")
+    return () => { if (layer && !closingRef.current) leaveMoving(layer) }
+  }, [prewarm])
+
+  useLayoutEffect(() => {
+    const layer = leaving ? surface.current?.closest<HTMLElement>(".phone-switcher-layer") : null
+    if (layer) Object.assign(layer.style, { opacity: "0", pointerEvents: "none" })
+  }, [leaving])
 
   const swallowed = useRef(false)
 
@@ -225,7 +239,7 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
     if (scrollRafRef.current) return
     scrollRafRef.current = { view, id: view.requestAnimationFrame(sync) }
   }
-  return <Overlay label="All windows" className="phone-switcher" layer="phone-switcher-layer" deferFocus="after-transition" prewarm={prewarm} onClose={dismiss}>
+  return <Overlay label="All windows" className="phone-switcher" layer="phone-switcher-layer" deferFocus="after-transition" prewarm={prewarm} leaving={leaving} onClose={dismiss}>
     <div className="phone-switcher-surface" ref={surface} onClick={onSurfaceClick}>
       <ActionControl action="app.open"><button type="button" className="phone-switch-desk" onClick={onDesk}><Icon name="desktop" />{name}</button></ActionControl>
       <div className="phone-cards" ref={track} onScroll={onTrackScroll}
@@ -281,6 +295,7 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
       {windows.length === 0 ? <p className="phone-switcher-empty">No open windows</p> : null}
       <StartButton totals={totals} open={false} onClick={start} variant="overview" />
     </div>
-    {!prewarm && <PhoneWindowSwitcherActiveEffects surface={surface} track={track} desk={desk} hasOpenPhoneWindow={hasOpenPhoneWindow} dismiss={dismiss} closeWindow={closeWindow} onDeskRef={onDeskRef} swallowed={swallowed} />}
+    {!prewarm && <PhoneWindowSwitcherPreviews track={track} desk={desk} still={closingRef} />}
+    {!prewarm && !leaving && <PhoneWindowSwitcherActiveEffects surface={surface} track={track} desk={desk} hasOpenPhoneWindow={hasOpenPhoneWindow} dismiss={dismiss} closeWindow={closeWindow} onDeskRef={onDeskRef} swallowed={swallowed} />}
   </Overlay>
 })

@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffectEvent, useLayoutEffect, type RefObject } from "react"
+import { afterPicture } from "./after-picture.js"
 
 export interface EdgeSwipeDragTargets {
   readonly home: HTMLElement | null
   readonly frame: HTMLElement | null
   readonly controls?: HTMLElement | null
   readonly dock?: HTMLElement | null
+  readonly prompt?: HTMLElement | null
 }
 
 const COMMIT_PX = 48
@@ -14,6 +16,8 @@ const FLICK_PX = 24
 const FLICK_PX_PER_MS = 0.45
 const EXIT_MS = 110
 const SPRING_MS = 140
+// The Desk is asked for right after the way out; a page this slow, or one that keeps its window, gets the bars back in place.
+const ARRIVE_LIMIT_MS = 1500
 const EASE_OUT = "cubic-bezier(0.22, 1, 0.36, 1)"
 
 function allowsMotion(frame: HTMLElement, height: number): boolean {
@@ -39,13 +43,15 @@ export function useEdgeSwipe(
       readonly frame: HTMLElement
       readonly controls: HTMLElement | null
       readonly dock: HTMLElement | null
+      readonly prompt: HTMLElement | null
       readonly height: number
       lastY: number
       lastT: number
       vy: number
       engaged: boolean
     } | null = null
-    let settling: { readonly home: HTMLElement | null; readonly frame: HTMLElement; readonly controls: HTMLElement | null; readonly dock: HTMLElement | null } | null = null
+    let arrived: (() => void) | null = null
+    let settling: { readonly home: HTMLElement | null; readonly frame: HTMLElement; readonly controls: HTMLElement | null; readonly dock: HTMLElement | null; readonly finish: (() => void) | null } | null = null
     let settleTimer: ReturnType<typeof setTimeout> | null = null
     let settleCleanup: (() => void) | null = null
 
@@ -69,8 +75,37 @@ export function useEdgeSwipe(
         controls.style.removeProperty("transition")
         controls.style.removeProperty("opacity")
       }
-      if (home) delete home.dataset.homeDragging
+      // Not at the Desk after all: the Desk behind the window is out of use again.
+      if (home?.closest("[data-phone-window='true']")) home.setAttribute("inert", "")
       if (dock) delete dock.dataset.homeDragging
+    }
+
+    /** The Dock and the input bar start for the Desk right after the leaving window's first picture: working the Dock out would hold
+     * that picture up. They must not wait for the page to draw the Desk without a window, which takes longer than the way out. Their
+     * places are those of the Desk's own rules; the window stays out until that Desk is there. */
+    const arrive = ({ home, frame, controls, dock, prompt }: { readonly home: HTMLElement | null; readonly frame: HTMLElement; readonly controls: HTMLElement | null; readonly dock: HTMLElement | null; readonly prompt: HTMLElement | null }) => {
+      const shell = dock?.parentElement
+      if (!shell || !prompt) return
+      const view = shell.ownerDocument.defaultView!
+      const callOff = afterPicture(view, () => {
+        // Out of content-visibility:hidden here, so that the Desk without a window does not have to wait for it.
+        dock.dataset.homeDragging = "true"
+        dock.style.transform = "none"
+        dock.style.opacity = "1"
+        prompt.style.transform = "var(--prompt-desk-place)"
+      })
+      const observer = new view.MutationObserver(() => { if (!shell.dataset.phoneWindow) arrived?.() })
+      observer.observe(shell, { attributes: true, attributeFilter: ["data-phone-window"] })
+      const timer = setTimeout(() => arrived?.(), ARRIVE_LIMIT_MS)
+      arrived = () => {
+        arrived = null
+        callOff()
+        observer.disconnect()
+        clearTimeout(timer)
+        for (const part of [dock, prompt]) part.style.removeProperty("transform")
+        dock.style.removeProperty("opacity")
+        clearInline(home, frame, controls, dock)
+      }
     }
 
     function cancel() {
@@ -93,6 +128,11 @@ export function useEdgeSwipe(
         : "input,textarea,[contenteditable=true]"
       const valid = event.touches.length === 1 && touch && !(event.target as Element).closest(excluded)
       if (!valid) return cancel()
+      if (arrived) {
+        // On its way to the Desk: a second touch brings it there at once and drags nothing, the window is already leaving.
+        settling?.finish?.()
+        return cancel()
+      }
       if (settling) {
         const prev = settling
         clearSettle()
@@ -105,13 +145,15 @@ export function useEdgeSwipe(
         const frameHeight = targets?.frame ? targets.frame.offsetHeight : 0
         if (targets?.frame && allowsMotion(targets.frame, frameHeight)) {
           // Pre-warm Desk and promote the active window on touchstart so the first upward touchmove paints immediately (Row 1394).
-          if (targets.home) targets.home.dataset.homeDragging = "true"
+          // The Desk is worked out here in any case. In use from now on, it is not worked out a second time while the bars move to their places.
+          targets.home?.removeAttribute("inert")
           targets.frame.dataset.homeDragging = "true"
           drag = {
             home: targets.home,
             frame: targets.frame,
             controls: targets.controls ?? null,
             dock: targets.dock ?? null,
+            prompt: targets.prompt ?? null,
             height: Math.max(320, frameHeight),
             lastY: touch.clientY,
             lastT: event.timeStamp,
@@ -142,8 +184,6 @@ export function useEdgeSwipe(
         if (upward <= 0 && !drag.engaged) return
         if (!drag.engaged) {
           drag.engaged = true
-          if (drag.home) drag.home.dataset.homeDragging = "true"
-          drag.frame.dataset.homeDragging = "true"
           drag.frame.style.transition = "none"
           drag.frame.style.transformOrigin = "50% 100%"
           if (drag.controls) drag.controls.style.transition = "none"
@@ -180,23 +220,21 @@ export function useEdgeSwipe(
         const rawDt = Math.max(0, event.timeStamp - active.lastT)
         const vy = touch.clientY !== active.lastY ? (active.lastY - touch.clientY) / Math.max(1, rawDt) : rawDt <= 80 ? active.vy : 0
         const committed = (distance >= COMMIT_PX || (distance >= FLICK_PX && vy >= FLICK_PX_PER_MS)) && distance > dx * 1.5
-        const { home, frame, controls, dock } = active
-        settling = { home, frame, controls, dock }
+        const { home, frame, controls, dock, prompt } = active
         let finished = false
         const done = () => {
           if (finished) return
           finished = true
           clearSettle()
-          clearInline(home, frame, controls, dock)
+          if (!arrived) clearInline(home, frame, controls, dock)
           if (committed) run()
         }
+        settling = { home, frame, controls, dock, finish: committed ? done : null }
         const onEnd = (e: TransitionEvent) => { if (e.target === frame && e.propertyName === "transform") done() }
         frame.addEventListener("transitionend", onEnd)
         settleCleanup = () => frame.removeEventListener("transitionend", onEnd)
         if (committed) {
-          // Pre-warm hidden phone dock out of content-visibility:hidden during the committed exit transition
-          // (keeping touchstart free of dock style recalc while avoiding a thaw stall at returnToDesk).
-          if (dock) dock.dataset.homeDragging = "true"
+          arrive(active)
           settleTimer = setTimeout(done, EXIT_MS + 25)
           frame.style.transition = `transform ${EXIT_MS}ms ${EASE_OUT}, opacity ${EXIT_MS}ms ease-out`
           frame.style.transform = "translate3d(0, -180px, 0) scale(0.84)"
@@ -231,6 +269,7 @@ export function useEdgeSwipe(
     element.addEventListener("touchend", end, { passive: true })
     return () => {
       cancel()
+      arrived?.()
       if (settling) {
         const pending = settling
         clearSettle()

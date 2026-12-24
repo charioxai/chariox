@@ -3,7 +3,7 @@
 // Loaded with the phone's glass controls. Each program keeps its desktop layout at tablet width.
 export const phoneServiceStyles = `
 @media (max-width: 700px) {
-  .terminal-os .shell :is(.shell-overlay,.workflow-canvas-shell,.inventory-table-scroll)[hidden] { display: none; }
+  .terminal-os .shell :is(.shell-overlay:not([data-leaving]),.workflow-canvas-shell,.inventory-table-scroll)[hidden] { display: none; }
   .terminal-os .shell .phone-service-row { min-height: var(--touch-target); height: auto; overflow-wrap: anywhere; white-space: normal; }
   .terminal-os .phone-service-section :is(button,input:not([type=checkbox]),select,summary) { min-height: var(--touch-target); max-width: 100%; }
   .terminal-os .phone-service-section :is(dl > div,.workflow-edge-turn-schema) { display: flex; justify-content: space-between; gap: var(--density-gap); overflow-wrap: anywhere; }

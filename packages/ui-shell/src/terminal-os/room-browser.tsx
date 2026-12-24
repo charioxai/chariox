@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { claimFocus } from "./claim-focus.js"
 import { useActionFailureNotice } from "./data/data-context.js"
 import { reportUiError } from "./ui-error.js"
@@ -20,6 +20,8 @@ import type { BoundRoomBrowserContext } from "@chariox/ui-web-platform/room-brow
 import { LoadingMark } from "./loading-mark.js"
 import { PERSON_BROWSER_KEY, registerRoomBrowserAudio } from "./browser-audio.js"
 import { useScreenBlanked, useScreenLocked } from "./screen-lock-context.js"
+import { useBatteryMode } from "./battery-mode.js"
+import { usePutAwayPage } from "./use-put-away-page.js"
 import { useCompact } from "./use-compact.js"
 import { ActionControl } from "./action-control.js"
 import { browserWindowIdOf, setBrowserChromeSnapshot, useBrowserCommands, type BrowserChromeSnapshot, type BrowserCommandEnvelope } from "./ui-actions/browser-commands.js"
@@ -270,7 +272,9 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
       window.removeEventListener("pageshow", sync)
     }
   }, [])
-  const suspended = Boolean((suspendWhenHidden ?? compact) && (!visible || !pageVisible || screenLocked || screenBlanked))
+  const givesWay = suspendWhenHidden ?? compact
+  // Out of sight: no focus and no sound, at once.
+  const suspended = Boolean(givesWay && (!visible || !pageVisible || screenLocked || screenBlanked))
   const effectiveFocused = focused && !suspended
   const section = useRef<HTMLElement>(null)
   // A Browser that was just opened has the keys, like a new Terminal: the view itself until its mirror is there, then the mirror.
@@ -309,6 +313,12 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
     const parked = peekParkedRoomBrowser<KernelBrowserController>(host, kernelId, parkKey)
     return parked ? { controller: parked.controller } : null
   })
+  const controller = browser?.controller
+  const plays = useSyncExternalStore(useCallback((changed: () => void) => controller?.subscribe(changed) ?? (() => {}), [controller]), () => Boolean(controller?.currentPlays), () => false)
+  const unseen = !pageVisible || screenLocked || screenBlanked, saving = useBatteryMode() === "saving"
+  // The page itself stays a while with a window that was only put away. Battery saving, a playing page and a dark or locked screen do not keep it.
+  const pageGone = usePutAwayPage(Boolean(givesWay && !visible), unseen || saving || plays)
+  const pageSuspended = Boolean(givesWay && (pageGone || unseen))
   const chromeToken = useRef(Symbol("room-browser")).current
   useEffect(() => {
     const publish = () => setBrowserChromeSnapshot(chromeToken, browserSnapshot(browser?.controller ?? null, section.current, kernelId, roomId, hasCardPage))
@@ -434,6 +444,6 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
   const agentLine = useMemo(() => roomAgentLine(agents), [agents])
   return <section tabIndex={-1} data-room-browser className="room-browser" aria-label="Room browser" ref={section}>
     {/* Until the kernel's browser link is up the window shows the loading mark, never a blank body (docs/CLIENT_DATA_PLANE.md 11.4, W9). */}
-    {browser ? <KernelBrowserModal chooseRoom={chooseRoom} embedded open suspendSurfaces={suspended} controller={browser.controller} agentLine={agentLine} onFailure={logFailure} onActionFailure={notifyActionFailure} /> : <LoadingMark />}
+    {browser ? <KernelBrowserModal chooseRoom={chooseRoom} embedded open suspendSurfaces={pageSuspended} controller={browser.controller} agentLine={agentLine} onFailure={logFailure} onActionFailure={notifyActionFailure} /> : <LoadingMark />}
   </section>
 })
