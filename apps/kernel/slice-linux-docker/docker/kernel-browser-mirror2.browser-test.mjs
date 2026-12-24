@@ -3123,16 +3123,18 @@ test('MP-10 M2: repeated full resnapshots of a large document stay mirrored',()=
   }));
 
 // MP-08/MP-10/MP-11 review #1001: repeated resets must not retain retired control ids.
-test('MP-11: full snapshots retire the old control-shape cache',()=>mirrored('<input id="field"><select><option>one</option></select>',async({host,next,subscription_id,evaluate})=>{
- // Observe the real isolated-world Map calls; every snapshot allocates fresh ids.
- // Install before the subscription observer is created by its first credit.
+test('MP-11: full snapshots retire the old control-shape cache',()=>mirrored('<input id="field"><select><option>one</option></select>',async({host,subscribe,evaluate})=>{
+ // Observe the real isolated-world Map calls. Every snapshot numbers the page anew, so a line put in front moves the ids.
+ // A subscription brings its observer with it, so the viewer that is counted subscribes after the hook is in place.
  const tab=[...host.tabs.values()][0];const {connection,sessionId}=await host.browser.resolvePageTarget(tab.target_id);
  const {frameTree}=await connection.send('Page.getFrameTree',{},sessionId);
  const world=await host.browser.ensureFocusWorld(connection,sessionId,tab.target_id,frameTree.frame);
  const instrument=await connection.send('Runtime.evaluate',{contextId:world.contextId,expression:`(()=>{const NativeMap=Map;globalThis.__shapeMaps=[];globalThis.Map=class extends NativeMap{set(k,v){if(typeof k==='string'&&/^n[0-9]+$/.test(k)&&(v==='text'||v===false)&&!__shapeMaps.includes(this))__shapeMaps.push(this);return super.set(k,v)}};return true})()`,returnByValue:true},sessionId);assert(!instrument.exceptionDetails);
- for(let i=0;i<4;i++)await next(0,i>0);
+ const {next}=await subscribe();for(let i=0;i<4;i++){if(i)await evaluate("document.body.prepend(document.createElement('p'))");await next(0,i>0);}
  const result=await connection.send('Runtime.evaluate',{contextId:world.contextId,expression:"__shapeMaps.filter(m=>[...m.values()].every(v=>v==='text'||v===false)).map(m=>m.size)",returnByValue:true},sessionId);
- assert(!result.exceptionDetails);assert.deepEqual(result.result.value,[2],'only the current input and select ids remain');
+ assert(!result.exceptionDetails);const sizes=result.result.value;assert(sizes.length>0,'the hook sees the cache');
+ // The first viewer may have built its observer after the hook too; each viewer has a cache of its own.
+ assert.deepEqual(sizes,sizes.map(()=>2),'only the current input and select ids remain');
 }));
 
 // r9 hosted drill (GitHub): the site's head style sheets filled the first 128 KiB, so the reset reached the
