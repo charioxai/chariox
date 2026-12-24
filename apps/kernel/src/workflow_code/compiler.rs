@@ -155,10 +155,7 @@ pub fn compile_workflow_code_source_with_parameters_and_schema_import_root(
     for round in 0..=MAX_SCHEMA_RESOLUTION_ROUNDS {
         let remaining = total_timeout.saturating_sub(started.elapsed()).as_millis() as u64;
         if remaining == 0 {
-            return Err(crate::DaemonError::LocalTransport {
-                operation: "workflow_code.compile",
-                message: "workflow-code script exceeded configured timeout".into(),
-            });
+            return Err(timeout_error());
         }
         let run_limits = WorkflowCodeLimitsConfig {
             script_timeout_ms: remaining,
@@ -232,6 +229,14 @@ pub fn compile_workflow_code_source_with_parameters_and_schema_import_root(
         }
         let logs = compiler_output.logs.unwrap_or_default();
         if !compiler_output.ok {
+            // The script's own process saw the limit first.
+            let error = compiler_output.error.as_deref().unwrap_or_default();
+            if error == BUFFER_REFUSED {
+                return Err(memory_limit_error(limits));
+            }
+            if error.starts_with("Script execution timed out after ") || error == ASYNC_TIMEOUT {
+                return Err(timeout_error());
+            }
             return Err(crate::DaemonError::LocalTransport {
                 operation: "workflow_code.compile",
                 message: compiler_output
@@ -273,6 +278,17 @@ fn is_bwrap_namespace_denial(stderr: &str) -> bool {
     mentions_bwrap_namespace && mentions_denial
 }
 
+/// The compiler runtime's text for a script that still waits at its deadline.
+const ASYNC_TIMEOUT: &str = "workflow-code script exceeded configured timeout";
+/// V8's text when it gets no memory for a buffer.
+const BUFFER_REFUSED: &str = "Array buffer allocation failed";
+
+pub(super) fn timeout_error() -> crate::DaemonError {
+    crate::DaemonError::WorkflowCodeCompilerStopped {
+        message: "the workflow script did not finish before its timeout; remove the wait or loop that does not end, or raise workflow.code.script_timeout_ms in the settings".into(),
+    }
+}
+
 pub(super) fn memory_limit_error(limits: &WorkflowCodeLimitsConfig) -> crate::DaemonError {
     crate::DaemonError::WorkflowCodeCompilerStopped {
         message: format!(
@@ -308,13 +324,9 @@ fn compiler_exit_error(
             "stdout": stdout.trim().chars().take(1024).collect::<String>(),
         }),
     );
-    if [
-        "heap out of memory",
-        "std::bad_alloc",
-        "Array buffer allocation failed",
-    ]
-    .iter()
-    .any(|sign| stderr.contains(sign))
+    if ["heap out of memory", "std::bad_alloc", BUFFER_REFUSED]
+        .iter()
+        .any(|sign| stderr.contains(sign))
     {
         return memory_limit_error(limits);
     }

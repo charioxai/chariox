@@ -161,7 +161,7 @@ pub(super) fn run(
     deadline: Instant,
 ) -> Result<CompilerProcessOutput, crate::DaemonError> {
     if Instant::now() >= deadline {
-        return Err(error("workflow-code script exceeded configured timeout"));
+        return Err(super::compiler::timeout_error());
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -209,7 +209,7 @@ pub(super) fn run(
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(error("workflow-code script exceeded configured timeout"));
+                return Err(super::compiler::timeout_error());
             }
             #[cfg(unix)]
             std::thread::sleep(remaining.min(Duration::from_millis(5)));

@@ -913,17 +913,25 @@ fn row2177_a_memory_eater_is_stopped_and_the_next_workflow_compiles() {
         script_timeout_ms: 30_000,
         ..Default::default()
     };
-    let eater = "const keep = []; for (;;) keep.push(new Uint8Array(1 << 20).fill(1))";
-    let error = compile_workflow_code_javascript("ignored", eater, &limits)
-        .expect_err("memory eater must be stopped");
-    let read = crate::transport::kernel_protocol::map_kernel_error(&error);
-    assert_eq!(read.code, "workflow_code_compiler_stopped");
-    assert!(
-        read.message
-            .starts_with("the workflow script went over its memory limit of 256 MB"),
-        "{}",
-        read.message
-    );
+    for eater in [
+        "const keep = []; for (;;) keep.push(new Uint8Array(1 << 20).fill(1))",
+        "new Uint8Array(1500 * 1024 * 1024).fill(1)",
+        "const keep = []; for (;;) keep.push(new Array(1e5).fill(1.5))",
+    ] {
+        let error = compile_workflow_code_javascript("ignored", eater, &limits)
+            .expect_err("memory eater must be stopped");
+        let read = crate::transport::kernel_protocol::map_kernel_error(&error);
+        assert_eq!(
+            read.code, "workflow_code_compiler_stopped",
+            "{eater}: {error}"
+        );
+        assert!(
+            read.message
+                .starts_with("the workflow script went over its memory limit of 256 MB"),
+            "{eater}: {}",
+            read.message
+        );
+    }
     let next = compile_workflow_code_source_with_schema_import_root(
         "ignored",
         "const provider: string = 'dev-stub'; const n = workflow.node({agent: workflow.newAgent({provider})}); workflow.endpoint(n)",
