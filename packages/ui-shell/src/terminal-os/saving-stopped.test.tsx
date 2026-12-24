@@ -33,6 +33,16 @@ test("row 2135 a Room that cannot be opened because the machine can no longer sa
   assert.equal(shell.doc.querySelector(".agent-pane .ap-skeleton"), null, "nothing is loading any more")
 })
 
+test("row 2135 a guest is never pointed to the notice only the machine's owner has", async t => {
+  const guestRefusal = "local transport `durable_state.fenced_for_guest` failed: This machine can no longer save. Its owner has a notice about it. (code=saving_stopped_guest retryable=false)"
+  const shell = await mount(t, { shell: arrangement([]), beforeStart: ({ kernel }) => { kernel.attachRefusal = guestRefusal } })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await shell.openRoom()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(shell.doc.querySelector("[data-saving-stopped]")?.textContent, "This machine can no longer save, so this Room cannot be opened.Its owner has a notice about it.")
+  assert.doesNotMatch(shell.doc.body.textContent ?? "", /Notification center says/)
+})
+
 test("row 2135 looking at the notices of a machine that can no longer save raises no second message; a refused press still does", async t => {
   const said: string[] = []
   let change!: ReturnType<typeof useInboxCardState>["change"]

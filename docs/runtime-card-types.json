@@ -401,7 +401,8 @@
       "kernel_saving_stopped_title": "This machine can no longer save",
       "kernel_saving_stopped_body": "Look for a newer Chariox in Settings under Software Update. Nothing saved before is lost. Files and terminals still work. Rooms do not open and agents take no new work.",
       "kernel_saving_stopped_action": "Open Software Update",
-      "kernel_saving_stopped_refusal": "This machine can no longer save. Its notice in the Notification center says what to do now."
+      "kernel_saving_stopped_refusal": "This machine can no longer save. Its notice in the Notification center says what to do now.",
+      "kernel_saving_stopped_guest_refusal": "This machine can no longer save. Its owner has a notice about it."
     }
   },
   {

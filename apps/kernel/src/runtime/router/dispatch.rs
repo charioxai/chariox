@@ -130,6 +130,11 @@ impl CommandRouter {
         {
             self.kernel_resource_changes.notify();
         }
+        let response = response.map_err(|error| {
+            router
+                .runtime_state
+                .saving_stopped_refusal_for(&response_command.caller, error)
+        });
         crate::runtime::external_response::finish_response(&response_command, response)
     }
 

@@ -60,7 +60,10 @@ export function promptFailureText(failure: PromptFailure): PromptFailureText {
     }
     case "needs-update": return { what: `${kernelName} needs an update, so ${words.missed}.`, todo: action === "send" ? `Update this machine. ${draft}` : "Update this machine." }
     // Sending it again cannot help until the machine saves again.
-    case "saving-stopped": return { what: `${kernelName} can no longer save, so ${words.missed}.`, todo: action === "send" ? `${draft} ${savingStoppedAdvice}` : savingStoppedAdvice }
+    case "saving-stopped": {
+      const advice = savingStoppedAdvice(cause.guest === true)
+      return { what: `${kernelName} can no longer save, so ${words.missed}.`, todo: action === "send" ? `${draft} ${advice}` : advice }
+    }
     case "unsaved": return { what: `${words.cannot}.`, todo: action === "send" ? draft : words.again }
     case "refused": {
       const signedOutProvider = unauthenticatedProviderRefusal(cause.reason)

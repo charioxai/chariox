@@ -1500,15 +1500,16 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
         DaemonError::LocalTransport {
             operation: "durable_state.fenced",
             ..
-        } => KernelTransportError {
-            code: "saving_stopped".into(),
-            message: crate::session::runtime_card_copy(
-                crate::runtime::person_inbox::cloud_machine::CARD_TYPE,
-                "kernel_saving_stopped_refusal",
-            )
-            .map_or_else(|| error.to_string(), str::to_owned),
-            retryable: false,
-        },
+        } => saving_stopped_error("saving_stopped", "kernel_saving_stopped_refusal", error),
+        // The same state for someone who has no such notice: it goes to the machine's owner only.
+        DaemonError::LocalTransport {
+            operation: "durable_state.fenced_for_guest",
+            ..
+        } => saving_stopped_error(
+            "saving_stopped_guest",
+            "kernel_saving_stopped_guest_refusal",
+            error,
+        ),
         DaemonError::LocalTransport { .. } => kernel_error("local_transport_error", error, true),
         DaemonError::PtySpawn { .. } => kernel_error("pty_spawn_failed", error, true),
         DaemonError::TooManyOpenFiles => kernel_error("too_many_open_files", error, true),
@@ -1521,6 +1522,18 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
 
 #[cfg(test)]
 mod tests;
+
+fn saving_stopped_error(code: &str, words: &str, error: &DaemonError) -> KernelTransportError {
+    KernelTransportError {
+        code: code.to_string(),
+        message: crate::session::runtime_card_copy(
+            crate::runtime::person_inbox::cloud_machine::CARD_TYPE,
+            words,
+        )
+        .map_or_else(|| error.to_string(), str::to_owned),
+        retryable: false,
+    }
+}
 
 fn kernel_error(code: &str, error: &DaemonError, retryable: bool) -> KernelTransportError {
     KernelTransportError {

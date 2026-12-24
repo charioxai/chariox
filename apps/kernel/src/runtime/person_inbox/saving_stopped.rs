@@ -119,13 +119,39 @@ impl KernelRuntimeState {
     /// The card, for the person who owns this kernel and nobody else.
     pub(super) fn saving_stopped_notice(&self, account_owner: &str) -> Option<StoredNotice> {
         self.observe_saving_stopped();
-        if self.provider_account_authority_owner_user_id(&self.kernel_owner_user_id())
-            != account_owner
-        {
+        if !self.has_saving_stopped_notice(account_owner) {
             return None;
         }
         self.saving_stopped_card()
             .notice(&self.provider_login_kernel_id(), account_owner)
+    }
+
+    fn has_saving_stopped_notice(&self, account_owner: &str) -> bool {
+        self.provider_account_authority_owner_user_id(&self.kernel_owner_user_id()) == account_owner
+    }
+
+    /// The refusal of a stopped writer points to the owner's notice. Whoever else asked, such as
+    /// a guest in one of this kernel's Rooms, has no such notice and is told so.
+    pub(crate) fn saving_stopped_refusal_for(
+        &self,
+        caller: &KernelCaller,
+        error: DaemonError,
+    ) -> DaemonError {
+        match error {
+            DaemonError::LocalTransport {
+                operation: "durable_state.fenced",
+                message,
+            } if !self.has_saving_stopped_notice(
+                &self.provider_account_authority_owner_user_id(&caller_user_id(caller)),
+            ) =>
+            {
+                DaemonError::LocalTransport {
+                    operation: "durable_state.fenced_for_guest",
+                    message,
+                }
+            }
+            error => error,
+        }
     }
 
     pub(super) fn change_saving_stopped_card(
