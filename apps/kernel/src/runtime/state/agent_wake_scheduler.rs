@@ -101,6 +101,15 @@ impl AgentWakeMonitor {
         )
     }
 
+    /// Whether a source probe still runs, and whether the probes were reported as degraded.
+    #[cfg(test)]
+    pub(super) fn probe_status_for_test(&self) -> (bool, bool) {
+        (
+            self.probe_outstanding.load(Ordering::Acquire),
+            self.probe_degraded.load(Ordering::Acquire),
+        )
+    }
+
     pub(super) fn new() -> Self {
         let monitor = Self {
             started_at_ms: crate::session::unix_epoch_ms(),

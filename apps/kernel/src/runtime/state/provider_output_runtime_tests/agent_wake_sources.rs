@@ -262,6 +262,25 @@ impl Fixture {
             end,
         }
     }
+    /// Waits until this runtime has reported its own probes as held. The log is shared by all tests
+    /// of the process, so the line alone can be the one of a test that runs beside this one.
+    async fn until_probes_are_reported_held(&self, capture: &crate::logging::capture::LogCapture) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !(self.runtime.owned.agent_wakes.probe_status_for_test().1
+            && capture
+                .records()
+                .iter()
+                .any(|record| record.contains("held by a source that does not answer")))
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            self.runtime.owned.agent_wakes.probe_status_for_test().1,
+            "this runtime reports its own held probe"
+        );
+    }
+
     fn notices(&self) -> String {
         self.runtime
             .owned
@@ -3826,15 +3845,7 @@ async fn a_degraded_wake_deadman_check_never_holds_the_pass_and_still_works() {
     );
     // The probe is STILL held: the check's own limit reports the degradation once, without
     // the probe ever answering.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !_capture
-        .records()
-        .iter()
-        .any(|record| record.contains("held by a source that does not answer"))
-        && std::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    f.until_probes_are_reported_held(&_capture).await;
     assert!(
         _capture
             .records()
@@ -3863,20 +3874,19 @@ async fn a_degraded_wake_deadman_check_never_holds_the_pass_and_still_works() {
     // told; a pass before that starts no probe. A later pass runs a fresh check that ends on its
     // own, and the recovery is reported once.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !_capture
-        .records()
-        .iter()
-        .any(|record| record.contains("the wake source probes recovered"))
-        && std::time::Instant::now() < deadline
-    {
+    let recovered = || {
+        !f.runtime.owned.agent_wakes.probe_status_for_test().1
+            && _capture
+                .records()
+                .iter()
+                .any(|record| record.contains("the wake source probes recovered"))
+    };
+    while !recovered() && std::time::Instant::now() < deadline {
         f.runtime.sweep_agent_lifecycle().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(
-        _capture
-            .records()
-            .iter()
-            .any(|record| record.contains("the wake source probes recovered")),
+        recovered(),
         "a fresh probe after the earlier one ended reports the recovery: {}",
         _capture.records().join("\n")
     );
@@ -3944,15 +3954,7 @@ async fn a_held_source_probe_still_leaves_the_timer_rescue_and_receipt_alerts_ru
     })
     .await
     .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !_capture
-        .records()
-        .iter()
-        .any(|record| record.contains("held by a source that does not answer"))
-        && std::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    f.until_probes_are_reported_held(&_capture).await;
     assert!(
         _capture
             .records()
@@ -3961,6 +3963,11 @@ async fn a_held_source_probe_still_leaves_the_timer_rescue_and_receipt_alerts_ru
         "the held probe is reported: {}",
         _capture.records().join("\n")
     );
+    // The checks run beside the probe and have their own pace.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !f.notices().contains("is not delivered after") && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert!(
         f.notices().contains("is not delivered after"),
         "the overdue receipt still alerts while the probe is held: {}",
@@ -3968,7 +3975,18 @@ async fn a_held_source_probe_still_leaves_the_timer_rescue_and_receipt_alerts_ru
     );
 
     // The later timer becomes due: a second pass's checks fire it even though the same
-    // probe is still parked.
+    // probe is still parked. A check starts only when the one before it has ended.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while f.runtime.owned.agent_wakes.deadman_status_for_test().0
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        f.runtime.owned.agent_wakes.probe_status_for_test(),
+        (true, true),
+        "the probe is still parked and reported"
+    );
     f.runtime.spawn_wake_deadman_check(now + 20_000);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while f.wake_state("wake-later") != "fired" && std::time::Instant::now() < deadline {
