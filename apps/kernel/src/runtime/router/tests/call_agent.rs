@@ -440,7 +440,9 @@ impl Rig {
         self.harness.with_app_mut(|app| {
             let mut session = app.sessions().get_session(&self.session_id).unwrap();
             session.add_member(GUEST, None, crate::session::CollaborationLevel::Full);
-            app.sessions_mut().restore_session(session);
+            app.sessions_mut().restore_session(session.clone());
+            // Who may come in is read from what the kernel shows of the Room.
+            app.session_state_projection_store().update(session);
         });
         self.prompt_from(Some(GUEST), agent_id, text)
     }
@@ -3187,9 +3189,14 @@ fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
     assert!(notices().contains("They come on Friday."));
 }
 
-/// Every file of this kernel that has the word, by name: databases and their logs, histories, prompts.
-fn files_with(word: &str) -> Vec<String> {
-    let mut folders = vec![crate::credential::chariox_home().expect("the test's own home")];
+/// Every file of this kernel that has the word, by name: databases and their logs, histories, prompts. A test kernel
+/// keeps its Rooms and their history outside the test's home.
+fn files_with(rig: &Rig, word: &str) -> Vec<String> {
+    let mut folders = vec![
+        crate::credential::chariox_home().expect("the test's own home"),
+        rig.harness
+            .with_app(|app| app.config().test_state_dir().to_path_buf()),
+    ];
     let (mut found, mut read) = (Vec::new(), 0);
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
@@ -3341,9 +3348,9 @@ fn row_1967_the_words_of_a_call_are_only_in_recents_and_the_person_can_still_ask
     assert_eq!(row["input"]["call_id"], ringing.call_id.as_str(), "{row}");
     assert_eq!(row["input"]["kept"], "recents", "{row}");
     for tool in ["search-1", "search-2"] {
-        assert!(!files_with(tool).is_empty(), "{tool} stays visible");
+        assert!(!files_with(&rig, tool).is_empty(), "{tool} stays visible");
     }
-    assert_eq!(files_with("SECRETWORD"), Vec::<String>::new());
+    assert_eq!(files_with(&rig, "SECRETWORD"), Vec::<String>::new());
 
     let ends_call_turn = rig.harness.with_app(|app| {
         let session = app.sessions().get_session(&rig.session_id).unwrap();
@@ -3384,14 +3391,14 @@ fn row_1967_the_words_of_a_call_are_only_in_recents_and_the_person_can_still_ask
         let answer = reads(token).unwrap();
         assert!(answer.contains("SECRETWORD seven"), "{answer}");
     }
-    assert_eq!(files_with("SECRETWORD"), Vec::<String>::new());
+    assert_eq!(files_with(&rig, "SECRETWORD"), Vec::<String>::new());
 
     // What the agent answers to the person's own question is theirs to see.
     puts_out(vec![(
         TerminalOutputKind::ProviderOutput,
         "They come on ANSWERDAY.".into(),
     )]);
-    assert!(!files_with("ANSWERDAY").is_empty());
+    assert!(!files_with(&rig, "ANSWERDAY").is_empty());
 }
 
 #[test]
@@ -3915,7 +3922,10 @@ fn a_call_leaves_no_word_in_any_file(way: Way) {
             "input": { "query": "SECRETWORD" }, "output": "SECRETWORD",
         });
         puts_out("search-1", ProviderTool, &row.to_string());
-        assert!(!files_with("search-1").is_empty(), "the tool stays visible");
+        assert!(
+            !files_with(&rig, "search-1").is_empty(),
+            "the tool stays visible"
+        );
     }
     let hang_up = rig.tool(
         "chariox.call.hang_up",
@@ -3923,7 +3933,11 @@ fn a_call_leaves_no_word_in_any_file(way: Way) {
     );
     rig.finish(hang_up).unwrap();
     rig.until("the ended call", || rig.open_calls().is_empty());
-    assert_eq!(files_with("SECRETWORD"), Vec::<String>::new(), "{way:?}");
+    assert_eq!(
+        files_with(&rig, "SECRETWORD"),
+        Vec::<String>::new(),
+        "{way:?}"
+    );
 
     if rig.harness.with_app(|app| {
         let session = app.sessions().get_session(&rig.session_id).unwrap();
@@ -3974,15 +3988,16 @@ fn row_1967_a_call_agent_that_only_writes_to_its_terminal_leaves_no_word_in_any_
 
 /// The text of the turn the agent works on now.
 fn turn_of(rig: &Rig, agent_id: &str) -> String {
-    rig.harness.with_app(|app| {
-        app.sessions()
-            .get_session(&rig.session_id)
-            .unwrap()
-            .active_prompt_for_agent(agent_id)
-            .expect("the message starts a turn")
-            .text_for_provider()
-            .to_owned()
-    })
+    let mut told = None;
+    rig.until("the message starts a turn", || {
+        told = rig.harness.with_app(|app| {
+            let session = app.sessions().get_session(&rig.session_id).unwrap();
+            let turn = session.active_prompt_for_agent(agent_id);
+            turn.map(|turn| turn.text_for_provider().to_owned())
+        });
+        told.is_some()
+    });
+    told.unwrap()
 }
 
 /// The other side answers the call that was asked for, and the call agent ends it with `summary`.
@@ -4101,10 +4116,10 @@ fn row_1967_the_agent_that_asked_for_a_call_reads_it_by_itself_and_its_room_keep
         ))
         .expect("the output applies");
     assert!(
-        !files_with("read-1").is_empty(),
+        !files_with(&rig, "read-1").is_empty(),
         "the Room keeps the tool's row"
     );
-    assert_eq!(files_with("SECRETWORD"), Vec::<String>::new());
+    assert_eq!(files_with(&rig, "SECRETWORD"), Vec::<String>::new());
     let shown = state
         .latest_kernel_row_for_test(&rig.session_id, &helper, "call-text:")
         .expect("the Room shows that the call was read");
