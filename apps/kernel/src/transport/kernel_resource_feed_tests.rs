@@ -1513,7 +1513,7 @@ async fn owner_view_sibling_tab_takes_over_after_bound_tab_feed_closes() {
 
 /// The device resources: what a settings panel shows is answered when it is watched and pushed
 /// when the device services say it changed, and never read to find a change.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 mod device {
     use super::*;
     use crate::device::test_bus::PrivateBus;

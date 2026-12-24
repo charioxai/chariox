@@ -329,7 +329,7 @@ mod tests {
         let _ = crate::secret::lock_chariox_encrypted_vault(&path);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     #[test]
     fn dictation_refuses_muted_default_source_and_recovers_after_device_unmute() {
         use std::os::unix::fs::PermissionsExt as _;

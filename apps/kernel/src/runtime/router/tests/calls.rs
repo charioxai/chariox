@@ -150,6 +150,7 @@ fn ringing_card_prefers_the_contacts_name_and_handles_withheld_numbers() {
 
 const ANNA: &str = "+491705550101";
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 fn anna() -> Vec<crate::local::ContactSummary> {
     vec![crate::local::ContactSummary {
         id: "anna".into(),
@@ -198,6 +199,7 @@ fn settle(harness: &LocalRouterTestHarness) {
     harness.block_on_test_task(async { tokio::time::sleep(Duration::from_millis(100)).await });
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_1546_the_card_rings_before_the_address_book_answers_and_then_only_gets_the_name() {
     let harness = LocalRouterTestHarness::new();
@@ -252,6 +254,7 @@ fn row_1546_the_card_rings_before_the_address_book_answers_and_then_only_gets_th
     assert_eq!(calls[0].contact_name.as_deref(), Some("Anna"));
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_1546_a_card_answered_or_declined_before_with_or_after_the_name_stays_closed() {
     let harness = LocalRouterTestHarness::new();
@@ -304,6 +307,7 @@ fn row_1546_a_card_answered_or_declined_before_with_or_after_the_name_stays_clos
     }
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_1546_a_call_that_ended_before_the_name_stays_ended_and_its_card_closed() {
     let harness = LocalRouterTestHarness::new();
@@ -322,6 +326,7 @@ fn row_1546_a_call_that_ended_before_the_name_stays_ended_and_its_card_closed() 
     assert!(open_calls(&harness).is_empty());
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_1546_an_address_book_that_failed_is_asked_again_and_an_unknown_caller_only_once() {
     let harness = LocalRouterTestHarness::new();
@@ -356,6 +361,7 @@ fn row_1546_an_address_book_that_failed_is_asked_again_and_an_unknown_caller_onl
         .begin_contact_lookup(&open_calls(&harness)[0].call_id));
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_1546_a_blocked_number_never_rings_while_the_address_book_is_silent() {
     let harness = LocalRouterTestHarness::new();
@@ -378,13 +384,16 @@ fn row_1546_a_blocked_number_never_rings_while_the_address_book_is_silent() {
     );
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 const NO_DATA: &str =
     "Incoming call. There’s no internet during this call, so your agent can’t answer";
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 fn choice_ids(card: &crate::session::RuntimeInteraction) -> Vec<&str> {
     card.choices().iter().map(|choice| choice.id()).collect()
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 fn cut_mobile_data(harness: &LocalRouterTestHarness, cut: bool) {
     harness
         .runtime_state()
@@ -393,6 +402,7 @@ fn cut_mobile_data(harness: &LocalRouterTestHarness, cut: bool) {
         .store(cut, std::sync::atomic::Ordering::SeqCst);
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_1568_a_call_that_cuts_mobile_data_says_so_and_is_answered_or_declined_by_hand() {
     let harness = LocalRouterTestHarness::new();
@@ -431,6 +441,7 @@ fn row_1568_a_call_that_cuts_mobile_data_says_so_and_is_answered_or_declined_by_
     }
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_1568_data_cut_after_the_card_came_up_leaves_the_call_to_the_person_with_the_reason() {
     let harness = LocalRouterTestHarness::new();

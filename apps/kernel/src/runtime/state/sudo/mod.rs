@@ -45,7 +45,7 @@ mod card_action_tests;
 mod card_parity_tests;
 #[cfg(test)]
 mod catalog_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
 mod connectivity_guard_tests;
 #[cfg(test)]
 mod environment_secret_tests;
@@ -97,7 +97,7 @@ mod vault_generate_binding_tests;
 mod vault_owner_kind_tests;
 #[cfg(test)]
 mod vault_tests;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
 mod wifi_tests;
 #[cfg(test)]
 mod window_tests;

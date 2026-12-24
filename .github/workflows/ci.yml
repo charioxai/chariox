@@ -486,8 +486,9 @@ jobs:
         # calls but only the Linux module has fails here, not first on a Mac.
         # -D warnings also holds that module free of code only Linux uses; the
         # rest of the kernel's off-Linux warnings need a real Mac to see.
+        # The tests are checked too, so they still compile on a Mac.
         # Its own target dir keeps the different RUSTFLAGS out of the cached one.
-        run: cargo check --locked -p chariox-kernel --lib
+        run: cargo check --locked -p chariox-kernel --lib --tests
         env:
           RUSTFLAGS: --cfg chariox_device_unsupported -D warnings
           CARGO_TARGET_DIR: ${{ runner.temp }}/device-unsupported-target

@@ -4,7 +4,7 @@ use super::*;
 mod agent_cli;
 #[cfg(unix)]
 mod kernel_browser_terminals;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 mod location_receipts;
 mod session_feed_events;
 mod task_subscriptions;

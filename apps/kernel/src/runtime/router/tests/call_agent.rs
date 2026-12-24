@@ -548,6 +548,7 @@ fn allow_automatic_answer(rig: &Rig, configured: bool) -> String {
     caller
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_1568_a_call_the_policy_gives_the_agent_rings_for_the_person_when_it_cuts_mobile_data() {
     crate::test_support::isolated_env_test!();
@@ -3336,6 +3337,7 @@ fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
     );
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 fn row_1371_sample_contacts() -> Vec<crate::local::ContactSummary> {
     vec![
         crate::local::ContactSummary {
@@ -3367,6 +3369,7 @@ fn row_1371_sample_contacts() -> Vec<crate::local::ContactSummary> {
     ]
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_1371_owner_self_outgoing_call_greets_owner_by_name_and_injects_context() {
     crate::test_support::isolated_env_test!();
@@ -3441,6 +3444,7 @@ fn row_1371_owner_self_outgoing_call_greets_owner_by_name_and_injects_context() 
     );
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_1371_known_contact_appointment_request_delivers_named_notice_and_keeps_guards() {
     crate::test_support::isolated_env_test!();
