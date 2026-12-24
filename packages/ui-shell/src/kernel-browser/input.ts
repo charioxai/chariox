@@ -11,11 +11,9 @@ export function browserInputPoint(bounds: DOMRect, clientX: number, clientY: num
 }
 /** A letter as the key press it is: a page that listens for keys (a shortcut, a game, a player) sees no inserted text. What
  * no single key makes on every layout stays text. */
-export function browserLetterKey(key: string, shift = needsShift(key)): {kind:"key";key:string;modifiers?:number} | null {
-  return key === " " ? {kind:"key",key:"Space"} : /^[\x21-\x7e]$/.test(key) ? {kind:"key",key,...(shift?{modifiers:8}:{})} : null
+export function browserLetterKey(key: string): {kind:"key";key:string} | null {
+  return key === " " ? {kind:"key",key:"Space"} : /^[\x21-\x7e]$/.test(key) ? {kind:"key",key} : null
 }
-/** The letters and signs the browser's own US layout gives with Shift. */
-const needsShift = (key: string) => /^[A-Z~!@#$%^&*()_+{}|:"<>?]$/.test(key)
 export function browserKeyInput(key: string, modifiers = 0) {
   // protocol498: Chromium modifier bits, never arbitrary chords.
   if (!Number.isInteger(modifiers) || modifiers < 0 || modifiers > 15) return null

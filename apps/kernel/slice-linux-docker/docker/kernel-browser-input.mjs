@@ -17,6 +17,8 @@ const canonicalViewport = { css_width: geometry.width, css_height: geometry.heig
 // MP-08: Chromium uses virtual key codes for native caret/editing commands.
 const keyCodes = { Tab: 9, Enter: 13, Escape: 27, Backspace: 8, Delete: 46,
   ArrowLeft: 37, ArrowRight: 39, ArrowUp: 38, ArrowDown: 40, Home: 36, End: 35, PageUp: 33, PageDown: 34 };
+// The letters and signs a US keyboard gives with Shift: the page sees Shift on them, as from a keyboard.
+const SHIFTED = /^[A-Z~!@#$%^&*()_+{}|:"<>?]$/;
 // MP-08/MP-10: X keysyms for owned-display viewer keys (printable ASCII maps 1:1).
 export const keysyms = { Tab: 0xff09, Enter: 0xff0d, Space: 0x20, Escape: 0xff1b, Backspace: 0xff08, Delete: 0xffff,
   ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54, Home: 0xff50, End: 0xff57, PageUp: 0xff55, PageDown: 0xff56 };
@@ -314,7 +316,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         // Ctrl only with word deletion (CDP only: the native path presses no Ctrl).
         const ctrl = !printable && typeof input.key === "string" && /^Ctrl\+(Backspace|Delete)$/.test(input.key);
         if (!printable && !shift && !ctrl && !["BrowserBack", "BrowserForward", "Tab", "Enter", "Space", "Escape", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(input.key)) throw new Error("MD-2: unsupported key");
-        const modifiers = (input.modifiers ?? 0) | (shift ? 8 : ctrl ? 2 : 0);
+        const named = (input.modifiers ?? 0) | (shift ? 8 : ctrl ? 2 : 0);
+        const modifiers = named | (printable && !(named & 7) && SHIFTED.test(input.key) ? 8 : 0);
         const chord = (modifiers & 7) !== 0;
         const name = shift ? input.key.slice(6) : ctrl ? input.key.slice(5) : input.key;
         const key = { key: name === "Space" ? " " : name, code: /^[a-z]$/i.test(name) ? `Key${name.toUpperCase()}` : name,
@@ -329,12 +332,13 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           await mirrorGuard?.();
           assertNotCancelled(signal);
           if (documentCurrent) cachedDocument();
+          // A character's own Shift is the display's matter: it knows the key that gives it ("<" has one without Shift).
           // MP-08/MP-10/MP-11: all asynchronous owner/region admission precedes
           // the final live focus check; no later await on the fast path.
           const focused = await pageFocus();
           assertNotCancelled(signal);
           if (documentCurrent) cachedDocument(); else await check();
-          if (focused === true && nativeKey(keysym, Boolean(modifiers & 8))) { clearLastClick(); onDispatch?.(); return; }
+          if (focused === true && nativeKey(keysym, !printable && Boolean(modifiers & 8))) { clearLastClick(); onDispatch?.(); return; }
         }
         const cdpKey = printable ? withPrintableKeyDescriptor(key, name) : key;
         const down = { type: "keyDown", ...cdpKey,

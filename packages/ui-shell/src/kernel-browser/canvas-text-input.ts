@@ -87,7 +87,8 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     const input = protocolVersion >= browserKeyboardModifiersMinimumProtocol && (chord || (event.shiftKey && key.length>1))
       ? browserKeyInput(key, modifiers)
       : browserKeyInput(key === "Tab" && event.shiftKey ? "Shift+Tab" : key)
-    // Not the person's own Shift: another layout gives "/" with it, and the browser's US keys would make "?" of that.
+    // Without the person's own Shift: another layout gives "/" with it, and the browser's US keys would make "?" of that. The
+    // kernel adds the Shift its own keys need.
     const press = input?.kind === "text" ? letter(key) : input
     // While macOS shows those letters it types no repeats: only a repeat that it does type goes out (beforeinput).
     if (mac && event.repeat && input?.kind === "text" && press) { unnamed = true; return }

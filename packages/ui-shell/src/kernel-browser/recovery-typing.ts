@@ -126,7 +126,7 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
       else if(event.ctrlKey&&!event.metaKey&&!event.altKey&&(key==='Backspace'||key==='Delete'))key='Ctrl+'+key
       else return
     }else if(event.shiftKey&&shiftedRecoveryKeys.has(key))key='Shift+'+key
-    const action = key.startsWith('Ctrl+')||key.startsWith('Shift+')?{kind:'key' as const,key}:browserLetterKey(key,false)??browserKeyInput(key)
+    const action = key.startsWith('Ctrl+')||key.startsWith('Shift+')?{kind:'key' as const,key}:browserLetterKey(key)??browserKeyInput(key)
     if (!action) return
     event.preventDefault(); hold(action)
   }

@@ -205,7 +205,7 @@ test('MP-08/MP-10 r67 a known page focus does not wait for a busy renderer',asyn
 // MP-08/MP-10: viewer keys on the owned display use XTest after the document,
 // and focus fences; anything else stays on CDP.
 test('MP-08/MP-10 viewer keys route to the owned display only for a focused page',async()=>{
-  const run=async({focused=true,native=()=>true,key='a',raw=false})=>{
+  const run=async({focused=true,native=()=>true,key='a',modifiers,raw=false})=>{
     const sent=[],keys=[];let dispatched=0;
     const connection={send:async(method,params)=>{sent.push({method,params});
       if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f',loaderId:'doc'}}};
@@ -213,10 +213,16 @@ test('MP-08/MP-10 viewer keys route to the owned display only for a focused page
       if(method==='Runtime.evaluate')return {result:{value:focused}};
       return {};}};
     const browser={resolvePageTarget:async()=>({connection,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
-    const result=await inputHostTab(browser,tab,{kind:'key',key},{nativeKey:(...a)=>{keys.push(a);return native(...a)},onDispatch:()=>{dispatched++;}}).then(()=>'ok',e=>e.code??e.message);
+    const result=await inputHostTab(browser,tab,{kind:'key',key,...(modifiers===undefined?{}:{modifiers})},{nativeKey:(...a)=>{keys.push(a);return native(...a)},onDispatch:()=>{dispatched++;}}).then(()=>'ok',e=>e.code??e.message);
     return {result,keys,dispatched,cdp:sent.filter(x=>x.method==='Input.dispatchKeyEvent').length,...(raw?{sent}:{})};
   };
   assert.deepEqual(await run({}),{result:'ok',keys:[[97,false]],dispatched:1,cdp:0});
+  // Row 2099: the display adds the Shift its own key for a character needs; told twice, "<" becomes ">" and "/" becomes "?".
+  for(const [key,modifiers] of [['<'],['<',8],['A'],['A',8],['/',8],['1',8]])assert.deepEqual((await run({key,modifiers})).keys,[[key.charCodeAt(0),false]],key);
+  for(const [key,shift] of [['A',8],['<',8],['/',undefined],['a',undefined]]){
+    const {sent}=await run({key,focused:false,raw:true});
+    assert.deepEqual(sent.filter(x=>x.method==='Input.dispatchKeyEvent').map(x=>[x.params.type,x.params.key,x.params.modifiers]),[['keyDown',key,shift],['keyUp',key,shift]],'the page sees Shift on a letter or sign that needs it');
+  }
   assert.deepEqual(await run({key:'Shift+Tab'}),{result:'ok',keys:[[0xff09,true]],dispatched:1,cdp:0});
   assert.deepEqual(await run({key:'Shift+Space'}),{result:'ok',keys:[[0x20,true]],dispatched:1,cdp:0},'Row 1106: Shift+Space scrolls up natively via XTest');
   {
