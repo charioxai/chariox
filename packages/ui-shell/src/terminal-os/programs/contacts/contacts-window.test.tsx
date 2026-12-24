@@ -177,9 +177,6 @@ test("Row 2250: the whole menu of Contacts stays inside the window, whichever si
         assert.ok(box.menu.top >= box.button.bottom, "the menu stands below its button")
         const whole = box.menu.left >= box.window.left && box.menu.right <= box.window.right && box.menu.bottom <= box.window.bottom
         if (!whole || !box.reached) outside.push(`${side} button, ${look}, ${width} px: menu ${Math.round(box.menu.left)} to ${Math.round(box.menu.right)}`)
-        if (process.env.CONTACTS_MENU_PICTURES && (width === 360 || width === 270)) {
-          await page.screenshot({ path: `${process.env.CONTACTS_MENU_PICTURES}/${side}-${look}-${width}.png` })
-        }
       }
       await page.close()
     }
