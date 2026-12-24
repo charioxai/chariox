@@ -159,6 +159,11 @@ impl CallAudioSink for PersonCallOutput {
         self.between_words()
             .map_or(Ok(()), |sink| sink.finish_turn_playback())
     }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        self.between_words()
+            .map_or(Ok(()), |sink| sink.reset_finished_playback())
+    }
 }
 
 impl Drop for PersonCallOutput {

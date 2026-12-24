@@ -932,6 +932,13 @@ impl CallAudioBridge for DspCallBridge {
 
     fn play_end_tones(&self, call_id: &str) {
         let started = std::time::Instant::now();
+        // The person listened on this phone in both cases: to the caller alone, or to the caller and the agent.
+        let Some(audio_use) = (self.lock().as_ref())
+            .filter(|current| current.call_id == call_id)
+            .map(|current| current.audio_use)
+        else {
+            return;
+        };
         let handle = BridgeHandle {
             call_id: call_id.to_string(),
             playback_target: self.profile.playback_pcm.clone(),
@@ -939,9 +946,9 @@ impl CallAudioBridge for DspCallBridge {
             sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
             channels: 1,
             call_audio_mode: CallAudioModeState::Call,
-            audio_use: CallAudioUse::Person,
+            audio_use,
         };
-        let Some(person) = self.open_person_output_during(&handle, CallAudioUse::Person) else {
+        let Some(person) = self.open_person_output_during(&handle, audio_use) else {
             return;
         };
         let _ = person.write_16khz_pcm(&super::end_tones::pcm());
