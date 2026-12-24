@@ -86,7 +86,8 @@ test('MP-08/MP-10 Row 1449: held patches track html zoom, clip, and scroll; scal
   assert.ok(Math.abs(case1.held.y - case1.target.y) <= 1.5, `held y should match zoomed target (${case1.target.y}), got ${case1.held.y}`)
   assert.equal(case1.held.clip, case1.live.clip, `held clip-path should match live zoomed clip-path`)
 
-  // Case 2: a video in the page that reopens as a clipped one keeps its last picture itself: the parent clips it, the page's
+  // Case 2: the first picture of a video in the page is already the cut-out part (a display's crop never changes), so it reopens as a
+  // clipped one. Until then the video shows that part at its place: the parent clips it, the page's
   // text stays above it, it scrolls with the page, and no image lies on the page's root.
   const colorAt = async (x, y) => page.evaluate(async shot => {
     const image = new Image(); image.src = `data:image/png;base64,${shot}`; await image.decode()
@@ -95,7 +96,7 @@ test('MP-08/MP-10 Row 1449: held patches track html zoom, clip, and scroll; scal
     return [...context.getImageData(0, 0, 1, 1).data.slice(0, 3)]
   }, (await page.screenshot({ clip: { x, y, width: 1, height: 1 } })).toString('base64'))
   const near = (got, want, name) => assert.ok(got.every((v, i) => Math.abs(v - want[i]) <= 6), `${name}: ${got} for ${want}`)
-  const green = [52, 199, 89], half = green.map(v => v / 2), title = [255, 0, 0], ground = [255, 255, 255]
+  const green = [52, 199, 89], half = green.map(v => v / 2), below = [20, 20, 100], title = [255, 0, 0], ground = [255, 255, 255]
   const case2 = await page.evaluate(async () => {
     const mirror = document.getElementById('mirror'), doc = mirror.contentDocument
     mirror.style.cssText = 'position:absolute;left:0;top:0;width:860px;height:660px;border:0'
@@ -111,27 +112,29 @@ test('MP-08/MP-10 Row 1449: held patches track html zoom, clip, and scroll; scal
     `
     const video = doc.getElementById('v')
     // The screen's pixels: the page's green video under its half black layer.
-    const picture = () => { const c = document.createElement('canvas'); c.width = 200; c.height = 120; const x = c.getContext('2d'); x.fillStyle = 'rgb(26,100,45)'; x.fillRect(0, 0, 200, 120); return c }
+    const picture = () => { const c = document.createElement('canvas'); c.width = 200; c.height = 120; const x = c.getContext('2d'); x.fillStyle = 'rgb(26,100,45)'; x.fillRect(0, 0, 200, 120); x.fillStyle = 'rgb(20,20,100)'; x.fillRect(0, 80, 200, 40); return c }
     window.openVideo = async () => {
       const surface = await Surf.openMirror2RegionSurface(doc.getElementById('v'), [200, 120], document, () => () => {}, undefined, false)
       const failure = surface.failed.catch(error => error)
       const writer = surface.sinkFactory?.().getWriter(), writeFrame = writer && (image => { void writer.write(image).catch(() => {}) })
-      return { surface, failure, show: async (g, frames) => { for (let i = 0; i < frames; i += 1) {
+      return { surface, failure, show: async (g, frames, first = false, wait = 0) => { for (let i = 0; i < frames; i += 1) {
         const full = picture(), source = document.createElement('canvas'); source.width = g.width; source.height = g.height
         source.getContext('2d').drawImage(full, -g.x, -g.y)
+        // The decode worker writes a picture to the video before the page hears of it.
+        if (first) { writeFrame?.(new VideoFrame(source, { timestamp: 1 })); await new Promise(r => setTimeout(r, wait)) }
         surface.present(source, { ...g, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) })
         await new Promise(r => setTimeout(r, 40))
       } } }
     }
     const first = await window.openVideo()
-    await first.show({ x: 0, y: 0, width: 200, height: 120 }, 12)
-    const live = video.readyState
     window.clipped = { x: 0, y: 20, width: 200, height: 100 }
-    await first.show(window.clipped, 1)
-    return { live, reopen: (await first.failure).localSurfaceReopen, held: doc.querySelectorAll('[data-chariox-region-held]').length }
+    await first.show(window.clipped, 1, true)
+    await new Promise(r => setTimeout(r, 150))
+    return { live: video.readyState, reopen: (await first.failure).localSurfaceReopen, held: doc.querySelectorAll('[data-chariox-region-held]').length }
   })
   assert.deepEqual(case2, { live: 4, reopen: true, held: 0 })
-  near(await colorAt(100, 50), half, 'the last picture stands, its layer drawn once')
+  const edge = async name => { near(await colorAt(100, 50), half, name); near(await colorAt(100, 77), half, `${name}: above the edge at row 80`); near(await colorAt(100, 83), below, `${name}: below it`) }
+  await edge('the cut-out part stands at its place, its layer drawn once')
   near(await colorAt(30, 70), title, 'the title above the video stays above it')
   near(await colorAt(100, 110), ground, 'the parent clips it')
   await page.evaluate(async () => { document.getElementById('mirror').contentDocument.getElementById('scroller').scrollTop = 40 })
@@ -147,14 +150,13 @@ test('MP-08/MP-10 Row 1449: held patches track html zoom, clip, and scroll; scal
     return { before, live: video.readyState, filter: getComputedStyle(video).filter !== 'none' }
   })
   assert.deepEqual(again, { before: { stands: true, filter: true }, live: 4, filter: true }, 'the new picture takes over, past the hold time too')
-  near(await colorAt(100, 50), half, 'the new picture, its layer drawn once')
+  await edge('the new picture')
   assert.equal(await page.evaluate(() => { window.next.surface.close(); return getComputedStyle(document.getElementById('mirror').contentDocument.getElementById('v')).filter }), 'none', 'the filter goes with the live video')
   const alone = await page.evaluate(async () => {
     const old = document.getElementById('mirror').contentDocument.getElementById('v'), video = old.cloneNode()
     old.replaceWith(video)
     const last = await window.openVideo()
-    await last.show({ x: 0, y: 0, width: 200, height: 120 }, 12)
-    await last.show(window.clipped, 1)
+    await last.show(window.clipped, 1, true, 100)
     const stands = video.srcObject !== null
     await new Promise(r => setTimeout(r, 1600))
     return { stands, gone: video.srcObject === null, filter: getComputedStyle(video).filter }
