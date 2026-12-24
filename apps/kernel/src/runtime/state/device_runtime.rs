@@ -136,7 +136,7 @@ impl KernelRuntimeState {
         self.owned.device.handle(command).await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) async fn device_request_for_caller(
         &self,
         services: &crate::device::DeviceServices,

@@ -271,8 +271,9 @@ impl DeviceServices {
 }
 
 // The services that report device events run on Linux: off it there is nothing to follow, and
-// only the tests of the shared device-event handling build these.
+// only the tests of the shared device-event handling build these, and not every kind.
 #[cfg(test)]
+#[allow(dead_code)]
 #[path = "event_kinds.rs"]
 mod event_kinds;
 #[cfg(test)]

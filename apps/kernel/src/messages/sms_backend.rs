@@ -313,14 +313,14 @@ pub mod linux_dbus {
     #[derive(Debug, Default)]
     pub struct ZbusModemSmsBackend {
         system_bus: tokio::sync::Mutex<Option<Connection>>,
-        #[cfg(test)]
+        #[cfg(all(test, not(chariox_device_unsupported)))]
         address: Option<String>,
-        #[cfg(test)]
+        #[cfg(all(test, not(chariox_device_unsupported)))]
         connect_count: std::sync::atomic::AtomicU64,
     }
 
     impl ZbusModemSmsBackend {
-        #[cfg(test)]
+        #[cfg(all(test, not(chariox_device_unsupported)))]
         pub(crate) fn for_address(address: impl Into<String>) -> Self {
             Self {
                 system_bus: tokio::sync::Mutex::new(None),
@@ -329,13 +329,13 @@ pub mod linux_dbus {
             }
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, not(chariox_device_unsupported)))]
         pub(crate) fn connect_count(&self) -> u64 {
             self.connect_count
                 .load(std::sync::atomic::Ordering::Relaxed)
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, not(chariox_device_unsupported)))]
         pub(crate) async fn close_cached_for_test(&self) {
             let guard = self.system_bus.lock().await;
             if let Some(conn) = guard.as_ref() {
@@ -345,7 +345,7 @@ pub mod linux_dbus {
 
         async fn connect_fresh(&self) -> Result<Connection, DaemonError> {
             let connect = async {
-                #[cfg(test)]
+                #[cfg(all(test, not(chariox_device_unsupported)))]
                 if let Some(address) = self.address.as_deref() {
                     return zbus::connection::Builder::address(address)?.build().await;
                 }
@@ -375,7 +375,7 @@ pub mod linux_dbus {
                 return Ok(existing.clone());
             }
             let conn = self.connect_fresh().await?;
-            #[cfg(test)]
+            #[cfg(all(test, not(chariox_device_unsupported)))]
             self.connect_count
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             *guard = Some(conn.clone());
