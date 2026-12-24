@@ -110,6 +110,9 @@ impl KernelRuntimeState {
                 store.replace_person_notice(notice)?;
                 self.record_person_inbox_change();
             }
+        } else {
+            // A dismissed one stays away; to show the next text it would have to come back.
+            store.remove_person_notice(owner_user_id, &id)?;
         }
         Ok(())
     }
@@ -129,9 +132,9 @@ impl KernelRuntimeState {
         {
             return Ok(());
         }
+        // Also one the person dismissed: it is not shown any more, but its words are still in the file.
         if store
-            .person_inbox_state(owner_user_id, unix_epoch_ms())?
-            .notices
+            .person_inbox_all_notices(owner_user_id, unix_epoch_ms())?
             .iter()
             .any(|notice| notice.card_id == id)
         {

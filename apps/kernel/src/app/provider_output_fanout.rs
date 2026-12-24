@@ -242,6 +242,10 @@ impl ProviderOutputFanout {
         history: HistoryRow<'_>,
         replaces: bool,
     ) -> TerminalOutputRecord {
+        // Every provider's rows come through here, also those read from a transcript file: what a call holds goes to
+        // the agent, never into the Room.
+        let without_words = crate::runtime::state::row_without_call_words(&kind, bytes);
+        let bytes = without_words.as_deref().unwrap_or(bytes);
         let delta_bytes = terminal_output_delta_bytes(
             session_id,
             provider_run_id,

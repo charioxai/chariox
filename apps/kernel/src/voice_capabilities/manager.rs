@@ -1053,7 +1053,11 @@ async fn run_duplex_session(
                         }
                     }
                     Ok(Some(DuplexEvent::TranscriptDelta { role, text })) => {
+                        let words = role == USER_ROLE && text.chars().any(char::is_alphanumeric);
                         lines.push(role, &text);
+                        if words {
+                            send(DuplexAction::Mark(DuplexMark::CallerWords));
+                        }
                     }
                     Ok(Some(DuplexEvent::TranscriptFinal { role, text })) => {
                         lines.finish(role, &text).into_iter().for_each(send);

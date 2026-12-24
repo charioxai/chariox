@@ -937,6 +937,7 @@ mod call_agent_failure;
 mod call_agent_stall;
 mod call_read;
 mod call_texts;
+pub(crate) use call_texts::is_started_for_a_guest;
 mod call_tools;
 pub(crate) mod calls_runtime;
 mod declined_workspace_trust_runtime;
@@ -978,6 +979,7 @@ mod structured_provider_output_runtime;
 mod terminal_runtime_state;
 mod terminal_subscription_runtime;
 mod tool_dispatch;
+pub(crate) use call_read::row_without_call_words;
 #[cfg(test)]
 pub(crate) use tool_dispatch::extra_runtime_tool_specs_for_test;
 pub(crate) use tool_dispatch::ui_command;

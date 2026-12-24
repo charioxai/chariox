@@ -213,6 +213,41 @@ fn row_1968_the_notice_forgets_a_deleted_message() {
     assert_eq!(shown(), ["The first one"]);
     delete(first);
     assert!(shown().is_empty(), "nothing is left to read in the thread");
+
+    // A notice the person dismissed is still in the file: the deleted words leave it too.
+    let kept = || {
+        let notices = harness
+            .runtime_state()
+            .durable_state_store()
+            .person_inbox_all_notices("alice", crate::session::unix_epoch_ms())
+            .unwrap();
+        let bodies = notices.into_iter().filter_map(|notice| notice.body);
+        bodies.collect::<Vec<_>>().join("|")
+    };
+    let dismiss_all = || {
+        let inbox = LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest);
+        let LocalDaemonResponse::PersonInbox { cards, .. } =
+            harness.dispatch_as_user("alice", inbox).unwrap()
+        else {
+            panic!("expected PersonInbox");
+        };
+        let change =
+            LocalDaemonRequest::SetInboxCardState(crate::local::SetInboxCardStateRequest {
+                card_ids: cards.into_iter().map(|card| card.card_id).collect(),
+                change: crate::local::InboxCardChange::Dismiss {},
+            });
+        harness.dispatch_as_user("alice", change).unwrap();
+        assert!(shown().is_empty(), "dismissed");
+    };
+    let third = receive("The third one", 1_700_000_030_000);
+    let fourth = receive("The fourth one", 1_700_000_040_000);
+    dismiss_all();
+    assert!(kept().contains("The fourth one"));
+    delete(fourth);
+    assert!(!kept().contains("The fourth one"), "{}", kept());
+    assert!(shown().is_empty(), "a dismissed notice does not come back");
+    delete(third);
+    assert_eq!(kept(), "");
 }
 
 #[test]

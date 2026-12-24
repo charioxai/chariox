@@ -415,7 +415,7 @@ impl KernelRuntimeState {
 
 /// A provider's row of a tool that read a call, without what the call holds: the words go to the agent, and the Room's
 /// history never keeps them, so that a deleted call leaves none there. `None`: the row stays as it came.
-pub(super) fn row_without_call_words(
+pub(crate) fn row_without_call_words(
     kind: &crate::terminal::TerminalOutputKind,
     bytes: &[u8],
 ) -> Option<Vec<u8>> {
