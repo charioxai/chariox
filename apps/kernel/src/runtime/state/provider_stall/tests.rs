@@ -398,8 +398,12 @@ async fn row1964_a_command_that_stands_still_is_told_and_only_it_is_ended() {
         .unwrap();
     assert!(!went_on.exists());
 
+    // The command ran for a moment after the question was asked: the answer still ends it.
+    let mut asked_before = notice.clone();
+    asked_before.quiet_since_ms -= 1;
+    asked_before.still.as_mut().unwrap().since_ms -= 1;
     step.runtime
-        .apply_stall_action_at(&notice, RecoveryAction::EndCommand, later)
+        .apply_stall_action_at(&asked_before, RecoveryAction::EndCommand, later)
         .await
         .unwrap();
     for _ in 0..100 {

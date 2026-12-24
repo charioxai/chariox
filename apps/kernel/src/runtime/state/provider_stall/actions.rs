@@ -65,6 +65,9 @@ impl KernelRuntimeState {
         action: RecoveryAction,
         now: u64,
     ) -> Result<(), DaemonError> {
+        if let Some(still) = &notice.still {
+            return self.end_still_command(notice, still, action).await;
+        }
         let room = self.stall_room(&notice.room)?;
         let activity = self.agent_activity_for_session_at(&room, None, now);
         if activity
@@ -79,22 +82,6 @@ impl KernelRuntimeState {
         let agent = self.owned.agent_store.get_agent(&notice.agent)?;
         if agent.archived() {
             return Ok(());
-        }
-        if let Some(still) = &notice.still {
-            if action != RecoveryAction::EndCommand {
-                return Ok(());
-            }
-            // The tool call returns with the command's end and the turn goes on.
-            return self
-                .stop_session_processes(
-                    &notice.room,
-                    agent.owner_user_id(),
-                    crate::runtime::process_resources::ProcessControlTarget::Process {
-                        process_id: still.process_id.clone(),
-                    },
-                )
-                .await
-                .map(|_| ());
         }
         let prompt = room
             .active_prompt_for_agent(agent.id())
@@ -113,6 +100,35 @@ impl KernelRuntimeState {
         }
         self.recover_stalled_turn(notice, &agent, &prompt, action)
             .await
+    }
+
+    /// Ends the command the decision named, as long as it is there. A moment in which it ran since
+    /// the question changes nothing: the person or the agent above meant this command. The tool
+    /// call returns with the command's end and the turn goes on.
+    async fn end_still_command(
+        &self,
+        notice: &StallNotice,
+        still: &StillCommand,
+        action: RecoveryAction,
+    ) -> Result<(), DaemonError> {
+        let there = notice.run.as_deref().is_some_and(|run| {
+            crate::runtime::process_resources::samples_for_key(run)
+                .iter()
+                .any(|sample| sample.process_id == still.process_id)
+        });
+        if action != RecoveryAction::EndCommand || !there {
+            return Ok(());
+        }
+        let agent = self.owned.agent_store.get_agent(&notice.agent)?;
+        self.stop_session_processes(
+            &notice.room,
+            agent.owner_user_id(),
+            crate::runtime::process_resources::ProcessControlTarget::Process {
+                process_id: still.process_id.clone(),
+            },
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Re-checks live runtime activity so `Resume` never cancels or restarts a turn that is
