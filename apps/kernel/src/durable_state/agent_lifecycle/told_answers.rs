@@ -19,14 +19,15 @@ impl DurableKernelStateStore {
         let db = self.lock_connection("agent.lifecycle.told_answer")?;
         // The reply to a request comes from the request itself, `agent-event-<agent>-<sequence>`;
         // the turn that answered can run under another id. '.' is the character after '-'.
-        db.prepare_cached(&format!(
+        let mut told = db
+            .prepare_cached(&format!(
             "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
                  AND source_id IN (?3,?4) AND {TOLD})
              OR EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
                  AND source_id>'agent-event-'||?3||'-' AND source_id<'agent-event-'||?3||'.' AND {TOLD})",
         ))
-        .map_err(sql)?
-        .query_row(
+        .map_err(sql)?;
+        told.query_row(
             params![room, agent, answerer.agent_id, answerer.task_id, prompt],
             |row| row.get(0),
         )
