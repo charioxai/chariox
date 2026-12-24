@@ -216,7 +216,7 @@ impl KernelRuntimeState {
         let mut terminal_outputs = Vec::with_capacity(request.outputs.len());
         let mut provider_run_agent_cache =
             std::collections::BTreeMap::<String, Option<String>>::new();
-        for output in request.outputs {
+        for mut output in request.outputs {
             if output.kind == crate::terminal::TerminalOutputKind::ProviderTerminal {
                 return Err(DaemonError::LocalTransport {
                     operation: "append native provider output",
@@ -241,6 +241,11 @@ impl KernelRuntimeState {
                     agent_id
                 }
             };
+            if let Some(row) =
+                call_read::row_without_call_words(&output.kind, output.text.as_bytes())
+            {
+                output.text = String::from_utf8_lossy(&row).into_owned();
+            }
             let prompt_metadata = self.owned.active_prompt_transcript_metadata_for_agent(
                 &request.session_id,
                 agent_id.as_deref(),

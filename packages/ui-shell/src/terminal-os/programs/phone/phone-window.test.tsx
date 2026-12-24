@@ -112,6 +112,8 @@ class FakePhoneClient implements KernelPhoneClient {
       modem_name: "OnePlus 6",
       open_calls: this.openCalls,
       missed_count: this.historyCalls.filter(c => c.missed).length,
+      ...(this.deletedCalls ? { deleted_calls: this.deletedCalls } : {}),
+      ...(this.textsLocked ? { texts_locked: true } : {}),
       ...(this.policy ? { policy: this.policy } : {}),
       ...(this.callAgent !== undefined ? { call_agent: this.callAgent } : {}),
     }
@@ -199,6 +201,15 @@ class FakePhoneClient implements KernelPhoneClient {
     const call = this.openCalls.find(c => c.call_id === callId) ?? this.historyCalls.find(c => c.call_id === callId) ?? this.openCalls[0]!
     const lines = this.historyTranscripts.get(callId) ?? this.transcriptLines
     return { kind: "call", detail: { call, lines, next_seq: lines.length } }
+  }
+  deletedCalls = 0
+  textsLocked = false
+  deleteCallError: Error | null = null
+  async deleteCall(callId: string): Promise<void> {
+    this.log.push(`delete:${callId}`)
+    if (this.deleteCallError) throw this.deleteCallError
+    this.historyCalls = this.historyCalls.filter(call => call.call_id !== callId)
+    this.deletedCalls++
   }
   async markMissedSeen(): Promise<PhoneStatus> {
     this.log.push("mark_missed_seen")
@@ -314,6 +325,84 @@ test("Recents info opens call detail without dialing, links to contact details, 
   await click("[data-call-log-entry=h-1] .phone-row-title")
   assert.deepEqual(client.log.filter(entry => entry.startsWith("place:")), ["place:" + sampleHistory[0]!.number])
   assert.equal(host.querySelector(".phone-incall .contacts-avatar")?.textContent, "AB")
+})
+
+test("row 1802: the person deletes a call from its page after a question, and a refusal stays readable", async t => {
+  const client = new FakePhoneClient()
+  const store = createDataStore({ principal: "person", persistence: null })
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  await click("[data-phone-tab=recents]")
+  await click("[data-call-log-entry=h-1] [data-action=phone-recent-info]")
+  assert.equal(host.querySelector("[data-call-delete-confirm]"), null)
+  await click("[data-action=phone-delete-call]")
+  assert.match(
+    host.querySelector("[data-call-delete-confirm]")!.textContent!,
+    /Deletes this call and its text\. What an agent has already read stays in its conversation and with its service\./,
+  )
+  await click("[data-action=phone-delete-cancel]")
+  assert.equal(host.querySelector("[data-call-delete-confirm]"), null)
+  assert.ok(!client.log.some(entry => entry.startsWith("delete:")), "Cancel deletes nothing")
+
+  await click("[data-action=phone-delete-call]")
+  client.deleteCallError = new Error("Update this phone to delete a call.")
+  await click("[data-action=phone-delete-confirm]")
+  assert.equal(host.querySelector("[data-call-delete-confirm] [role=alert]")?.textContent, "Update this phone to delete a call.")
+  assert.ok(host.querySelector("[data-recent-number-info]"), "the call's page stays open")
+
+  client.deleteCallError = null
+  await click("[data-action=phone-delete-confirm]")
+  assert.equal(host.querySelector("[data-recent-number-info]"), null, "back in the list")
+  assert.deepEqual([...host.querySelectorAll<HTMLElement>("[data-call-log-entry]")].map(row => row.dataset.callLogEntry), ["h-2"])
+  assert.deepEqual(client.log.filter(entry => entry.startsWith("delete:")), ["delete:h-1", "delete:h-1"])
+})
+
+test("row 1802: a call deleted on another machine leaves the open list and its open page", async t => {
+  const client = new FakePhoneClient()
+  const store = createDataStore({ principal: "person", persistence: null })
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  await click("[data-phone-tab=recents]")
+  await click("[data-call-log-entry=h-1] [data-action=phone-recent-info]")
+  assert.ok(host.querySelector("[data-recent-number-info]"))
+
+  client.historyCalls = client.historyCalls.filter(call => call.call_id !== "h-1")
+  client.readCallError = Object.assign(new Error("There is no such call."), { code: "call_not_found" })
+  await act(async () => {
+    store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: true, open_calls: [], missed_count: 0, deleted_calls: 1 })
+  })
+  await settle()
+  assert.equal(host.querySelector("[data-recent-number-info]"), null, "its page closes")
+  assert.deepEqual([...host.querySelectorAll<HTMLElement>("[data-call-log-entry]")].map(row => row.dataset.callLogEntry), ["h-2"])
+})
+
+test("row 1802: a call's page says that its text is locked, and shows it once the Vault is open", async t => {
+  const client = new FakePhoneClient()
+  const [first, ...others] = client.historyCalls
+  const { summary: _summary, instruction: _instruction, ...bare } = first!
+  client.historyCalls = [{ ...bare, text_locked: "vault" }, ...others]
+  client.textsLocked = true
+  const store = createDataStore({ principal: "person", persistence: null })
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  await click("[data-phone-tab=recents]")
+  await click("[data-call-log-entry=h-1] [data-action=phone-recent-info]")
+  const page = () => host.querySelector("[data-recent-number-info]")!.textContent!
+  assert.match(page(), /Unlock the Vault to read what was said\./)
+  assert.ok(!page().includes("No text was kept"))
+
+  client.historyCalls = [{ ...bare, summary: "She comes on Friday." }, ...others]
+  await act(async () => {
+    store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: true, open_calls: [], missed_count: 0 })
+  })
+  await settle()
+  assert.match(page(), /She comes on Friday\./)
+  assert.equal(host.querySelector("[data-call-detail-locked]"), null)
+
+  client.historyCalls = [{ ...bare, text_locked: "other_vault" }, ...others]
+  await act(async () => {
+    store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: true, open_calls: [], missed_count: 0, texts_locked: true })
+  })
+  await settle()
+  assert.match(page(), /It cannot be read\./)
+  assert.ok(!page().includes("Friday"), "the words go with the lock")
 })
 
 test("Recents keeps unsaved numbers out of the address book and does not dial on Info", async t => {
@@ -1028,14 +1117,15 @@ test("row 1371: Recents call detail displays handler, summary, instructions, and
   const detail = host.querySelector("[data-recent-number-info]")!
   assert.ok(detail, "renders call detail view")
   assert.ok(client.log.includes("read:h-agent-1371"), "reads persisted call detail from kernel")
-  assert.match(detail.querySelector("[data-call-detail-handler]")?.textContent ?? "", /Agent/)
+  assert.match(detail.querySelector("[data-call-detail-handler]")?.textContent ?? "", /^Your agent made this call$/)
   assert.match(detail.querySelector("[data-call-detail-summary]")?.textContent ?? "", /Tuesday at 3 PM for the walkthrough/)
   assert.match(detail.querySelector("[data-call-detail-instruction]")?.textContent ?? "", /Confirm Tuesday at 3 PM/)
   const transcript = detail.querySelector("[data-call-transcript]")
   assert.ok(transcript, "renders persisted spoken transcript inside CallTranscript")
   assert.match(transcript.textContent ?? "", /Alex's automated assistant/)
   assert.match(transcript.textContent ?? "", /Tuesday at 3 PM works great/)
-  assert.doesNotMatch(transcript.textContent ?? "", /Ask about Tuesday/, "keeps internal steering notes out of spoken transcript")
+  assert.match(transcript.textContent ?? "", /To agentAsk about Tuesday/, "row 1802: what the person told the agent is part of the text, marked as not said on the call")
+  assert.match(detail.textContent ?? "", /Text of the call/)
   assert.ok(!detail.querySelector("[data-call-detail-empty]"))
   assert.ok(!detail.querySelector("[data-action=phone-recent-view-contact]"), "omits View contact for unsaved numbers")
 })
@@ -1051,7 +1141,7 @@ test("row 1371: Recents call detail shows plain-words empty note once read confi
   assert.ok(detail, "renders call detail view for known contact manual call")
   assert.ok(detail.querySelector("[data-action=phone-recent-view-contact]"), "shows View contact button for saved contact")
   assert.match(detail.querySelector("[data-call-detail-handler]")?.textContent ?? "", /You/)
-  assert.match(detail.querySelector("[data-call-detail-empty]")?.textContent ?? "", /No transcript or summary/)
+  assert.match(detail.querySelector("[data-call-detail-empty]")?.textContent ?? "", /^No text was kept of this call\.$/)
 })
 
 test("row 1371: failed call detail read stays silent without empty claim and recovers on client resync without navigating away", async t => {
@@ -1082,7 +1172,7 @@ test("row 1371: failed call detail read stays silent without empty claim and rec
 
   const detail = host.querySelector("[data-recent-number-info]")!
   assert.ok(detail, "renders call detail metadata even when readCall fails")
-  assert.match(detail.querySelector("[data-call-detail-handler]")?.textContent ?? "", /Message taker/)
+  assert.match(detail.querySelector("[data-call-detail-handler]")?.textContent ?? "", /The message taker took this call/)
   assert.ok(!detail.querySelector("[data-call-detail-empty]"), "must not claim no transcript/summary was saved after a failed read")
   assert.doesNotMatch(host.textContent ?? "", /timed out/, "never surfaces internal read error wording")
 

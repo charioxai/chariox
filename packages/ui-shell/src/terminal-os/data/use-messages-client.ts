@@ -27,6 +27,18 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** Reading a text locks it on the machine. What this conversation already shows stays until the person leaves it. */
+function keepShownWords(shown: readonly SmsMessageRecord[], next: readonly SmsMessageRecord[]): readonly SmsMessageRecord[] {
+  if (!next.some(message => message.text_locked)) return next
+  const words = new Map(shown.filter(message => !message.text_locked).map(message => [message.message_id, message.body]))
+  return next.map(message => {
+    const body = message.text_locked && words.get(message.message_id)
+    if (body === undefined) return message
+    const { text_locked: _locked, ...readable } = message
+    return { ...readable, body }
+  })
+}
+
 export function useMessagesClient(
   navigator: Pick<Navigator, "openViewLink"> | undefined,
   initial: KernelId | null,
@@ -143,7 +155,7 @@ export function useMessagesData(
       const detail = await c.getThread(threadId, 200)
       if (request !== detailRequest.current || selectedRef.current !== threadId) return
       setActiveThread(detail.thread)
-      setMessages(detail.messages)
+      setMessages(shown => keepShownWords(shown, detail.messages))
     } catch (err) {
       if (request === detailRequest.current) setError(errorMessage(err))
     } finally {

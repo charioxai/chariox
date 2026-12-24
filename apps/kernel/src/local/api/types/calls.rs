@@ -42,9 +42,10 @@ pub struct CallRequest {
 
 impl CallRequest {
     /// Call ops an owner's agent may send (through the owner's gateway, from any of the owner's
-    /// kernels): requesting a call from this phone's call agent, and read-only call status,
-    /// Recents history, and call transcripts (Row 1370). What was said is held back unless the person
-    /// asked in that agent's turn, and always while the phone is locked (row 1936, `CallTexts`).
+    /// kernels): requesting a call from this phone's call agent, read-only call status,
+    /// Recents history, and call transcripts (Row 1370), and deleting an ended call (row 1802). What was
+    /// said is held back, and nothing is deleted, unless the person asked in that agent's turn, and always
+    /// while the phone is locked (row 1936, `CallTexts`).
     /// Active call control stays with the person
     /// or the designated call agent's `chariox.call.*` tools.
     pub fn open_to_agents(&self) -> bool {
@@ -54,6 +55,7 @@ impl CallRequest {
                 | CallCommand::Status
                 | CallCommand::History { .. }
                 | CallCommand::Read { .. }
+                | CallCommand::Delete { .. }
         )
     }
 }
@@ -154,6 +156,11 @@ pub enum CallCommand {
     /// Marks missed calls seen on this phone (clears Phone missed-call Inbox cards and drops the
     /// Phone icon missed count across every client; row 1225).
     MarkMissedSeen,
+    /// Deletes one ended call from this phone: its entry, its text and its notices (row 1802). Asking again for a
+    /// call that was deleted answers the same.
+    Delete {
+        call_id: String,
+    },
     /// Let the owner receive a call refusal for an unknown action instead of losing the request at decode.
     #[serde(other)]
     Unsupported,
@@ -212,6 +219,10 @@ pub enum CallResult {
     AudioAccepted {
         seq: u64,
     },
+    /// The call is gone from this phone (row 1802).
+    Deleted {
+        call_id: String,
+    },
 }
 
 /// Read-only versioned Chariox default system prompt for the call agent (row 1281).
@@ -246,6 +257,14 @@ pub struct CallServiceStatus {
     /// Unhandled missed incoming calls since the person last viewed Recents or called back (row 1225).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub missed_count: u32,
+    /// How many deleted calls this phone remembers. When it changes, an open call list on any machine reads the
+    /// calls again (row 1802).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub deleted_calls: u32,
+    /// Kept call texts cannot be read now because the person's Vault is closed. When it changes, an open call is
+    /// read again (row 1802).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub texts_locked: bool,
     /// Versioned read-only Chariox default system prompt for the call agent (row 1281).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_system_prompt: Option<CallDefaultSystemPrompt>,
@@ -495,6 +514,19 @@ pub struct CallSnapshot {
     /// ringing for Answer or Decline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_unavailable: Option<String>,
+    /// The call has a text and it is not in this answer: why (row 1802).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_locked: Option<CallTextLock>,
+}
+
+/// Why the text of an ended call, or a text message that was read, cannot be read now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallTextLock {
+    /// The person's Vault is closed.
+    Vault,
+    /// It was locked with a Vault that this kernel no longer has.
+    OtherVault,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1906,7 +1906,7 @@ mod device {
 
         texts.enable(&manager).await;
         let waited = ("waited".to_owned(), sent_at(1));
-        assert_eq!(texts_read(&kernel, 1).await, [waited.clone()]);
+        assert_eq!(texts_read(&kernel, 1).await, std::slice::from_ref(&waited));
 
         texts
             .receives(&manager, "/org/freedesktop/ModemManager1/SMS/1", "new", 2)
@@ -1933,7 +1933,7 @@ mod device {
             .receives(&manager, "/org/freedesktop/ModemManager1/SMS/4", "kept", 1)
             .await;
         let kept = ("kept".to_owned(), sent_at(1));
-        assert_eq!(texts_read(&kernel, 1).await, [kept.clone()]);
+        assert_eq!(texts_read(&kernel, 1).await, std::slice::from_ref(&kept));
         manager.close().await.unwrap();
 
         // It comes back with its texts numbered anew, and one that came in between.

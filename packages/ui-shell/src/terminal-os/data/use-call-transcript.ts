@@ -8,16 +8,20 @@ type Lines = readonly CallTranscriptLine[]
 const empty: Lines = []
 
 // The initial read can finish after several live lines. A final line replaces a partial with the same sequence.
-function mergeSpeech(older: Lines, newer: Lines): Lines {
+// A live call shows speech only; the text of an ended call also shows what the person told the agent, and its notes.
+function mergeLines(older: Lines, newer: Lines, speechOnly: boolean): Lines {
   const spoken = new Map<number, CallTranscriptLine>()
   for (const lines of [older, newer]) {
     for (const line of lines) {
-      if (line.speaker !== "caller" && line.speaker !== "agent") continue
+      if (speechOnly && line.speaker !== "caller" && line.speaker !== "agent") continue
       if (line.final || !spoken.get(line.seq)?.final) spoken.set(line.seq, line)
     }
   }
   return [...spoken.values()].sort((a, b) => a.seq - b.seq)
 }
+
+const mergeSpeech = (older: Lines, newer: Lines) => mergeLines(older, newer, true)
+const mergeAll = (older: Lines, newer: Lines) => mergeLines(older, newer, false)
 
 export function useCallTranscript(client: KernelPhoneClient | null, call: CallSnapshot | null): Lines {
   const callId = call?.call_id
@@ -55,9 +59,12 @@ export interface RecentCallDetail {
   readonly call: CallSnapshot | null
   readonly lines: Lines
   readonly loaded: boolean
+  /** The call was deleted while its page was open. */
+  readonly gone: boolean
 }
 
-export function useRecentCallDetail(client: KernelPhoneClient | null, entry: CallSnapshot | null): RecentCallDetail {
+/** One ended call with its text. It is read again when the phone's count of deletions or its Vault changes. */
+export function useRecentCallDetail(client: KernelPhoneClient | null, entry: CallSnapshot | null, deletedCalls = 0, textsLocked = false): RecentCallDetail {
   const callId = entry?.call_id ?? null
   const [fetched, setFetched] = useState<{
     readonly client: KernelPhoneClient
@@ -65,10 +72,12 @@ export function useRecentCallDetail(client: KernelPhoneClient | null, entry: Cal
     readonly call: CallSnapshot
     readonly lines: Lines
   } | null>(null)
+  const [goneCall, setGoneCall] = useState<string | null>(null)
 
   useEffect(() => {
     if (!client || !callId) {
       setFetched(null)
+      setGoneCall(null)
       return
     }
     let closed = false
@@ -80,12 +89,13 @@ export function useRecentCallDetail(client: KernelPhoneClient | null, entry: Cal
           if (closed || current !== attempt) return
           const detail = result?.detail
           if (detail?.call?.call_id !== callId) return
-          const nextLines = Array.isArray(detail.lines) ? mergeSpeech(empty, detail.lines) : empty
+          const nextLines = Array.isArray(detail.lines) ? mergeAll(empty, detail.lines) : empty
           setFetched({ client, callId, call: detail.call, lines: nextLines })
         },
         error => {
           if (closed || current !== attempt) return
-          reportBackgroundReadError("phone.callDetail", error)
+          if ((error as { code?: unknown } | null)?.code === "call_not_found") setGoneCall(callId)
+          else reportBackgroundReadError("phone.callDetail", error)
         },
       )
     }
@@ -94,13 +104,13 @@ export function useRecentCallDetail(client: KernelPhoneClient | null, entry: Cal
     })
     load()
     return () => { closed = true; stop() }
-  }, [client, callId])
+  }, [client, callId, deletedCalls, textsLocked])
 
   const matched = fetched !== null && fetched.client === client && fetched.callId === callId
   const call = matched ? fetched.call : entry
   const lines = useMemo(
-    () => mergeSpeech(entry?.lines ?? empty, matched ? fetched.lines : empty),
+    () => mergeAll(entry?.lines ?? empty, matched ? fetched.lines : empty),
     [entry?.lines, matched, fetched],
   )
-  return { call, lines, loaded: matched }
+  return { call, lines, loaded: matched, gone: callId !== null && goneCall === callId }
 }

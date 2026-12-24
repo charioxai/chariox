@@ -124,6 +124,9 @@ pub struct SmsMessageRecord {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    /// Why `body` is empty: a text that was read or sent opens only with the person's Vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_locked: Option<super::CallTextLock>,
 }
 
 impl fmt::Debug for SmsMessageRecord {
@@ -155,6 +158,9 @@ pub struct SmsThreadSummary {
     pub last_message_direction: SmsDirection,
     pub last_message_at_ms: u64,
     pub unread_count: u32,
+    /// Why `last_message_preview` is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_locked: Option<super::CallTextLock>,
 }
 
 impl fmt::Debug for SmsThreadSummary {

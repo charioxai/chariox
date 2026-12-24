@@ -69,6 +69,8 @@ export interface PhoneWindowProps {
   readonly onClaimRemoteCall?: (claim: RemoteCallClaim) => void
   readonly onReleaseRemoteCall?: (kernelId: KernelId, callId: string) => void
   readonly onOpenVoiceSettings?: ((kernelId: KernelId) => void) | undefined
+  /** Opens the phone's Vault window, where the person unlocks it. */
+  readonly onOpenVault?: ((kernelId: KernelId) => void) | undefined
   /** Makes a full-screen or expanded call small, so the settings page behind it can be used. */
   readonly onLeaveCall?: (() => void) | undefined
   /** The phone's screen is locked: a call shows its buttons, nothing that was said or typed. */
@@ -107,6 +109,7 @@ export const PhoneWindow = memo(function PhoneWindow({
   onClaimRemoteCall,
   onReleaseRemoteCall,
   onOpenVoiceSettings,
+  onOpenVault,
   onLeaveCall,
   locked = false,
   now = Date.now,
@@ -125,6 +128,7 @@ export const PhoneWindow = memo(function PhoneWindow({
     contactsUnavailable: phoneContactsUnavailable,
     readError,
     applyOutcome,
+    forgetCall,
     resync,
     clearReadError,
     syncCount,
@@ -381,7 +385,12 @@ export const PhoneWindow = memo(function PhoneWindow({
 
   const activeContact = activeCall ? matchContactForNumber(activeCall.number, lookupContacts) : null
   const recentEntry = tab === "recents" ? recent : null
-  const recentDetail = useRecentCallDetail(client, recentEntry)
+  const recentDetail = useRecentCallDetail(client, recentEntry, status?.deleted_calls, status?.texts_locked)
+  useEffect(() => {
+    if (!recentDetail.gone) return
+    setRecent(null)
+    setViewingRecentContact(false)
+  }, [recentDetail.gone])
   const recentContact = recentEntry ? matchContactForNumber(recentEntry.number, effectiveContactsData.contacts) : null
   const showRecentContact = recentEntry !== null && recentContact !== null && viewingRecentContact
 
@@ -525,13 +534,22 @@ export const PhoneWindow = memo(function PhoneWindow({
           />
         ) : recentEntry && !showRecentContact ? (
           <RecentNumberInfo
+            key={recentEntry.call_id}
             entry={recentDetail.call ?? recentEntry}
             contactName={recentContact?.name ?? null}
             lines={recentDetail.lines}
             loaded={recentDetail.loaded}
             nowMs={now()}
+            onOpenVault={onOpenVault ? () => onOpenVault(client.kernelId) : undefined}
             onBack={() => { setRecent(null); setViewingRecentContact(false) }}
             onViewContact={recentContact ? () => setViewingRecentContact(true) : undefined}
+            onDelete={async () => {
+              const callId = recentEntry.call_id
+              await client.deleteCall(callId)
+              forgetCall(callId)
+              setRecent(null)
+              setViewingRecentContact(false)
+            }}
             onOpenVoiceSettings={onOpenVoiceSettings ? () => onOpenVoiceSettings(client.kernelId) : undefined}
           />
         ) : tab === "recents" && !showRecentContact ? (

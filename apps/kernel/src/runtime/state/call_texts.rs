@@ -18,7 +18,8 @@ pub(crate) enum CallTexts {
 }
 
 impl CallTexts {
-    /// Refuses what is only words, and while the phone is locked also the call list with its names and times.
+    /// Refuses what is only words and what deletes them, and while the phone is locked also the call list with its
+    /// names and times.
     pub(crate) fn admit(self, command: &CallCommand) -> Result<(), DaemonError> {
         let (code, message) = match (self, command) {
             // First, also while locked: unlocking the phone would not help it.
@@ -26,7 +27,11 @@ impl CallTexts {
                 "call_text_only_in_chariox",
                 "The text of a call can be read by an agent in Chariox.",
             ),
-            (Self::Locked, CallCommand::Read { .. })
+            (Self::OutsideChariox { .. }, CallCommand::Delete { .. }) => (
+                "call_delete_only_in_chariox",
+                "A call can be deleted by the person, or by an agent in Chariox that the person asks.",
+            ),
+            (Self::Locked, CallCommand::Read { .. } | CallCommand::Delete { .. })
             | (
                 Self::Locked | Self::OutsideChariox { locked: true },
                 CallCommand::History { .. },
@@ -38,6 +43,10 @@ impl CallTexts {
                 "call_text_not_asked",
                 "What was said on a call is for the person's own question: read it only in a turn that the person's message began.",
             ),
+            (Self::NotAsked, CallCommand::Delete { .. }) => (
+                "call_delete_not_asked",
+                "A call is deleted when the person asks for it: delete it only in a turn that the person's message began.",
+            ),
             _ => return Ok(()),
         };
         Err(DaemonError::RelayTransport {
@@ -45,6 +54,14 @@ impl CallTexts {
             code: code.into(),
             message: message.into(),
             retryable: false,
+        })
+    }
+
+    /// For the tool that reads a call's text.
+    pub(crate) fn admit_reading(self) -> Result<(), DaemonError> {
+        self.admit(&CallCommand::Read {
+            call_id: String::new(),
+            after_seq: 0,
         })
     }
 
@@ -364,6 +381,21 @@ impl KernelRuntimeState {
                     }
                 }
             }
+        }
+    }
+
+    /// For a tool of an agent of this phone.
+    pub(super) fn call_texts_for_agent(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+    ) -> CallTexts {
+        if self.device_services().is_locked() {
+            CallTexts::Locked
+        } else if self.person_asked_at(session, agent_id).is_some() {
+            CallTexts::Open
+        } else {
+            CallTexts::NotAsked
         }
     }
 

@@ -400,7 +400,9 @@
       "kernel_relay_link_lost_title": "This machine lost its connection",
       "kernel_relay_link_lost_body": "Your other machines and devices cannot reach this machine. This notice goes when the connection is back.",
       "kernel_degraded_title": "This machine is degraded",
-      "kernel_degraded_body": "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover."
+      "kernel_degraded_body": "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover.",
+      "call_text_locked_body": "Unlock the Vault to read what was said.",
+      "call_text_other_vault_body": "This text was locked with a Vault that is no longer here. It cannot be read."
     }
   },
   {

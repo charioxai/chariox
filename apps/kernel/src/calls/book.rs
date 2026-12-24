@@ -89,6 +89,7 @@ fn new_snapshot(call: &ModemCall, direction: CallDirection, now_ms: u64) -> Call
             system_prompt_version: None,
         },
         agent_unavailable: None,
+        text_locked: None,
     }
 }
 

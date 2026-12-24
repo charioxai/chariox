@@ -9,7 +9,7 @@ fn voice_conversation_protocol_shapes_and_hash() {
     let bytes = include_bytes!("voice-conversation-1041.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "c3b4a1a6b53b0908774777f7851f02dc55b683fe164ba0c66abb2b366a58b74d"
+        "5727835c9a27f0cc94ed951b40bcb98e9cb9e9f23074ab0dd058f67716796b40"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

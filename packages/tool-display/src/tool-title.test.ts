@@ -37,6 +37,8 @@ test("tool titles use a verb and an object for each provider's tool shapes", () 
     [{ id: "c11", tool: "mcp__chariox__chariox_request_popup", status: "completed", input: {} }, "Asked a question"],
     [{ id: "v1", tool: "chariox.visual.show", status: "completed", input: { html: "<p>x</p>" } }, "Showed a page"],
     [{ id: "v2", tool: "mcp__chariox__chariox_visual_show", status: "running", input: { path: "/w/chart.html" } }, "Showing a page"],
+    [{ id: "c1", tool: "mcp__chariox__chariox_call_read", status: "completed", input: { who: "Mia" } }, "Looked for the call"],
+    [{ id: "c2", tool: "chariox.call.text", status: "completed", input: { with: "Mia Berg" } }, "Read the call with Mia Berg"],
     [{ id: "w1", tool: "chariox.wait", status: "running", input: { reason: "the build" } }, "Waiting"],
     [{ id: "w2", tool: "chariox.wait", status: "completed", input: { reason: "the build" } }, "Waited"],
     [{ id: "v3", tool: "chariox.visual.preview", status: "completed", input: { html: "<p>x</p>" } }, "Previewed a page"],
@@ -217,4 +219,12 @@ test("chariox.events.* housekeeping tool calls render plain-English titles acros
     "Called other-server.events ack",
     "unrelated MCP servers keep their server.tool fallback",
   )
+})
+
+test("row 1802: the row of a read call says when the call was, with the day when it was not today", () => {
+  const title = (at: Date) => toolDisplayTitle({ id: "c", tool: "chariox.call.text", status: "completed", input: { with: "Mia Berg", call_started_at_ms: at.getTime() } })
+  const today = new Date()
+  today.setHours(14, 3, 0, 0)
+  assert.match(title(today), /^Read the call with Mia Berg, (?:2:03\sPM|14:03)$/)
+  assert.match(title(new Date(2025, 2, 9, 14, 3)), /^Read the call with Mia Berg, .*9.*, (?:2:03\sPM|14:03)$/)
 })

@@ -158,6 +158,170 @@ fn check_sms_inbox(harness: LocalRouterTestHarness) {
     );
 }
 
+/// Row 1968: a deleted message is not left in the Notification Center while another one of its thread is unread.
+#[test]
+fn row_1968_the_notice_forgets_a_deleted_message() {
+    let harness = LocalRouterTestHarness::new();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    harness
+        .runtime_state()
+        .set_messages_backend(Arc::clone(&backend) as _);
+    let receive = |body: &str, at_ms: u64| {
+        let item = backend.push_incoming("+15550000101", body, at_ms);
+        harness.block_on_test_task(async {
+            let state = harness.runtime_state();
+            let event = state
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("event");
+            state.handle_incoming_sms_event(event.clone()).await;
+            event.message.message_id
+        })
+    };
+    let shown = || {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = harness
+            .dispatch_as_user(
+                "alice",
+                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            )
+            .expect("person inbox")
+        else {
+            panic!("expected PersonInbox");
+        };
+        cards
+            .into_iter()
+            .filter_map(|card| match card.body {
+                PersonInboxCardBody::Notice(notice) => notice.body,
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let delete = |message_id: String| {
+        messages(
+            &harness,
+            "alice",
+            MessagesCommand::DeleteMessage { message_id },
+        )
+    };
+    let first = receive("The first one", 1_700_000_010_000);
+    let second = receive("The second one", 1_700_000_020_000);
+    assert_eq!(shown(), ["The second one"]);
+
+    delete(second);
+    assert_eq!(shown(), ["The first one"]);
+    delete(first);
+    assert!(shown().is_empty(), "nothing is left to read in the thread");
+
+    // A notice the person dismissed is still in the file: the deleted words leave it too.
+    let kept = || {
+        let notices = harness
+            .runtime_state()
+            .durable_state_store()
+            .person_inbox_all_notices("alice", crate::session::unix_epoch_ms())
+            .unwrap();
+        let bodies = notices.into_iter().filter_map(|notice| notice.body);
+        bodies.collect::<Vec<_>>().join("|")
+    };
+    let dismiss_all = || {
+        let inbox = LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest);
+        let LocalDaemonResponse::PersonInbox { cards, .. } =
+            harness.dispatch_as_user("alice", inbox).unwrap()
+        else {
+            panic!("expected PersonInbox");
+        };
+        let change =
+            LocalDaemonRequest::SetInboxCardState(crate::local::SetInboxCardStateRequest {
+                card_ids: cards.into_iter().map(|card| card.card_id).collect(),
+                change: crate::local::InboxCardChange::Dismiss {},
+            });
+        harness.dispatch_as_user("alice", change).unwrap();
+        assert!(shown().is_empty(), "dismissed");
+    };
+    let third = receive("The third one", 1_700_000_030_000);
+    let fourth = receive("The fourth one", 1_700_000_040_000);
+    dismiss_all();
+    assert!(kept().contains("The fourth one"));
+    delete(fourth);
+    assert!(!kept().contains("The fourth one"), "{}", kept());
+    assert!(shown().is_empty(), "a dismissed notice does not come back");
+    delete(third);
+    assert_eq!(kept(), "");
+}
+
+/// Row 1968: when "deleted" is answered, the file has no word of the text any more, also not in a notice, whether it was
+/// dismissed or not.
+#[test]
+fn row_1968_deleted_is_answered_when_the_file_has_no_word_of_it() {
+    let config = crate::config::DaemonConfig::for_tests();
+    let file = config.durable_state_path();
+    let harness = LocalRouterTestHarness::with_config(config);
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    harness
+        .runtime_state()
+        .set_messages_backend(Arc::clone(&backend) as _);
+    let receive = |peer: &str, body: &str, at_ms: u64| {
+        let item = backend.push_incoming(peer, body, at_ms);
+        harness.block_on_test_task(async {
+            let state = harness.runtime_state();
+            let event = state
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("event");
+            state.handle_incoming_sms_event(event.clone()).await;
+            event.message
+        })
+    };
+    let holds = |words: &str| {
+        let mut log = file.clone().into_os_string();
+        log.push("-wal");
+        [file.clone(), log.into()].iter().any(|file| {
+            std::fs::read(file).is_ok_and(|bytes| {
+                bytes
+                    .windows(words.len())
+                    .any(|part| part == words.as_bytes())
+            })
+        })
+    };
+    let delete = |command| messages(&harness, "alice", command);
+
+    receive("+15550000101", "STAYSWORDS", 1_700_000_010_000);
+    let last = receive("+15550000101", "GONEWORDS one", 1_700_000_020_000);
+    let other = receive("+15550000102", "GONEWORDS two", 1_700_000_030_000);
+    assert!(holds("GONEWORDS one") && holds("GONEWORDS two"));
+    delete(MessagesCommand::DeleteMessage {
+        message_id: last.message_id,
+    });
+    assert!(!holds("GONEWORDS one"), "a message, its notice shown");
+    assert!(holds("STAYSWORDS"));
+    delete(MessagesCommand::DeleteThread {
+        thread_id: other.thread_id,
+    });
+    assert!(!holds("GONEWORDS two"), "a conversation, its notice shown");
+
+    let dismissed = receive("+15550000102", "GONEWORDS three", 1_700_000_040_000);
+    let notices = harness
+        .runtime_state()
+        .durable_state_store()
+        .person_inbox_all_notices("alice", crate::session::unix_epoch_ms())
+        .unwrap();
+    let change = LocalDaemonRequest::SetInboxCardState(crate::local::SetInboxCardStateRequest {
+        card_ids: notices.into_iter().map(|notice| notice.card_id).collect(),
+        change: crate::local::InboxCardChange::Dismiss {},
+    });
+    harness.dispatch_as_user("alice", change).unwrap();
+    delete(MessagesCommand::DeleteThread {
+        thread_id: dismissed.thread_id,
+    });
+    assert!(
+        !holds("GONEWORDS three"),
+        "a conversation, its notice dismissed"
+    );
+}
+
 #[test]
 fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests() {
     let mut config = crate::config::DaemonConfig::for_tests();
@@ -1578,4 +1742,123 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
         assert!(event.prompt_id.is_some(), "{event:?}");
         assert_eq!(rig.backend.sent_messages().len(), 2);
     }
+}
+
+/// Row 1968: a text that arrives while the Vault is closed can be read, and is locked once it was read. The person gets
+/// both back by opening the Vault.
+#[test]
+fn row_1968_a_read_text_waits_locked_until_the_person_opens_the_vault() {
+    crate::test_support::isolated_env_test!();
+    let dir = crate::test_support::TestTempDir::new("message-text-vault");
+    let vault = dir.path().join("vault.json");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    let harness = LocalRouterTestHarness::with_config(config);
+    let state = harness.runtime_state();
+    let owner = state.kernel_owner_user_id();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    state.set_messages_backend(Arc::clone(&backend) as _);
+    let passphrase = || crate::local::VaultPassphrase::new("words for a test");
+    harness
+        .block_on_test_task(async {
+            state
+                .create_credential_vault_for_owner(
+                    &owner,
+                    crate::local::CreateCredentialVaultRequest {
+                        origin: crate::local::CredentialVaultOrigin::Passphrase {
+                            passphrase: passphrase(),
+                        },
+                    },
+                )
+                .await
+        })
+        .expect("create the Vault");
+
+    let arrive = |body: &str, at_ms: u64| {
+        let item = backend.push_incoming("+15550000101", body, at_ms);
+        harness.block_on_test_task(async {
+            let event = state
+                .messages_service()
+                .ingest_modem_sms(&owner, item)
+                .await
+                .unwrap()
+                .expect("a new text");
+            let thread_id = event.thread.thread_id.clone();
+            state.handle_incoming_sms_event(event).await;
+            thread_id
+        })
+    };
+    let read = |thread_id: &str| {
+        messages(
+            &harness,
+            &owner,
+            MessagesCommand::MarkRead {
+                thread_id: thread_id.to_string(),
+                up_to_seq: None,
+            },
+        );
+    };
+    let texts = |thread_id: &str| match messages(
+        &harness,
+        &owner,
+        MessagesCommand::GetThread {
+            thread_id: thread_id.to_string(),
+            limit: None,
+            before_seq: None,
+        },
+    ) {
+        MessagesResult::Thread { thread, messages } => (
+            thread.text_locked,
+            messages
+                .into_iter()
+                .map(|message| (message.body, message.text_locked))
+                .collect::<Vec<_>>(),
+        ),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let thread = arrive("Are you free?", 1_700_000_010_000);
+    read(&thread);
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    crate::secret::clear_vault_secret_process_cache().unwrap();
+    arrive("At six then", 1_700_000_020_000);
+    let locked = Some(crate::local::CallTextLock::Vault);
+    assert_eq!(
+        texts(&thread),
+        (
+            None,
+            vec![(String::new(), locked), ("At six then".into(), None)]
+        ),
+        "the new text is readable behind the closed Vault"
+    );
+    read(&thread);
+    assert_eq!(
+        texts(&thread),
+        (locked, vec![(String::new(), locked); 2]),
+        "reading it locks it"
+    );
+
+    harness
+        .block_on_test_task(async {
+            state
+                .unlock_credential_vault_for_owner(
+                    &owner,
+                    crate::local::UnlockCredentialVaultRequest {
+                        passphrase: passphrase(),
+                        duration: crate::local::VaultUnlockDuration::UntilKernelStops,
+                        surface: crate::local::VaultUnlockSurface::VaultWindow,
+                    },
+                )
+                .await
+        })
+        .expect("open the Vault");
+    assert_eq!(
+        texts(&thread),
+        (
+            None,
+            vec![("Are you free?".into(), None), ("At six then".into(), None)]
+        )
+    );
 }

@@ -113,6 +113,8 @@ impl CommandRouter {
                     redact_call_result_for_lock(&mut result);
                 }
                 texts.redact(&mut result);
+                self.runtime_state
+                    .show_calls_read_by_request(&command.caller.caller_id, &result);
                 Ok(LocalDaemonResponse::Call { result })
             }),
             LocalDaemonRequest::Dictation(request) => boxed_handler(|| async move {
@@ -1217,7 +1219,7 @@ impl CommandRouter {
     }
 }
 
-fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
+pub(crate) fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
     if let crate::local::CallHandler::Agent { instruction, .. } = &mut call.handler {
         instruction.clear();
     }
@@ -1225,6 +1227,7 @@ fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
     call.audit.summary = None;
     call.audit.guidance.clear();
     call.audit.tools_used.clear();
+    call.text_locked = None;
 }
 
 /// Row 1936: the calls without anything that was said or agreed on them, for an agent the person did not ask. The
@@ -1246,7 +1249,8 @@ pub(crate) fn redact_call_words(result: &mut crate::local::CallResult) {
         crate::local::CallResult::CallRequested { .. }
         | crate::local::CallResult::EmergencyNumber { .. }
         | crate::local::CallResult::AudioAttached { .. }
-        | crate::local::CallResult::AudioAccepted { .. } => {}
+        | crate::local::CallResult::AudioAccepted { .. }
+        | crate::local::CallResult::Deleted { .. } => {}
     }
 }
 
@@ -1298,6 +1302,7 @@ pub(crate) fn redact_call_result_for_lock(result: &mut crate::local::CallResult)
         }
         crate::local::CallResult::EmergencyNumber { .. }
         | crate::local::CallResult::AudioAttached { .. }
-        | crate::local::CallResult::AudioAccepted { .. } => {}
+        | crate::local::CallResult::AudioAccepted { .. }
+        | crate::local::CallResult::Deleted { .. } => {}
     }
 }

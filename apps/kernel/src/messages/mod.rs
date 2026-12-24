@@ -452,11 +452,14 @@ impl MessagesService {
         let (peer, can_reply) = normalize_inbound_peer(&item.number)
             .map_err(|reason| refuse("messages_invalid_sender", reason, false))?;
         let thread_id = thread_id_for_peer(owner_user_id, &peer);
-        // ModemManager numbers its texts anew at each start: a path says nothing about a text.
-        if self
-            .store
-            .has_received_sms(owner_user_id, &thread_id, item.timestamp_ms, &item.text)?
-        {
+        // ModemManager numbers its texts anew at each start: a path alone says nothing about a text.
+        if self.store.has_received_sms(
+            owner_user_id,
+            &thread_id,
+            item.timestamp_ms,
+            &item.text,
+            &item.dbus_path,
+        )? {
             let _ = self.backend.delete_sms(&item.dbus_path).await;
             return Ok(None);
         }

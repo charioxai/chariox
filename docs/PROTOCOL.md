@@ -3227,6 +3227,23 @@ Rules:
   `call_text_only_in_chariox`. The same agent's `person_inbox` says that a call took place, without
   the summary. A forwarded `Call` or Inbox request says that the person asked in the optional
   `on_behalf_of.person_asked`, sent only to a kernel that advertises `person_asked_v1`; absent means not asked.
+  Local 1077: `Call` with `command: { op: "delete", call_id }` deletes one ended call: its entry, its text and its
+  notices. The answer is `{ event: "deleted", call_id }`, also when the call was deleted before. An open call answers
+  `call_still_open`. An agent may send it in a turn that the person's message began; otherwise it gets
+  `call_delete_not_asked`, while the phone is locked `call_text_locked`, and outside Chariox
+  `call_delete_only_in_chariox`.
+  `CallServiceStatus.deleted_calls` counts the deletions (absent while there are none); a client that shows the
+  call list reads it again when the number changes.
+  Local 1081: once the phone's Vault was open, the words of a call (its text, the summary, the instruction and what
+  the person told the agent) are kept locked, and read only while the Vault is open. A call whose words are missing
+  for that reason carries `text_locked`: `vault` while the Vault is closed, `other_vault` when they were locked with a
+  Vault this kernel no longer has. `CallServiceStatus.texts_locked` is true while the closed Vault hides kept texts;
+  a client that shows a call reads it again when it changes. A summary in the Inbox says instead of its words how
+  to read them.
+  A text message is locked the same way once it was read (`mark_read`), or at once when it was sent. An unread one
+  stays readable, also while the Vault is closed. A locked `SmsMessageRecord` has an empty `body` and `text_locked`;
+  its `SmsThreadSummary` has an empty `last_message_preview` and `text_locked` when that text is the newest. A client
+  never sends an empty body again. `messages` changes when the Vault opens.
   A withheld number, missing contact name or unavailable machine name is `null`.
   The title gives the caller's name, number or “Unknown caller”. A viewer on
   another machine can add the phone's name once.

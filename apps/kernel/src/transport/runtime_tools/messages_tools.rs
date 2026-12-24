@@ -16,7 +16,7 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
     vec![
         RuntimeToolSpec {
             name: MESSAGES_LIST_THREADS.into(),
-            description: "List cellular SMS threads on this phone with unread counts, contact names and latest message previews.".into(),
+            description: "List cellular SMS threads on this phone with unread counts, contact names and latest message previews. `text_locked` instead of a preview: see read_thread.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -28,7 +28,7 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: MESSAGES_READ_THREAD.into(),
-            description: "Read messages in one cellular SMS thread by thread_id.".into(),
+            description: "Read messages in one cellular SMS thread by thread_id. A message with `text_locked: vault` and an empty body was read before; tell the person that it opens once they unlock the Vault. With `other_vault` it cannot be read any more.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["thread_id"],

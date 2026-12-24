@@ -402,15 +402,15 @@ pub(crate) fn notify_person(
     )
 }
 
-/// The card id of the notice the kernel writes after an agent's call: its body is what was said and agreed, which
-/// another agent gets only when the person asked (row 1936).
-pub(crate) const CALL_SUMMARY_NOTICE_PREFIX: &str = "call_notice_";
+pub(crate) use crate::durable_state::CALL_SUMMARY_NOTICE_PREFIX;
 
+/// Tells the person how an agent's call went. The card's id names the call, so that it goes with the call.
 pub(crate) fn notify_person_of_call(
     runtime_state: &KernelRuntimeState,
     session: &RuntimeSession,
     agent_id: &str,
     agent_owner_user_id: &str,
+    call_id: &str,
     notice: PersonNotice,
 ) -> Result<String, DaemonError> {
     store_notice(
@@ -419,7 +419,7 @@ pub(crate) fn notify_person_of_call(
         agent_id,
         agent_owner_user_id,
         notice,
-        CALL_SUMMARY_NOTICE_PREFIX,
+        &format!("{CALL_SUMMARY_NOTICE_PREFIX}{call_id}:"),
     )
 }
 

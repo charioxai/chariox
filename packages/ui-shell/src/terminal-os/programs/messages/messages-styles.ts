@@ -58,6 +58,8 @@ export const messagesProgramStyles = `
 .terminal-os .messages-panel .messages-dictation-slot { padding: 0; border-top: 0; background: transparent; }
 .terminal-os .messages-input { flex: 1 1 auto; min-width: 0; box-sizing: border-box; min-height: calc(var(--px) * 44); padding: calc(var(--px) * 10) calc(var(--px) * 12); border-radius: var(--density-radius); border: var(--rule); background: var(--paper); color: var(--ink); font: inherit; }
 .terminal-os .messages-readonly-bar { padding: calc(var(--density-gap) * 1.5); border-top: var(--rule); background: var(--panel); color: var(--muted); text-align: center; }
+.terminal-os .messages-locked-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) * 2); border-bottom: var(--rule); background: var(--panel); color: var(--muted); }
+.terminal-os .messages-bubble[data-text-locked] { opacity: .7; }
 .terminal-os .messages-panel { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: calc(var(--density-gap) * 2); display: flex; flex-direction: column; gap: calc(var(--density-gap) * 1.5); }
 .terminal-os .messages-field { display: flex; flex-direction: column; gap: var(--density-pad-block); }
 .terminal-os .messages-label { font-weight: 600; color: var(--muted); }

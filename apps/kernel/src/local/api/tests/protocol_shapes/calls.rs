@@ -78,7 +78,7 @@ fn calls_wire_types_1042_contract_hash() {
     // Any CallCommand or call wire-shape change in `types/calls.rs` must bump protocol & update this pin.
     assert_eq!(
         format!("{:x}", Sha256::digest(include_str!("../../types/calls.rs"))),
-        "8292de0b3f4cc1d972d645aae355f3a32e0209a2fe9b1f70b2a45e27c110f3a0"
+        "d1fcbdcb04cd627d3a323d940c47601ab2e2845936e798f59d6bcb723a9d14e7"
     );
 }
 
@@ -116,6 +116,8 @@ fn call_mark_missed_seen_and_missed_count_round_trip() {
         call_agent: None,
         open_calls: Vec::new(),
         missed_count: 2,
+        deleted_calls: 0,
+        texts_locked: false,
         default_system_prompt: None,
     };
     let encoded = serde_json::to_value(&status).unwrap();
@@ -124,6 +126,78 @@ fn call_mark_missed_seen_and_missed_count_round_trip() {
         serde_json::from_value::<crate::local::CallServiceStatus>(encoded).unwrap(),
         status
     );
+}
+
+#[test]
+fn deleting_a_call_round_trips_and_an_agent_may_send_it() {
+    let request = serde_json::json!({"Call": {"command": {"op": "delete", "call_id": "call-1"}}});
+    let parsed: crate::local::LocalDaemonRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), request);
+    let crate::local::LocalDaemonRequest::Call(call) = parsed else {
+        panic!("a call request");
+    };
+    assert!(call.open_to_agents());
+
+    let answer = serde_json::json!({"event": "deleted", "call_id": "call-1"});
+    let parsed: crate::local::CallResult = serde_json::from_value(answer.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), answer);
+
+    // The count is left out while nothing was deleted, as an older phone sends it.
+    let status = |deleted_calls| crate::local::CallServiceStatus {
+        modem: crate::local::CallModemState::NoModem,
+        policy: crate::calls::CallPolicy::default(),
+        policy_warning: None,
+        call_agent: None,
+        open_calls: Vec::new(),
+        missed_count: 0,
+        deleted_calls,
+        texts_locked: false,
+        default_system_prompt: None,
+    };
+    let none = serde_json::to_value(status(0)).unwrap();
+    assert!(none.get("deleted_calls").is_none());
+    let some = serde_json::to_value(status(3)).unwrap();
+    assert_eq!(some["deleted_calls"], 3);
+    for value in [none, some] {
+        let parsed: crate::local::CallServiceStatus =
+            serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+    }
+}
+
+#[test]
+fn a_call_with_a_locked_text_says_why_it_is_missing() {
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1081) };
+    for (lock, word) in [
+        (crate::local::CallTextLock::Vault, "vault"),
+        (crate::local::CallTextLock::OtherVault, "other_vault"),
+    ] {
+        assert_eq!(serde_json::to_value(lock).unwrap(), word);
+        assert_eq!(
+            serde_json::from_value::<crate::local::CallTextLock>(word.into()).unwrap(),
+            lock
+        );
+    }
+    let status = |texts_locked| crate::local::CallServiceStatus {
+        modem: crate::local::CallModemState::NoModem,
+        policy: crate::calls::CallPolicy::default(),
+        policy_warning: None,
+        call_agent: None,
+        open_calls: Vec::new(),
+        missed_count: 0,
+        deleted_calls: 0,
+        texts_locked,
+        default_system_prompt: None,
+    };
+    let open = serde_json::to_value(status(false)).unwrap();
+    assert!(
+        open.get("texts_locked").is_none(),
+        "an older phone sends nothing"
+    );
+    let locked = serde_json::to_value(status(true)).unwrap();
+    assert_eq!(locked["texts_locked"], true);
+    let parsed: crate::local::CallServiceStatus = serde_json::from_value(locked).unwrap();
+    assert!(parsed.texts_locked);
 }
 
 #[test]
@@ -150,6 +224,8 @@ fn call_agent_system_prompt_and_audit_version_round_trip() {
         call_agent: None,
         open_calls: Vec::new(),
         missed_count: 0,
+        deleted_calls: 0,
+        texts_locked: false,
         default_system_prompt: Some(crate::local::CallDefaultSystemPrompt::current()),
     };
     let encoded = serde_json::to_value(&status).unwrap();

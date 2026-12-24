@@ -209,7 +209,13 @@ async fn room_run_command_reaches_calls_contacts_notifications_and_settings_and_
 }
 
 #[test]
-fn call_request_open_to_agents_allows_reads_and_refuses_mutations() {
+fn call_request_open_to_agents_allows_reads_and_deleting_and_refuses_call_control() {
+    assert!(CallRequest {
+        command: CallCommand::Delete {
+            call_id: "call-1".into(),
+        },
+    }
+    .open_to_agents());
     assert!(CallRequest {
         command: CallCommand::History {
             before_ms: None,
@@ -688,6 +694,15 @@ async fn send_as(
     room.router.dispatch(command, request).await.unwrap()
 }
 
+/// Who may come in is read from what the kernel shows of the Room.
+async fn let_a_guest_in(room: &PhoneSurfaceRoom) {
+    let app = room.app.lock().await;
+    let mut session = app.sessions().get_session(&room.session_id).unwrap();
+    session.add_member(GUEST, None, crate::session::CollaborationLevel::Full);
+    app.sessions_mut().restore_session(session.clone());
+    app.session_state_projection_store().update(session);
+}
+
 async fn attach(room: &PhoneSurfaceRoom, who: Option<&str>) -> String {
     let attached = send_as(
         room,
@@ -983,14 +998,7 @@ async fn row_1936_an_elevated_request_from_a_guests_turn_counts_as_the_guests() 
 async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
     let room = setup_room("r1936-guest");
     keep_a_call_with_words(&room).await;
-    {
-        let app = room.app.lock().await;
-        let mut session = app.sessions().get_session(&room.session_id).unwrap();
-        session.add_member(GUEST, None, crate::session::CollaborationLevel::Full);
-        app.sessions_mut().restore_session(session.clone());
-        // Who may come in is read from what the kernel shows of the Room.
-        app.session_state_projection_store().update(session);
-    }
+    let_a_guest_in(&room).await;
     let reads = async |what: &str, words: bool| {
         let read = room.run_cmd("calls read call-1936").await;
         let text = read.payload.to_string();
@@ -1097,6 +1105,7 @@ async fn row_1936_the_inbox_says_that_a_call_took_place_without_the_summary() {
             &session,
             "the-call-agent",
             &owner,
+            "the-call",
             notice("Call with Mia Berg, 3 min"),
         )
         .unwrap();
@@ -1212,6 +1221,7 @@ async fn an_agent_of_another_machine_needs_its_kernels_word() {
             &session,
             "the-call-agent",
             &owner,
+            "the-call",
             crate::runtime::person_inbox::PersonNotice {
                 title: "Call with Mia Berg, 3 min".into(),
                 body: Some("WORDS of the summary".into()),
@@ -1233,6 +1243,11 @@ async fn an_agent_of_another_machine_needs_its_kernels_word() {
         call(CallCommand::History {
             before_ms: None,
             limit: 5,
+        })
+    };
+    let delete = || {
+        call(CallCommand::Delete {
+            call_id: "call-1936".into(),
         })
     };
     let inbox = || LocalDaemonRequest::GetPersonInbox(crate::local::GetPersonInboxRequest);
@@ -1259,6 +1274,10 @@ async fn an_agent_of_another_machine_needs_its_kernels_word() {
         send(agent, "unasked-1", false, read()).await.unwrap_err(),
         "call_text_not_asked"
     );
+    assert_eq!(
+        send(agent, "unasked-5", false, delete()).await.unwrap_err(),
+        "call_delete_not_asked"
+    );
     for (id, request) in [
         ("unasked-2", history()),
         ("unasked-3", inbox()),
@@ -1277,6 +1296,12 @@ async fn an_agent_of_another_machine_needs_its_kernels_word() {
                 .await
                 .unwrap_err(),
             "call_text_only_in_chariox"
+        );
+        assert_eq!(
+            send("grant-of-a-terminal", "outside-3", asked, delete())
+                .await
+                .unwrap_err(),
+            "call_delete_only_in_chariox"
         );
         let text = send("grant-of-a-terminal", "outside-2", asked, history())
             .await
@@ -1317,7 +1342,11 @@ async fn an_agent_of_another_machine_needs_its_kernels_word() {
         .runtime_state()
         .device_services_arc()
         .set_shell_lock_for_test(true);
-    for (id, request) in [("locked-1", read()), ("locked-2", history())] {
+    for (id, request) in [
+        ("locked-1", read()),
+        ("locked-2", history()),
+        ("locked-5", delete()),
+    ] {
         assert_eq!(
             send(agent, id, true, request).await.unwrap_err(),
             "call_text_locked",
@@ -1336,6 +1365,82 @@ async fn an_agent_of_another_machine_needs_its_kernels_word() {
             "{id}: {text}"
         );
     }
+
+    // Row 1802: everything above left the call where it was; the agent whose person asks deletes it, and once more.
+    room.router
+        .runtime_state()
+        .device_services_arc()
+        .set_shell_lock_for_test(false);
+    let store = room.app.lock().await.durable_state_store();
+    assert!(store.call("call-1936").unwrap().is_some());
+    for id in ["delete-1", "delete-2"] {
+        let text = send(agent, id, true, delete()).await.unwrap();
+        assert!(text.contains("\"deleted\""), "{id}: {text}");
+        assert!(store.call("call-1936").unwrap().is_none(), "{id}");
+    }
+}
+
+/// Row 1802: the person asks their agent to delete a call, and the agent does it with its own request. Nobody else's
+/// message is enough, nor the person's while the phone is locked.
+#[tokio::test]
+async fn row_1802_an_agent_deletes_a_call_when_the_person_asks_for_it() {
+    let room = setup_room("r1802-agent-deletes");
+    keep_a_call_with_words(&room).await;
+    keep_another_call(&room, "call-stays", "Ben Kohl", 60_000, true).await;
+    let_a_guest_in(&room).await;
+    let store = room.app.lock().await.durable_state_store();
+    let refused = |answer: crate::transport::runtime_tools::RuntimeToolResult, why: &str| {
+        let text = answer.payload.to_string();
+        assert!(!answer.ok && text.contains(why), "{why}: {text}");
+        assert!(store.call("call-1936").unwrap().is_some(), "{why}");
+    };
+    let not_asked = "A call is deleted when the person asks for it";
+
+    // The turn that runs is another agent's, then a guest's.
+    refused(room.run_cmd("calls delete call-1936").await, not_asked);
+    starts_a_turn(&room, Some(GUEST), "Delete the call with Mia.").await;
+    refused(room.run_cmd("calls delete call-1936").await, not_asked);
+
+    starts_a_turn(&room, None, "Delete the call with Mia.").await;
+    let device = room.router.runtime_state().device_services_arc();
+    device.set_shell_lock_for_test(true);
+    refused(
+        room.run_cmd("calls delete call-1936").await,
+        "The phone is locked",
+    );
+    device.set_shell_lock_for_test(false);
+    for wrong in [
+        "calls delete",
+        "calls delete call-1936 '{\"all\":true}'",
+        "calls delete call-1936 '{}' more",
+    ] {
+        refused(room.run_cmd(wrong).await, "Usage: calls");
+    }
+
+    // The same answer when it was deleted before.
+    for command in ["calls delete call-1936", "calls delete call-1936"] {
+        let deleted = room.run_cmd(command).await;
+        assert!(deleted.ok, "{:?}", deleted.payload);
+        assert!(deleted.payload.to_string().contains("call-1936"));
+        assert!(store.call("call-1936").unwrap().is_none());
+    }
+    assert!(store.call_was_deleted("call-1936").unwrap());
+    let list = room.run_cmd("calls history").await.payload.to_string();
+    assert!(
+        !list.contains("call-1936") && list.contains("call-stays"),
+        "{list}"
+    );
+    assert!(!room.run_cmd("calls read call-1936").await.ok);
+    let unknown = room.run_cmd("calls delete call-unknown").await;
+    assert!(
+        !unknown.ok
+            && unknown
+                .payload
+                .to_string()
+                .contains("There is no such call"),
+        "{:?}",
+        unknown.payload
+    );
 }
 
 /// Row 1936: an agent outside Chariox, on this machine or another, is told who can read the text; so also while the
@@ -1381,4 +1486,189 @@ async fn row_1936_an_agent_outside_chariox_is_told_who_can_read_the_text() {
             assert_eq!(texts.admit(&history).is_err(), locked, "here {here}");
         }
     }
+}
+
+/// `chariox.call.read` as the Room's agent calls it: the answer, or the refusal's words.
+async fn read_tool(
+    room: &PhoneSurfaceRoom,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    match room
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            &room.auth,
+            "mcp__chariox__chariox_call_read",
+            arguments,
+        )
+        .await
+    {
+        Ok(result) if result.ok => Ok(result.payload),
+        Ok(result) => Err(result.payload.to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The call of `keep_a_call_with_words` again, with another id, name and start, answered or not.
+async fn keep_another_call(
+    room: &PhoneSurfaceRoom,
+    id: &str,
+    name: &str,
+    later_ms: u64,
+    answered: bool,
+) {
+    let store = room.app.lock().await.durable_state_store();
+    let (mut call, lines) = store.call("call-1936").unwrap().unwrap();
+    call.call_id = id.into();
+    call.contact_name = Some(name.into());
+    call.number = Some("+15550100177".into());
+    call.started_at_ms += later_ms;
+    call.answered_at_ms = answered.then_some(call.started_at_ms + 2_000);
+    call.ended_at_ms = Some(call.started_at_ms + 62_000);
+    call.audit.summary = None;
+    store
+        .save_call(&call, if name == "No Text" { &[] } else { &lines })
+        .unwrap();
+}
+
+fn row_of(room: &PhoneSurfaceRoom) -> Option<serde_json::Value> {
+    room.router
+        .runtime_state()
+        .latest_call_text_row_for_test(&room.session_id, &room.agent_id)
+}
+
+/// Row 1802: the person asks, the agent reads the last call that was answered, and the Room says so.
+#[tokio::test]
+async fn row_1802_the_agent_reads_the_last_call_when_the_person_asks_and_the_room_shows_it() {
+    let room = setup_room("r1802-last");
+    keep_a_call_with_words(&room).await;
+    keep_another_call(&room, "call-missed", "Ben Kohl", 60_000, false).await;
+
+    let refused = read_tool(&room, serde_json::json!({})).await.unwrap_err();
+    assert!(refused.contains("the person's own question"), "{refused}");
+    assert_eq!(row_of(&room), None, "a refusal leaves no row");
+
+    let turn = starts_a_turn(&room, None, "What did Mia say?").await;
+    // Some models send every argument, empty.
+    let read = read_tool(
+        &room,
+        serde_json::json!({ "who": "", "day": " ", "call_id": null }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["call"]["with"], "Mia Berg", "{read}");
+    assert_eq!(read["said"][0]["who"], "Mia Berg", "{read}");
+    assert_eq!(read["said"][0]["text"], "WORDS of the caller", "{read}");
+    assert_eq!(read["summary"], "WORDS of the summary", "{read}");
+    let row = row_of(&room).expect("the Room shows that the call was read");
+    assert_eq!(row["tool"], "chariox.call.text", "{row}");
+    assert_eq!(row["input"]["with"], "Mia Berg", "{row}");
+    assert_eq!(
+        row["input"]["call_started_at_ms"], 1_797_260_000_000_u64,
+        "{row}"
+    );
+    assert!(row["id"].as_str().unwrap().ends_with(&turn), "{row}");
+    assert!(!row.to_string().contains("WORDS"), "{row}");
+
+    room.router
+        .runtime_state()
+        .device_services_arc()
+        .set_shell_lock_for_test(true);
+    let locked = read_tool(&room, serde_json::json!({})).await.unwrap_err();
+    assert!(
+        locked.contains("The phone is locked") && !locked.contains("Mia"),
+        "{locked}"
+    );
+}
+
+/// Row 1802: by name, number or day; several calls give a list without a word of them.
+#[tokio::test]
+async fn row_1802_the_agent_finds_a_call_by_name_number_or_day_and_asks_when_several_fit() {
+    let room = setup_room("r1802-find");
+    keep_a_call_with_words(&room).await;
+    let day = 24 * 60 * 60 * 1000;
+    keep_another_call(&room, "call-later", "Mia Kohl", 3 * day, true).await;
+    keep_another_call(&room, "call-empty", "No Text", 6 * day, true).await;
+    starts_a_turn(&room, None, "What did Mia say?").await;
+
+    let several = read_tool(&room, serde_json::json!({ "who": "mia" }))
+        .await
+        .unwrap();
+    let ids: Vec<_> = several["several_calls_fit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| call["call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["call-later", "call-1936"], "{several}");
+    assert!(!several.to_string().contains("WORDS"), "{several}");
+    assert_eq!(row_of(&room), None, "a list is not a text");
+
+    for (arguments, id) in [
+        (serde_json::json!({ "who": "Mia Berg" }), "call-1936"),
+        (serde_json::json!({ "who": "555 010 0142" }), "call-1936"),
+        (serde_json::json!({ "call_id": "call-later" }), "call-later"),
+    ] {
+        let read = read_tool(&room, arguments.clone()).await.unwrap();
+        assert_eq!(read["call"]["call_id"], id, "{arguments}: {read}");
+        assert!(read.to_string().contains("WORDS of the caller"), "{read}");
+    }
+    let started = read_tool(&room, serde_json::json!({ "call_id": "call-later" }))
+        .await
+        .unwrap()["call"]["started_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let read = read_tool(&room, serde_json::json!({ "day": &started[..10] }))
+        .await
+        .unwrap();
+    assert_eq!(read["call"]["call_id"], "call-later", "{read}");
+
+    // The last call has no text: with whom, when and how long, and no row about a text.
+    let before = row_of(&room);
+    let read = read_tool(&room, serde_json::json!({})).await.unwrap();
+    assert_eq!(read["note"], "No text was kept of this call.", "{read}");
+    assert_eq!(read["call"]["length_seconds"], 60, "{read}");
+    assert_eq!(row_of(&room), before);
+
+    for arguments in [
+        serde_json::json!({ "who": "Zoe" }),
+        serde_json::json!({ "call_id": "call-deleted" }),
+    ] {
+        let missing = read_tool(&room, arguments).await.unwrap_err();
+        assert!(missing.contains("There is no such call"), "{missing}");
+    }
+}
+
+/// Row 1802: the row does not depend on the way the agent took, on this phone or from another machine.
+#[tokio::test]
+async fn row_1802_the_room_shows_a_call_read_with_a_command_or_from_another_machine() {
+    let room = setup_room("r1802-row");
+    keep_a_call_with_words(&room).await;
+    starts_a_turn(&room, None, "What did Mia say?").await;
+    assert!(room.run_cmd("calls history").await.ok);
+    assert_eq!(row_of(&room), None);
+    let read = room.run_cmd("calls read call-1936").await;
+    assert!(read.ok, "{:?}", read.payload);
+    assert_eq!(row_of(&room).unwrap()["input"]["with"], "Mia Berg");
+
+    let run = room
+        .app
+        .lock()
+        .await
+        .providers()
+        .get_run_for_agent(&room.session_id, &room.agent_id)
+        .unwrap()
+        .id()
+        .to_owned();
+    let answer = serde_json::json!({ "Call": { "result": {
+        "event": "call", "next_seq": 1, "lines": [{ "text": "WORDS of the caller" }],
+        "call": { "call_id": "call-there", "contact_name": "Ben Kohl", "started_at_ms": 7 },
+    } } });
+    let state = room.router.runtime_state();
+    state.show_calls_read_there("grant-of-a-terminal", &answer);
+    assert_eq!(row_of(&room).unwrap()["input"]["with"], "Mia Berg");
+    state.show_calls_read_there(&format!("reach:{run}"), &answer);
+    let row = row_of(&room).unwrap();
+    assert_eq!(row["input"]["with"], "Ben Kohl", "{row}");
+    assert!(!row.to_string().contains("WORDS"), "{row}");
 }

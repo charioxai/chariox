@@ -169,6 +169,10 @@ ${callAgentWhyStyles}
 .terminal-os .phone-detail-text { margin: 0; color: var(--ink); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
 .terminal-os .phone-body[data-phone-view="recent-detail"] { padding-bottom: calc(var(--density-gap) * 3); scroll-padding-bottom: calc(var(--density-gap) * 3); }
 .terminal-os .phone-recent-detail .phone-transcript { max-height: none; }
+.terminal-os .phone-recent-delete { flex: none; margin-inline-start: auto; min-width: calc(44 * var(--px)); min-height: calc(44 * var(--px)); display: grid; place-items: center; color: var(--danger); }
+.terminal-os .phone-delete-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--density-gap); }
+.terminal-os .phone-delete-actions > button { min-height: calc(44 * var(--px)); }
+.terminal-os .phone-delete-error { color: var(--danger); }
 .terminal-os .phone-body[data-phone-view="incall"] { padding-bottom: calc(24 * var(--px)); }
 .terminal-os .phone-body[data-phone-view="incall"]::before { content: ""; flex: 1 0 0; }
 .terminal-os .phone-body[data-phone-view="incall"]::after { content: ""; flex: 2 0 0; }

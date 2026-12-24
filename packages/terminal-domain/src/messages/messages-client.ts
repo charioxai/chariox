@@ -8,7 +8,7 @@ import { flag, given, isRecord, listOf, nullable, oneOf, whole, words, type Read
 import { plainFailureText } from "../failure/plain-kernel-failure.js"
 import type { KernelId, KernelLink, KernelRequest } from "../platform/kernel-link.js"
 import { contactsListRequest, contactsSearchRequest, readContactsResponse } from "../phone/phone-client.js"
-import type { PhoneContact } from "../phone/kernel-phone.js"
+import { callTextLockOf, type PhoneContact } from "../phone/kernel-phone.js"
 import {
   messagesRulesOf, messagesStatusOf,
   type MessagesRules, type MessagesSentOutcome, type MessagesStatus, type MessagesThreadDetail, type MessagesThreadsPage, type SmsDeliveryState,
@@ -42,6 +42,7 @@ export const smsMessageOf: Read<SmsMessageRecord> = value => {
     ...given("error_code", value.error_code ?? undefined),
     ...given("error_message", value.error_message ?? undefined),
     sent_by: value.sent_by,
+    ...given("text_locked", callTextLockOf(value.text_locked)),
   }
 }
 
@@ -60,6 +61,7 @@ export const smsThreadOf: Read<SmsThreadSummary> = value => {
     last_message_at_ms: value.last_message_at_ms,
     unread_count: value.unread_count,
     last_message_direction: value.last_message_direction,
+    ...given("text_locked", callTextLockOf(value.text_locked)),
   }
 }
 

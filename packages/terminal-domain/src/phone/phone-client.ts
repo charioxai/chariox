@@ -33,6 +33,11 @@ export const handToAgentLimitMs = 12_000
 export const handToAgentNotStartedMessage = "Your agent could not start. You are still on the call."
 export const handToAgentUpdateNeededMessage = "Update this phone to let your agent take over a call."
 
+/** Minimum protocol version where the person deletes an ended call (`CallCommand::Delete`, row 1802). */
+export const deleteCallMinimumProtocolVersion = 1077
+
+export const deleteCallUpdateNeededMessage = "Update this phone to delete a call."
+
 export const remoteCallAudioFeedEventOf: Read<RemoteCallAudioFeedEvent> = value => {
   if (!isRecord(value) || !words(value.kind)) return undefined
   if (
@@ -236,6 +241,7 @@ export const callHistoryRequest = (limit = 50, beforeMs?: number): KernelRequest
   callRequest({ op: "history", limit, ...(beforeMs === undefined ? {} : { before_ms: beforeMs }) })
 export const callMarkMissedSeenRequest = (): KernelRequest =>
   callRequest({ op: "mark_missed_seen" })
+export const callDeleteRequest = (callId: string): KernelRequest => callRequest({ op: "delete", call_id: callId })
 
 export const contactsListRequest = (limit = 200): KernelRequest => ({
   Device: { command: { op: "contacts", action: "list", limit } },
@@ -285,6 +291,10 @@ export function readPhoneHistoryResponse(response: unknown): readonly CallSnapsh
   const calls = listOf(body.calls, callSnapshotOf)
   if (!calls) throw new PhoneServiceError("The machine returned a call log this client could not read.")
   return calls
+}
+
+export function readCallDeletedResponse(response: unknown): void {
+  if (readCallEnvelope(response).event !== "deleted") throw new PhoneServiceError("The machine did not delete the call.")
 }
 
 export function readCallAudioAttachedResponse(response: unknown): RemoteCallAudioAttached {
@@ -356,6 +366,8 @@ export interface KernelPhoneClient {
   setAudioRoute(callId: string, muted: boolean, speaker: boolean): Promise<PhoneActionOutcome>
   readCall(callId: string, afterSeq?: number): Promise<PhoneActionOutcome>
   markMissedSeen?(): Promise<PhoneStatus>
+  /** Deletes one ended call with its text from the phone. */
+  deleteCall(callId: string): Promise<void>
   onEvent(listener: (event: PhoneEvent) => void): () => void
 }
 
@@ -482,6 +494,12 @@ export function createKernelPhoneClient(
       }
     }
   }
+  const requireProtocol = (minimum: number, message: string) => {
+    const status = link.status?.()
+    if (status?.state === "ready" && typeof status.protocol === "number" && status.protocol < minimum) {
+      throw new PhoneServiceError(message, "protocol_update_required")
+    }
+  }
   return {
     kernelId,
     status: () => run(callStatusRequest(), readPhoneStatusResponse),
@@ -493,14 +511,7 @@ export function createKernelPhoneClient(
     hangup: callId => run(callHangupRequest(callId), readPhoneActionResponse, true),
     takeOver: callId => run(callTakeOverRequest(callId), readPhoneActionResponse, true),
     handToAgent: async (callId, instruction) => {
-      const linkStatus = link.status?.()
-      if (
-        linkStatus?.state === "ready"
-        && typeof linkStatus.protocol === "number"
-        && linkStatus.protocol < handToAgentMinimumProtocolVersion
-      ) {
-        throw new PhoneServiceError(handToAgentUpdateNeededMessage, "protocol_update_required")
-      }
+      requireProtocol(handToAgentMinimumProtocolVersion, handToAgentUpdateNeededMessage)
       let limit: ReturnType<typeof setTimeout> | undefined
       const late = new Promise<never>((_, reject) => {
         limit = setTimeout(() => reject(new PhoneServiceError(handToAgentNotStartedMessage, "call_agent_not_started")), handToAgentLimitMs)
@@ -523,6 +534,13 @@ export function createKernelPhoneClient(
     setAudioRoute: (callId, muted, speaker) => run(callSetAudioRouteRequest(callId, muted, speaker), readPhoneActionResponse, true),
     readCall: (callId, afterSeq) => run(callReadRequest(callId, afterSeq), readPhoneActionResponse),
     markMissedSeen: () => run(callMarkMissedSeenRequest(), readPhoneStatusResponse),
+    deleteCall: async callId => {
+      requireProtocol(deleteCallMinimumProtocolVersion, deleteCallUpdateNeededMessage)
+      return run(callDeleteRequest(callId), readCallDeletedResponse, false, error =>
+        callRefusalOf(error)?.code === "call_unsupported_operation"
+          ? new PhoneServiceError(deleteCallUpdateNeededMessage, "protocol_update_required")
+          : null)
+    },
     onEvent: listener => {
       const first = listeners.size === 0
       listeners.add(listener)

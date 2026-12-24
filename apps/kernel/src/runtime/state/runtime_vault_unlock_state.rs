@@ -1256,6 +1256,7 @@ impl KernelRuntimeState {
             );
             if lease != crate::secret::VaultUnlockLease::SingleUse {
                 notify_vault_unlocked(vault_path, crate::local::VaultUnlockSurface::Card);
+                self.vault_opened_for_call_texts();
             }
             return Ok(None);
         }
