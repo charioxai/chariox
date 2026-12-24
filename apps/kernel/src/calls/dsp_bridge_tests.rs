@@ -2644,9 +2644,20 @@ async fn row_2267_speaker_works_alike_on_every_call_of_the_agent() {
             });
             let (_, taken) = conversation.speak("The shop opens at nine.", false).await;
             assert!(taken > 0, "{way}, press {press}: the words were refused");
-            wait_until(&format!("{way}, press {press}: the reply"), || {
-                heard(&phone, output).len() >= said + super::voice_fixture::SENTENCE_BYTES
-            });
+            let asked = std::time::Instant::now();
+            let whole = said + super::voice_fixture::SENTENCE_BYTES;
+            while heard(&phone, output).len() < whole {
+                assert!(
+                    asked.elapsed() < std::time::Duration::from_secs(5),
+                    "{way}, press {press}: the reply; {output} had {said}, has {} of {whole}, the other output {}, \
+                     players started {}, speaking {}",
+                    heard(&phone, output).len(),
+                    heard(&phone, if loud { EAR_SINK } else { LOUD_SINK }).len(),
+                    phone.file("pacat.log").lines().count(),
+                    conversation.is_agent_speaking(),
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
         service.hangup(&id, person()).await.unwrap();
         assert_eq!(served.join().unwrap().len(), 3);

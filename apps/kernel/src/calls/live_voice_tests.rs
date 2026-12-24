@@ -1270,6 +1270,7 @@ async fn row_2269_a_goodbye_of_the_voice_alone_ends_the_call_with_a_silent_calle
 async fn row_2269_words_during_a_hang_up_count_although_the_voice_answers_them() {
     let (voice, phone, call_id, conversation) = after_the_opening("row2269-during").await;
     caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let first = hang_up(&phone, &call_id, None);
     tokio::time::sleep(Duration::from_millis(300)).await;
     conversation.caller_said_live("What is your address?".into());
