@@ -3287,12 +3287,18 @@ fn a_locked_phone_gets_the_request_to_take_over_without_its_reason_and_can_answe
                     "access-grant:access-2279",
                     "PRIVATE_TITLE_2279",
                     "PRIVATE_MESSAGE_2279",
-                    vec![crate::session::RuntimeInteractionChoice::new(
-                        "take_over",
-                        "Allow",
-                        "take_over",
-                        None,
-                    )],
+                    vec![
+                        crate::session::RuntimeInteractionChoice::new(
+                            "take_over",
+                            "Allow",
+                            "take_over",
+                            None,
+                        )
+                        .requiring_passkey(),
+                        crate::session::RuntimeInteractionChoice::new(
+                            "decline", "Decline", "decline", None,
+                        ),
+                    ],
                 )
                 .with_timeout_sec(3_600),
             ),
@@ -3336,6 +3342,7 @@ fn a_locked_phone_gets_the_request_to_take_over_without_its_reason_and_can_answe
     assert_eq!(choices, ["take_over", "decline"]);
 
     assert!(refused(answer("access-2279", "take_over", None)));
+    assert!(refused(answer("access-2279", "decline", None)));
     assert!(refused(answer(&card_id, "take_over", Some("words"))));
     assert!(refused(answer(&card_id, "answer", None)));
     answer(&card_id, "take_over", None).expect("the locked phone's own answer");
