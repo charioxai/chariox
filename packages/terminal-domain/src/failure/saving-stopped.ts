@@ -9,5 +9,7 @@ export const savingStoppedAdvice = "Its notice in the Notification center says w
 /** Whether the machine refused because it can no longer save: an error with the code, or the text the client made of it. */
 export function savingStopped(failure: unknown): boolean {
   if (typeof failure === "string") return /\(code=saving_stopped\b/.test(failure)
-  return typeof failure === "object" && failure !== null && (failure as { readonly code?: unknown }).code === savingStoppedCode
+  if (typeof failure !== "object" || failure === null) return false
+  const { code, message } = failure as { readonly code?: unknown; readonly message?: unknown }
+  return code === savingStoppedCode || typeof message === "string" && savingStopped(message)
 }
