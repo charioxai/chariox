@@ -89,6 +89,33 @@ fn tracked_workspace_live_sync_change_records_dirty_to_dirty_content_delta() {
 }
 
 #[test]
+fn a_folder_that_lost_its_tracked_files_is_not_listed_as_a_deleted_file() {
+    let folder = crate::test_support::TestWorktree::new("tracked-sync-folder");
+    let root = folder.path().join("repo");
+    std::fs::create_dir_all(root.join("old")).unwrap();
+    run_git(&root, &["init"]);
+    run_git(&root, &["config", "user.email", "agent@example.com"]);
+    run_git(&root, &["config", "user.name", "Agent"]);
+    std::fs::write(root.join("old/kept.txt"), "kept\n").unwrap();
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-m", "seed commit"]);
+    std::fs::write(root.join("old/out.log"), "log\n").unwrap();
+    let picture = || {
+        capture_turn_snapshot(GitTurnContext {
+            workspace_live_sync_tracked: true,
+            ..test_context(&root, "prompt-1")
+        })
+        .expect("the picture is taken")
+    };
+    let before = picture();
+    run_git(&root, &["rm", "--quiet", "old/kept.txt"]);
+
+    let change = tracked_workspace_live_sync_change_after_turn(&before, &picture())
+        .expect("the turn removed a file");
+    assert_eq!(change.changed_paths, ["old/kept.txt"]);
+}
+
+#[test]
 fn tracked_workspace_live_sync_change_filters_forced_exclusions() {
     let before = tracked_snapshot(false, "");
     let after = tracked_snapshot(

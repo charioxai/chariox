@@ -581,6 +581,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_late_list_calls_a_file_deleted_that_became_a_folder() {
+        use crate::git_observer::WorkspaceLiveSyncFileChangeKind;
+
+        let folder = crate::test_support::TestWorktree::new("leased-git-file-to-folder");
+        let root = folder.path().join("repo");
+        let (mut app, agent, run) = worker_with_a_tracked_turn(&root);
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        std::fs::write(root.join("notes"), "one file\n").unwrap();
+        runtime
+            .observe_leased_git_after(&agent.id, &run)
+            .unwrap()
+            .1
+            .expect("the first turn changed files");
+
+        runtime.observe_leased_git_before(&agent, &run, turn_context("prompt-2"));
+        std::fs::remove_file(root.join("notes")).unwrap();
+        std::fs::create_dir(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/first.txt"), "first\n").unwrap();
+        run_test_git(&root, &["add", "notes"]);
+        run_test_git(&root, &["commit", "-m", "by the second turn"]);
+        let looking = runtime
+            .begin_leased_git_after(&agent.id, &run)
+            .unwrap()
+            .expect("the second turn has its picture");
+        runtime.observe_leased_git_before(&agent, &run, turn_context("prompt-3"));
+        let change = looking.observe().1.expect("the second turn changed files");
+        let files = change
+            .file_changes
+            .iter()
+            .map(|file| (file.path.as_str(), file.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            files,
+            [
+                ("notes", WorkspaceLiveSyncFileChangeKind::Deleted),
+                ("notes/first.txt", WorkspaceLiveSyncFileChangeKind::Added)
+            ]
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_late_list_has_the_files_as_the_ended_turn_left_them() {
