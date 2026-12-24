@@ -38,19 +38,31 @@ function Window({ asks = false, phone = false, late = false }: { readonly asks?:
   return <div ref={root} data-tab={tab}>{late ? tab === "machines" && <LateTable/> : (phone || tab === "machines") && <Table hidden={tab !== "machines"}/>}</div>
 }
 
+/** `drawn` ends once React has drawn every change that was asked for before it, however busy the computer is. */
+function Drawn({ register }: { readonly register: (drawn: () => Promise<void>) => void }) {
+  const [turn, setTurn] = useState(0)
+  const waiting = useRef<(() => void)[]>([])
+  useEffect(() => { for (const done of waiting.current.splice(0)) done() }, [turn])
+  register(() => new Promise(done => { waiting.current.push(done); setTurn(before => before + 1) }))
+  return null
+}
+
 async function show(t: TestContext, view: React.ReactNode) {
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
-  const close = async () => { await act(async () => root.unmount()); host.remove() }
+  let drawn: (() => Promise<void>) | null = null
+  const close = async () => { drawn = null; await act(async () => root.unmount()); host.remove() }
   t.after(close)
-  await act(async () => root.render(<DataProvider store={createDataStore({ principal: "person", persistence: null })}>{view}</DataProvider>))
+  await act(async () => root.render(<DataProvider store={createDataStore({ principal: "person", persistence: null })}>{view}<Drawn register={next => { drawn = next }}/></DataProvider>))
   return {
     host,
     close,
     view: async (command: Omit<Extract<MachineCommand, { kind: "view" }>, "kind">) => {
       // Not inside act: the command itself waits until the tab it chose is on screen.
       const result = await sendMachineCommand(document, { kind: "view", ...command })
-      await new Promise(resolve => setTimeout(resolve, 20))
+      // Twice: what was drawn first may ask for one more change, as a row that opens a page does.
+      await drawn?.()
+      await drawn?.()
       return result
     },
     shown: () => [...host.querySelectorAll("tr[data-node-id]")].map(row => row.getAttribute("data-node-id")),
@@ -88,7 +100,7 @@ test("the Offline group and the disk order follow the same command", async t => 
   assert.ok(table.host.querySelector("[data-offline-machine='m-old']"))
   assert.equal(table.host.querySelector("th[aria-sort='descending']")?.textContent?.trim().startsWith("Disk"), true)
   await table.view({ sortByDisk: false })
-  assert.equal(table.host.querySelector("th[aria-sort='descending']"), null)
+  assert.ok(table.host.querySelector("th[aria-sort='descending']") === null, "the disk order is gone")
 })
 
 test("a row that is not there, is not alone or holds nothing is refused with the reason", async t => {
