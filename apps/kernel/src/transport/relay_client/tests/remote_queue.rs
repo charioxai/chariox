@@ -537,3 +537,58 @@ fn a_message_queued_before_both_machines_were_updated_is_sent_when_the_turn_ends
         fixture.shutdown().await;
     });
 }
+
+/// Row 2087: a worker that is about to replace its program has already put the home's reader away
+/// and answers one more read with "attachment not found". The turn runs on in the next program, so
+/// the home keeps reading: it sees the turn end, and the message behind it is sent.
+#[test]
+fn a_turn_is_read_to_its_end_after_its_worker_put_the_reader_away_for_an_update() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("remote-queue-reader-away", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let fixture = RemoteQueueFixture::start("remote-queue-reader-away").await;
+
+        assert!(matches!(
+            fixture
+                .submit(&fixture.attachment_id, "RUNNING_THROUGH_THE_UPDATE\n")
+                .await,
+            PromptSubmissionOutcome::Started { .. }
+        ));
+        fixture
+            .wait_for_delivered_prompt("RUNNING_THROUGH_THE_UPDATE\n")
+            .await;
+        assert!(matches!(
+            fixture.submit(&fixture.attachment_id, "QUEUED_A\n").await,
+            PromptSubmissionOutcome::Queued { .. }
+        ));
+
+        let reader = {
+            let mut worker = fixture.app_worker.lock().await;
+            let leased = RemoteLeaseRuntime::new(&mut worker)
+                .leased_agent_snapshot_for_test(&fixture.leased_agent_id)
+                .expect("worker leased agent should exist");
+            let mut sessions = worker.sessions_mut();
+            worker
+                .attachments()
+                .detach(&mut sessions, &leased.backing_attachment_id)
+                .expect("the worker should put the home's reader away")
+        };
+        // The home reads a running turn twice a second, so it meets the missing reader here.
+        sleep(Duration::from_millis(1500)).await;
+        {
+            let worker = fixture.app_worker.lock().await;
+            let mut sessions = worker.sessions_mut();
+            worker
+                .attachments()
+                .restore_attachment(&mut sessions, reader)
+                .expect("the next program should bring the reader back");
+        }
+
+        fixture.complete_worker_turn().await;
+        fixture.wait_for_delivered_prompt("QUEUED_A\n").await;
+        assert!(fixture.queued_prompt_texts().await.is_empty());
+
+        fixture.shutdown().await;
+    });
+}
