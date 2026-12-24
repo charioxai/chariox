@@ -2192,6 +2192,37 @@ fn call_agent_rejects_late_speech_and_dtmf_after_mid_call_failure() {
     });
 }
 
+/// Drain the initial `dev-stub` PTY dispatch spawned by `CallCommand::Answer` so its background
+/// `spawn_prompt_dispatch` task has committed `Delivered` and dropped its `provider_runtime_lanes`
+/// permit before the test rewrites `provider-run-1` as a structured run and resets the active
+/// prompt to `Dispatching`. Without this, an in-flight PTY writer still holding the run lane can
+/// commit `Delivered` after the test sets `Dispatching`, causing `spawn_structured_prompt_auth_recovery`
+/// (which awaits the same run lane) to see `Delivered` and skip settlement.
+fn wait_for_initial_prompt_dispatch_settled(rig: &Rig, run_id: &str, prompt_id: &str) {
+    rig.until("initial prompt dispatch delivered", || {
+        rig.harness.with_app(|app| {
+            let Ok(session) = app.sessions().get_session(&rig.session_id) else {
+                return false;
+            };
+            session
+                .active_prompt_for_agent(&rig.agent_id)
+                .is_some_and(|prompt| {
+                    prompt.id() == prompt_id
+                        && prompt.durable_delivery_phase()
+                            == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+                })
+        })
+    });
+    let lanes = rig
+        .harness
+        .runtime_state()
+        .provider_runtime_lanes_for_test();
+    let run_id = run_id.to_string();
+    rig.harness.block_on_test_task(async move {
+        let _permit = lanes.acquire(&run_id).await;
+    });
+}
+
 /// Row 1273 (`rev-o2423b` P1): a non-auth failure returned from the structured prompt submit
 /// worker (`FinishedProviderPromptSubmitJob`) must hand the live call over via
 /// `WorkflowPromptDispatches` instead of leaving the caller in silence.
@@ -2226,6 +2257,7 @@ fn call_agent_structured_submit_failure_hands_over_the_call_on_non_auth_error() 
             .to_string();
         (run_id, prompt_id)
     });
+    wait_for_initial_prompt_dispatch_settled(&rig, &run_id, &prompt_id);
     rig.harness.with_app_mut(|app| {
         app.mark_active_prompt_delivery(
             &rig.session_id,
@@ -2342,6 +2374,7 @@ fn call_agent_structured_submit_auth_failure_hands_over_immediately_without_wait
             .to_string();
         (account_owner, run_id, prompt_id)
     });
+    wait_for_initial_prompt_dispatch_settled(&rig, &run_id, &prompt_id);
     let registry = state.provider_account_profile_registry();
     let primary = registry
         .create_managed(&account_owner, "claude", "Primary")
