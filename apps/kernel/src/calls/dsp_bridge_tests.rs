@@ -1332,11 +1332,16 @@ dir=$(dirname "$0")
 echo "$*" >> "$dir/pacat.log"
 [ -f "$dir/player-fails" ] && { echo "Connection failure: Connection refused" >&2; exit 1; }
 while [ -f "$dir/service-hangs" ]; do sleep 0.05; done
-chunk="$dir/chunk.$$"
-while dd bs=640 count=1 iflag=fullblock of="$chunk" 2>/dev/null && [ -s "$chunk" ]; do
-	cat "$chunk" >> "$dir/heard-$(cat "$dir/default.sink")"
-done
-rm -f "$chunk"
+# One program for the whole sound: with several for each 20 ms, a busy machine makes this player slower than the voice,
+# and the bridge ends it before the last words are through.
+exec python3 -I -S -c '
+import sys
+folder = sys.argv[1]
+while piece := sys.stdin.buffer.read(640):
+    output = open(folder + "/default.sink").read().strip()
+    with open(folder + "/heard-" + output, "ab") as heard:
+        heard.write(piece)
+' "$dir"
 "#;
 
 /// `pw-metadata`, where the sound service keeps the output the person chose.
