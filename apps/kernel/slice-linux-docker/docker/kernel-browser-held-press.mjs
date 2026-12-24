@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Row 1448, local protocol 1089: on the live video a person's button goes down when the finger does and up when the finger
+// Row 1448, local protocol 1093: on the live video a person's button goes down when the finger does and up when the finger
 // does, so a long press, a slider and a drag work as on the person's own screen. Between the two this host holds the
 // button, one at a time. The person's own release ends it. Everything else that may come first (the line breaks, the
 // viewer closes, the page or Tab changes, control goes to someone else, the window loses its focus, a second press) ends

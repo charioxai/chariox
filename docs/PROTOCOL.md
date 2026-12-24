@@ -9920,3 +9920,26 @@ to `RunCommand` `exec_output` outcomes of kind `timed_out` so callers see which 
 when its deadline elapsed. Client minimum version is unchanged: older clients ignore the additive field and newer
 clients fall back when talking to kernels below 1041. `exec-timeout-phase-1041.json` and `exec_timeout_phase.rs` pin
 the populated wire shape.
+
+### Local protocol 1093: a person's button and keys on the live video
+
+Local 1093 (relay peer unchanged) adds two kinds to `KernelBrowserInput`, for `display_input` only, so that a long press, a
+slider, a drag, a held arrow key or a game works as on the person's own screen.
+
+- `{kind:"press",phase,press,x,y}`: the primary button of a mouse or pen. `phase` is `down`, `move`, `hold`, `up` or
+  `cancel`; `press` names one press from down to up. Touch stays a whole `click`, and so do agents.
+- `{kind:"keystroke",phase:"down",press,key,code,key_code,modifiers?,repeat?}`, then `hold`, `up` (`modifiers?`) or
+  `cancel` with the same `press`: one key. `key` is what the key gives on the person's layout (`"/"` with Shift on a German
+  keyboard), `code` and `key_code` say which key it is. `Shift`, `Control`, `Alt` and `Meta` are keys of their own.
+  `repeat:true` repeats a key that is down. What no single key gives (a composed letter, a pasted or dictated text) stays
+  `text`.
+
+A way down passes every check of an ordinary click or key. While something is down the viewer sends `hold` once a second.
+The kernel lets go by itself, without a click and without a letter, when three seconds pass without a word, the viewer
+closes or sends `cancel` (its window or field lost the focus), the page or the Tab changes, the display is replaced, or
+control goes to someone else. A button is then let go away from its place; Space, whose way up presses a button that has the
+focus, goes up without that press. A repeat, a `hold` or an `up` for something that is not held does nothing.
+
+A `down` refused as a stale reference had no effect; the viewer sends the whole `click`, `drag`, `key` or `text` instead.
+Older kernels refuse both kinds, so the web sends them only to kernels at 1093 or later and whole inputs to all others.
+The shapes are pinned by `held_input_1093_shapes`.

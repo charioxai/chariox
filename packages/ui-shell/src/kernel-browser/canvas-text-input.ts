@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
 import { browserKeyboardModifiersMinimumProtocol } from "@chariox/kernel-transport/multidomain-protocol"
+import { heldInputMinimumProtocolVersion } from "./held-press.js"
+import { isModifierKey, strokeKeys } from "./held-keys.js"
 import { browserKeyInput, browserLetterKey } from "./input.js"
 import { isPaneKey, leavePageByPaneKey, pageKeyExit } from "./page-key-exit.js"
 import { isPhoneKeyboardActive, notifyBrowserKeyboardTap, registerBrowserKeyboardTarget, subscribePhoneKeyboardActive, type BrowserKeyboardTarget } from "./phone-keyboard-sink.js"
@@ -45,6 +47,8 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   const admitted = (event: Event) => event.isTrusted && ownsFocus()
   const text = (value: string | null) => { if (value && value.length <= 16384) send({kind:"text",text:value}) }
   const letter = (value: string) => letterKeys ? browserLetterKey(value) : null
+  // Protocol 1093: the page gets a key's way down, its repeats and its way up, on whatever layout, and Shift alone too.
+  const strokes = letterKeys && protocolVersion >= heldInputMinimumProtocolVersion ? strokeKeys(send) : null
   const typed = (value: string) => { for (const point of value) { const press = letter(point); if (press) send(press); else text(point) } }
   // macOS offers a held key's other letters (é for e) and replaces the letter before the caret with the chosen one: the sink
   // keeps the last letter it sent for that, and nothing else.
@@ -79,6 +83,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     }
     unnamed = event.key === "Unidentified" || event.keyCode === 229
     if (event.isComposing || composing || event.key === "Process" || event.keyCode === 229) return
+    if (strokes && isModifierKey(event.key)) { strokes.down(event, event.key); return }
     const platform = canvas.ownerDocument.defaultView?.navigator.platform ?? globalThis.window?.navigator.platform ?? ""
     if (isAltCharacterInput(event, platform)) return
     const modifiers = (event.altKey?1:0) | (event.ctrlKey?2:0) | (event.metaKey?4:0) | (event.shiftKey?8:0)
@@ -91,9 +96,11 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     // kernel adds the Shift its own keys need.
     const press = input?.kind === "text" ? letter(key) : input
     // While macOS shows those letters it types no repeats: only a repeat that it does type goes out (beforeinput).
-    if (mac && event.repeat && input?.kind === "text" && press) { unnamed = true; return }
-    if (press?.kind === "key") { event.preventDefault(); send(press) }
-    if (event.key.length === 1 || press) keep(mac && input?.kind === "text" && press ? key : "")
+    if (mac && event.repeat && input?.kind === "text" && (press || strokes)) { unnamed = true; return }
+    const pressed = !!input && !!strokes?.down(event, key)
+    if (pressed || press?.kind === "key") event.preventDefault()
+    if (!pressed && press?.kind === "key") send(press)
+    if (event.key.length === 1 || press) keep(mac && input?.kind === "text" && (press || pressed) ? key : "")
   }
   const beforeinput = (event: InputEvent) => {
     commit()
@@ -101,6 +108,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     if (event.inputType.startsWith("insert") && event.data !== null) {
       event.preventDefault()
       if (last && sink.selectionStart === 0 && sink.selectionEnd === last.length) replaceLast()
+      else if (mac && unnamed && event.inputType === "insertText" && strokes?.again(event.data)) { keep(event.data); return }
       // A phone's own keyboard names no key for a letter it does not compose: the letter comes only here.
       const press = unnamed && event.inputType === "insertText" ? letter(event.data) : null
       if (press) send(press); else text(event.data)
@@ -110,6 +118,8 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
       event.preventDefault(); keep(); send({kind:"key",key:event.inputType === "deleteContentBackward" ? "Backspace" : "Delete"})
     }
   }
+  const keyup = (event: KeyboardEvent) => { if (event.isTrusted) strokes?.up(event) }
+  const letGo = () => strokes?.cancel()
   const input = (event: Event) => {
     if (!admitted(event) || composing) return
     text(sink.value.startsWith(last) ? sink.value.slice(last.length) : sink.value); keep()
@@ -134,6 +144,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   const onSinkBlur = () => {
     if (!ownsFocus()) { committed = ""; clearTimeout(commitTimer) }
     if (ownsFocus()) return
+    letGo()
     composing = false; composition = ""; keep()
   }
   const paste = (event: ClipboardEvent) => {
@@ -144,6 +155,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   }
   const listeners: ReadonlyArray<readonly [string, EventListener]> = [
     ["keydown", keydown as EventListener],
+    ["keyup", keyup as EventListener],
     ["beforeinput", beforeinput as EventListener],
     ["input", input as EventListener],
     ["compositionstart", start as EventListener],
@@ -153,6 +165,9 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   ]
   canvas.addEventListener("focus", focus)
   sink.addEventListener("blur", onSinkBlur)
+  // Another window takes the keyboard: the field keeps its focus, and no way up comes any more.
+  const ownerWindow = canvas.ownerDocument.defaultView
+  ownerWindow?.addEventListener?.("blur", letGo)
   for (let i = 0; i < listeners.length; i += 1) {
     const [name, handler] = listeners[i]!
     canvas.addEventListener(name, handler)
@@ -179,7 +194,8 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   const unregisterCanvasTarget = registerBrowserKeyboardTarget(canvas, phoneTarget)
   if (retainedFocus) focus()
   return () => {
-    clearTimeout(commitTimer)
+    clearTimeout(commitTimer); letGo()
+    ownerWindow?.removeEventListener?.("blur", letGo)
     canvas.removeEventListener("pointerdown", onCanvasPointerDown)
     unregisterCanvasTarget()
     unregisterPhoneTarget()

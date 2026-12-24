@@ -840,3 +840,35 @@ fn a_popup_tab_names_its_opener_tab_without_a_protocol_bump() {
     let response: LocalDaemonResponse = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(serde_json::to_value(response).unwrap(), wire);
 }
+
+// Local 1093: a person's button and keys on the live video go down, rest and go up as they do.
+#[test]
+fn held_input_1093_shapes() {
+    for wire in [
+        serde_json::json!({"kind":"press","phase":"down","press":1,"x":40,"y":60}),
+        serde_json::json!({"kind":"press","phase":"move","press":1,"x":41,"y":60}),
+        serde_json::json!({"kind":"press","phase":"hold","press":1,"x":41,"y":60}),
+        serde_json::json!({"kind":"press","phase":"up","press":1,"x":41,"y":60}),
+        serde_json::json!({"kind":"press","phase":"cancel","press":1,"x":41,"y":60}),
+        serde_json::json!({"kind":"keystroke","phase":"down","press":2,"key":"/","code":"Digit7","key_code":55,"modifiers":8}),
+        serde_json::json!({"kind":"keystroke","phase":"down","press":2,"key":"a","code":"KeyA","key_code":65,"repeat":true}),
+        serde_json::json!({"kind":"keystroke","phase":"hold","press":2}),
+        serde_json::json!({"kind":"keystroke","phase":"up","press":2,"modifiers":8}),
+        serde_json::json!({"kind":"keystroke","phase":"cancel","press":2}),
+    ] {
+        let input = serde_json::from_value::<Input>(wire.clone()).expect("a held input");
+        assert_eq!(serde_json::to_value(input).unwrap(), wire);
+    }
+    for wire in [
+        serde_json::json!({"kind":"press","phase":"tap","press":1,"x":1,"y":1}),
+        serde_json::json!({"kind":"press","phase":"down","press":-1,"x":1,"y":1}),
+        serde_json::json!({"kind":"keystroke","phase":"down","press":1,"key":"a","modifiers":16}),
+        serde_json::json!({"kind":"keystroke","phase":"down","press":1,"key":"a","key_code":300}),
+        serde_json::json!({"kind":"keystroke","phase":"up","press":1,"text":"a"}),
+    ] {
+        assert!(
+            serde_json::from_value::<Input>(wire.clone()).is_err(),
+            "{wire}"
+        );
+    }
+}

@@ -11,7 +11,7 @@ const TOUCH_SCROLL_SLOP_PX = 12
 /** (protocol 530, coordinator 15:08Z): pointer gestures on the page's video. A click,
  * single-finger touch scrolling (rAF-coalesced, 12 px tap slop), and with 530 a mouse primary-button drag (select text, e.g. for a
  * Note while the page shows video); the end point is kept inside the painted page rect so the drag never drops on letterbox bars.
- * With `holds` (protocol 1089) a mouse's or pen's primary button goes down when the finger does and up when it does; touch stays a
+ * With `holds` (protocol 1093) a mouse's or pen's primary button goes down when the finger does and up when it does; touch stays a
  * whole tap, because a finger that comes down may be about to scroll. */
 export function bindPageGestures(canvas: HTMLCanvasElement, send: (input: KernelBrowserInput) => void, viewport: () => BrowserViewport | null, drags: boolean, onContextMenu?: (request: { clientX: number; clientY: number }) => void, holds = false): () => void {
   let pressed: { x: number; y: number; clientX: number; clientY: number; pointerId: number } | null = null, dragged = false

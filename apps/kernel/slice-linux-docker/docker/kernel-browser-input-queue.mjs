@@ -16,7 +16,7 @@ const busy = error => error?.code === 'browser_cdp_timeout' && error.afterDispat
 // busy renderer (a first paint that changed the page geometry): the same fences admit it again once the window rebinds.
 const stale = error => error?.code === 'user_domain_stale_reference';
 
-const typed = command => command.input?.kind === 'text' || command.input?.kind === 'key';
+const typed = command => ['text', 'key', 'keystroke'].includes(command.input?.kind);
 const sameScroll = (a, b) => a.input?.kind === 'scroll' && b.input?.kind === 'scroll' && a.tab_id === b.tab_id && a.document_id === b.document_id
   && a.binding_id === b.binding_id && a.input.x === b.input.x && a.input.y === b.input.y;
 

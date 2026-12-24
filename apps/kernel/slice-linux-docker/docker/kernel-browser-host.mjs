@@ -51,6 +51,7 @@ import { publicUploadFailure } from "./kernel-browser-upload.mjs";
 import { BusyInputQueue, lateInputAck, markDispatched } from "./kernel-browser-input-queue.mjs";
 import { BrowserPopupEvidence, popupActionId } from "./kernel-browser-popup-evidence.mjs";
 import { HeldPress } from "./kernel-browser-held-press.mjs";
+import { HeldKeys, followStroke, strokeAsKey } from "./kernel-browser-held-keys.mjs";
 import { assertNotCancelled, BrowserActionError } from "./browser-controller-actions.mjs";
 import { captureProtectedDisplay } from "./kernel-browser-region-protection.mjs";
 
@@ -180,6 +181,11 @@ export class KernelBrowserHost {
     this.heldPress = new HeldPress({ event: name => this.timing(name, timestamp()), tell: async (entry, expression) => {
       const { connection, sessionId } = await this.browser.resolvePageTarget(entry.target_id);
       await connection.send('Runtime.evaluate', { expression }, sessionId);
+    } });
+    // Row 2099: the keys a person holds down on the live video (kernel-browser-held-keys.mjs).
+    this.heldKeys = new HeldKeys({ event: name => this.timing(name, timestamp()), ask: async (entry, expression) => {
+      const { connection, sessionId } = await this.browser.resolvePageTarget(entry.target_id);
+      return (await connection.send('Runtime.evaluate', { expression, returnByValue: true }, sessionId)).result?.value;
     } });
     this.chromium = chromium;
     // MP-08/MP-10/MP-11 (§2b): the native Chrome window binding and its input arbiter.
@@ -1175,7 +1181,7 @@ export class KernelBrowserHost {
       }
       if (needSave) await this.save().catch(() => {});
       this.busyInputs.retireAll(); // a stopped browser is not relaunched by an input that waited for its renderer
-      await this.heldPress.end('stop');
+      await Promise.all([this.heldPress.end('stop'), this.heldKeys.endIf(() => true, 'stop')]);
       await this.desktopDisplay.close();
       await Promise.all([...this.displays.values()].map(stream=>this.removeDisplay(stream)));
       await Promise.all(this.displayTeardowns);
@@ -1500,7 +1506,7 @@ export class KernelBrowserHost {
   // stop first (the claim is retired synchronously); `keep` is a Tab target known to be in front.
   retireNativeForeground(keep = null) {
     const kept = tabId => keep !== null && this.tabs.get(tabId)?.target_id === keep;
-    const released = this.heldPress.endIf(entry => !kept(entry.tab_id), 'tab');
+    const released = Promise.all([this.heldPress.endIf(entry => !kept(entry.tab_id), 'tab'), this.heldKeys.endIf(entry => !kept(entry.tab_id), 'tab')]);
     if (this.foreground.tab && !kept(this.foreground.tab)) this.foreground.reset();
     return import('./kernel-browser-native.mjs').then(async ({ LinuxCapture }) => {
       await released;
@@ -1794,7 +1800,7 @@ export class KernelBrowserHost {
     const last=![...this.displays.values()].some(s=>s.tab_id===stream.tab_id);
     // Detachment ends delivery immediately; the host owns reaping until stop.
     // The Tab's compositor serves only its displays: its captures stop alongside the stream's slower close, never behind it.
-    const letGo=this.heldPress.endIf(entry=>entry.stream===stream,'viewer');
+    const letGo=Promise.all([this.heldPress.endIf(entry=>entry.stream===stream,'viewer'),this.heldKeys.endIf(entry=>entry.stream===stream,'viewer')]);
     const closing=letGo.then(()=>Promise.allSettled([last?this.closeCompositors(stream.tab_id):undefined,stream.close()])).then(results=>{
       for(const result of results)if(result.status==='rejected'){
         this.displayTeardownErrors.push(result.reason);this.timing('display_teardown_failed',timestamp());
@@ -2372,6 +2378,12 @@ export class KernelBrowserHost {
       }
       return waitForPage(this, command, scope, signal);
     }
+    if (command.op === 'input' && command.input?.kind === 'keystroke') {
+      if (agentRequest || command._display_input !== true) throw new UserDomainRefusal('not_granted');
+      const followed = await followStroke(this, command, scope);
+      if (followed) return followed;
+      command = { ...command, input: strokeAsKey(command.input) };
+    }
     const historyKey = command.op === 'input' && command.input?.kind === 'key' && ['BrowserBack', 'BrowserForward'].includes(command.input?.key);
     // Key modifiers use the CDP integer bitmask (Alt=1, Control=2, Meta=4, Shift=8).
     const inputKey = command.op === 'input' && command.input?.kind === 'key' ? command.input.key : null;
@@ -2699,6 +2711,9 @@ export class KernelBrowserHost {
         let holding=null;
         const nativePress=kind==='press'&&viewerActive()&&owned?.attested&&typeof owned.press==='function'?traced(async(x,y)=>{if(!viewerActive())return false;this.arbiter.pageFocused();const down=await owned.press('down',x,y);if(down)holding=owned;return down;}):null;
         const nativeKey=viewerActive()&&owned?.attested&&typeof owned.key==='function'?traced((keysym,shift)=>viewerActive()&&owned.key(keysym,shift)):null;
+        const holdKey=command.input?.stroke&&!agentRequest?(key,up)=>{this.heldKeys.start({scope,tab,stream:nativeDisplay??null,press:command.input.stroke.press,key,up});}:null;
+        const source=nativeDisplay?.regionSource;
+        if((holdKey||nativePress)&&source)source.letGo=reason=>{void this.heldPress.endIf(entry=>entry.source===source,reason);void this.heldKeys.endIf(entry=>entry.stream===nativeDisplay,reason);};
         const documentCurrent=(nativeKey&&command.input?.kind==='key'||nativeWheel&&command.input?.kind==='scroll')?await slowMark(this.timing,'input_wait document_guard',this.displayDocuments.guard(this.browser,tab)):undefined;
         const laneAt=timestamp();
         const deferred=await this.sampleLane(tab).run("input", async () => {
@@ -2706,7 +2721,7 @@ export class KernelBrowserHost {
           const dispatch = async (inputTimestamp, inputToken) => {
             await this.paymentActions.beforeInput(this.browser, tab, command);
             if (command.input.kind !== "scroll") await this.tabGroups?.openingInput?.(tab.target_id, Boolean(agentRequest));
-            return this.popupEvidence.capture(this.browser, tab, historyKey ? null : popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), nativeWheel, nativePress, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal), navigateHistory: (direction, context) => this.tabHistory.navigateHistory(tab.tab_id, direction, { ...context, deferred: this.webBotAuthRestoreUrls.has(tab.tab_id) }) }));
+            return this.popupEvidence.capture(this.browser, tab, historyKey ? null : popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), nativeWheel, nativePress, nativeClick, nativeKey, holdKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal), navigateHistory: (direction, context) => this.tabHistory.navigateHistory(tab.tab_id, direction, { ...context, deferred: this.webBotAuthRestoreUrls.has(tab.tab_id) }) }));
           };
           const result = await dispatch();
           if (command.input.kind === 'upload') uploadResult = result;
@@ -2722,7 +2737,6 @@ export class KernelBrowserHost {
         if(dispatched)(nativeDisplay?.regionSource??this.compositors.get(tab.tab_id)?.source)?.wake?.();
         if(kind==='press'){
           this.heldPress.start({scope,tab,input:command.input,source:holding,stream:nativeDisplay??null});
-          if(holding)holding.letGo=reason=>void this.heldPress.endIf(entry=>entry.source===holding,reason);
           // Control may have gone to someone else while the button went down.
           if(signal?.aborted)await this.heldPress.end('control');
         }
@@ -3019,12 +3033,12 @@ export class KernelBrowserHost {
       if (request.method === 'host.browser.retire_input') {
         // Retirements arrive from concurrent takeovers: an older ownership change of a tab must not retire that tab's newer owner's input.
         const {tab_id,except,epoch}=request.params;
-        if(!(epoch<(this.retiredEpochs.get(tab_id)??0))){this.retiredEpochs.set(tab_id,epoch);this.busyInputs.retire((key, command) => command.tab_id === tab_id && key !== except);void this.heldPress.endIf(entry => entry.tab_id === tab_id && entry.scope !== except, 'control')}
+        if(!(epoch<(this.retiredEpochs.get(tab_id)??0))){this.retiredEpochs.set(tab_id,epoch);this.busyInputs.retire((key, command) => command.tab_id === tab_id && key !== except);for (const held of [this.heldPress, this.heldKeys]) void held.endIf(entry => entry.tab_id === tab_id && entry.scope !== except, 'control')}
         return {id:request.id,ok:true,result:{retired:true}};
       }
       if (request.method === 'host.browser.retire_observer') {
         this.busyInputs.retire(key => key === request.params.observer);
-        void this.heldPress.endIf(entry => entry.scope === request.params.observer, 'viewer');
+        for (const held of [this.heldPress, this.heldKeys]) void held.endIf(entry => entry.scope === request.params.observer, 'viewer');
         this.cardReferences.delete(request.params.observer);
         for (const [id, anchor] of this.cardAnchors) if (anchor.scope === request.params.observer) forgetCardAnchor(this, id);
         return {id:request.id,ok:true,result:{retired:true}};

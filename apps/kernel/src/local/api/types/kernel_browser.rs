@@ -382,6 +382,15 @@ pub enum KernelBrowserPressPhase {
     Cancel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelBrowserStrokePhase {
+    Down,
+    Hold,
+    Up,
+    Cancel,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum KernelBrowserInput {
@@ -399,13 +408,35 @@ pub enum KernelBrowserInput {
         to_x: u32,
         to_y: u32,
     },
-    /// Protocol 1089: a person's primary button on the live video, at the finger's own times. `press`
+    /// Protocol 1093: a person's primary button on the live video, at the finger's own times. `press`
     /// names one press; `hold` says that the finger still rests.
     Press {
         phase: KernelBrowserPressPhase,
         press: u32,
         x: u32,
         y: u32,
+    },
+    /// Protocol 1093: a person's key on the live video goes down, repeats and goes up as their own does.
+    /// `press` names one key from down to up; only `down` carries the key itself.
+    Keystroke {
+        phase: KernelBrowserStrokePhase,
+        press: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        /// The place of the key on the person's keyboard (`KeyboardEvent.code`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_code: Option<u8>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_key_modifiers",
+            skip_serializing_if = "key_modifiers_empty"
+        )]
+        modifiers: u8,
+        /// The key still rests and its keyboard repeats it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repeat: bool,
     },
     Text {
         text: String,

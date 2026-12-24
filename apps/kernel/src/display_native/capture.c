@@ -726,7 +726,7 @@ static int move_pointer(struct Capture *c,int px,int py){
     return XTestFakeMotionEvent(c->display,-1,px,py,CurrentTime);
 }
 
-/* Row 1448, local protocol 1089: a person's button goes down when the finger does and up when the
+/* Row 1448, local protocol 1093: a person's button goes down when the finger does and up when the
  * finger does. Between the two exactly one capture holds it (c->held). Every end other than the
  * person's own release lets go away from the place, so that a line that breaks presses nothing:
  * straight up, at the same x, because a slider follows the x of the pointer. The top row belongs to

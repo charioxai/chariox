@@ -13,7 +13,7 @@ import { unlockRemoteBrowserAudio } from "./remote-browser-audio.js"
 import { bindBrowserCanvasInput } from "./canvas-text-input.js"
 import { bindBrowserCanvasWheel } from "./canvas-wheel-input.js"
 import { bindPageGestures } from "./page-gestures.js"
-import { heldPressMinimumProtocolVersion } from "./held-press.js"
+import { heldInputMinimumProtocolVersion } from "./held-press.js"
 import { bindPageCursor } from "./page-cursor.js"
 import { bindPageZoom } from "./page-zoom.js"
 import { supportsBrowserChromePopups, supportsBrowserLiveResize, supportsPointerCursor } from "./mirror-policy.js"
@@ -265,7 +265,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     reconcileSize.current=()=>{const b=root.getBoundingClientRect();if(active&&b.width>0&&b.height>0)resizer?.reconcile(browserPageWantedSize(b))}
     const releaseInput=bindBrowserCanvasInput(screen,value=>runtime.current?.input(value),view.client.localDaemonProtocolVersion,true)
     const releaseCanvasWheel=bindBrowserCanvasWheel(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null)
-    const releaseGestures=bindPageGestures(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null,supportsBrowserChromePopups(view.client.localDaemonProtocolVersion),point=>{if(active)setContextMenu({clientX:point.clientX,clientY:point.clientY,editable:true,selectionText:"",canSelectAll:false})},(view.client.localDaemonProtocolVersion??0)>=heldPressMinimumProtocolVersion)
+    const releaseGestures=bindPageGestures(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null,supportsBrowserChromePopups(view.client.localDaemonProtocolVersion),point=>{if(active)setContextMenu({clientX:point.clientX,clientY:point.clientY,editable:true,selectionText:"",canSelectAll:false})},(view.client.localDaemonProtocolVersion??0)>=heldInputMinimumProtocolVersion)
     const readCursor=(x:number,y:number)=>view.client.send({KernelBrowser:{command:{op:"pointer_cursor",tab_id:view.tab.tab_id,generation:view.generation,x,y}}},{timeoutMs:1500,retryOnTimeout:false}).then(reply=>String((reply as {KernelBrowser?:{result?:{cursor?:unknown}}}).KernelBrowser?.result?.cursor??""))
     const releaseCursor=supportsPointerCursor(view.client.localDaemonProtocolVersion)?bindPageCursor(screen,readCursor,()=>runtime.current?.viewport??null):()=>{}
     const observer=new ResizeObserver(entries=>{

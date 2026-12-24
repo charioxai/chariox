@@ -9,6 +9,7 @@ import {createRegionDisplay,rebindRegion} from './kernel-browser-region-display.
 import {VisiblePageCapture,visiblePageGeometry} from './kernel-browser-visible-page.mjs';
 import {nativeRefusalReason} from './kernel-browser-native.mjs';
 import {pressAsWhole,validPress} from './kernel-browser-held-press.mjs';
+import {followStroke,strokeAsKey} from './kernel-browser-held-keys.mjs';
 import {popupActionId} from './kernel-browser-popup-evidence.mjs';
 import {observeLayout} from './kernel-browser-layout-observer.mjs';
 const refuse=()=>{throw new UserDomainRefusal('stale_reference','region_retired');};
@@ -204,6 +205,7 @@ export async function inputVisiblePage(host,stream,command,scope,signal){
  // normal page target, focus, cancellation and actor checks in host.request.
  const input=command.input;
  if(input?.kind==='press')return pressVisiblePage(host,stream,command,scope,signal);
+ if(input?.kind==='keystroke')return await followStroke(host,command,scope)??dispatchVisiblePage(host,stream,{...command,input:strokeAsKey(input)},scope,signal);
  if(!['click','drag','scroll','key','text'].includes(input?.kind))refuse();
  for(const [x,y]of input.kind==='drag'?[[input.x,input.y],[input.to_x,input.to_y]]:
   ['click','scroll'].includes(input.kind)?[[input.x,input.y]]:[])
@@ -212,7 +214,7 @@ export async function inputVisiblePage(host,stream,command,scope,signal){
  if(['click','drag'].includes(input.kind))await host.heldPress?.end('other');
  return dispatchVisiblePage(host,stream,command,scope,signal);
 }
-// Row 1448, local protocol 1089: a person's button goes down, moves and up again. Going down passes every check of a click;
+// Row 1448, local protocol 1093: a person's button goes down, moves and up again. Going down passes every check of a click;
 // what follows belongs to that press alone. An `up` for a press that something else has ended does nothing.
 async function pressVisiblePage(host,stream,command,scope,signal){
  const held=host.heldPress,input=command.input,state=()=>host.observe(host.tabState(),null,scope);

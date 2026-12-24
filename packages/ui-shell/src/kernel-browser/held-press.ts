@@ -3,8 +3,8 @@
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 
 export type PressInput = Extract<KernelBrowserInput, { kind: "press" }>
-/** Local protocol 1089: the live video takes a person's button down and up as the finger does. */
-export const heldPressMinimumProtocolVersion = 1089
+/** Local protocol 1093: the live video takes a person's button and keys down and up as the finger does. */
+export const heldInputMinimumProtocolVersion = 1093
 /** While the finger rests the kernel hears this often that the line stands; after three seconds without it, it lets go. */
 export const PRESS_HOLD_MS = 1000
 const DRAG_PX = 5

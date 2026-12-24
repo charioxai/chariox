@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { strokeAsWhole, strokeSender } from "./held-keys.js"
 import { pressSender } from "./held-press.js"
 import { browserCanvasInputState } from './canvas-text-input.js'
 import { BrowserNavigationTransition, browserChromeFocus, mirrorViewportSettled } from './page-navigation.js'
@@ -911,10 +912,24 @@ export function startBrowserPage(options: {
       const pending=target.input(value)
       if(value.phase!=='down'&&value.phase!=='up')return pending
       displayInputs.add(pending)
-      return pending.then(()=>{if(active&&sizeRecovery==='waiting'&&target===display&&value.phase==='up'){sizeRecovery='clicked';advanceProbe?.()}cadence.wake()}).finally(()=>displayInputs.delete(pending))
+      return pending.then(()=>cadence.wake()).finally(()=>displayInputs.delete(pending))
     },
     refusedUnsent:isRetiredDisplayReference,
     whole:value=>{if(active)sendDisplayInput(value)},
+    failed:error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))},
+  })
+  // Row 2099: a key goes down, repeats and goes up on one video. A way down that the kernel refused goes out whole on the next.
+  const strokes=strokeSender<{input(value:KernelBrowserInput):Promise<unknown>}>({
+    target:()=>transition?.showing?transition:display,
+    send:(target,value)=>{const pending=target.input(value);displayInputs.add(pending);return pending.then(()=>cadence.wake()).finally(()=>displayInputs.delete(pending))},
+    refusedUnsent:isRetiredDisplayReference,
+    page:target=>target===transition?undefined:(target as NonNullable<typeof display>).documentId,
+    refused:(target,input,page)=>{
+      const value=strokeAsWhole(input)
+      if(!value||!active||options.inputAllowed?.()===false)return
+      if(target===transition){options.onError(browserInputRefused("user_domain_stale_reference"));return}
+      keepRefused(target as NonNullable<typeof display>,{value,page})
+    },
     failed:error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))},
   })
   // The kernel no longer takes input on this video; it says so before the input has any effect. A picture of the next page
@@ -1082,6 +1097,14 @@ export function startBrowserPage(options: {
     },
     input(value: KernelBrowserInput) {
       if(value.kind==="press"&&value.phase!=="down"){presses.input(value);return}
+      if(value.kind==="keystroke"){
+        if(value.phase!=="down"||value.repeat){strokes.input(value);return}
+        if(active&&options.inputAllowed?.()!==false&&videoShowsDocument()&&!heldTyping.length&&!refusedInputs.length&&!(videoView&&typing.waiting)){clickLost=false;strokes.input(value);return}
+        // It waits with what was typed before it, and goes out whole.
+        const whole=strokeAsWhole(value)
+        if(!whole)return
+        value=whole
+      }
       if(!active||options.inputAllowed?.()===false)return
       const typed=value.kind==="text"||value.kind==="key"
       // The button came down on the video and up when the copy was the view again: a click on the page the video showed.
@@ -1106,6 +1129,6 @@ export function startBrowserPage(options: {
       if(value.kind==="press")presses.input(value)
       else sendDisplayInput(value)
     },
-    async close() {presses.cancel();active=false;options.canvas.removeEventListener?.("pointerdown",notePress,true);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
+    async close() {presses.cancel();strokes.cancel();active=false;options.canvas.removeEventListener?.("pointerdown",notePress,true);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
   }
 }
