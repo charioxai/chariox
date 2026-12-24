@@ -10,7 +10,10 @@ use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::config::UserCredentialVaultConfig;
-use crate::dictation::streaming::{pcm16_rms_dbfs, DEFAULT_SPEECH_THRESHOLD_DBFS, VAD_FRAME_BYTES};
+use crate::dictation::streaming::{
+    pcm16_rms_dbfs, BargeInDetector, CALL_MIN_UTTERANCE_SPEECH_FRAMES,
+    DEFAULT_SPEECH_THRESHOLD_DBFS, VAD_FRAME_BYTES,
+};
 use crate::error::DaemonError;
 use crate::local::CallVoiceStage;
 use crate::voice_capabilities::duplex::{AgentToolInvoker, BoxFuture, DuplexGuidance};
@@ -524,6 +527,8 @@ pub async fn run_live_voice(
     // The voice owns the turn: the agent's guidance never cuts off a reply or adds a second answer to one caller turn.
     let mut held: Option<String> = None;
     let mut caller_voiced_at: Option<Instant> = None;
+    // The phone's own ear for words: it follows the noise of the line.
+    let mut caller_voice = BargeInDetector::for_phone_call();
     // The service's own view: the caller's turn is open from its speech start until it ends the turn or answers.
     let mut caller_turn_open = false;
     let mut line_quiet_since = Instant::now();
@@ -548,17 +553,22 @@ pub async fn run_live_voice(
                 let Some(frame) = frame else { break None };
                 let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
                 conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
+                // Not every service stops a finished reply when the caller speaks again, so it is over here: an unmute
+                // from now on must not play the answer to what they said before.
+                caller_voice.feed_pcm(&frame);
+                if reply.outdated_by_the_caller(
+                    caller_voice.voiced_frame(),
+                    response_active,
+                    conversation.is_muted(),
+                ) {
+                    outbound.truncate(reply.earlier);
+                    if let Some(resampler) = downlink_resampler.as_mut() {
+                        resampler.reset();
+                    }
+                    outbound_hpf.reset();
+                }
                 if voiced {
                     caller_voiced_at = Some(Instant::now());
-                    // Not every service stops a finished reply when the caller speaks again, so it is over here: an
-                    // unmute from now on must not play the answer to what they said before.
-                    if reply.outdated_by_the_caller(response_active, conversation.is_muted()) {
-                        outbound.truncate(reply.earlier);
-                        if let Some(resampler) = downlink_resampler.as_mut() {
-                            resampler.reset();
-                        }
-                        outbound_hpf.reset();
-                    }
                     // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
                     // folded in: the voice says it on its own turn once the caller stops, before the call ends.
                     if let Some(text) = held.take_if(|_| !conversation.farewell_queued()) {
@@ -842,29 +852,41 @@ struct ReplyProgress {
     waited: bool,
     /// The caller spoke before anybody heard it.
     dropped: bool,
-    /// The caller's voice since it was finished and waits, in 20 ms frames.
+    /// The stretch of the caller's voice while it is finished and waits, in 20 ms frames.
     caller_voiced: usize,
+    /// The pause since the last of them, in 20 ms frames.
+    caller_quiet: usize,
     /// Its words, for the transcript once it begins.
     words: Vec<String>,
 }
 
-/// From here on the caller's voice is words and not a noise on the line (200 ms).
-const CALLER_SPOKE_FRAMES: usize = 10;
+/// A longer pause than between two syllables ends a stretch of the caller's voice (100 ms): coughs and street noise far
+/// apart never add up to words.
+const CALLER_PAUSE_FRAMES: usize = 5;
 
 impl ReplyProgress {
     fn waits(&self, muted: bool) -> bool {
         muted && !self.begun && self.earlier == 0
     }
 
-    /// Another frame of the caller's voice. Whether it makes a finished reply that a mute holds the answer to old words:
-    /// then only what still plays of the reply before it stays, and its words are gone. A reply that is still coming
-    /// is the service's to stop.
-    fn outdated_by_the_caller(&mut self, still_coming: bool, muted: bool) -> bool {
+    /// Another frame from the caller, with their voice or without. Whether it makes a finished reply that a mute holds the
+    /// answer to old words: then only what still plays of the reply before it stays, and its words are gone. Nothing
+    /// makes up for a reply dropped by mistake, so it takes one stretch of voice as long as the phone's own voice
+    /// needs for an utterance. A reply that is still coming is the service's to stop.
+    fn outdated_by_the_caller(&mut self, voiced: bool, still_coming: bool, muted: bool) -> bool {
         if !muted || still_coming || self.begun || self.dropped {
             return false;
         }
+        if !voiced {
+            self.caller_quiet += 1;
+            if self.caller_quiet > CALLER_PAUSE_FRAMES {
+                self.caller_voiced = 0;
+            }
+            return false;
+        }
+        self.caller_quiet = 0;
         self.caller_voiced += 1;
-        self.dropped = self.caller_voiced >= CALLER_SPOKE_FRAMES;
+        self.dropped = self.caller_voiced >= CALL_MIN_UTTERANCE_SPEECH_FRAMES;
         if self.dropped {
             self.words.clear();
         }
