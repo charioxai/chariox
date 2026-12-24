@@ -117,8 +117,13 @@ ${contactAvatarStyles}
   grid-column: 2; width: calc(68 * var(--px)); height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding: 0;
   display: grid; place-items: center; border-radius: 50%; corner-shape: round;
 }
-.terminal-os .phone-conversation-actions .icon-phone {
-  transform: rotate(135deg); width: calc(30 * var(--px)); height: calc(30 * var(--px));
+.terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true] .icon-phone {
+  transform: rotate(135deg); width: calc(19 * var(--px)); height: calc(19 * var(--px));
+}
+@media (max-width: 700px) {
+  .terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true] .icon-phone {
+    width: calc(28 * var(--px)); height: calc(28 * var(--px));
+  }
 }
 .terminal-os ${callSurface} .phone-conversation-actions > button.button-secondary,
 .terminal-os ${callSurface} .phone-conversation-actions > button.button-inverted {

@@ -217,7 +217,6 @@ export const PhoneInCall = memo(function PhoneInCall({
               disabled={busy}
               onClick={onAnswer}
             >
-              <Icon name="phone" />
               <span>Answer</span>
             </button>
           </>

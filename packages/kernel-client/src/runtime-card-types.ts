@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Generated from docs/runtime-card-types.json; edit the authoritative list, not this file.
 export const runtimeCardTypes: Readonly<Record<string, string>> = Object.freeze({
   "vault_secret_request": "person action or answer",

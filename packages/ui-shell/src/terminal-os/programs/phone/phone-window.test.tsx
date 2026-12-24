@@ -1824,3 +1824,64 @@ test("Row 2259: Phone window Hang up works at once, once, when speaker, mute, ha
     }
   }
 })
+
+test("Row 2259: hanging Mute/Speaker does not wedge keypad or next call after Hang up, and late Take over cannot resurrect ended call", async t => {
+  const store = createDataStore({ principal: "person", persistence: null })
+  const call1: CallSnapshot = {
+    call_id: "call-2259-next-1",
+    direction: "inbound",
+    number: "+15550101",
+    contact_name: "Ada Example",
+    state: "active",
+    handler: { kind: "person" },
+    voice_mode: "none",
+    muted: false,
+    speaker: false,
+    started_at_ms: 10_000,
+    answered_at_ms: 12_000,
+    missed: false,
+  }
+  store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: true, open_calls: [call1], missed_count: 0 })
+  const client = new FakePhoneClient()
+  client.openCalls = [call1]
+  let resolveSpeaker1: ((v: PhoneActionOutcome) => void) | null = null
+  client.setAudioRoute = async (_callId, _m, _s) => await new Promise<PhoneActionOutcome>(resolve => { resolveSpeaker1 = resolve })
+
+  const { host } = await mountPhone(t, client, 52_000, store)
+  // Hang speaker on call-1, then hang up call-1.
+  await act(async () => { host.querySelector<HTMLButtonElement>("[data-action='phone-speaker']")!.click() })
+  assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-speaker']")?.getAttribute("aria-busy"), "true")
+  await act(async () => { host.querySelector<HTMLButtonElement>("[data-action='phone-hangup']")!.click() })
+  await settle()
+  assert.equal(Boolean(host.querySelector("[data-phone-incall]")), false, "call-1 ended")
+
+  // Keypad must be immediately usable (not stuck busy / 'Calling…') while call-1's speaker request still hangs.
+  await act(async () => { host.querySelector<HTMLButtonElement>("[data-dial-key='5']")!.click() })
+  const dialBtn = host.querySelector<HTMLButtonElement>("[data-action='phone-place-call']")!
+  assert.equal(dialBtn.disabled, false, "keypad Call button is enabled after Hang up even while prior call's speaker still hangs")
+
+  // A subsequent call-2 must not inherit busy or aria-busy from call-1.
+  const call2: CallSnapshot = { ...call1, call_id: "call-2259-next-2", handler: { kind: "agent", instruction: "Take message" } }
+  client.openCalls = [call2]
+  await act(async () => {
+    store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: true, open_calls: [call2], missed_count: 0 })
+  })
+  await settle()
+  assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-speaker']")?.disabled, false, "call-2 speaker is enabled")
+  assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-speaker']")?.getAttribute("aria-busy"), null, "call-2 speaker does not inherit aria-busy from call-1")
+
+  // Click Take over while takeOver hangs, then Hang up -> late takeOver resolution must not resurrect call-2.
+  let resolveTakeOver: ((v: PhoneActionOutcome) => void) | null = null
+  client.takeOver = async () => await new Promise<PhoneActionOutcome>(resolve => { resolveTakeOver = resolve })
+  await act(async () => { host.querySelector<HTMLButtonElement>("[data-action='phone-take-over']")!.click() })
+  assert.ok(resolveTakeOver, "takeOver is in flight")
+  await act(async () => { host.querySelector<HTMLButtonElement>("[data-action='phone-hangup']")!.click() })
+  await settle()
+  assert.equal(Boolean(host.querySelector("[data-phone-incall='call-2259-next-2']")), false, "call-2 ended while takeOver hung")
+  await act(async () => {
+    resolveTakeOver!({ kind: "call", detail: { call: { ...call2, handler: { kind: "person" }, audio_owner: { kind: "remote", stream_id: "s-stale" } }, lines: [], next_seq: 0 } })
+  })
+  await settle()
+  assert.equal(Boolean(host.querySelector("[data-phone-incall='call-2259-next-2']")), false, "late takeOver reply must not resurrect ended call-2")
+  assert.ok(resolveSpeaker1 !== null)
+})

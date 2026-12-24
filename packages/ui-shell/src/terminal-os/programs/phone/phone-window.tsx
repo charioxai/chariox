@@ -24,7 +24,7 @@ import {
   missedCallsCount,
 } from "@chariox/terminal-domain/phone"
 import { readDefaultInputMuted, unmuteDefaultInput } from "@chariox/terminal-domain/device"
-import { useAction } from "../../data/use-action.js"
+import { useAction, useKeyedAction } from "../../data/use-action.js"
 import { useRecentCallDetail } from "../../data/use-call-transcript.js"
 import { useContactsData, type ContactsDataState } from "../../data/use-contacts-client.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
@@ -211,7 +211,9 @@ export const PhoneWindow = memo(function PhoneWindow({
   const showActionError = (message: string) => setActionError(current => ({ message, nonce: (current?.nonce ?? 0) + 1 }))
   const [sourceMicMuted, setSourceMicMuted] = useState(false)
   const [unmutingMic, setUnmutingMic] = useState(false)
-  const [waitingAudio, setWaitingAudio] = useState<"mute" | "speaker" | null>(null)
+  const [waitingAudio, setWaitingAudio] = useState<{ readonly callId: string; readonly control: "mute" | "speaker" } | null>(null)
+  const [pendingCallIds, setPendingCallIds] = useState<readonly string[]>([])
+  const [hangingUpCallIds, setHangingUpCallIds] = useState<readonly string[]>([])
   const [clockMs, setClockMs] = useState(now)
 
   useEffect(() => {
@@ -319,11 +321,36 @@ export const PhoneWindow = memo(function PhoneWindow({
       throw err
     }
   }
-  const callAction = useAction("phone.action", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
-  const hangupAction = useAction("phone.hangup", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
+  const placeAction = useAction("phone.place", (action: () => Promise<PhoneActionOutcome>) => perform(action))
+  const callAction = useKeyedAction(
+    "phone.action",
+    (callId: string, _action: () => Promise<PhoneActionOutcome>) => callId,
+    async (callId: string, action: () => Promise<PhoneActionOutcome>) => {
+      setPendingCallIds(current => current.includes(callId) ? current : [...current, callId])
+      try {
+        await perform(action, () => shownCallRef.current === callId)
+      } finally {
+        setPendingCallIds(current => current.filter(id => id !== callId))
+      }
+    },
+  )
+  const hangupAction = useKeyedAction(
+    "phone.hangup",
+    (callId: string, _action: () => Promise<PhoneActionOutcome>) => callId,
+    async (callId: string, action: () => Promise<PhoneActionOutcome>) => {
+      setHangingUpCallIds(current => current.includes(callId) ? current : [...current, callId])
+      try {
+        await perform(action, () => shownCallRef.current === callId)
+      } finally {
+        setHangingUpCallIds(current => current.filter(id => id !== callId))
+      }
+    },
+  )
   const handOverAction = useHandOver(activeCall?.call_id ?? null, perform)
-  const busy = callAction.busy
-  const runAction = (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => callAction.run(action, stillShown)
+  const callBusy = activeCallId !== null && pendingCallIds.includes(activeCallId)
+  const hangingUp = activeCallId !== null && hangingUpCallIds.includes(activeCallId)
+  const dialBusy = placeAction.busy
+  const runCallAction = (callId: string, action: () => Promise<PhoneActionOutcome>) => callAction.run(callId, action)
   // A modem can accept the request and fail later. Only explain the attempt made from this window.
   const ended = attempt && client === attempt.client && !activeCall
     ? history.find(item => item.call_id === attempt.id)
@@ -375,9 +402,9 @@ export const PhoneWindow = memo(function PhoneWindow({
   }, [attempt, client, activeCallId, activeCall?.state, ended])
 
   const handleCall = (number: string) => {
-    if (!client || busy) return
+    if (!client || dialBusy) return
     const kernelId = client.kernelId
-    void runAction(async () => {
+    void placeAction.run(async () => {
       setAttempt(null)
       const outcome = await client.place(number, { kind: "person" })
       const call = outcome.detail.call
@@ -392,12 +419,16 @@ export const PhoneWindow = memo(function PhoneWindow({
   }
 
   const runClaimedAction = (callId: string, action: () => Promise<PhoneActionOutcome>) => {
-    if (!client || busy) return
+    if (!client || pendingCallIds.includes(callId)) return
     const kernelId = client.kernelId
     onClaimRemoteCall?.({ kernelId, callId })
-    void runAction(async () => {
+    void runCallAction(callId, async () => {
       try {
         const outcome = await action()
+        if (shownCallRef.current !== callId) {
+          onReleaseRemoteCall?.(kernelId, callId)
+          return outcome
+        }
         const call = outcome.detail.call
         if (call.audio_owner?.kind === "remote") {
           onClaimRemoteCall?.({ kernelId, callId: call.call_id, streamId: call.audio_owner.stream_id })
@@ -502,15 +533,15 @@ export const PhoneWindow = memo(function PhoneWindow({
             photo={activeContact && effectiveContactsData.contacts.find(c => c.id === activeContact.id)?.photo_data_url}
             lines={transcript}
             nowMs={clockMs}
-            busy={busy}
-            hangingUp={hangupAction.busy}
-            waitingAudio={waitingAudio}
+            busy={callBusy}
+            hangingUp={hangingUp}
+            waitingAudio={waitingAudio?.callId === activeCall.call_id ? waitingAudio.control : null}
             actionError={actionError?.message ?? null}
             onClearError={() => setActionError(null)}
             onToggleMute={() => {
               const callId = activeCall.call_id
-              void runAction(async () => {
-                setWaitingAudio("mute")
+              void runCallAction(callId, async () => {
+                setWaitingAudio({ callId, control: "mute" })
                 try {
                   return await client.setAudioRoute(callId, !activeCall.muted, activeCall.speaker)
                 } catch (err) {
@@ -519,14 +550,14 @@ export const PhoneWindow = memo(function PhoneWindow({
                   const actual = fresh?.open_calls.find(call => call.call_id === callId) ?? activeCall
                   throw new Error(audioRouteFailureMessage(err, "mute", actual))
                 } finally {
-                  setWaitingAudio(current => current === "mute" ? null : current)
+                  setWaitingAudio(current => current?.callId === callId && current.control === "mute" ? null : current)
                 }
-              }, () => shownCallRef.current === callId)
+              })
             }}
             onToggleSpeaker={() => {
               const callId = activeCall.call_id
-              void runAction(async () => {
-                setWaitingAudio("speaker")
+              void runCallAction(callId, async () => {
+                setWaitingAudio({ callId, control: "speaker" })
                 try {
                   return await client.setAudioRoute(callId, activeCall.muted, !activeCall.speaker)
                 } catch (err) {
@@ -535,19 +566,19 @@ export const PhoneWindow = memo(function PhoneWindow({
                   const actual = fresh?.open_calls.find(call => call.call_id === callId) ?? activeCall
                   throw new Error(audioRouteFailureMessage(err, "speaker", actual))
                 } finally {
-                  setWaitingAudio(current => current === "speaker" ? null : current)
+                  setWaitingAudio(current => current?.callId === callId && current.control === "speaker" ? null : current)
                 }
-              }, () => shownCallRef.current === callId)
+              })
             }}
             onSendDtmf={tone => {
               const callId = activeCall.call_id
-              void runAction(() => client.sendDtmf(callId, tone), () => shownCallRef.current === callId)
+              void runCallAction(callId, () => client.sendDtmf(callId, tone))
             }}
             onAnswer={() => runClaimedAction(activeCall.call_id, () => client.answer(activeCall.call_id, { kind: "person" }))}
             onDecline={() => {
               const callId = activeCall.call_id
               const kernelId = client.kernelId
-              void runAction(async () => {
+              void runCallAction(callId, async () => {
                 try {
                   const outcome = await client.decline(callId)
                   if (outcome.detail.call.state === "ended") onReleaseRemoteCall?.(kernelId, callId)
@@ -556,12 +587,12 @@ export const PhoneWindow = memo(function PhoneWindow({
                   if (isCallMovedOn(err)) onReleaseRemoteCall?.(kernelId, callId)
                   throw err
                 }
-              }, () => shownCallRef.current === callId)
+              })
             }}
             onHangup={() => {
               const callId = activeCall.call_id
               const kernelId = client.kernelId
-              void hangupAction.run(async () => {
+              void hangupAction.run(callId, async () => {
                 try {
                   const outcome = await client.hangup(callId)
                   if (outcome.detail.call.state === "ended") onReleaseRemoteCall?.(kernelId, callId)
@@ -570,7 +601,7 @@ export const PhoneWindow = memo(function PhoneWindow({
                   if (isCallMovedOn(err)) onReleaseRemoteCall?.(kernelId, callId)
                   throw err
                 }
-              }, () => shownCallRef.current === callId)
+              })
             }}
             onTakeOver={() => runClaimedAction(activeCall.call_id, () => client.takeOver(activeCall.call_id))}
             kernelId={client.kernelId}
@@ -592,7 +623,7 @@ export const PhoneWindow = memo(function PhoneWindow({
           <PhoneDialpad
             value={dial.digits}
             contacts={lookupContacts}
-            busy={busy}
+            busy={dialBusy}
             onChange={digits => { setDial({ digits }); setAttempt(null) }}
             onCall={handleCall}
           />
@@ -612,7 +643,7 @@ export const PhoneWindow = memo(function PhoneWindow({
             history={history}
             contacts={lookupContacts}
             filter={recentsFilter}
-            busy={busy}
+            busy={dialBusy}
             onInfo={entry => { setRecent(entry); setViewingRecentContact(false) }}
             nowMs={now()}
             onFilterChange={setRecentsFilter}
@@ -628,7 +659,7 @@ export const PhoneWindow = memo(function PhoneWindow({
             onSearchOpenChange={setContactSearchOpen}
             onCall={handleCall}
             onMessage={openMessages && client ? number => openMessages(client.kernelId, undefined, number) : undefined}
-            externalBusy={busy}
+            externalBusy={dialBusy}
           />
         )}
       </div>

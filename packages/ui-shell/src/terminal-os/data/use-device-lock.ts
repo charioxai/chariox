@@ -22,7 +22,7 @@ import { createKernelPhoneClient } from "@chariox/terminal-domain/phone"
 import { loadDeviceLockKernel, saveDeviceLockKernel } from "@chariox/terminal-os-model"
 import { reportUiError } from "../ui-error.js"
 import { useDataStore } from "./data-context.js"
-import { useAction } from "./use-action.js"
+import { useAction, useKeyedAction } from "./use-action.js"
 import { useHolders, useOptionalResource, useResource } from "./use-resource.js"
 import { lockFeedParams } from "./use-lock-enforcement.js"
 
@@ -269,6 +269,10 @@ export function useLockEmergencyCall(
   }, [placedCall, liveOpenCall, seenOnFeed, feedData])
 
   const activeCall = liveOpenCall ?? placedCall
+  const activeCallId = activeCall?.call_id ?? null
+  const activeCallIdRef = useRef<string | null>(activeCallId)
+  activeCallIdRef.current = activeCallId
+  const [audioPendingCallIds, setAudioPendingCallIds] = useState<readonly string[]>([])
   const effectiveMuted = liveOpenCall ? liveOpenCall.muted : muted
   const effectiveSpeaker = liveOpenCall ? liveOpenCall.speaker : speaker
 
@@ -311,22 +315,33 @@ export function useLockEmergencyCall(
     }
   })
 
-  const audioAction = useAction("device.lock.emergency.audio", async (params: { readonly callId: string; readonly muted: boolean; readonly speaker: boolean }) => {
-    setError(null)
-    try {
-      const updated = await client.setAudioRoute(params.callId, params.muted, params.speaker)
-      setMuted(updated.detail.call.muted)
-      setSpeaker(updated.detail.call.speaker)
-    } catch (err) {
-      setError(deviceLockRefusal(err).message || "Could not update call audio.")
-    }
-  })
+  const audioAction = useKeyedAction(
+    "device.lock.emergency.audio",
+    (params: { readonly callId: string; readonly muted: boolean; readonly speaker: boolean }) => params.callId,
+    async (params: { readonly callId: string; readonly muted: boolean; readonly speaker: boolean }) => {
+      setAudioPendingCallIds(current => current.includes(params.callId) ? current : [...current, params.callId])
+      setError(null)
+      try {
+        const updated = await client.setAudioRoute(params.callId, params.muted, params.speaker)
+        if (activeCallIdRef.current !== params.callId) return
+        setMuted(updated.detail.call.muted)
+        setSpeaker(updated.detail.call.speaker)
+      } catch (err) {
+        if (activeCallIdRef.current !== params.callId) return
+        setError(deviceLockRefusal(err).message || "Could not update call audio.")
+      } finally {
+        setAudioPendingCallIds(current => current.filter(id => id !== params.callId))
+      }
+    },
+  )
+
+  const audioBusy = activeCallId !== null && audioPendingCallIds.includes(activeCallId)
 
   return {
     activeCall,
     placing: placeAction.busy,
     hangingUp: hangupAction.busy,
-    busy: placeAction.busy || hangupAction.busy || audioAction.busy,
+    busy: placeAction.busy || hangupAction.busy || audioBusy,
     error,
     muted: effectiveMuted,
     speaker: effectiveSpeaker,

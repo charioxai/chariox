@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Generated from docs/runtime-card-types.json; edit the authoritative list, not this file.
 export const runtimeCardCopy = Object.freeze({
   "vault_secret_request": Object.freeze({"wifi_title":"Join {ssid}?","wifi_message":"Enter the Wi-Fi password for {ssid}. Your Vault saves it for this network."}),
