@@ -107,7 +107,7 @@ export const SettingsKernelInventory = memo(function SettingsKernelInventory({ k
   const row = (kernel: OutlineKernel) => {
     const status = kernelManagementStatus(kernel)
     return <div key={kernel.id} className="settings-kernel settings-kernel-management-row" data-settings-kernel={kernel.id}>
-      <KernelStatus name={kernel.name} connectivity={status.indicator} />
+      <KernelStatus name={kernel.name} connectivity={status.indicator} kernelId={kernel.id} />
       <span className="kernel-choice-name">
         <span>{kernel.name}</span>
         <SettingsKernelLastSeen kernel={kernel} now={now} />

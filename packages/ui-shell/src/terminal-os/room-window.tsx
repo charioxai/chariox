@@ -887,7 +887,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
                 <span className="room-footer-field" data-room-project><Icon name="folder" />{projectName === null ? <span className="room-footer-value agent-inline-pending" aria-hidden="true">Project name</span> : <span className="room-footer-value">{projectName}</span>}</span>
                 <span className="room-footer-field" data-room-name><Icon name="room" /><span className="room-footer-value">{state.title}</span></span>
                 <span className="room-footer-field" data-room-kernel={kernelId}>
-                  <KernelStatus connectivity={connectivity} name={creating?.machine ? (creating.machine.name || "New machine") : (kernel?.name ?? kernelId)} />
+                  <KernelStatus connectivity={connectivity} name={creating?.machine ? (creating.machine.name || "New machine") : (kernel?.name ?? kernelId)} kernelId={kernelId} />
                   <span className="room-footer-value">{creating?.machine ? (creating.machine.name || "New machine") : (kernel?.name ?? kernelId)}</span>
                 </span>
               </div>

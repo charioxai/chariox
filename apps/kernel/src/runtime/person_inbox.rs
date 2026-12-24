@@ -535,11 +535,7 @@ impl OwnedInbox {
             }
         }
         state.app_rules.extend(authority_app_rules);
-        if let Some((notice, snoozed)) = runtime_state.saving_stopped_notice(&account_owner, now_ms)
-        {
-            if let Some(until) = snoozed {
-                state.snoozes.insert(notice.card_id.clone(), until);
-            }
+        if let Some(notice) = runtime_state.saving_stopped_notice(&account_owner) {
             state.notices.push(notice);
         }
         if cleared_stale {

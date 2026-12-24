@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useMemo, useRef, useSyncExternalStore } from "react"
 import { connectivityLabel, defaultKernel, kernelConnectivity, kernelEntrySupportsServiceTier, kernelIsListed, listedKernelIds, shownKernelIds, type KernelConnectivity, type KernelId, type KernelsState, type OutlineKernel, type Store } from "@chariox/terminal-domain"
-import { useContext } from "react"
+import { createContext, useContext } from "react"
 import { LocalDeviceKernelContext } from "./use-dictation.js"
 
 /** Plain-words phone connectivity status for transient reconnect and persistent offline states. */
@@ -59,6 +59,9 @@ export function useKernelRoster(store: Pick<Store<KernelsState>, "get" | "subscr
   return useMemo(() => { void sig; return store.get() }, [store, sig])
 }
 
+/** The machines that can no longer save (row 2135), from their own notice: they are connected and not well, so their dot is not the green one. */
+export const NotSavingContext = createContext<ReadonlySet<string>>(new Set())
+
 const noSubscription = () => () => {}
 
 /** One kernel's connection, or null without one; draws again only when that connection changes. */
@@ -112,15 +115,16 @@ export const PhoneConnectivityPill = memo(function PhoneConnectivityPill({ selec
  * an unconfirmed or still-connecting machine is grey (checking), never green, until connected. A machine certainly lost or
  * too old to open is red only in the Machines window, where it can be removed or updated; every other surface draws it settled grey. `busy` is for a thing in progress that is not a machine link (a machine starting, a copy running).
  */
-export const KernelStatus = memo(function KernelStatus({ connectivity, name, busy = false }: { readonly connectivity: KernelConnectivity | null; readonly name?: string; readonly busy?: boolean }) {
+export const KernelStatus = memo(function KernelStatus({ connectivity, name, busy = false, kernelId }: { readonly kernelId?: string; readonly connectivity: KernelConnectivity | null; readonly name?: string; readonly busy?: boolean }) {
   const status = connectivity ?? { state: "unknown" as const }
   const waiting = busy || status.state === "reconnecting"
   const steady = status.state === "connected"
+  const notSaving = useContext(NotSavingContext).has(kernelId ?? "") && steady && !busy
   // Remembered or still opening: neither green nor red, and no spinner flash.
   const checking = status.state === "unknown" || status.state === "connecting"
   // A Cloud sign-in that ended is not a lost machine: its dot is the idle one, not the red one.
-  const style = busy ? "connecting" : status.state === "reconnecting" ? "reconnecting" : checking ? "checking" : steady ? "reachable" : status.state === "access-expired" && status.issuer === "cloud" ? "signed-out" : "unreachable"
-  const label = steady ? "reachable" : connectivityLabel(status)
+  const style = notSaving ? "waiting" : busy ? "connecting" : status.state === "reconnecting" ? "reconnecting" : checking ? "checking" : steady ? "reachable" : status.state === "access-expired" && status.issuer === "cloud" ? "signed-out" : "unreachable"
+  const label = notSaving ? "can no longer save" : steady ? "reachable" : connectivityLabel(status)
   return <span className={`kernel-status-dot ${style}`} data-kernel-status={status.state} role="img" aria-label={name ? `Machine ${name} ${label}` : label}>
     {waiting ? <svg viewBox="0 0 16 16" aria-hidden="true">{Array.from({ length: 8 }, (_, index) => <line key={index} x1="8" y1="1" x2="8" y2="4" transform={`rotate(${index * 45} 8 8)`} />)}</svg> : null}
   </span>
@@ -130,7 +134,7 @@ export const KernelStatus = memo(function KernelStatus({ connectivity, name, bus
 export const KernelStatusOf = memo(function KernelStatusOf({ kernels, id, name }: { readonly kernels: { readonly byId: Readonly<Record<string, { readonly connectivity: KernelConnectivity; readonly machinePresence?: KernelsState["byId"][string]["machinePresence"]; readonly link?: KernelsState["byId"][string]["link"]; readonly failedAttempts?: number } | undefined>> }; readonly id: string; readonly name?: string }) {
   const item = kernels.byId[id]
   const connectivity = item ? (item.machinePresence !== undefined ? kernelConnectivity({ connectivity: item.connectivity, machinePresence: item.machinePresence, link: item.link, failedAttempts: item.failedAttempts }) : item.connectivity) : null
-  return <KernelStatus connectivity={connectivity} name={name} />
+  return <KernelStatus connectivity={connectivity} name={name} kernelId={id} />
 })
 
 /** Primitive signature for KernelConnectivity so stores ignore healthy heartbeat churn that leaves connectivity unchanged. */
@@ -193,11 +197,11 @@ export const LiveKernelStatus = memo(function LiveKernelStatus({ kernelsStore, i
     cached.current = { sig, value }
     return value
   })
-  return <KernelStatus connectivity={connectivity} name={name} />
+  return <KernelStatus connectivity={connectivity} name={name} kernelId={id} />
 })
 
 /** The indicator with its words, for a row that names the kernel's state; a kernel that needs an update also says how to update it. */
-export const KernelStatusLine = memo(function KernelStatusLine({ source, name, updateAdvice = "Update Chariox on that machine and restart it.", detail }: { readonly source: { readonly connectivity?: KernelConnectivity | null }; readonly name?: string; readonly updateAdvice?: string; /** Words that stay readable on hover beside the status, such as the relay's own error. */ readonly detail?: string | null }) {
+export const KernelStatusLine = memo(function KernelStatusLine({ source, name, kernelId, updateAdvice = "Update Chariox on that machine and restart it.", detail }: { readonly source: { readonly connectivity?: KernelConnectivity | null }; readonly name?: string; readonly kernelId?: string; readonly updateAdvice?: string; /** Words that stay readable on hover beside the status, such as the relay's own error. */ readonly detail?: string | null }) {
   if (!source.connectivity) return null
-  return <span className="machines-status" data-tooltip={detail ?? undefined} data-tooltip-placement={detail ? "bottom" : undefined}><KernelStatus connectivity={source.connectivity} name={name} /><span>{connectivityLabel(source.connectivity)}{source.connectivity.state === "needs-update" && <span className="machines-step"> · {updateAdvice}</span>}</span></span>
+  return <span className="machines-status" data-tooltip={detail ?? undefined} data-tooltip-placement={detail ? "bottom" : undefined}><KernelStatus connectivity={source.connectivity} name={name} kernelId={kernelId} /><span>{connectivityLabel(source.connectivity)}{source.connectivity.state === "needs-update" && <span className="machines-step"> · {updateAdvice}</span>}</span></span>
 })

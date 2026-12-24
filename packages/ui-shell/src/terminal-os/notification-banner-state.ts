@@ -5,7 +5,7 @@
 // without touching the center, and hides everywhere when answered/withdrawn/handled.
 import type { PersonInboxCard } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
-import type { InboxEntry } from "./data/use-person-inbox.js"
+import { isSavingStopped, type InboxEntry } from "./data/use-person-inbox.js"
 
 export const BANNER_AUTO_HIDE_MS = 6_000
 
@@ -307,7 +307,7 @@ export function bannerContent(entry: InboxEntry, options?: { readonly locked?: b
 
 /**
  * Pure per-terminal banner queue reconciliation:
- * - Baselines cards present in each kernel's first loaded snapshot (no reload storm).
+ * - Baselines cards present in each kernel's first loaded snapshot (no reload storm), except the one of a machine that can no longer save.
  * - Enqueues each genuinely new arrival of a banner-worthy card once per terminal (`seenArrivals`, `arrivalOf`).
  * - Drops any queued banner whose card left the Inbox (answered/withdrawn/handled on any client).
  * - Suppresses banners during Do Not Disturb (this device's, or the card's machine's) without replaying them later.
@@ -356,7 +356,8 @@ export function reconcileBannerQueue(
 
   if (newlyBaselined.size > 0) {
     for (const entry of entries) {
-      if (newlyBaselined.has(entry.kernel.id) && !seenArrival(entry, seenArrivals)) {
+      // A machine that can no longer save says so also to a page that is opened later.
+      if (newlyBaselined.has(entry.kernel.id) && !seenArrival(entry, seenArrivals) && !isSavingStopped(entry)) {
         markSeen(entry)
         changed = true
       }

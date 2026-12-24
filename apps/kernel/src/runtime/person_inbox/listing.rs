@@ -93,6 +93,10 @@ fn waits_for_person(card: &PersonInboxCard) -> bool {
 fn section(card: &PersonInboxCard) -> InboxSection {
     match &card.body {
         PersonInboxCardBody::NeedsYou { .. } => InboxSection::NeedsYou,
+        // A machine that can no longer save needs the person before anything else.
+        PersonInboxCardBody::Notice(_) if super::saving_stopped::is_card(&card.card_id) => {
+            InboxSection::NeedsYou
+        }
         PersonInboxCardBody::Notice(notice)
             if notice.origin == PersonInboxNoticeOrigin::Kernel
                 && matches!(

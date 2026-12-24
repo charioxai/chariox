@@ -79,17 +79,20 @@ async fn a_kernel_that_stopped_saving_says_so_once_for_the_machine() {
     assert_eq!(shown.origin, PersonInboxNoticeOrigin::Kernel);
     assert!(!shown.read);
 
-    let after = change(&card.card_id, InboxCardChange::Read { read: true });
-    assert!(notice(&after[0]).read);
-    assert_eq!(after[0].delivery, PersonInboxDelivery::CenterOnly);
     let until = crate::session::unix_epoch_ms() + 60_000;
-    let after = change(
-        &card.card_id,
+    for press in [
+        InboxCardChange::Read { read: true },
         InboxCardChange::Snooze {
             until_ms: Some(until),
         },
-    );
-    assert_eq!(after[0].snoozed_until_ms, Some(until));
-    assert!(change(&card.card_id, InboxCardChange::Dismiss {}).is_empty());
-    assert!(read().is_empty(), "a dismissed card stays away");
+        InboxCardChange::Dismiss {},
+    ] {
+        let after = change(&card.card_id, press);
+        assert_eq!(after.len(), 1, "it stands while the state lasts");
+        assert!(!notice(&after[0]).read);
+        assert_eq!(after[0].snoozed_until_ms, None);
+        assert_eq!(after[0].delivery, PersonInboxDelivery::BannerAndSound);
+    }
+    let after = change(&card.card_id, InboxCardChange::Seen {});
+    assert!(notice(&after[0]).seen_at_ms.is_some());
 }

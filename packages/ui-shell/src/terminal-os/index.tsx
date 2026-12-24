@@ -98,7 +98,7 @@ import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { Clock } from "./calendar-clock.js"
 import { SystemBar } from "./system-bar.js"
 import { locateAudibleSources, muteAudibleSources, useAudibleBrowserTabs, type LocatedAudibleSource } from "./browser-audio.js"
-import { sameOutlineKernelChoices } from "./kernel-status.js"
+import { NotSavingContext, sameOutlineKernelChoices } from "./kernel-status.js"
 import { MachineChip, machineChipFocusedRoom, machineChipInSettings, type MachineChipFocusedRoom } from "./machine-chip.js"
 import { AgentPresenceLayer, AgentPresencePill } from "./ui-actions/agent-presence-chunk.js"
 import { CameraInUsePill } from "./camera-indicator.js"
@@ -139,7 +139,7 @@ import { useAppViews } from "./programs/app-views.js"
 import { installedAppDockId, useMachineApps, type MachineAppEntry } from "./machine-apps.js"
 import { SelectedMachineContext, useSelectedMachine, useSelectedMachineState } from "./selected-machine.js"
 import type { UninstallAppTarget, WatchReinstall } from "./uninstall-app-confirm.js"
-import { useInboxCardState, usePersonInboxWithLoaded, waitingCount, type InboxEntry } from "./data/use-person-inbox.js"
+import { isSavingStopped, useInboxCardState, usePersonInboxWithLoaded, waitingCount, type InboxEntry } from "./data/use-person-inbox.js"
 import { useNotificationBanners } from "./use-notification-banners.js"
 import { useComponentUpdates } from "./data/use-component-updates.js"
 import { StoreAvailable, useReachableStores } from "./data/use-store-availability.js"
@@ -325,6 +325,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   }, [change, selectedUpdateKernel])
   const settingsUpdateBadgeCount = componentUpdates.countForKernel(selectedUpdateKernel)
   const notificationsBadgeCount = waitingCount(inbox)
+  const notSavingKey = inbox.filter(isSavingStopped).map(entry => entry.kernel.id).sort().join("\n")
+  const notSaving = useMemo<ReadonlySet<string>>(() => new Set(notSavingKey ? notSavingKey.split("\n") : []), [notSavingKey])
   const badges = useMemo(() => ({ notifications: notificationsBadgeCount, settings: settingsUpdateBadgeCount, messages: messagesUnread }), [notificationsBadgeCount, settingsUpdateBadgeCount, messagesUnread])
   const dismissNotice = useCallback((entry: InboxEntry) => inboxCardState.change.run([entry], { dismiss: true }), [inboxCardState.change])
   const personNotices = usePersonNotices(inbox, dismissNotice)
@@ -1293,6 +1295,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     {continuityKernelId && <LocalUiContinuity kernelId={continuityKernelId} identity={identity} navigator={navigator} storage={storage} session={session}
       hostWindow={host.ownerDocument.defaultView} hostDocument={host.ownerDocument} />}
     <LocalDeviceKernelContext.Provider value={localKernelId}>
+    <NotSavingContext.Provider value={notSaving}>
     <KioskLinkContext.Provider value={kioskLink}>
     <ScreenLockedContext.Provider value={screenLocked}>
     <ScreenBlankedContext.Provider value={screenBlanked}>
@@ -1450,6 +1453,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     </ScreenBlankedContext.Provider>
     </ScreenLockedContext.Provider>
     </KioskLinkContext.Provider>
+    </NotSavingContext.Provider>
     </LocalDeviceKernelContext.Provider>
     </KioskWifiContext.Provider>
   )

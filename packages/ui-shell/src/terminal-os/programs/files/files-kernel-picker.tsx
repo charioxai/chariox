@@ -29,7 +29,7 @@ export const FilesKernelPicker = memo(function FilesKernelPicker({ kernels, sele
   })
   return <>
     <ActionControl action="files.machine"><button ref={trigger} type="button" className="sidebar-kernel-chooser prompt-setting files-kernel-picker" data-files-kernel-picker aria-label={label} aria-haspopup="menu" aria-expanded={anchor !== null} onClick={event => setAnchor(anchor ? null : event.currentTarget)}>
-      <KernelStatus connectivity={selected.connectivity} name={selected.name} /><span>{selected.name}</span><Icon name="chevron" />
+      <KernelStatus connectivity={selected.connectivity} name={selected.name} kernelId={selected.id} /><span>{selected.name}</span><Icon name="chevron" />
     </button></ActionControl>
     {anchor ? <KernelChooser anchor={anchor} kernels={kernels} selected={selected.id} choose={id => { setAnchor(null); choose(id as KernelId) }} close={() => setAnchor(null)} /> : null}
   </>

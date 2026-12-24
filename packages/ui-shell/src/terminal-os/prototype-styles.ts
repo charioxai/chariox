@@ -46,6 +46,7 @@ export const prototypeStyles = `
 .terminal-os .icon { width: 19px; height: 19px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
 .terminal-os .kernel-status-dot { display: inline-block; width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: var(--status-idle); }
 .terminal-os .kernel-status-dot.unreachable { background: var(--muted); }
+.terminal-os .kernel-status-dot.waiting { background: var(--status-waiting); }
 .terminal-os .kernel-status-dot.checking { background: color-mix(in srgb, var(--muted) 45%, transparent); }
 .terminal-os .loading-mark { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; min-height: 0; min-width: 0; height: 100%; background: var(--panel); }
 .terminal-os .loading-mark-icon { display: block; width: 56px; height: 56px; opacity: .78; background: url(/assets/cx-monogram.a10c95a59e390da6.svg) center / contain no-repeat; animation: loading-mark-shine 1.8s ease-in-out infinite; }

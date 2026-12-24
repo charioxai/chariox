@@ -8,6 +8,7 @@ import {
   personInboxResource,
   setInboxCardStateRequest,
   savingStopped,
+  savingStoppedNotice,
   type AppNotificationRule,
   type AppNotificationRuleEntry,
   type DesktopApp,
@@ -61,9 +62,14 @@ export const unreadNotices = (entries: readonly InboxEntry[]): readonly InboxEnt
 export const unreadAppNotifications = (entries: readonly InboxEntry[]): readonly InboxEntry[] =>
   entries.filter(entry => !entry.reconnecting && isAppNotification(entry) && entry.card.kind === "notice" && !entry.card.notice.read)
 
-/** A kernel notice that asks the person to act (sign in to an account): a person action, so it waits for them as a needs-you card does. */
+/** The notice of a machine that can no longer save (row 2135): it stands first until the machine saves again, whatever is pressed. */
+export const isSavingStopped = (entry: InboxEntry): boolean =>
+  entry.card.kind === "notice" && entry.card.notice.origin === "kernel" && savingStoppedNotice(entry.card.cardId) !== null
+
+/** A kernel notice that asks the person to act (sign in to an account, a machine that can no longer save): a person action, so it waits for them as a needs-you card does. */
 export const isPersonAction = (entry: InboxEntry): boolean =>
-  entry.card.kind === "notice"
+  isSavingStopped(entry)
+  || entry.card.kind === "notice"
   && entry.card.notice.origin === "kernel"
   && entry.card.notice.action?.kind === "provider_sign_in"
   && !entry.card.notice.read
@@ -290,7 +296,7 @@ export function inboxEntries(
         ...(matchedApp?.icon ? { appIcon: matchedApp.icon } : {}),
       } satisfies InboxEntry
     })
-  }).sort((a, b) => high(b) - high(a) || cardTime(b.card) - cardTime(a.card) || a.key.localeCompare(b.key))
+  }).sort((a, b) => Number(isSavingStopped(b)) - Number(isSavingStopped(a)) || high(b) - high(a) || cardTime(b.card) - cardTime(a.card) || a.key.localeCompare(b.key))
 
   const deduped: InboxEntry[] = []
   const byNoticeOrigin = new Map<string, number>()

@@ -31,7 +31,7 @@ function stripRedundantNotifiedPrefix(title: string, agentName: string | null): 
   return title
 }
 
-export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held, menu, onOpenLink, onDismiss, onMarkRead, onAction, onOpenTarget }: {
+export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held, menu, standing, onOpenLink, onDismiss, onMarkRead, onAction, onOpenTarget }: {
   readonly cardId: string
   readonly notice: PersonInboxNotice
   /** Where it comes from, in the center; null for the card in its own agent pane. */
@@ -42,6 +42,8 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   readonly kindLabel?: string
   readonly held: boolean
   readonly menu?: ReactNode
+  /** The notice of a state that lasts: it cannot be read away or dismissed, and offers only this (null when nothing here helps). */
+  readonly standing?: { readonly action: ReactNode }
   /** Dismisses the notice across clients (or marks read in the agent pane). */
   readonly onDismiss?: () => void
   /** Marks an unread notice read in the center. */
@@ -107,9 +109,9 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
 
   const showAction = Boolean(notice.action && onAction)
   const showOpenLink = Boolean(link && !held)
-  const showReadIt = Boolean(!showOpenLink && !showAction && notice.body)
-  const showMarkRead = Boolean(!notice.read && !notice.action && onMarkRead)
-  const hasFooter = showAction || showOpenLink || showReadIt || showMarkRead || Boolean(onDismiss)
+  const showReadIt = Boolean(!standing && !showOpenLink && !showAction && notice.body)
+  const showMarkRead = Boolean(!standing && !notice.read && !notice.action && onMarkRead)
+  const hasFooter = Boolean(standing?.action) || showAction || showOpenLink || showReadIt || showMarkRead || Boolean(onDismiss)
   const tapOpensAction = Boolean((onOpenTarget || (showAction && notice.action?.kind !== "provider_sign_in")) && !held)
   const onTapBody = onOpenTarget ?? onAction
 
@@ -139,6 +141,7 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
     </ScrollableMessage>
     <div className={`center-card-foot${hasFooter ? "" : " is-empty"}`}>
       {hasFooter ? <div className="center-card-actions">
+        {standing?.action}
         {showAction ? <ActionControl action="settings.open"><button type="button" className="work-icon-action work-choice primary" data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</button></ActionControl> : null}
         {showOpenLink ? <ShellLink className="work-icon-action work-choice" data-action="open-link" href={link!} target="_blank" rel="noopener noreferrer" onClick={onOpenLink}>Open link</ShellLink> : null}
         {showReadIt ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="read-notice-action" onClick={() => setReading(true)}>Read it</button></ActionControl> : null}

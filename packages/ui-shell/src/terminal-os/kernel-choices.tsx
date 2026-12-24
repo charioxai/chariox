@@ -61,7 +61,7 @@ export const KernelRows = memo(function KernelRows({ kernels, selected, choose, 
     // A kernel older than this page cannot take a restart: say what to do, in the relay's own words.
     const detail = [seen, extra, outdated ? updateThenRestartHint : null].filter(Boolean).join(" · ")
     const updateCount = badge?.(kernel.id) ?? 0
-    const contents = <><KernelStatus connectivity={kernel.connectivity} name={kernel.name} /><span className="kernel-choice-name"><span data-owner-view-row>{kernel.name}</span>{detail ? <small title={kernel.lastSeenAt === null ? undefined : `${detail} (${formatLocaleDateTime(kernel.lastSeenAt)})`} data-tooltip={kernel.lastSeenAt === null ? detail : undefined} data-tooltip-overflow={kernel.lastSeenAt === null ? "" : undefined}>{detail}</small> : null}</span>{updateCount > 0 ? <TileBadge count={updateCount} inline /> : null}</>
+    const contents = <><KernelStatus connectivity={kernel.connectivity} name={kernel.name} kernelId={kernel.id} /><span className="kernel-choice-name"><span data-owner-view-row>{kernel.name}</span>{detail ? <small title={kernel.lastSeenAt === null ? undefined : `${detail} (${formatLocaleDateTime(kernel.lastSeenAt)})`} data-tooltip={kernel.lastSeenAt === null ? detail : undefined} data-tooltip-overflow={kernel.lastSeenAt === null ? "" : undefined}>{detail}</small> : null}</span>{updateCount > 0 ? <TileBadge count={updateCount} inline /> : null}</>
     if (choose) {
       const isEditing = editing === kernel.id
       const canChoose = kernel.availability.listed || (allowOutdated && outdated)

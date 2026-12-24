@@ -227,9 +227,9 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
   }
   // A kernel that needs an update says how to update it on its own row: its machine may read Connected through another kernel.
   const stateCell = (node: MachineNode, count: number, row: Row) => {
-    if (count === 0 && node.kind === "kernel" && node.connectivity?.state === "needs-update") return <KernelStatusLine source={node} updateAdvice={updateAdvice?.(row)}/>
+    if (count === 0 && node.kind === "kernel" && node.connectivity?.state === "needs-update") return <KernelStatusLine source={node} kernelId={node.kernelId} updateAdvice={updateAdvice?.(row)}/>
     const destinations = jobDestinations(node, jobTargets, kernels)
-    return <span className="machines-state">{count > 0 ? <span className="kernel-status-dot waiting" role="img" aria-label="Waiting"/> : node.connectivity ? <KernelStatus connectivity={node.connectivity}/> : null}<span>{node.state}</span>{node.process?.state.kind === "held" && (destinations.length > 0 ? <RunOnJobMenu destinations={destinations} busy={moveJob.busy} run={kernel => runOn(node, kernel)}/> : <RunOnMenu node={node} machines={machines} available={placement.available}/>)}
+    return <span className="machines-state">{count > 0 ? <span className="kernel-status-dot waiting" role="img" aria-label="Waiting"/> : node.connectivity ? <KernelStatus connectivity={node.connectivity} kernelId={node.kernelId}/> : null}<span>{node.state}</span>{node.process?.state.kind === "held" && (destinations.length > 0 ? <RunOnJobMenu destinations={destinations} busy={moveJob.busy} run={kernel => runOn(node, kernel)}/> : <RunOnMenu node={node} machines={machines} available={placement.available}/>)}
     {node.launch && (!placement.available || !!node.launch.placeable_on?.length) && <RunOnMenu node={node} machines={machines} available={placement.available} disabled={!(node.target && kernels.byId[node.target.kernel]?.connectivity.state === "connected") || busy.has(node.id)} onPlace={kernel => void place(node, kernel)}/>}</span>
   }
   // A right-click on a row opens the row's own Actions menu, so the menu and the context menu are one list; a row without actions keeps the browser's.

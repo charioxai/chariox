@@ -17,7 +17,6 @@ export const machinesStyles = inventoryTableStyles + machinesDialogStyles + `
 .terminal-os .machines-disclosure[aria-expanded="true"] .icon { transform:rotate(90deg); }
 .terminal-os .machines-leaf { width:27px; flex:0 0 27px; }
 .terminal-os .machines-state { display:flex; align-items:center; flex-wrap:wrap; gap:var(--density-gap); }
-.terminal-os .kernel-status-dot.waiting { background:var(--status-waiting); }
 /* Red only here, where a lost or outdated kernel can be removed or updated; every picker, menu and footer draws it settled grey. */
 .terminal-os .machines-view .kernel-status-dot.unreachable { background:var(--danger); }
 .terminal-os .machines-menu { position:fixed; right:auto; width:210px; }
