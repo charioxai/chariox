@@ -204,10 +204,7 @@ pub fn compile_workflow_code_source_with_parameters_and_schema_import_root(
                     cpu_limit_seconds: cpu_seconds,
                 });
             }
-            return Err(crate::DaemonError::LocalTransport {
-                operation: "workflow_code.compile",
-                message: format_compiler_exit_error(output.status, &stderr, &stdout),
-            });
+            return Err(compiler_exit_error(output.status, &stderr, &stdout, limits));
         }
 
         let compiler_output = serde_json::from_str::<WorkflowCodeCompilerOutput>(stdout.trim())
@@ -276,25 +273,71 @@ fn is_bwrap_namespace_denial(stderr: &str) -> bool {
     mentions_bwrap_namespace && mentions_denial
 }
 
-fn format_compiler_exit_error(
+pub(super) fn memory_limit_error(limits: &WorkflowCodeLimitsConfig) -> crate::DaemonError {
+    crate::DaemonError::WorkflowCodeCompilerStopped {
+        message: format!(
+            "the workflow script went over its memory limit of {} MB; make it smaller, or raise workflow.code.script_memory_bytes in the settings",
+            limits.script_memory_bytes.div_ceil(1024 * 1024)
+        ),
+    }
+}
+
+/// One sentence that says what happened and what to do. Node's own output (a native stack
+/// trace, for example) helps nobody there, so it goes to the kernel log.
+fn compiler_exit_error(
     status: std::process::ExitStatus,
     stderr: &str,
     stdout: &str,
-) -> String {
-    let stderr_trimmed = stderr.trim();
-    if is_bwrap_namespace_denial(stderr_trimmed) {
-        return format!(
-            "isolated workflow-code compiler requires Linux Bubblewrap user namespaces, which this sandbox or host restricts ({stderr_trimmed}); run outside a nested sandbox (for example, in an unconfined host process or systemd unit) on a host where /usr/bin/bwrap may create user namespaces"
-        );
+    limits: &WorkflowCodeLimitsConfig,
+) -> crate::DaemonError {
+    // Node's exit code for a top-level await that can never settle.
+    const UNSETTLED_AWAIT: i32 = 13;
+    let stderr = stderr.trim();
+    if let Some(message) = bubblewrap_failure(status, stderr) {
+        return crate::DaemonError::LocalTransport {
+            operation: "workflow_code.compile",
+            message,
+        };
     }
-    format!(
-        "Node workflow-code compiler failed with status {status}: {stderr_trimmed}{}",
-        if stdout.trim().is_empty() {
-            String::new()
+    crate::logging::warn_with_fields(
+        "workflow_code.compile",
+        "workflow-code compiler stopped without an answer",
+        serde_json::json!({
+            "status": status.to_string(),
+            "stderr": stderr.chars().take(8 * 1024).collect::<String>(),
+            "stdout": stdout.trim().chars().take(1024).collect::<String>(),
+        }),
+    );
+    if [
+        "heap out of memory",
+        "std::bad_alloc",
+        "Array buffer allocation failed",
+    ]
+    .iter()
+    .any(|sign| stderr.contains(sign))
+    {
+        return memory_limit_error(limits);
+    }
+    crate::DaemonError::WorkflowCodeCompilerStopped {
+        message: if status.code() == Some(UNSETTLED_AWAIT) {
+            "the workflow script waits for something that never finishes; remove that wait and try again"
         } else {
-            format!("\nstdout: {}", stdout.trim())
+            "Node stopped before it finished reading the workflow script; try again, and if it happens again, the kernel log says why under workflow_code.compile"
         }
-    )
+        .into(),
+    }
+}
+
+/// Bubblewrap could not set up the isolation: the host needs a change, not the script.
+fn bubblewrap_failure(status: std::process::ExitStatus, stderr_trimmed: &str) -> Option<String> {
+    if is_bwrap_namespace_denial(stderr_trimmed) {
+        return Some(format!(
+            "isolated workflow-code compiler requires Linux Bubblewrap user namespaces, which this sandbox or host restricts ({stderr_trimmed}); run outside a nested sandbox (for example, in an unconfined host process or systemd unit) on a host where /usr/bin/bwrap may create user namespaces"
+        ));
+    }
+    stderr_trimmed.starts_with("bwrap:").then(|| {
+        format!("isolated workflow-code compiler could not start with status {status}: {stderr_trimmed}")
+    })
 }
 
 /// Holds a compilation whose source contains an installed marker until the test
@@ -495,7 +538,9 @@ fn row97_compiler_exit_error_explains_bwrap_namespace_denial_and_where_to_run() 
         "bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.\n",
         "bwrap: setting up uid map: Permission denied\n",
     ] {
-        let message = format_compiler_exit_error(exit_one, stderr, "");
+        let message =
+            compiler_exit_error(exit_one, stderr, "", &WorkflowCodeLimitsConfig::default())
+                .to_string();
         assert!(
             message.contains("Bubblewrap user namespaces"),
             "missing cause in: {message}"
@@ -521,12 +566,53 @@ fn row97_compiler_exit_error_explains_bwrap_namespace_denial_and_where_to_run() 
 
 #[cfg(unix)]
 #[test]
-fn row97_compiler_exit_error_preserves_ordinary_compiler_failures() {
+fn row2177_compiler_exit_error_is_one_plain_sentence_with_a_next_step() {
     use std::os::unix::process::ExitStatusExt as _;
-    let exit_one = std::process::ExitStatus::from_raw(1 << 8);
-    let message = format_compiler_exit_error(exit_one, "SyntaxError: Unexpected token", "partial");
-    assert!(message.starts_with("Node workflow-code compiler failed with status "));
-    assert!(message.contains("SyntaxError: Unexpected token"));
-    assert!(message.contains("stdout: partial"));
-    assert!(!message.contains("Bubblewrap user namespaces"));
+    let limits = WorkflowCodeLimitsConfig::default();
+    let watchdog = "#  /compiler/node[2]: node::Watchdog::Watchdog(v8::Isolate*, uint64_t, bool*) at ../src/node_watchdog.cc:65\n#  Assertion failed: (0) == (rc)\n\n----- Native stack trace -----\n\n 1: 0x93a9b0  [/compiler/node]";
+    let heap = "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n----- Native stack trace -----";
+    for (code, stderr, start, next) in [
+        (
+            134,
+            watchdog,
+            "Node stopped before",
+            "the kernel log says why",
+        ),
+        (
+            134,
+            heap,
+            "the workflow script went over its memory limit of 256 MB",
+            "make it smaller",
+        ),
+        (
+            134,
+            "terminate called after throwing an instance of 'std::bad_alloc'",
+            "the workflow script went over",
+            "make it smaller",
+        ),
+        (
+            13,
+            "Warning: Detected unsettled top-level await",
+            "the workflow script waits for something that never finishes",
+            "remove that wait",
+        ),
+    ] {
+        let error = compiler_exit_error(
+            std::process::ExitStatus::from_raw(code << 8),
+            stderr,
+            "partial",
+            &limits,
+        );
+        let read = crate::transport::kernel_protocol::map_kernel_error(&error);
+        assert_eq!(read.code, "workflow_code_compiler_stopped");
+        for text in [read.message, crate::error::runtime_tool::message(&error)] {
+            assert!(text.starts_with(start) && text.contains(next), "{text}");
+            assert!(
+                !text.contains("stack trace")
+                    && !text.contains("exit status")
+                    && !text.contains('\n'),
+                "raw output must stay in the log: {text}"
+            );
+        }
+    }
 }

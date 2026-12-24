@@ -144,6 +144,10 @@ pub enum DaemonError {
     /// `Display` is the plain reason shown to people; agent tool results add the cap and limit.
     #[error("the workflow script used up its CPU time")]
     WorkflowCodeCpuLimitExceeded { cpu_limit_seconds: u64 },
+    /// The isolated workflow compiler ended without an answer. `message` is the whole plain
+    /// sentence for people and agents; the compiler's own output goes to the kernel log only.
+    #[error("{message}")]
+    WorkflowCodeCompilerStopped { message: String },
     #[error(
         "{}",
         crate::durable_state::storage_full::client_message(volume.as_deref())

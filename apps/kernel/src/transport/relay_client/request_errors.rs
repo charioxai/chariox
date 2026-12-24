@@ -28,6 +28,9 @@ pub(super) fn map_relay_error(error: &DaemonError) -> RelayError {
             &error.to_string(),
             false,
         ),
+        DaemonError::WorkflowCodeCompilerStopped { .. } => {
+            relay_error("workflow_code_compiler_stopped", &error.to_string(), false)
+        }
         DaemonError::ExternalRequestFailed {
             code,
             message,

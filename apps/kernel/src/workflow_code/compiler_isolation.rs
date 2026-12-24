@@ -341,8 +341,15 @@ pub(super) fn compiler_command(
         .arg("/compiler/node")
         .args(["--remount-ro", "/", "--seccomp", "3", "/compiler/node"]);
     let filter = seccomp::compiler_filter()?;
-    // V8's heap flag alone does not bound native allocations / ArrayBuffers.
-    let address_limit = limits
+    // V8's heap flag alone does not bound native allocations / ArrayBuffers. The supervisor
+    // samples the memory really used; this hard limit holds between two samples. It counts
+    // writable memory: a TypeScript compile needs about 100 MB with Node 22 and 614 MB with 24
+    // to 26, of which it uses less than 100 MB.
+    // Do not bring back or raise an address-space limit (RLIMIT_AS) instead (row 2177). Node
+    // reserves a large block when it fits and does without when it does not, so no value is
+    // safe: at 1280 MB Node 24 and 26 fail and 22 works, at 2048, 3072 and 4096 MB Node 22
+    // fails and the others work.
+    let writable_limit = limits
         .script_memory_bytes
         .saturating_add(1024 * 1024 * 1024);
     let cpu_seconds = super::compiler::cpu_limit_seconds(limits);
@@ -357,7 +364,7 @@ pub(super) fn compiler_command(
                 return Err(std::io::Error::last_os_error());
             }
             for (resource, cur, max) in [
-                (libc::RLIMIT_AS, address_limit, address_limit),
+                (libc::RLIMIT_DATA, writable_limit, writable_limit),
                 // Soft cap raises SIGXCPU at the configured limit; +1s hard cap remains the SIGKILL backstop.
                 (libc::RLIMIT_CPU, cpu_seconds, cpu_seconds.saturating_add(1)),
                 (libc::RLIMIT_CORE, 0, 0),
@@ -374,7 +381,7 @@ pub(super) fn compiler_command(
                 // NPROC counts the host UID. A namespace UID change alone
                 // retains host root's exemption. Use an unprivileged host UID.
                 // Ordinary users retain their existing per-user process limit;
-                // the syscall, address-space and time bounds still apply.
+                // the syscall, memory and time bounds still apply.
                 let limit = libc::rlimit {
                     rlim_cur: 64,
                     rlim_max: 64,
@@ -615,7 +622,7 @@ process.stdout.write('isolated');
         // Node may settle an unresolved top-level await itself or the parent
         // timeout may reap it; neither can hold the kernel indefinitely.
         assert!(
-            error.to_string().contains("compiler failed") || error.to_string().contains("timeout"),
+            error.to_string().contains("never finishes") || error.to_string().contains("timeout"),
             "{error}"
         );
     }

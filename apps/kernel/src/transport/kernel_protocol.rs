@@ -1391,6 +1391,9 @@ pub(crate) fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
         DaemonError::WorkflowCodeCpuLimitExceeded { .. } => {
             kernel_error("workflow_code_cpu_limit_exceeded", error, false)
         }
+        DaemonError::WorkflowCodeCompilerStopped { .. } => {
+            kernel_error("workflow_code_compiler_stopped", error, false)
+        }
         DaemonError::ProviderProtocol { .. } => {
             kernel_error("provider_protocol_error", error, true)
         }
