@@ -553,8 +553,17 @@ impl RelayEnvelope {
 }
 
 /// The `Close` reason a client gets when its `ClientConnect` names a kernel the relay has no
-/// connection to: the connect-time form of a request's `target_not_connected`.
+/// connection to: the connect-time form of a request's [`TARGET_NOT_CONNECTED_CODE`].
 pub const TARGET_NOT_CONNECTED_REASON: &str = "target daemon is not connected to relay";
+
+/// The relay has no connection to the target of a request.
+pub const TARGET_NOT_CONNECTED_CODE: &str = "target_not_connected";
+/// The relay's queue to the target, or the one that carries its reply, is full.
+pub const TARGET_BACKPRESSURE_CODE: &str = "target_backpressure";
+/// Refusals the relay may send in the target's name: they can carry the target's id, so the id
+/// does not tell them from an answer of the target.
+pub const REFUSALS_IN_THE_TARGETS_NAME: [&str; 2] =
+    [TARGET_NOT_CONNECTED_CODE, TARGET_BACKPRESSURE_CODE];
 
 #[cfg(test)]
 mod tests {

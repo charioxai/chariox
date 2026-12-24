@@ -651,7 +651,10 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         if let Some(mut error) = envelope.error {
             // The relay refused only the repeat. The other kernel may have run the request it got
             // over the direct link, so the refusal must not read as "never ran".
-            if relay_refusal && may_have_run_directly {
+            let repeat_refused = relay_refusal
+                || chariox_relay::protocol::REFUSALS_IN_THE_TARGETS_NAME
+                    .contains(&error.code.as_str());
+            if may_have_run_directly && repeat_refused {
                 error.message = format!(
                     "the direct link was lost before the answer, and the relay refused the repeat: {} ({})",
                     error.message, error.code
