@@ -3113,7 +3113,8 @@ protocol is unchanged: a leased agent's UI call runs on its home kernel, which h
 ```
 Subscribe { session_id: "__ui_surface__", attachment_id: "__ui_surface__", subscription_scope: "ui_surface", heartbeat_interval_ms? }
 Request  RegisterUiSurface { subscription_request_id, name, kind: "desktop"|"phone"|"tablet",
-                             registrations: [UiActionDeclaration], state: Object }   -> UiSurfaceRegistered { surface_id }
+                             registrations: [UiActionDeclaration], state: Object,
+                             resume_surface_id? }                                    -> UiSurfaceRegistered { surface_id }
 Request  UpdateUiState { surface_id, revision: u64, state: Object }                  -> UiStateUpdated { revision }
 Request  AnswerUiAction { call_id, ok: bool, value?, code?, message? }               -> UiActionAnswered { call_id }
 Request  UnregisterUiSurface { surface_id }                                          -> UiSurfaceUnregistered { surface_id }
@@ -3122,8 +3123,13 @@ Event    ui_action_cancelled { surface_id, call_id, code }                      
 ```
 
 - Relay only, like `kernel_resources`: a direct socket refuses the scope and the four requests with `ui_surface_relay_only`.
-- The surface is bound to the named subscription and lives exactly as long as it; a new registration on it replaces the
-  surface. A call in flight on a surface that ends fails `UI_CLIENT_GONE` and is never sent again.
+- The surface is bound to the named subscription; a new registration on it replaces the surface. Unsubscribe ends the
+  surface at once. A call in flight on a surface that ends fails `UI_CLIENT_GONE` and is never sent again.
+- When the link drops, the surface and its open calls stay for 3 seconds (protocol 1078). In that time the same client can
+  register on a new subscription with `resume_surface_id`: it gets the same `surface_id` back, the open calls go on, and
+  cancellations from the time without a link are sent. The registration raises the state's `revision` by one on both
+  sides. An unknown or ended `resume_surface_id` registers a new surface; one of another client is refused
+  `ui_surface_not_yours`.
 - Registrations are checked against the compiled `apps/kernel/src/runtime/ui_surface/shell-ui-actions.json` with
   `check_registration` (`ui_action_mismatch`). State is at most 64 KiB, an answer at most 256 KiB.
 - The subscription belongs to the person client that opened it (its authenticated identity and subscription key);
