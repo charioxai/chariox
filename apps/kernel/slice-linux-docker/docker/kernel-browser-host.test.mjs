@@ -6444,7 +6444,7 @@ test("row 1348: display_subscribe and ensureWatchedWindow convert transient tabG
   }
 }));
 
-test("unwatched hidden video tab pauses media and freezes after grace, then wakes cleanly on viewer return", () => using(async ({ host, sent, connection }) => {
+test("unwatched hidden video tab pauses its media and freezes after grace, and plays that media again for the next viewer only", t => using(async ({ host, sent, connection }) => {
   assert.equal(UNWATCHED_MEDIA_PAUSE_MS, 5_000);
   const opened = await host.request({ op: "open", url: "https://video.example/watch" });
   const tabId = opened.tab_id;
@@ -6458,8 +6458,9 @@ test("unwatched hidden video tab pauses media and freezes after grace, then wake
       sent.push({ method, params, sessionId });
       const paused = mediaPlaying ? 1 : 0;
       mediaPlaying = false;
-      return { result: { value: paused } };
+      return { result: paused ? { type: "object", objectId: "paused-media-1" } : { type: "object", subtype: "null", value: null } };
     }
+    if (method === "Runtime.callFunctionOn" && params.objectId === "paused-media-1") mediaPlaying = true;
     return origSend(method, params, sessionId);
   };
 
@@ -6486,9 +6487,22 @@ test("unwatched hidden video tab pauses media and freezes after grace, then wake
   assert.equal(pauseCalls(), 1);
   assert.deepEqual(lifecycleStates(), ["frozen"], "unwatched media tab freezes immediately after pausing media");
 
-  // Returning viewer / request wakes the frozen tab cleanly.
+  // An agent's or the kernel's request wakes the Tab, and the film stays paused: nobody watches it.
   await host.wakeTarget(targetId);
-  assert.deepEqual(lifecycleStates(), ["frozen", "active"], "returning viewer wakes frozen tab immediately");
+  assert.deepEqual(lifecycleStates(), ["frozen", "active"], "a request wakes the frozen tab");
+  assert.equal(mediaPlaying, false, "no viewer, no film");
+
+  // The next viewer gets the film the host paused, once.
+  const previousDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+  const view = { op: "display_subscribe", tab_id: tabId, generation: host.generation, codecs: ["png"], bitrate: 8_000_000, device_scale_factor: 1 };
+  process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1"; t.after(() => { if (previousDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY; else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay; });
+  await host.request(view);
+  assert.equal(mediaPlaying, true, "the film goes on for the returning viewer");
+  const resumed = () => sent.filter(c => c.method === "Runtime.callFunctionOn" && c.params?.objectId === "paused-media-1").length;
+  assert.equal(resumed(), 1);
+  mediaPlaying = false; // the person pauses it
+  await host.request(view);
+  assert.equal(resumed(), 1, "what the person paused stays paused");
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
 
 test("off-screen agent task and projected browser_region card are NEVER paused or frozen while unwatched", () => using(async ({ host, sent, connection }) => {
@@ -6504,7 +6518,7 @@ test("off-screen agent task and projected browser_region card are NEVER paused o
   connection.send = async (method, params = {}, sessionId) => {
     if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
       sent.push({ method, params, sessionId });
-      return { result: { value: 1 } };
+      return { result: { type: "object", objectId: "paused-media-1" } };
     }
     return origSend(method, params, sessionId);
   };
@@ -6532,7 +6546,7 @@ test("off-screen agent task and projected browser_region card are NEVER paused o
   assert.equal(host.frozenTargets.has(agentTarget), false, "active agent tab stays unfrozen");
 }, { shownIdleMs: 50, unwatchedMediaPauseMs: 40, backgroundIdleMs: 30_000 }));
 
-test("Computer desktop viewer protects visible browser video and delayed autoplay is caught on later pass", () => using(async ({ host, sent, connection }) => {
+test("Computer desktop viewer protects visible browser video and delayed autoplay is caught on later pass", t => using(async ({ host, sent, connection }) => {
   const opened = await host.request({ op: "open", url: "https://video.example/delayed" });
   const tabId = opened.tab_id;
   const targetId = host.tabs.get(tabId).target_id;
@@ -6545,8 +6559,9 @@ test("Computer desktop viewer protects visible browser video and delayed autopla
       sent.push({ method, params, sessionId });
       const paused = mediaPlaying ? 1 : 0;
       mediaPlaying = false;
-      return { result: { value: paused } };
+      return { result: paused ? { type: "object", objectId: "paused-media-1" } : { type: "object", subtype: "null", value: null } };
     }
+    if (method === "Runtime.callFunctionOn" && params.objectId === "paused-media-1") mediaPlaying = true;
     return origSend(method, params, sessionId);
   };
 
@@ -6571,6 +6586,15 @@ test("Computer desktop viewer protects visible browser video and delayed autopla
   await host.pauseUnwatchedMedia();
   assert.equal(mediaPlaying, false, "delayed autoplay started after initial check is paused on later pass");
   assert.equal(host.frozenTargets.has(targetId), true, "delayed autoplay tab freezes once paused");
+
+  // 3. Whoever opens the whole desktop again sees that film in front, going on.
+  const previousDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+  process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1"; t.after(() => { if (previousDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY; else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay; });
+  host.desktopDisplay.subscribe = async () => ({ subscription_id: "desktop-2" });
+  const reply = await host.handle({ id: 1, method: "host.computer", params: { op: "display_subscribe", codecs: ["png"] } });
+  assert.equal(reply.ok, true, JSON.stringify(reply.error));
+  assert.equal(host.frozenTargets.has(targetId), false, "the page in front wakes for the desktop viewer");
+  assert.equal(mediaPlaying, true, "and its film goes on");
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
 
 test("Row 1484: non-active unwatched background tabs freeze after backgroundFreezeMs even without playing media or while another tab is watched, and wake cleanly on focus", () => using(async ({ host, sent, connection }) => {
@@ -6585,7 +6609,7 @@ test("Row 1484: non-active unwatched background tabs freeze after backgroundFree
   connection.send = async (method, params = {}, sessionId) => {
     if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
       sent.push({ method, params, sessionId });
-      return { result: { value: 0 } };
+      return { result: { type: "object", subtype: "null", value: null } };
     }
     return origSend(method, params, sessionId);
   };
@@ -6770,7 +6794,7 @@ test("audio_unsubscribe immediately marks the tab unwatched when the last viewer
       sent.push({ method, params, sessionId });
       const paused = mediaPlaying ? 1 : 0;
       mediaPlaying = false;
-      return { result: { value: paused } };
+      return { result: paused ? { type: "object", objectId: "paused-media-1" } : { type: "object", subtype: "null", value: null } };
     }
     return origSend(method, params, sessionId);
   };
