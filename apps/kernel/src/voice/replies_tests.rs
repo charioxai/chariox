@@ -287,6 +287,19 @@ fn row_1409_an_answer_in_pieces_keeps_every_word_of_it() {
         ("Your alarm is set for tomorrow at 6:30 in the morning.", None),
         ("Dinner with Peter and Maria is at the Lindenhof (Main Street 5).", None),
         ("The doctor can see you tomorrow morning, at 9:30 or at 11:15, whatever suits you.", None),
+        ("The meeting with Anna is at 3:30 in the small room on the second floor of the old house.", None),
+        ("El tren a Berlín sale mañana desde el andén 4 a las 7:45, y el siguiente a las 8:15.", None),
+        ("La reunión con Ana empieza mañana en la sala 2 (primer piso).", None),
+        ("Der Zug nach Berlin fährt morgen früh, ab 7:45 Uhr von Gleis 4.", None),
+        ("Heute fahren noch zwei Züge: um 7:45 Uhr und um 8:15 Uhr.", None),
+        (
+            "El plan está ahora en [la lista de cosas para el viaje](https://example.org/a) de tu mesa.",
+            Some("El plan está ahora en la lista de cosas para el viaje de tu mesa."),
+        ),
+        (
+            "Du findest den Plan heute in [der Liste, die ich gestern schrieb](https://example.org/a), ganz oben.",
+            Some("Du findest den Plan heute in der Liste, die ich gestern schrieb, ganz oben."),
+        ),
         ("Two trains go there today: at 7:45 and at 8:15.", None),
         (
             "You can find the plan in [the list of things for the trip](https://example.org/a) on your desk.",
