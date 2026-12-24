@@ -926,6 +926,7 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
+///
 /// Local 1084 (row 1926): `DeviceCommand::SignIns` signs in the person's other devices from the phone's own screen, and
 /// `InboxCardChange::SignOut` with the notice action `sign_out_device` signs one out from its Inbox card.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1084;
