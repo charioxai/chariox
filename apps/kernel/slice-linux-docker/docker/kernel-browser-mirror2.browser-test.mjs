@@ -3037,6 +3037,30 @@ test('MP-10/MP-11 M2: mutations during a continuation travel as deltas, never a 
     assert.equal(await host.mirror.v2.evaluate(world,`${world.ref}.pending()`),false,'the continuation settles');
   }));
 
+// Row 2007: every part of a large page, and every later change of a long list, named all children again.
+test('row 2007: a viewer that understands `child_splice` gets each child of a long list once, and the same page', async () => {
+  const html = `<h1>List</h1><ul id="m">${Array.from({ length: 10000 }, (_, i) => `<li class="row"><a href="/w/${(i * 7919 % 100003).toString(36)}">Entry ${i}</a></li>`).join('')}</ul>`;
+  const copy = async options => { const out = {}; await mirrored(html, async ({ next, evaluate, host, subscribe }) => {
+    const v2 = host.mirror.v2, remember = v2.remember; let wire = 0;
+    v2.remember = function (...args) { const bytes = remember.apply(this, args); wire += bytes; return bytes; };
+    const viewer = await subscribe(options), lists = new Map(), first = await viewer.next(), [main] = elements(first).find(([, , attrs]) => attrs.id === 'm');
+    const take = packet => { assert.notEqual(packet.reset, true); assert(!packet.fallback); for (const op of packet.ops) if (op.op === 'children') {
+      if (op.splice) { assert.equal(options.child_splice, true, 'only for a viewer that asked'); const list = [...lists.get(op.id)]; list.splice(...op.splice, ...op.children); lists.set(op.id, list); } else lists.set(op.id, op.children); } };
+    const settled = async () => { const world = host.mirror.streams.get(viewer.subscription_id).world; for (let n = 0; n < 400; n++) { take(await viewer.next(50)); if (!await v2.evaluate(world, `${world.ref}.pending()`)) return; } assert.fail('the page settles'); };
+    await settled(); out.first = wire; assert.equal(lists.get(main).length, 10000, 'the whole list arrived');
+    // Later one entry comes at the end, one in the middle goes, two swap: what a feed or a sorted table does.
+    wire = 0; const before = lists.get(main);
+    await evaluate(`{const m=document.querySelector('#m');m.append(Object.assign(document.createElement('li'),{textContent:'new'}));true}`); await settled(); out.added = wire;
+    assert.equal(lists.get(main).length, 10001); assert.deepEqual(lists.get(main).slice(0, 10000), before);
+    await evaluate(`{const m=document.querySelector('#m');m.children[5000].remove();m.insertBefore(m.children[11],m.children[10]);true}`); await settled();
+    const want = before.filter((_, i) => i !== 5000); [want[10], want[11]] = [want[11], want[10]];
+    assert.deepEqual(lists.get(main).slice(0, 9999), want, 'the order of the page');
+  }); return out; };
+  const [whole, spliced] = [await copy({}), await copy({ child_splice: true })];
+  console.log(`# wire bytes: first copy ${whole.first} whole, ${spliced.first} spliced; one entry added ${whole.added} whole, ${spliced.added} spliced`);
+  assert(spliced.first < whole.first * 0.7, `the first copy: ${JSON.stringify({ whole, spliced })}`); assert(spliced.added < 4096 && spliced.added < whole.added / 4, `one new entry: ${JSON.stringify({ whole, spliced })}`);
+});
+
 test('MP-10 M2: more than 100000 records on nodes the continuation has not reached do not restart it', () => mirrored(
   '<h1>Viewport first</h1><main>' + '<p>middle</p>'.repeat(10001) + '<p>Last paragraph</p></main>', async ({next,evaluate,host,subscription_id}) => {
     const first=await next();assert(!first.fallback);

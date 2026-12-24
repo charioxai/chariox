@@ -457,6 +457,34 @@ fn browser_mirror2_layout_delta_1015_shape_is_pinned() {
 }
 
 #[test]
+fn browser_mirror2_child_splice_1092_shape_is_pinned() {
+    // Row 2007: local 1092 (relay peer unchanged): for a subscription that asks for `child_splice`, a changed long list of
+    // children names only the new ones and, as `splice`, what they replace in the parent's last list.
+    let bytes = include_bytes!("browser-mirror2-child-splice-1092.json");
+    assert_eq!(
+        format!("{:x}", sha2::Sha256::digest(bytes)),
+        "0be0648e11e615b126156396d873f649a99fadca7f2d9d7bc6e52804a00164d2"
+    );
+    let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
+    assert_eq!(
+        fixture["peer_protocol"],
+        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION
+    );
+    let subscribe: LocalDaemonRequest =
+        serde_json::from_value(fixture["subscribe"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(subscribe).unwrap(),
+        fixture["subscribe"]
+    );
+    for name in ["subscribed", "spliced_delta"] {
+        let wire = serde_json::json!({"KernelBrowser": {"result": fixture[name]}});
+        let typed: LocalDaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(typed).unwrap(), wire);
+    }
+}
+
+#[test]
 fn browser_mirror2_focus_visible_1013_shape_is_pinned() {
     // MP-08/MP-10: local 1013 (relay peer 450): the mirror v2 header says whether the page's focused element
     // matches :focus-visible, beside `focused`; a delta carries it when only the ring changes.

@@ -7194,6 +7194,22 @@ without the capability, or with deferred boxes open, still re-snapshots as befor
 so the web asks only kernels at 1015 or later. `browser-mirror2-layout-delta-1015.json` pins the shape (Rust hash test
 `browser_mirror2_layout_delta_1015_shape_is_pinned`).
 
+### Row 2007: changed lists of children (local 1092)
+
+Local 1092 (relay peer unchanged) adds the opt-in `mirror_subscribe` capability `child_splice:true` for `wire:2`; the
+subscribed reply echoes it when accepted. A `children` op names every child its parent has. Each part of a large page, and
+each later change of a long list, therefore repeated the whole list, which is larger than the deflate window and so is not
+packed away. For a subscription with the capability such an op may carry `splice: [first, removed]`: `children` then
+holds only the ids that replace `removed` entries from position `first` on in the parent's last list. `nodes` is as before.
+
+Both sides remember a parent's last list from the `children` ops alone, in the order of the packets and by the same rules:
+a reset packet (`reset`) forgets all lists; a list of fewer than 64 children is not remembered; at most 64 lists are, and the
+one that no op named for longest goes first. The first op for a parent, and one whose list is new for the most part, names
+all children without `splice`. A viewer refuses a `splice` that does not fit the remembered list and subscribes again.
+Subscriptions without the capability get whole lists. Older kernels refuse the unknown field, so the web asks only kernels at
+1092 or later. `browser-mirror2-child-splice-1092.json` pins the shape (Rust hash test
+`browser_mirror2_child_splice_1092_shape_is_pinned`).
+
 ### MP-08 / MP-10 / MP-11: visible-page video follows a resize (local 1015)
 
 Local 1015 (relay peer unchanged) adds the opt-in `display_subscribe` field `resize_rebind:true` for a default visible-page
