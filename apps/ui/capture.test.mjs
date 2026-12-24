@@ -105,13 +105,15 @@ for (const { id } of themes) test(`a region over the desktop saves the picture o
     const wallpaper = page.waitForResponse(response => response.url().endsWith("/" + landscapeAssets(id, false).full))
     await loadModules(page, 'export * from "@chariox/ui-shell/terminal-os/theme-paint"')
     await page.evaluate(id => shell.paintTheme(document.querySelector("[data-look]"), id), id)
-    const { length } = await (await wallpaper).body()
-    // The preview stays on screen, at rest, until the full file is decoded. (waitForFunction would take an async check's promise for a yes.)
-    const shownSize = () => page.evaluate(async () => {
-      const url = document.querySelector("[data-look]").style.getPropertyValue("--landscape").slice(5, -2)
-      return url.startsWith("blob:") ? (await fetch(url).then(answer => answer.blob(), () => null))?.size : 0
+    await wallpaper
+    // The preview (160 pixels wide) stays on screen, at rest, until the full file is decoded. waitForFunction would take an async check's promise for a yes.
+    const shownWidth = () => page.evaluate(async () => {
+      const url = document.querySelector("[data-look]").style.getPropertyValue("--landscape").slice(5, -2), image = new Image()
+      if (!url.startsWith("blob:")) return 0
+      await new Promise(done => { image.onload = image.onerror = done; image.src = url })
+      return image.naturalWidth
     })
-    for (let wait = 0; await shownSize() !== length; wait++) {
+    for (let wait = 0; await shownWidth() < 1280; wait++) {
       assert.ok(wait < 200, "the full wallpaper is not on screen after 10 s")
       await page.waitForTimeout(50)
     }
