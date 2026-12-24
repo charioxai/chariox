@@ -378,6 +378,7 @@ describe("a release bundle's image", { concurrency: 4 }, () => {
     assert.equal(result.status, 0, result.stderr)
     assert.ok((await dockerCalls(root)).includes("BUILD"))
     assert.equal(requests.length, 0)
+    assert.ok((await dockerCalls(root)).some(call => call.includes("CHARIOX_CARGO_BUILD_JOBS=2")), "the builder compiles with two jobs")
   }))
 
   test("that does not fit on the disk is refused before the download", () => {

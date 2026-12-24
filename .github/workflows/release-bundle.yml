@@ -191,7 +191,7 @@ jobs:
           - architecture: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    timeout-minutes: 350
     env:
       COMMIT: ${{ needs.prepare.outputs.commit }}
     steps:

@@ -957,8 +957,12 @@ build_standard_runtime_image() {
     fi
     return
   fi
+  # The release builder has nothing else to do; a person's machine has.
+  local cargo_jobs=1
+  [[ "$SLICE_EXPLICIT_SOURCE_BUILD" != 1 ]] || cargo_jobs=2
   docker_build \
     --build-arg "TARGETARCH=$target_arch" \
+    --build-arg "CHARIOX_CARGO_BUILD_JOBS=$cargo_jobs" \
     --build-arg "CHARIOX_RUNTIME_BUILD_PROFILE=$SLICE_RUNTIME_BUILD_PROFILE" \
     --build-arg "CARGO_PROFILE_RELEASE_OPT_LEVEL=$SLICE_CARGO_PROFILE_RELEASE_OPT_LEVEL" \
     --build-arg "CHARIOX_RELAY_PEER_PROTOCOL_VERSION=$SLICE_RELAY_PEER_PROTOCOL_VERSION" \
