@@ -46,6 +46,7 @@ test('a function is let through only where the processor is asked first', () => 
   assert.deepEqual(judge('ff_h264_idct_add_10_avx', ['avx2']), [])
   assert.deepEqual(judge('ff_h264_idct_add_10_sse2', ['avx2']), ['avx2'], 'the name promises an older processor')
   assert.deepEqual(judge('__aarch64_cas4_acq', ['lse']), [])
+  assert.deepEqual(judge('_bn_mul4x_mont', ['sve']), [], 'letters, not an instruction')
   // The speech library's own functions with such words in their names are not libyuv's.
   assert.deepEqual(judge('_Z28gemm_q4_b32_8x8_q8_0_lut_avxI14block_iq4_nlx8EviPfmPKvS3_iiDv4_x', ['avx2']), ['avx2'])
 })

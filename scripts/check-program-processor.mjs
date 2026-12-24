@@ -70,6 +70,9 @@ const ASKS_FIRST = [
   /^aws_lc_\d/,
   /^L(curve25519_x25519|edwards25519_|mld_|mlk_|p(256|384|521)_|sha3_keccak4)/,
   /^(_aesni_ctr32_(ghash_)?6x|__bn_(postx4x_internal|sqrx8x_reduction)|(__)?ecp_nistz256_(ord_)?((mul|sqr)_montx|avx2_select_w\d)|mulx4x_internal|chacha20_poly1305_(open|seal)_avx2|(skip_)?iv_len_12_init_IV)$/,
+  // AWS-LC on macOS: the note of its author stands behind this plain function, and four of its letters read like one SVE instruction.
+  // Linux files mark such data, macOS files do not.
+  /^_bn_mul4x_mont$/,
   // FFmpeg (libavcodec, libavutil): av_get_cpu_flags, then EXTERNAL_AVX(cpu_flags) and the like before each group of functions.
   /^ff_\w+_(avx|avx2|fma3|neon_dotprod|neon_i8mm|dotprod|i8mm|armv8)$/,
   // Its helper idct_dc_add_avx has no name of its own and stands behind this one; only ff_h264_idct_add16intra_10_avx calls it.
