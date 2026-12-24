@@ -75,8 +75,9 @@ const CANONICAL_PAGE_WIDTH=1280
 const LAYOUT_SETTLE_MS=400
 // Typing waiting for the video's first document: how many keys, and how long, before it is dropped with a notice.
 const HELD_TYPING_LIMIT=256,HELD_TYPING_MS=15_000
-/** Input that waits for a video. `spot`: a click's place as shares of the page; `placed: false`: known by that place only. */
-type HeldInput={value:KernelBrowserInput;page:string|undefined;spot?:PagePoint;placed?:false}
+/** Input that waits for a video. `spot`: a click's place as shares of the page; `placed: false`: known by that place only.
+ *  `view`: the size of the view a click's pixels were taken from. */
+type HeldInput={value:KernelBrowserInput;page:string|undefined;spot?:PagePoint;placed?:false;view?:BrowserViewport|null}
 /** A key for the video as the page copy names it; null for a chord the copy has no name for. */
 const copyTyping=(value:KernelBrowserInput):TypingAction|null=>{
   if(value.kind==="text")return {kind:"text",text:value.text}
@@ -814,7 +815,7 @@ export function startBrowserPage(options: {
             videoPainted=true
             options.onMode("video")
             videoTakesTyping()
-            if(refusedBy&&refusedBy!==display)settleRefused(true)
+            if(refusedBy&&refusedBy!==display&&videoShowsDocument())settleRefused(true)
             flushHeldTyping()
           }
           delay=125
@@ -892,7 +893,7 @@ export function startBrowserPage(options: {
     displayInputs.add(pending)
     void pending.then(()=>cadence.wake()).catch(error=>{
       if(!active||options.inputAllowed?.()===false)return
-      if(!again&&area&&isRetiredDisplayReference(error)){keepRefused(area,{value,page,spot:spotOf(value,area.viewport)});return}
+      if(!again&&area&&isRetiredDisplayReference(error)){keepRefused(area,{value,page,spot:spotOf(value,area.viewport),view:area.viewport});return}
       options.onError(browserInputRefused(browserFailureReason(error)))
     }).finally(()=>displayInputs.delete(pending))
   }
@@ -904,7 +905,10 @@ export function startBrowserPage(options: {
   const settleRefused=(send:boolean)=>{
     const inputs=refusedInputs.splice(0);refusedBy=undefined
     let lost=0
-    for(const {value,page} of inputs)if(send&&active&&videoDocument()===page)sendDisplayInput(value,true);else {lost++;if(value.kind==="click")clickLost=true}
+    for(const entry of inputs){
+      const value=send&&active&&videoDocument()===entry.page?inputForView(entry):undefined
+      if(value)sendDisplayInput(value,true);else {lost++;if(entry.value.kind==="click")clickLost=true}
+    }
     if(lost&&active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused("user_domain_stale_reference"))
     flushHeldTyping()
   }
@@ -912,25 +916,37 @@ export function startBrowserPage(options: {
     refusedInputs.push(input)
     if(refusedInputs.length>1)return
     refusedBy=area
-    const shown=()=>display===area?videoDocument()===input.page:!display||videoShowsDocument()
+    const running=()=>display===area&&area!==endedDisplay
     setTimeout(()=>{
       if(!active||refusedBy!==area)return
-      if(display!==area&&display&&videoShowsDocument()){settleRefused(true);return}
-      if(!shown()||performance.now()-renewedAt<AREA_RENEW_MS){settleRefused(false);return}
-      if(display===area&&area!==endedDisplay){renewedAt=performance.now();areaRefused=true;void area.close({preserveFrame:true}).catch(()=>{});cadence.wake()}
-      // A stream that broke off can take longer to come back: these wait as long as what was typed after them.
-      const from=performance.now(),giveUp=()=>{
-        if(!active||refusedBy!==area)return
-        const left=HELD_TYPING_MS-(performance.now()-from)
-        if(display!==area&&!(display&&videoShowsDocument())&&left>0)setTimeout(giveUp,Math.min(left,AREA_RENEW_MS));else settleRefused(false)
+      const renew=running()
+      if(renew){
+        if(videoDocument()!==input.page||performance.now()-renewedAt<AREA_RENEW_MS){settleRefused(false);return}
+        renewedAt=performance.now();areaRefused=true;void area.close({preserveFrame:true}).catch(()=>{});cadence.wake()
       }
-      setTimeout(giveUp,AREA_RENEW_MS)
+      // The next video can take a while to open and to name its page: these wait for it as long as what was typed after them.
+      const from=performance.now(),next=()=>{
+        if(!active||refusedBy!==area)return
+        if(display!==area&&videoShowsDocument()){settleRefused(true);return}
+        const left=HELD_TYPING_MS-(performance.now()-from)
+        if(!running()&&left>0)setTimeout(next,Math.min(left,AREA_RENEW_MS));else settleRefused(false)
+      }
+      if(renew)setTimeout(next,AREA_RENEW_MS);else next()
     },AREA_SETTLE_MS)
   }
   /** A click's place as shares of the page, so that it can be made on a view of another size or kind. */
   const spotOf=(value:KernelBrowserInput,view:BrowserViewport|null|undefined):PagePoint|undefined=>
     value.kind==="click"&&!value.button&&view&&view.width>0&&view.height>0?{x:(value.x+0.5)/view.width,y:(value.y+0.5)/view.height}:undefined
   const videoViewport=()=>(transition?.showing?transition.viewport:display?.viewport)??(videoView?shownViewport:null)
+  /** What a waiting input is on the view shown now. A click's pixels count only on a view of the size they were taken from. */
+  const inputForView=({value,spot,placed,view:from}:HeldInput):KernelBrowserInput|undefined=>{
+    if(value.kind!=="click")return value
+    const view=videoViewport()
+    if(placed!==false&&(!from||!view||from.width===view.width&&from.height===view.height))return value
+    if(!view||placed===false&&!spot)return undefined
+    const x=placed===false?spot!.x*view.width:(value.x+0.5)*view.width/from!.width,y=placed===false?spot!.y*view.height:(value.y+0.5)*view.height/from!.height
+    return {...value,x:Math.min(view.width-1,Math.floor(x)),y:Math.min(view.height-1,Math.floor(y))}
+  }
   const holdForVideo=(entry:HeldInput)=>{
     if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
     heldTyping.push(entry)
@@ -953,14 +969,13 @@ export function startBrowserPage(options: {
   const flushHeldTyping=()=>{
     let lost=false
     while(active&&heldTyping.length&&!refusedInputs.length&&videoShowsDocument()){
-      const {value,page,spot,placed}=heldTyping.shift()!,seen=videoDocument(),known=!!page&&videoReportsDocuments()
+      const entry=heldTyping.shift()!,{value,page}=entry,seen=videoDocument(),known=!!page&&videoReportsDocuments()
       if(value.kind==="text"||value.kind==="key"){
         if(!clickLost&&(!known||staysOnSite(page,seen)))sendDisplayInput(value);else lost=true
         continue
       }
       // A click is made on the page it was meant for, or not at all: then the keys typed for its target go nowhere either.
-      const view=videoViewport()
-      const press=placed===false?(spot&&view?{kind:"click" as const,x:Math.min(view.width-1,Math.floor(spot.x*view.width)),y:Math.min(view.height-1,Math.floor(spot.y*view.height))}:undefined):value
+      const press=inputForView(entry)
       clickLost=!press||known&&page!==seen
       if(clickLost)lost=true;else sendDisplayInput(press!)
     }
@@ -1047,7 +1062,7 @@ export function startBrowserPage(options: {
       if(!active||options.inputAllowed?.()===false)return
       const typed=value.kind==="text"||value.kind==="key"
       if(value.kind!=="scroll"){
-        const page=shownPage.document_id,spot=spotOf(value,videoViewport())
+        const page=shownPage.document_id,view=videoViewport(),spot=spotOf(value,view)
         // What was typed before the video took over and still waits for its answer goes first.
         if(videoView&&typing.waiting&&(typed||spot)){
           if(value.kind==="text"||value.kind==="key")typing.hold(value,page)
@@ -1055,7 +1070,7 @@ export function startBrowserPage(options: {
           return
         }
         if(!heldTyping.length&&!refusedInputs.length)clickLost=false
-        if(heldTyping.length||refusedInputs.length||(typed?!videoShowsDocument():!videoTakesInput())){holdForVideo({value,page,spot});return}
+        if(heldTyping.length||refusedInputs.length||(typed?!videoShowsDocument():!videoTakesInput())){holdForVideo({value,page,spot,view});return}
       }
       if(!videoTakesInput()){options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)

@@ -410,7 +410,7 @@ test("row 1667: the document the person sees is the copy's, and the video's once
 })
 
 /** A page copy that falls back to video, and videos whose input the test answers. */
-function videoView(refuse: (area: number, value: any) => boolean, pending: { action: any; page?: string; at?: { x: number; y: number } }[] = [], documents: (string | undefined)[] = [], reopenMs = 0, closeMs = 0) {
+function videoView(refuse: (area: number, value: any) => boolean, pending: { action: any; page?: string; at?: { x: number; y: number } }[] = [], documents: (string | undefined)[] = [], reopenMs = 0, closeMs = 0, sizes: { width: number; height: number }[] = []) {
   const { container, canvas } = fakeSurface()
   Object.assign(canvas, { hidden: true, focus() {} })
   const sent: { area: number; value: any }[] = [], errors: string[] = [], closes: number[] = [], areas: { show(): void; fail(): void }[] = []
@@ -435,7 +435,7 @@ function videoView(refuse: (area: number, value: any) => boolean, pending: { act
         let closed = false, closing = false, failed = false
         areas.push({ show() { for (const resolve of waiting.splice(0)) resolve(true) }, fail() { failed = true; for (const resolve of waiting.splice(0)) resolve(true) } })
         return {
-          tabDisplay: true, viewport: { width: 910, height: 460 }, get documentId() { return area < documents.length ? documents[area] : "video-1" }, park: async () => {},
+          tabDisplay: true, viewport: sizes[area] ?? { width: 910, height: 460 }, get documentId() { return area < documents.length ? documents[area] : "video-1" }, park: async () => {},
           next: () => new Promise<boolean>((resolve, reject) => { const end = () => reject(Error(failed ? "MD-DISPLAY: push pump failed" : "closed")); if (closed || failed) end(); else waiting.push(changed => closed || failed ? end() : resolve(changed)) }),
           input: async (value: any) => { if (closing) throw Error("MD-DISPLAY: no displayed document"); if (failed || refuse(area, value)) throw Object.assign(new Error("stale reference"), { code: "user_domain_stale_reference" }); sent.push({ area, value }) },
           close: async () => { closing = true; if (closeMs) await new Promise(resolve => setTimeout(resolve, closeMs)); if (!closed) { closed = true; closes.push(area) } for (const resolve of waiting.splice(0)) resolve(false) },
@@ -521,6 +521,51 @@ test("row 2099: keys and a click made while a broken-off video is still being cl
   await view.until(() => view.sent.length >= 4)
   assert.deepEqual(view.sent, [{ area: 1, value: { kind: "key", key: "a" } }, { area: 1, value: { kind: "key", key: "b" } }, { area: 1, value: { kind: "click", x: 10, y: 20 } }, { area: 1, value: { kind: "key", key: "c" } }], JSON.stringify(view.errors))
   assert.deepEqual(view.errors.filter(message => !message.startsWith("Reconnecting")), [])
+  await view.runtime.close()
+})
+
+test("row 2099: refused keys wait for a next video that is open but has not named its page yet", async () => {
+  const documents: (string | undefined)[] = ["video-1", undefined]
+  const view = videoView(area => area === 0, [], documents)
+  await view.start()
+  // After a resize the next video opens at once.
+  view.runtime.input({ kind: "key", key: "h" }); await tick()
+  view.runtime.resizeApplied()
+  for (const key of ["e", "l", "l", "o"]) view.runtime.input({ kind: "key", key })
+  await view.until(() => view.areas.length > 1, 200)
+  assert.equal(view.areas.length, 2)
+  view.areas[1]!.show()
+  await new Promise(resolve => setTimeout(resolve, 400))
+  assert.equal(view.sent.length, 0)
+  documents[1] = "video-1"
+  await view.until(() => view.sent.length >= 5)
+  assert.equal(view.sent.map(entry => entry.value.key).join(""), "hello", JSON.stringify(view.errors))
+  assert.ok(view.sent.every(entry => entry.area === 1))
+  await view.runtime.close()
+})
+
+test("row 2099: a stream that breaks off soon after a video was replaced keeps its refused keys", async () => {
+  const view = videoView(area => area === 0, [], [], 400)
+  await view.start()
+  view.runtime.input({ kind: "key", key: "a" })
+  await view.until(() => view.sent.length >= 1)
+  view.areas[1]!.fail()
+  view.runtime.input({ kind: "key", key: "b" })
+  await view.until(() => view.sent.length >= 2)
+  assert.deepEqual(view.sent.map(entry => [entry.area, entry.value.key]), [[1, "a"], [2, "b"]], JSON.stringify(view.errors))
+  await view.runtime.close()
+})
+
+test("row 2099: a click that waited is made at its place on a next video of another size", async () => {
+  const view = videoView(() => false, [], [], 1, 150, [{ width: 910, height: 460 }, { width: 455, height: 920 }])
+  await view.start()
+  // The first meets the stream that is gone, the others the video that is being closed.
+  view.areas[0]!.fail()
+  view.runtime.input({ kind: "click", x: 100, y: 20 } as any)
+  await new Promise(resolve => setTimeout(resolve, 40))
+  view.runtime.input({ kind: "click", x: 300, y: 40 } as any); view.runtime.input({ kind: "click", x: 500, y: 60, button: "right" } as any)
+  await view.until(() => view.sent.length >= 3)
+  assert.deepEqual(view.sent, [{ area: 1, value: { kind: "click", x: 50, y: 41 } }, { area: 1, value: { kind: "click", x: 150, y: 81 } }, { area: 1, value: { kind: "click", x: 250, y: 121, button: "right" } }], JSON.stringify(view.errors))
   await view.runtime.close()
 })
 
