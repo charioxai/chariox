@@ -1,5 +1,6 @@
 Cargo.toml
 Cargo.lock
+.cargo
 docs/runtime-card-types.json
 docs/card-decisions.json
 fixtures

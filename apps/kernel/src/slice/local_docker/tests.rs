@@ -1600,6 +1600,7 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
     for root in [
         "Cargo.toml",
         "Cargo.lock",
+        ".cargo",
         "adapters/rust",
         "apps/aegs-dummy",
         "apps/kernel",
@@ -1619,6 +1620,8 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
     }
     assert!(!dockerfile.contains("chariox-app-storage.service"));
     assert!(dockerfile.contains("COPY Cargo.toml Cargo.lock ./"));
+    // The processor settings of the speech library; without them the kernel does not link.
+    assert!(dockerfile.contains("COPY .cargo .cargo"));
     assert!(dockerfile.contains("cargo build --locked --release"));
     assert!(dockerfile.contains("npm ci --omit=dev"));
     assert!(dockerfile.contains("snapshot.debian.org/archive/debian/20260701T000000Z"));
