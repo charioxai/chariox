@@ -1112,13 +1112,14 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     }
   }, [pendingLockCard, screenLocked, inbox, servedInboxes])
 
+  // Over the lock screen only this phone's own calls are shown, whoever answers them: the person or the agent.
   const incomingCallSurface = (enforcedLock
-        ? (incomingCalls.some(entry => entry.kernel.id === enforcedLock.kernel.id) || activeAgentCalls.answered.some(entry => entry.kernel.id === enforcedLock.kernel.id))
+        ? [incomingCalls, activeAgentCalls.entries, activeAgentCalls.answered].some(calls => calls.some(entry => entry.kernel.id === enforcedLock.kernel.id))
         : (incomingCalls.length > 0 || activeAgentCalls.entries.length > 0 || activeAgentCalls.answered.length > 0 || claimedRemoteCall !== null)
       ) ? (
         <IncomingCallSurface
           entries={enforcedLock ? incomingCalls.filter(entry => entry.kernel.id === enforcedLock.kernel.id) : incomingCalls}
-          agentCalls={enforcedLock ? [] : activeAgentCalls.entries}
+          agentCalls={enforcedLock ? activeAgentCalls.entries.filter(entry => entry.kernel.id === enforcedLock.kernel.id) : activeAgentCalls.entries}
           answered={enforcedLock ? activeAgentCalls.answered.filter(entry => entry.kernel.id === enforcedLock.kernel.id) : activeAgentCalls.answered}
           remoteCalls={enforcedLock ? [] : activeAgentCalls.remoteCalls}
           claimedRemoteCall={enforcedLock ? null : claimedRemoteCall}
@@ -1473,6 +1474,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
           }}
           onOpenCamera={cameraBuiltIn ? () => actions.openApp(cameraBuiltIn.id) : undefined}
           onEmergencyCallChange={handleLockEmergencyCallChange}
+          callActive={incomingCallSurface !== null}
           onUnlocked={({ startTalk: wantsTalk }) => {
             previousLockedKernelRef.current = null
             passkeys.wake(enforcedLock.kernel.id)
