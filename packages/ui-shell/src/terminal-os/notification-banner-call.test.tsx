@@ -95,6 +95,8 @@ async function phone(t: TestContext, startsLocked = false) {
     noWord: () => elapse(settles),
     notices: async (...notices: ReturnType<typeof missed>[]) => { all = notices; await push() },
     studioNotices,
+    /** The card goes and the notice comes in one change of the Inbox. */
+    unanswered: async (...notices: ReturnType<typeof missed>[]) => { kernel.kernelAccessInteractions = []; all = notices; await push() },
     rings: async (ringing: boolean) => { kernel.kernelAccessInteractions = ringing ? [callCard] : []; await push() },
     calls: async (state: string | null) => {
       const call = { call_id: "c1", direction: "incoming", number: "+491705550101", state: { phase: state }, handler: { kind: state === "active" ? "person" : "none" }, started_at_ms: 1000 }
@@ -216,6 +218,25 @@ test("row 1546 a call that nobody answers on the open phone leaves one banner wi
   assert.deepEqual([p.banner(), p.chimes()], ["Ben", 1], "an answered call: the new one shows without a sound")
   await p.calls(null)
   assert.deepEqual([p.banner(), p.chimes()], ["Ben", 1])
+})
+
+// The Inbox and the list of calls reach the page on their own ways, so the word can also come first.
+test("row 1546 an unanswered call leaves its banner and sound also when the page hears of its end before the Inbox", async t => {
+  const p = await phone(t)
+  await p.calls("ringing_in")
+  await p.rings(true)
+  await p.calls(null)
+  assert.deepEqual([p.banner(), p.chimes()], [null, 0], "the card is still up")
+  await p.rings(false)
+  const anna = missed("Anna")
+  await p.notices(anna)
+  assert.deepEqual([p.banner(), p.chimes()], ["Anna", 1], "the card first, then the notice")
+  await p.beat()
+  await p.calls("ringing_in")
+  await p.rings(true)
+  await p.calls(null)
+  await p.unanswered(anna, missed("Ben"))
+  assert.deepEqual([p.banner(), p.chimes()], ["Ben", 2], "both in one change")
 })
 
 test("row 1546 a machine that never says that the unanswered call is over keeps its notice silent for a moment only", async t => {
