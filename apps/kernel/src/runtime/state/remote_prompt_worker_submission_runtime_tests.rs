@@ -2018,6 +2018,20 @@ fn a_prompt_that_cannot_start_on_a_worker_says_why() {
     assert!(unreachable.retryable);
     assert!(unreachable.reason.contains("is not connected"));
 
+    let last_turn_running = remote_dispatch_failure_outcome(
+        &DaemonError::RelayTransport {
+            operation: "read relay peer response",
+            code: crate::transport::relay_peer::LEASED_TURN_STILL_RUNNING_CODE.to_string(),
+            message: "the worker still finishes the last turn".to_string(),
+            retryable: true,
+        },
+        "kernel-lab",
+    );
+    assert_eq!(
+        last_turn_running.notice(),
+        "Worker kernel kernel-lab was still finishing the agent's last turn, so this turn did not start. Send the request again."
+    );
+
     let sentence = "The machine this agent works on does not answer, so this message was not sent.";
     let stopped_run_unfinished = remote_dispatch_failure_outcome(
         &DaemonError::LocalTransport {

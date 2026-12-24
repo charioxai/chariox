@@ -329,7 +329,12 @@ impl RunningLeasedTurn {
                 None,
                 "Work on the next step",
                 "",
-                Vec::new(),
+                vec![crate::transport::relay_peer::RelayPromptAttachment {
+                    url: "attachment://step.txt".into(),
+                    mime: "text/plain".into(),
+                    filename: Some("step.txt".into()),
+                    contents_base64: Some("c3RlcA==".into()),
+                }],
                 None,
                 Some(crate::transport::relay_peer::RemoteGitTurnContext {
                     home_session_id: "home-session".into(),
@@ -349,6 +354,17 @@ impl RunningLeasedTurn {
                 crate::transport::relay_peer::LeasedNativeSkills::default(),
             )
             .await
+    }
+
+    fn attachment_root(&self) -> std::path::PathBuf {
+        crate::runtime::agent_actor::prompt_attachment_materialization::inline_prompt_attachment_root(
+            &self.leased.backing_session_id,
+            &self.leased.backing_agent_id,
+        )
+    }
+
+    fn attachment_files(&self) -> usize {
+        std::fs::read_dir(self.attachment_root()).map_or(0, |files| files.count())
     }
 
     fn end_turn(&self) {
@@ -400,6 +416,11 @@ async fn the_next_step_waits_for_the_last_turn_when_it_needs_another_provider_ru
             Some(turn.prompt_id.as_str()),
             "{case}: the last turn goes on"
         );
+        assert_eq!(
+            turn.attachment_files(),
+            0,
+            "{case}: a refused step leaves no attachment behind"
+        );
 
         turn.end_turn();
         let (run_id, _) = turn
@@ -408,5 +429,7 @@ async fn the_next_step_waits_for_the_last_turn_when_it_needs_another_provider_ru
             .unwrap_or_else(|error| panic!("{case}: the step starts after the turn: {error}"));
         assert_ne!(run_id, turn.run_id, "{case}: in a new provider run");
         assert_eq!(turn.live_run().model(), model, "{case}");
+        assert_eq!(turn.attachment_files(), 1, "{case}");
+        std::fs::remove_dir_all(turn.attachment_root().parent().unwrap()).unwrap();
     }
 }

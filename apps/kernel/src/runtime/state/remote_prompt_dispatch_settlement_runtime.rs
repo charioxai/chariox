@@ -321,8 +321,8 @@ pub(super) fn remote_dispatch_failure_outcome(
 ) -> crate::provider::TurnOutcome {
     use crate::provider::TurnOutcomeKind;
     use crate::transport::relay_peer::{
-        LeasedPromptRejection, REMOTE_PROVIDER_ACCOUNT_MISSING_CODE,
-        REMOTE_PROVIDER_ACCOUNT_UNUSABLE_CODE,
+        LeasedPromptRejection, LEASED_TURN_STILL_RUNNING_CODE,
+        REMOTE_PROVIDER_ACCOUNT_MISSING_CODE, REMOTE_PROVIDER_ACCOUNT_UNUSABLE_CODE,
     };
     let cause = match error {
         DaemonError::LocalTransport { operation, message }
@@ -347,6 +347,13 @@ pub(super) fn remote_dispatch_failure_outcome(
             | "provider_profile_unauthenticated"
             | "provider_profile_usage_exhausted" => LeasedPromptRejection::AccountUnusable,
             "vault_locked" | "target_vault_locked" => LeasedPromptRejection::VaultLocked,
+            LEASED_TURN_STILL_RUNNING_CODE => {
+                return crate::provider::TurnOutcome::new(
+                    TurnOutcomeKind::Other,
+                    true,
+                    &format!("Worker kernel {worker_kernel_id} was still finishing the agent's last turn, so this turn did not start."),
+                );
+            }
             "target_not_connected" => {
                 return crate::provider::TurnOutcome::new(
                     TurnOutcomeKind::Network,

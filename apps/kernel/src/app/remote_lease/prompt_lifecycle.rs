@@ -933,8 +933,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .ok_or_else(|| DaemonError::LeasedAgentNotFound {
                 leased_agent_id: leased_agent_id.to_string(),
             })?;
-        let materialized_attachments =
-            self.materialize_leased_prompt_attachments(&leased_agent, attachments)?;
         let hidden_system_context = hidden_system_context.to_string();
         self.ensure_required_remote_mcps_available(&leased_agent, &required_mcps)?;
         if let Some(mode) = git_context
@@ -965,6 +963,9 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 PreparedLeasedProviderRun::LaunchRequired(request)
             }
         };
+        // Only for a prompt this worker takes: the home sends a refused one again.
+        let materialized_attachments =
+            self.materialize_leased_prompt_attachments(&leased_agent, attachments)?;
         Ok(PreparedLeasedPromptSubmission {
             leased_agent,
             prompt: prompt.to_string(),
