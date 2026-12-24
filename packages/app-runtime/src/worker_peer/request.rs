@@ -4,11 +4,12 @@ use serde_json::Value;
 use std::{
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
-    sync::{oneshot, OwnedSemaphorePermit},
+    sync::{oneshot, Notify, OwnedSemaphorePermit},
     time::Instant,
 };
 
@@ -17,11 +18,23 @@ use tokio::{
 /// evidence that an external effect stopped.
 pub struct CallResponse {
     receive: oneshot::Receiver<Result<Message>>,
+    settled: bool,
+    dropped_callers: Arc<Notify>,
+}
+impl Drop for CallResponse {
+    fn drop(&mut self) {
+        if !self.settled {
+            // Close first: the actor looks for closed receivers when notified.
+            self.receive.close();
+            self.dropped_callers.notify_one();
+        }
+    }
 }
 impl Future for CallResponse {
     type Output = Result<Message>;
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut self.receive).poll(context).map(|result| {
+            self.settled = true;
             result
                 .map_err(|_| PeerError::Closed)
                 .and_then(|result| result)
@@ -152,6 +165,10 @@ impl RequestSlot {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => PeerError::Busy,
                 tokio::sync::mpsc::error::TrySendError::Closed(_) => PeerError::Closed,
             })?;
-        Ok(CallResponse { receive })
+        Ok(CallResponse {
+            receive,
+            settled: false,
+            dropped_callers: self.peer.control.dropped_callers.clone(),
+        })
     }
 }

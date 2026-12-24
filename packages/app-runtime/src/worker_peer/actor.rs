@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, oneshot, watch, OwnedSemaphorePermit},
+    sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit},
     task::JoinSet,
     time::Instant,
 };
@@ -24,6 +24,8 @@ use tokio::{
 mod broker_queue;
 #[path = "call_queue.rs"]
 mod call_queue;
+#[path = "next_check.rs"]
+mod next_check;
 
 struct Pending {
     method: String,
@@ -80,6 +82,8 @@ struct Actor {
     /// even when its handler ignores cancellation; none within the grace means
     /// the worker's event loop is blocked.
     cancelled: BTreeMap<String, Cancelled>,
+    /// When `expire` last looked at every deadline.
+    checked: Option<Instant>,
 }
 
 const UNRESPONSIVE_GRACE: Duration = Duration::from_secs(5);
@@ -91,6 +95,7 @@ pub(super) async fn run<T>(
     broker: Arc<dyn Broker>,
     limits: PeerLimits,
     mut commands: mpsc::Receiver<Call>,
+    dropped_callers: Arc<Notify>,
     events: mpsc::Sender<ControlEvent>,
     stopped: watch::Sender<bool>,
     mut stop_receiver: watch::Receiver<bool>,
@@ -131,10 +136,15 @@ where
         active: BTreeMap::new(),
         handlers: JoinSet::new(),
         cancelled: BTreeMap::new(),
+        checked: None,
     };
-    let mut tick = tokio::time::interval(Duration::from_millis(10));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let check = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(check);
     let result = loop {
+        let next_check = actor.next_check();
+        if let Some(next) = next_check.filter(|next| *next != check.deadline()) {
+            check.as_mut().reset(next);
+        }
         // Give an explicit terminal close priority without starving any of the
         // normal actor inputs. Closed transport mailboxes are a consequence of
         // that close, not a new I/O failure racing its completion result.
@@ -158,7 +168,8 @@ where
                 },
                 Err(_)=>Err(PeerError::Io),
             },
-            _=tick.tick()=>actor.expire(),
+            _=dropped_callers.notified()=>actor.expire(),
+            _=&mut check, if next_check.is_some()=>actor.expire(),
             }}=>result,
         };
         let result = result
@@ -458,6 +469,7 @@ impl Actor {
     }
     fn expire(&mut self) -> Result<()> {
         let now = Instant::now();
+        self.checked = Some(now);
         let expired = self
             .broker_waiting
             .iter()
