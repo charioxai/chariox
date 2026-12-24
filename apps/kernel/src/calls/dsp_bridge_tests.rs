@@ -2792,3 +2792,112 @@ fn row_1904_a_hand_over_never_leaves_the_microphone_on() {
     }
     bridge.stop_bridge("7").expect("stop");
 }
+
+/// Speaker on the agent's calls, through the service as the phone's button goes: on a call it answers, on one it makes
+/// and on one it takes over, pressed at once and again later. The agent is heard on the chosen output each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_2267_speaker_works_alike_on_every_call_of_the_agent() {
+    for way in ["answers", "calls", "takes over"] {
+        let mut phone = phone_that_moves_calls_itself("q6-agent-speaker");
+        let mut table = std::fs::read_to_string(phone.dir.path().join("controls.tsv")).unwrap();
+        table.push_str(&format!(
+            "{PERSON_EARPIECE}\tBOOLEAN\ton\t\n{PERSON_SPEAKER}\tBOOLEAN\toff\t\n"
+        ));
+        std::fs::write(phone.dir.path().join("controls.tsv"), table).unwrap();
+        let before = phone.mixer();
+        let (owner, listener) = VoiceOwner::bind(&phone);
+        phone.socket = Some(owner.path.clone());
+        let served = VoiceOwner::serve(
+            listener,
+            phone.dir.path().join("card.profile"),
+            vec![Some(b"1"); 3],
+        );
+        let bridge = Arc::new(agent_bridge(&phone));
+        let service = CallService::with_test_bridge(
+            phone.dir.path().join("calls"),
+            Arc::new(LoopbackCallBridge::new()),
+            bridge.clone(),
+        );
+        let (modem, _) = service.test_parts();
+        *service.test_voice().person_bridge.lock().unwrap() = Some(bridge);
+        service.watch_modem().await;
+        let binding = agent_book::AgentBinding {
+            owner_id: "owner-1".into(),
+            live_voice: Default::default(),
+            session_id: "room-1".into(),
+            agent_id: "agent-1".into(),
+            instruction: "Take a message.".into(),
+            opening: None,
+            context: Default::default(),
+            system_prompt_additions: None,
+        };
+        let id = if way == "calls" {
+            let placed = service
+                .place_for_agent("0170 1234567", binding, person())
+                .await
+                .unwrap();
+            let PlaceOutcome::Placed(placed) = placed else {
+                panic!("dialled");
+            };
+            let dialled = modem.list_calls("0").await.unwrap().remove(0);
+            modem.remote_answer("0", &dialled.id).unwrap();
+            service.reconcile(600).await.unwrap();
+            placed.call_id
+        } else {
+            modem.simulate_incoming_call("0", "+14155550101").unwrap();
+            let id = service.reconcile(600).await.unwrap().remove(0).call_id;
+            if way == "answers" {
+                service
+                    .answer_by_agent(&id, binding, person())
+                    .await
+                    .unwrap();
+            } else {
+                service.answer(&id, person()).await.unwrap();
+                service.audio_settled().await;
+                service.hand_to_agent(&id, binding, person()).await.unwrap();
+            }
+            id
+        };
+        let conversation = service.conversation(&id).unwrap();
+        for (press, loud) in [true, false, true].into_iter().enumerate() {
+            let on = service.set_audio_route(&id, false, loud).await.unwrap();
+            assert_eq!(on.audio.speaker, loud, "{way}, press {press}");
+            assert_eq!(phone.mixer()[MIC_MUX], "ZERO", "{way}, press {press}");
+            // What was being said when the button was pressed ends first.
+            let voice = service.test_voice();
+            wait_until("the words before", || {
+                !voice.spoken().is_empty() && !conversation.is_agent_speaking()
+            });
+            // The sound service keeps its one stream; the card's switches say where it plays.
+            let output = EAR_SINK;
+            let on = |switch: &str| phone.mixer()[switch] == "on";
+            assert_eq!(
+                (on(PERSON_SPEAKER), on(PERSON_EARPIECE)),
+                (loud, !loud),
+                "{way}, press {press}: the agent's output"
+            );
+            // The agent speaks again once the caller has answered what it said before.
+            voice.caller_says("And when do you open?");
+            assert!(matches!(
+                conversation.speak("", true).await.0,
+                agent_call::Heard::Reply(_)
+            ));
+            // Nothing of the earlier words comes any more, so what comes now is the reply.
+            let mut said = usize::MAX;
+            wait_until("the end of the words before", || {
+                let before = std::mem::replace(&mut said, heard(&phone, output).len());
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                before == said
+            });
+            let (_, taken) = conversation.speak("The shop opens at nine.", false).await;
+            assert!(taken > 0, "{way}, press {press}: the words were refused");
+            wait_until(&format!("{way}, press {press}: the reply"), || {
+                heard(&phone, output).len() >= said + super::voice_fixture::SENTENCE_BYTES
+            });
+        }
+        service.hangup(&id, person()).await.unwrap();
+        assert_eq!(served.join().unwrap().len(), 3);
+        assert_eq!(phone.mixer(), before, "{way}");
+        assert_eq!(phone.log("chip.log"), [""; 0], "{way}");
+    }
+}
