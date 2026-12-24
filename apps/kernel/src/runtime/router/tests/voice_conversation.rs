@@ -239,7 +239,8 @@ struct LiveTurn {
 fn live_turn(label: &str, request: &'static str) -> LiveTurn {
     let temp = crate::test_temp_dir::TestTempDir::new(label);
     let stand_in = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    // The live engine reads its drill endpoint when the kernel starts.
+    // The live engine reads its drill endpoint when the kernel starts; the whole process shares it, so each test that
+    // talks to the stand-in runs in one of its own.
     std::env::set_var(
         "CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI",
         format!("ws://{}/v1/realtime", stand_in.local_addr().unwrap()),
@@ -319,6 +320,7 @@ impl LiveTurn {
 
 #[test]
 fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hears_its_answer() {
+    crate::test_support::isolated_env_test!();
     let turn = live_turn("voice-conversation-turn", "Move the deploy to Thursday.");
     turn.agent_writes("Done: the deploy is on Thursday now.");
     turn.harness
@@ -351,6 +353,7 @@ fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hea
 
 #[test]
 fn a_turn_that_stops_early_tells_the_voice_what_the_agent_last_wrote() {
+    crate::test_support::isolated_env_test!();
     let turn = live_turn("voice-conversation-stopped", "Summarize the release notes.");
     turn.agent_writes("You've hit your usage limit until 21:00.");
     let LocalDaemonResponse::SessionAttached { attachment } = turn

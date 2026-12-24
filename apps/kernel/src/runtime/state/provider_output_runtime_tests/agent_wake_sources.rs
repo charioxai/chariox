@@ -6605,6 +6605,7 @@ async fn row_1936_a_fresh_agent_goes_on_with_a_guests_turn_as_the_guests() {
 async fn row_1936_a_message_sent_from_a_turn_a_guest_wrote_in_counts_as_the_guests() {
     for guest in [false, true] {
         let f = fixture(&format!("sent-for-a-guest-{guest}"), true).await;
+        f.begin(&f.prompt_id);
         let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
         let agents = &f.runtime.owned.agent_store;
         let reader = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
@@ -6623,6 +6624,7 @@ async fn row_1936_a_message_sent_from_a_turn_a_guest_wrote_in_counts_as_the_gues
             "origin_prompt_id": f.prompt_id,
         });
         f.runtime
+            .with_room_provider_origin(Some(&f.agent), Some(&f.run))
             .send_durable_agent_message(&session, &sender, serde_json::from_value(message).unwrap())
             .await
             .unwrap();
@@ -6646,18 +6648,21 @@ async fn row_1936_a_message_sent_from_a_turn_a_guest_wrote_in_counts_as_the_gues
 async fn row_1936_an_agent_started_in_a_guests_turn_stays_the_guests() {
     for guest in [false, true] {
         let f = fixture(&format!("started-for-a-guest-{guest}"), true).await;
+        f.begin(&f.prompt_id);
         if guest {
             let guest = crate::session::PromptWriter::Guest;
             f.runtime
                 .note_someone_writes(&f.room, &f.agent, Ok((guest, None)))
                 .expect("the turn runs");
         }
-        let start = async |parent: &str| {
-            let request = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
+        let start = async |parent: &str, its_turn_waits: bool| {
+            let mut request = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
                 .with_parent_agent_id(parent);
+            // Without a turn of the parent there is nothing that could wait for the new agent.
+            request.stall_recovery = !its_turn_waits;
             f.runtime.spawn_agent(request).await.unwrap()
         };
-        let started = start(&f.agent).await;
+        let started = start(&f.agent, true).await;
         let batch = || {
             crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
                 .with_parent_agent_id(&f.agent)
@@ -6672,7 +6677,7 @@ async fn row_1936_an_agent_started_in_a_guests_turn_stays_the_guests() {
             .owned
             .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
             .unwrap();
-        let next = start(started.id()).await;
+        let next = start(started.id(), false).await;
         let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
         for agent in [&started, &next].into_iter().chain(&together) {
             assert_eq!(
