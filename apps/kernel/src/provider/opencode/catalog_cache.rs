@@ -51,6 +51,8 @@ struct OpenCodeAccountFingerprint {
     env_paths: BTreeMap<String, String>,
     config_content_digest: Option<String>,
     file_stamps: BTreeMap<String, Option<FileStamp>>,
+    /// The list was read without the person's own plugins.
+    install_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +244,7 @@ fn build_fingerprint(
         env_paths,
         config_content_digest,
         file_stamps,
+        install_pending: super::settings_folder::install_pending(environment, project_cwd),
     })
 }
 

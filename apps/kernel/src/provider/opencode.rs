@@ -14,6 +14,7 @@ mod catalog_endpoint;
 mod discovery;
 mod mcp_config;
 mod ports;
+mod settings_folder;
 
 pub(crate) use catalog_cache::{
     get_cached_opencode_skills, load_or_fetch_opencode_catalog, opencode_cache_profile_generation,
@@ -29,6 +30,9 @@ pub(crate) use catalog_endpoint::{
 pub(crate) use discovery::{
     apply_opencode_discovery_environment, isolate_opencode_discovery_configuration,
     OpenCodeDiscoveryConfigDirectory,
+};
+pub(crate) use settings_folder::{
+    opencode_install_pending, opencode_install_running, opencode_tools_lack_their_package,
 };
 
 const OPENCODE_ENV_OVERRIDE: &str = "CHARIOX_OPENCODE_BIN";
@@ -144,7 +148,11 @@ pub(super) fn plan_opencode_catalog_launch_unlocked(
     request: &LaunchProviderRequest,
 ) -> Result<ProviderLaunchResult, DaemonError> {
     let port = resolve_opencode_port_range_override()?.unwrap_or(0);
-    plan_opencode_request_with_port(request, port)
+    let mut launch = plan_opencode_request_with_port(request, port)?;
+    if settings_folder::install_pending(&request.provider_account_env, None) {
+        settings_folder::list_without_installing(&mut launch.pty_env);
+    }
+    Ok(launch)
 }
 
 fn plan_opencode_request_with_port(
@@ -155,6 +163,10 @@ fn plan_opencode_request_with_port(
     let base_url = (port > 0).then(|| format!("http://127.0.0.1:{port}"));
     let mut environment = runtime_mcp_env(Some(request))?;
     environment.extend(request.provider_account_env.clone());
+    settings_folder::settle_settings_folders(
+        &request.provider_account_env,
+        request.working_directory.as_deref(),
+    );
     request
         .provider_cli_env
         .apply_to_process_env(&mut environment, request.working_directory.as_deref());

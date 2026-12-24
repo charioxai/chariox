@@ -85,6 +85,18 @@ pub(crate) fn initialize_opencode_runtime(
             "base_url": base_url.clone(),
         }),
     );
+    if crate::provider::opencode_install_pending(run) {
+        client.wait_for_install(
+            || crate::provider::opencode_install_pending(run),
+            || crate::provider::opencode_install_running(run),
+        )?;
+    }
+    if crate::provider::opencode_tools_lack_their_package(run) {
+        return Err(DaemonError::LocalTransport {
+            operation: "start OpenCode",
+            message: "OpenCode could not install the package that your own OpenCode tools or plugins need. Check this machine's internet connection, then send the message again.".into(),
+        });
+    }
     ensure_configured_mcp_servers_connected(run, &client)?;
 
     let selection = resolve_initial_selection(run, &client)?;

@@ -139,7 +139,12 @@ pub(crate) fn ensure_opencode_account_endpoint(
 ) -> Result<String, DaemonError> {
     let key = format!("{owner_user_id}\0{account_profile}");
     let executable_revision = super::peek_opencode_executable()
-        .and_then(|path| crate::provider::provider_executable_revision(&path));
+        .and_then(|path| crate::provider::provider_executable_revision(&path))
+        // Once the person's own plugins are installed, the list is read again with them.
+        .map(|revision| {
+            let pending = super::settings_folder::install_pending(&environment, None);
+            format!("{revision} install_pending={pending}")
+        });
     let owner_user_id = owner_user_id.to_string();
     let account_profile = account_profile.to_string();
     OPENCODE_ACCOUNT_ENDPOINTS
@@ -658,6 +663,19 @@ mod tests {
             vec!["serve", "--hostname", "127.0.0.1", "--port", "0"]
         );
         assert_eq!(dynamic.structured_endpoint, None);
+        assert!(!dynamic.pty_env.contains_key("OPENCODE_PURE"));
+
+        // Row 2144: with own tools the list must not wait minutes for their package.
+        let config = root.path().join("config");
+        std::fs::create_dir_all(config.join("opencode/tools")).unwrap();
+        std::fs::write(config.join("opencode/tools/own.ts"), "").unwrap();
+        let own_tools = request.clone().with_provider_account_env(BTreeMap::from([(
+            "XDG_CONFIG_HOME".into(),
+            config.display().to_string(),
+        )]));
+        let listed = super::super::plan_opencode_catalog_launch_unlocked(&own_tools).unwrap();
+        assert_eq!(listed.pty_env["OPENCODE_PURE"], "1");
+        assert_eq!(listed.pty_env["npm_config_registry"], "http://127.0.0.1:1/");
 
         let reserved_port = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()

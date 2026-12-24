@@ -91,6 +91,23 @@ impl KernelRuntimeOwnedState {
         );
     }
 
+    /// Row 2144: the first start with tools or plugins of the person's own takes minutes.
+    pub(super) fn tell_opencode_is_being_prepared(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+    ) {
+        if crate::provider::opencode_install_pending(run) {
+            self.record_notice_for_agent(
+                run.session_id(),
+                Some(run.id()),
+                run.agent_instance_id(),
+                self.attachment_store
+                    .list_session_attachment_ids(run.session_id()),
+                "OpenCode is being prepared: it installs what your own OpenCode tools and plugins need. This happens once and can take a few minutes; then the agent goes on by itself.",
+            );
+        }
+    }
+
     pub(super) fn record_notice_entry(
         &self,
         entry: SessionHistoryEntry,

@@ -32,6 +32,8 @@ const terminalTaskStatusNoticePatterns = [
   /^\/sudo <prompt> replaces \/meta\./,
   /^Kernel storage (?:is full|has space again)\./,
   /^The kernel stopped saving changes after a save whose outcome it could not confirm\./,
+  // Row 2144: the first start with OpenCode tools of the person's own takes minutes.
+  /^OpenCode is being prepared: /,
 ]
 
 // The kernel narrates each task transition as "<agent>: <state>." Task state is projected from agent_work

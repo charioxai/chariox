@@ -62,3 +62,59 @@ async fn a_sweep_leaves_settled_cancelled_tasks_alone() {
         "a second sweep made {few} writes for 2 cancelled turns and {many} for 30"
     );
 }
+
+/// Row 2144: a first OpenCode start took 200 s, and the sweep ended the person's message meanwhile.
+#[tokio::test]
+async fn a_message_whose_provider_is_still_starting_is_not_ended_by_the_sweep() {
+    use crate::provider::{LaunchProviderRequest, ProviderRunState};
+    let worktree = crate::test_support::TestWorktree::new("starting-provider-sweep");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (room, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let run = app
+        .providers_mut()
+        .start_run_provider_only(
+            LaunchProviderRequest::new(room.id(), "dev-stub", "default", "default", "low")
+                .with_agent_id(agent.id()),
+        )
+        .unwrap()
+        .run()
+        .clone();
+    assert_eq!(run.state(), ProviderRunState::Starting);
+    let runtime = crate::runtime::router::CommandRouter::with_interactive_capacity(
+        Arc::new(tokio::sync::Mutex::new(app)),
+        1,
+    )
+    .runtime_state();
+    let store = &runtime.owned.durable_state_store;
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: room.owner_user_id().into(),
+            room: room.id().into(),
+            agent: agent.id().into(),
+            prompt: "first-message".into(),
+            run: None,
+            now: 1,
+        })
+        .unwrap();
+    let state = || {
+        store.agent_tasks(Some(room.id()), None).unwrap()[0]
+            .state
+            .clone()
+    };
+
+    runtime.sweep_agent_lifecycle().await.unwrap();
+    assert_eq!(state(), ExecutionState::Working);
+
+    runtime
+        .owned
+        .provider_store
+        .write()
+        .mark_run_running(run.id())
+        .unwrap();
+    runtime.sweep_agent_lifecycle().await.unwrap();
+    assert_eq!(state(), ExecutionState::Cancelled);
+}

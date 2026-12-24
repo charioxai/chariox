@@ -128,6 +128,7 @@ pub(crate) fn isolate_opencode_discovery_configuration(
             environment_remove.push(name.into());
         }
     }
+    super::settings_folder::settle_settings_folders(environment, None);
     // Keep XDG_DATA_HOME untouched: provider-native authentication remains owned
     // by OpenCode, and ordinary restoration uses the original run environment.
     Ok(Some(directory))
