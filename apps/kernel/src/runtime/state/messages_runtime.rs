@@ -272,18 +272,17 @@ impl KernelRuntimeState {
             }
             // The person taps a text they see; an agent names one, so a wrong id must not
             // read as "deleted".
-            MessagesCommand::DeleteMessage { message_id } => {
+            MessagesCommand::DeleteMessage { message_id }
                 if self
                     .durable_state_store()
                     .get_sms_message(owner, message_id)?
-                    .is_none()
-                {
-                    return Err(crate::messages::refuse(
-                        "messages_message_not_found",
-                        "No text has that message_id. Take it from chariox.messages.read_thread.",
-                        false,
-                    ));
-                }
+                    .is_none() =>
+            {
+                return Err(crate::messages::refuse(
+                    "messages_message_not_found",
+                    "No text has that message_id. Take it from chariox.messages.read_thread.",
+                    false,
+                ));
             }
             _ => {}
         }
