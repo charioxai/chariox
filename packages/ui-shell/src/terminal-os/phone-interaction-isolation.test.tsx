@@ -1066,7 +1066,7 @@ test("1365 Wave 22 / Row 1484: pollWhileVisible pauses while setPageScreenBlanke
   setPageScreenBlanked(false)
   const stop = pollWhileVisible(async () => { reads += 1 }, { intervalMs: 25 })
   try {
-    await new Promise(resolve => setTimeout(resolve, 65))
+    await runUntil(() => reads >= 2)
     assert.ok(reads >= 2, `expected active pollWhileVisible to run, got ${reads} reads`)
 
     setPageScreenBlanked(true)
@@ -1075,7 +1075,7 @@ test("1365 Wave 22 / Row 1484: pollWhileVisible pauses while setPageScreenBlanke
     assert.equal(reads, countAtBlank, "blanked screen pauses all documentVisibility pollWhileVisible loops")
 
     setPageScreenBlanked(false)
-    await new Promise(resolve => setTimeout(resolve, 65))
+    await runUntil(() => reads > countAtBlank)
     assert.ok(reads > countAtBlank, "waking screen resumes pollWhileVisible immediately")
   } finally {
     stop()
