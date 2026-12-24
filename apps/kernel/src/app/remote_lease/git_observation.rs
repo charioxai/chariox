@@ -547,10 +547,13 @@ mod tests {
         let root = folder.path().join("repo");
         let (mut app, agent, run) = worker_with_a_tracked_turn(&root);
         let mut runtime = RemoteLeaseRuntime::new(&mut app);
-        std::fs::create_dir(root.join("sub")).unwrap();
-        std::fs::write(root.join("sub/kept.txt"), "kept\n").unwrap();
+        for path in ["old", "sub"] {
+            std::fs::create_dir(root.join(path)).unwrap();
+            std::fs::write(root.join(path).join("kept.txt"), "kept\n").unwrap();
+        }
         run_test_git(&root, &["add", "."]);
         run_test_git(&root, &["commit", "-m", "by the first turn"]);
+        std::fs::write(root.join("old/out.log"), "log\n").unwrap();
         std::fs::write(root.join("sub/out.log"), "log\n").unwrap();
         std::fs::write(root.join("sub/gone.txt"), "gone\n").unwrap();
         runtime
@@ -559,10 +562,12 @@ mod tests {
             .1
             .expect("the first turn changed files");
 
-        // The second turn hides one of the two files from git and removes the other.
+        // The second turn hides one of the two files in `sub` from git and removes the other. In
+        // `old` it removes the only tracked file: git then names the folder, not the file in it.
         runtime.observe_leased_git_before(&agent, &run, turn_context("prompt-2"));
         std::fs::write(root.join("sub/.gitignore"), "out.log\n").unwrap();
         std::fs::remove_file(root.join("sub/gone.txt")).unwrap();
+        run_test_git(&root, &["rm", "--quiet", "old/kept.txt"]);
         let looking = runtime
             .begin_leased_git_after(&agent.id, &run)
             .unwrap()
@@ -570,7 +575,10 @@ mod tests {
         runtime.observe_leased_git_before(&agent, &run, turn_context("prompt-3"));
         let change = looking.observe().1.expect("the second turn changed files");
         assert_eq!(change.prompt_id, "prompt-2");
-        assert_eq!(change.changed_paths, ["sub/.gitignore", "sub/gone.txt"]);
+        assert_eq!(
+            change.changed_paths,
+            ["old/kept.txt", "sub/.gitignore", "sub/gone.txt"]
+        );
     }
 
     #[cfg(unix)]
