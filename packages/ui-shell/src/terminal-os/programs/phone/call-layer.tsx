@@ -1,9 +1,15 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react"
+import { memo, useLayoutEffect, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode, type RefObject } from "react"
 import { createPortal } from "react-dom"
 
 import { useOnGlass } from "../../glass-mark.js"
+
+// A press on a button takes the focus from the field, which closes the phone's own keyboard: the buttons would slide
+// down between press and release, and the press would be lost. The field keeps the focus until the button has acted.
+const keepKeyboardForPress = (event: MouseEvent<HTMLDialogElement>) => {
+  if (event.currentTarget.dataset.phoneKbdOpen === "true" && (event.target as Element).closest("button")) event.preventDefault()
+}
 
 // A window's z-index cannot rise above a modal. Use the browser top layer and release it
 // before unmount so the browser can restore focus to the interrupted window.
@@ -47,7 +53,7 @@ export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog
       dialog.close()
     }
   }, [])
-  return <dialog tabIndex={-1} {...props} ref={ref} className={`call-layer ${props.className ?? ""}`} onCancel={event => event.preventDefault()} />
+  return <dialog tabIndex={-1} onMouseDown={keepKeyboardForPress} {...props} ref={ref} className={`call-layer ${props.className ?? ""}`} onCancel={event => event.preventDefault()} />
 })
 
 // A popover above a modal is still inert unless it belongs to that modal.

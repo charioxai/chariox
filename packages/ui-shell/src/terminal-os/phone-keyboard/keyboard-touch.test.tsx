@@ -4,7 +4,9 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
+import { CallScreen } from "../programs/phone/call-layer.js"
 import { computeKeyRects } from "./hit-resolver.js"
+import { phoneKeyboardStyles } from "./keyboard-styles.js"
 import PhoneKeyboardHost from "./keyboard-view.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
@@ -89,4 +91,25 @@ test("1365 Wave 10: control keys (backspace, shift, symbols, alpha) and touch di
   assert.equal(kbd.hidden, true)
   await act(async () => { dismiss.click() })
   assert.equal(kbd.hidden, true)
+})
+
+test("row 2287: a call screen makes room for the keyboard, and a press on its buttons does not close it", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  await act(async () => root.render(<><CallScreen aria-modal="true"><input type="text" /><button type="button">Answer</button><p>Ada</p></CallScreen><PhoneKeyboardHost enabled initialLang="en" /></>))
+  const call = document.querySelector<HTMLDialogElement>("dialog.call-layer")!
+  const press = (target: Element) => {
+    const event = new window.MouseEvent("mousedown", { bubbles: true, cancelable: true })
+    target.dispatchEvent(event)
+    return event.defaultPrevented
+  }
+  const button = call.querySelector("button")!
+  assert.ok(!press(button), "without the keyboard a press is as everywhere")
+  await act(async () => { call.querySelector("input")!.focus() })
+  assert.equal(call.dataset.phoneKbdOpen, "true")
+  assert.ok(press(button), "the field keeps the focus, so the buttons stay under the finger")
+  assert.ok(!press(call.querySelector("p")!), "a press beside the buttons still closes the keyboard")
+  assert.match(phoneKeyboardStyles, /dialog\.call-layer\[data-phone-kbd-open="true"\]\[open\] \{[^}]*padding-bottom:/)
 })
