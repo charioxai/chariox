@@ -1009,17 +1009,6 @@ impl KernelRuntimeOwnedState {
         if provider_run.state() != crate::provider::ProviderRunState::Running {
             return Ok(None);
         }
-        self.append_steering_prompt_history(
-            session_id,
-            provider_run.id(),
-            active_prompt.id(),
-            prompt.source_attachment_id(),
-            &target_agent_id,
-            prompt.id(),
-            prompt.prompt(),
-            prompt.attachments(),
-            prompt.prompt_origin(),
-        )?;
         let mut dispatches = WorkflowPromptDispatches::default();
         dispatches.local.push(crate::app::KernelPromptDispatch {
             session_id: session_id.to_string(),
@@ -1038,6 +1027,29 @@ impl KernelRuntimeOwnedState {
             steering: true,
         });
         Ok(Some(dispatches))
+    }
+
+    /// Shows a steer sent by `spawn_prompt_dispatch` in the turn it joined. One the turn refused
+    /// is shown as the turn it starts instead.
+    pub(super) fn record_spawned_steer(
+        &self,
+        dispatch: &crate::app::KernelPromptDispatch,
+    ) -> Result<(), DaemonError> {
+        let Some(turn) = dispatch.target_active_prompt_id.as_deref() else {
+            return Ok(());
+        };
+        self.append_steering_prompt_history(
+            &dispatch.session_id,
+            &dispatch.provider_run_id,
+            turn,
+            &dispatch.source_attachment_id,
+            &dispatch.agent_id,
+            &dispatch.prompt_id,
+            &dispatch.prompt,
+            &dispatch.attachments,
+            dispatch.prompt_origin,
+        )
+        .map(drop)
     }
 
     fn ensure_metaagent_prompt_target_not_workflow_busy(
