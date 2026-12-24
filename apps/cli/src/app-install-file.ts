@@ -26,8 +26,10 @@ export class KernelFailure extends Error {
     super(Object.hasOwn(messages, code) ? messages[code] : `App request failed: ${code}`)
   }
 }
+/** The kernel could not check the calling process just now; the access itself has not changed, so asking again can help. */
+const isUnconfirmed = (error: unknown): boolean => error instanceof LocalIpcError && error.code === "kernel_access_unconfirmed"
 /** The kernel's access refusal, or no single kernel to ask: the error says what to do, and asking again changes nothing. */
-const isRefusal = (error: unknown): boolean => error instanceof CommandFailure || (error instanceof LocalIpcError && !!error.code?.startsWith("kernel_access_"))
+const isRefusal = (error: unknown): boolean => error instanceof CommandFailure || (error instanceof LocalIpcError && !!error.code?.startsWith("kernel_access_") && !isUnconfirmed(error))
 /** A followed operation's status could not be read for ten polls in a row. */
 export class FollowLostContact extends Error {
   constructor(request: string) { super(`Lost contact with the kernel while following App operation ${request}.`) }
@@ -172,7 +174,7 @@ export class AppFileInstaller {
         if (this.disposed) break
         if (isRefusal(error) || (error instanceof KernelFailure && error.code !== "busy")) throw error
         if (++failures < 10) continue
-        throw new FollowLostContact(value.request_id)
+        throw isUnconfirmed(error) ? error : new FollowLostContact(value.request_id)
       }
       failures = 0
       if (next.phase !== value.phase) report(next)
@@ -317,7 +319,7 @@ export class AppFileInstaller {
         if (code !== "busy" || retry === 2) throw new KernelFailure(code)
       } catch (error) {
         if (error instanceof KernelFailure || error instanceof InstallCancelled || error instanceof KernelProtocolMinimumError || isRefusal(error)) throw error
-        if (retry === 2) throw new ConnectionFailure()
+        if (retry === 2) throw isUnconfirmed(error) ? error : new ConnectionFailure()
       }
       await delay(200)
     }

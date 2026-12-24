@@ -544,6 +544,13 @@ test("chariox app install and update show the kernel's own refusal at once, and 
   const lost = { createClient: () => ({ send: async () => { throw new LocalIpcError("send", "closed") }, close: async () => {} }), write: () => {} }
   await assert.rejects(runAppCommand(["app", "install", f.path, "--session", "s1"], lost), /Connection interrupted/)
 
+  const unsure = new LocalIpcError("BeginAppPackageUpload", "The kernel could not check this process just now. Try once more.", "kernel_access_unconfirmed")
+  let asked = 0
+  await assert.rejects(runAppCommand(["app", "update", "install-1", f.path, "--session", "s1"], {
+    createClient: () => ({ send: async () => { asked++; throw unsure }, close: async () => {} }), write: () => {},
+  }), (error: Error) => error === unsure)
+  assert.equal(asked, 3, "a check the kernel could not make just now is asked again, then told in the kernel's words")
+
   const k = kernel()
   const ended = new LocalIpcError("GetAppInstallOperation", "Access ended.", "kernel_access_ended")
   let begun = false
