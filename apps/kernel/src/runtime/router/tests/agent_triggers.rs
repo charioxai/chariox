@@ -1290,8 +1290,11 @@ async fn address_keys_of_another_room() {
     let page = serde_json::json!({ "ReadAgentTriggerTranscript": {
         "session_id": other.id(), "trigger_id": trigger.id(),
     } });
+    let hide = serde_json::json!({ "HideAgent": {
+        "session_id": other.id(), "agent_id": works.id(), "hidden": true,
+    } });
     let mut answers = Vec::new();
-    for request in [&renew, &state, &page] {
+    for request in [&renew, &state, &page, &hide] {
         let answer = router
             .dispatch_authenticated_runtime_tool_call(
                 &token,

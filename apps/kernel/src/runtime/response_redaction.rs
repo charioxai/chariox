@@ -663,8 +663,46 @@ pub(crate) fn redact_response_for_caller(
                 session: redact_session(session)?,
             }
         }
-        other => other,
+        mut other => {
+            for session in sessions_without_an_arm(&mut other) {
+                *session = redact_session(session.clone())?;
+            }
+            other
+        }
     })
+}
+
+/// The Rooms in the answers that need nothing but `redact_session`. Every answer that carries a
+/// Room stands here or has its own arm above; the test
+/// `every_answer_that_carries_a_room_is_redacted` reads the list of answers.
+fn sessions_without_an_arm(response: &mut LocalDaemonResponse) -> Vec<&mut RuntimeSession> {
+    match response {
+        LocalDaemonResponse::ProjectArchived { sessions, .. }
+        | LocalDaemonResponse::ProjectDeleted { sessions, .. }
+        | LocalDaemonResponse::ProjectRestored { sessions, .. }
+        | LocalDaemonResponse::KernelDeleted {
+            deleted_sessions: sessions,
+            ..
+        } => sessions.iter_mut().collect(),
+        LocalDaemonResponse::SessionRestored { session }
+        | LocalDaemonResponse::ExternalProviderSessionImported { session, .. }
+        | LocalDaemonResponse::ExternalProviderAgentImported { session, .. }
+        | LocalDaemonResponse::AgentForked { session, .. }
+        | LocalDaemonResponse::AgentHidden { session, .. }
+        | LocalDaemonResponse::AgentWorkflowCreated { session, .. }
+        | LocalDaemonResponse::WorkflowRegistryEntryLoaded { session, .. }
+        | LocalDaemonResponse::WorkflowRegistryEntryRun { session, .. }
+        | LocalDaemonResponse::WorkflowCodeSourceBound { session, .. }
+        | LocalDaemonResponse::WorkflowCodeSourceRebuilt { session, .. }
+        | LocalDaemonResponse::WorkflowCodeSourceUpdated { session, .. }
+        | LocalDaemonResponse::WorkflowWatchdogCreated { session, .. }
+        | LocalDaemonResponse::WorkflowWatchdogUpdated { session, .. }
+        | LocalDaemonResponse::WorkflowWatchdogRemoved { session, .. }
+        | LocalDaemonResponse::WorkflowScheduleCreated { session, .. }
+        | LocalDaemonResponse::WorkflowScheduleUpdated { session, .. }
+        | LocalDaemonResponse::WorkflowScheduleRemoved { session, .. } => vec![session],
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1082,6 +1120,39 @@ mod tests {
             LocalDaemonResponse::TriggerDeliveryResent {
                 session: session.clone(),
             },
+            LocalDaemonResponse::AgentHidden {
+                agent: session.agents()[0].clone(),
+                session: session.clone(),
+            },
+            LocalDaemonResponse::AgentForked {
+                source_agent_id: "agent".into(),
+                agent: session.agents()[0].clone(),
+                provider_run:
+                    crate::provider::RuntimeProviderRun::from_control_capability_inference(
+                        "run",
+                        session.id().into(),
+                        Some("agent".into()),
+                        "codex".into(),
+                    )
+                    .into(),
+                session: session.clone(),
+            },
+            LocalDaemonResponse::WorkflowScheduleRemoved {
+                schedule: crate::session::WorkflowScheduleDefinition::new(
+                    "schedule",
+                    "workflow",
+                    "endpoint",
+                    60,
+                    "tick",
+                    crate::session::WorkflowScheduleOverlapPolicy::Skip,
+                    None,
+                ),
+                session: session.clone(),
+            },
+            LocalDaemonResponse::KernelDeleted {
+                kernel_id: "kernel".into(),
+                deleted_sessions: vec![session.clone()],
+            },
         ];
         let owner = crate::session::DEFAULT_LOCAL_USER_ID;
         for (user, for_agent, gets_it) in [
@@ -1106,6 +1177,35 @@ mod tests {
                 assert_eq!(seen.contains(&key), gets_it, "{user}, agent {for_agent}");
             }
         }
+    }
+
+    /// Row 2000 (found in review): an answer nobody listed went out with the whole Room in it.
+    #[test]
+    fn every_answer_that_carries_a_room_is_redacted() {
+        let answers = include_str!("../local/api/types/response.rs");
+        let answers = answers
+            .split_once("pub enum LocalDaemonResponse {")
+            .unwrap()
+            .1;
+        let redaction = include_str!("response_redaction.rs");
+        let redaction = redaction.split_once("#[cfg(test)]").unwrap().0;
+        let (mut answer, mut with_a_room) = ("", 0);
+        for line in answers.lines().take_while(|line| *line != "}") {
+            // An answer's name stands four spaces deep, its fields deeper or behind it.
+            let named = line.strip_prefix("    ").unwrap_or_default();
+            if named.starts_with(|c: char| c.is_ascii_uppercase()) {
+                let end = named.find(|c: char| !c.is_ascii_alphanumeric());
+                answer = &named[..end.unwrap_or(named.len())];
+            }
+            if line.contains("RuntimeSession") {
+                with_a_room += 1;
+                assert!(
+                    redaction.contains(&format!("LocalDaemonResponse::{answer} {{")),
+                    "{answer} carries a Room: give it to `sessions_without_an_arm`"
+                );
+            }
+        }
+        assert!(with_a_room > 70, "the list of answers was read");
     }
 
     #[test]
