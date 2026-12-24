@@ -1183,15 +1183,16 @@ test("MP-08: the header says whether the page's focus draws its ring (:focus-vis
 // browserfidelity r18 (Y3-C1a): a page whose own script takes the wheel (a smooth-scroll or full-page library: a non-passive
 // wheel listener on window, document, html or body) must get every wheel; the header says so, and stops saying so when it goes.
 test("Y3-C1a: the header says whether the page's own script takes the wheel, on a snapshot and after the page changes it", () => mirrored(
-  '<div id="a" style="height:3000px">a</div><script>window.take = e => e.preventDefault(); window.count = () => {}</script>', async ({ next, evaluate }) => {
+  '<div id="a" style="height:3000px">a</div><script>window.take = e => e.preventDefault(); window.count = () => {}</script>', async ({ next, evaluate, input }) => {
     await new Promise(resolve => setTimeout(resolve, 800));
     const snapshot = await next();
     assert.equal(snapshot.page_wheel, false, "Y3-C1a: a page without wheel listeners scrolls in the viewer");
     let wheel = snapshot.page_wheel;
+    const over = elements(snapshot).find(([, , attrs]) => attrs.id === "a")[0];
     const after = async (script, want) => {
       await evaluate(`${script}; document.getElementById('a').textContent = String(Math.random())`);
       const end = Date.now() + 4000;
-      while (wheel !== want && Date.now() < end) { const packet = await next(1000); if (Object.hasOwn(packet, "page_wheel")) wheel = packet.page_wheel; }
+      while (wheel !== want && Date.now() < end) { await input(snapshot.sequence, { kind: "move", node_id: over, x: 20, y: 10 }); const packet = await next(1000); if (Object.hasOwn(packet, "page_wheel")) wheel = packet.page_wheel; }
       return wheel;
     };
     assert.equal(await after("addEventListener('wheel', take, { passive: false })", true), true, "Y3-C1a: a non-passive window listener added later takes the wheel");
@@ -1204,16 +1205,17 @@ test("Y3-C1a: the header says whether the page's own script takes the wheel, on 
   }));
 
 // Y3-C1a review: adding or removing a wheel listener changes no DOM; a page that sets its handler up later (a timer, no
-// mutation) or drops it is asked again on its own schedule, so the header follows within a few seconds.
+// mutation) or drops it is asked again while a mouse moves over it, so the header follows within a few seconds.
 test("Y3-C1a: a wheel listener added or removed without any DOM change still reaches the header", () => mirrored(
-  '<div id="a" style="height:3000px">a</div><script>window.take = e => e.preventDefault()</script>', async ({ next, evaluate }) => {
+  '<div id="a" style="height:3000px">a</div><script>window.take = e => e.preventDefault()</script>', async ({ next, evaluate, input }) => {
     await new Promise(resolve => setTimeout(resolve, 800));
-    let wheel = (await next()).page_wheel;
+    const snapshot = await next(), over = elements(snapshot).find(([, , attrs]) => attrs.id === "a")[0];
+    let wheel = snapshot.page_wheel;
     assert.equal(wheel, false);
     const after = async (script, want) => {
       await evaluate(script);
       const end = Date.now() + 6000;
-      while (wheel !== want && Date.now() < end) { const packet = await next(1000); if (Object.hasOwn(packet, "page_wheel")) wheel = packet.page_wheel; }
+      while (wheel !== want && Date.now() < end) { await input(snapshot.sequence, { kind: "move", node_id: over, x: 20, y: 10 }); const packet = await next(1000); if (Object.hasOwn(packet, "page_wheel")) wheel = packet.page_wheel; }
       return wheel;
     };
     assert.equal(await after("addEventListener('wheel', take, { passive: false })", true), true, "a listener added with no mutation takes the wheel");
@@ -1237,6 +1239,49 @@ test("row 2271: the wheel question over a page with many large listener function
       for (const end = Date.now() + 5000; Date.now() < end && stream.wheelNodes?.size !== 1;) await next(300);
       assert.equal(stream.wheelNodes?.size, 1, "the one element that takes the wheel is still found"); assert.equal(stream.pageWheel, false);
     } finally { connection.send = send; }
+  }));
+
+// Row 2271: nobody at the mouse, nothing asked, however much the page changes. A page that takes the wheel while the mouse rests
+// on it is found with the first step of the next scroll; the time until the viewer knows is printed.
+const wheelQuestions = async host => {
+  const connection = await host.browser.ensureConnection(), send = connection.send, seen = { asked: 0, stop: () => { connection.send = send; } };
+  connection.send = function (method, params, ...rest) { if (method === "Runtime.evaluate" && params.expression === "globalThis") seen.asked++; return send.call(this, method, params, ...rest); };
+  return seen;
+};
+test("row 2271: a changing page is not asked about the wheel until the mouse moves or scrolls, and then the viewer soon knows", () => mirrored(
+  '<div id="a" style="height:3000px">a</div><script>window.take = e => e.preventDefault(); setInterval(() => { document.getElementById("a").title = String(Math.random()); }, 100)</script>', async ({ next, evaluate, host, input }) => {
+    await new Promise(resolve => setTimeout(resolve, 800));
+    const snapshot = await next(0, true), over = elements(snapshot).find(([, , attrs]) => attrs.id === "a")[0], root = `n${snapshot.nodes[0][0]}`;
+    const seen = await wheelQuestions(host), rest = async ms => { for (const end = Date.now() + ms; Date.now() < end;) await next(200); };
+    try {
+      await rest(500); seen.asked = 0; await rest(5000);
+      assert.equal(seen.asked, 0, "five seconds of a changing page with nobody at the mouse");
+      const packet = await next(200); await input(packet.sequence, { kind: "scroll_to", node_id: root, x: 0, y: 20 }); await rest(1500);
+      assert.equal(seen.asked, 0, "a finger's scroll (no mouse was ever here)");
+      await input(snapshot.sequence, { kind: "move", node_id: over, x: 20, y: 60 }); await rest(300);
+      assert.equal(seen.asked, 1, "the mouse asks once");
+      await evaluate("addEventListener('wheel', take, { passive: false })"); await rest(2500);
+      assert.equal(seen.asked, 1, "a resting mouse does not");
+      const from = Date.now(); let knew = null; await input((await next(0)).sequence, { kind: "scroll_to", node_id: root, x: 0, y: 40 });
+      while (knew === null && Date.now() < from + 4000) if ((await next(200)).page_wheel === true) knew = Date.now() - from;
+      console.log(`the viewer knew of the page's wheel handler after ${knew} ms`);
+      assert(knew !== null && knew < 1000, `the first step of a scroll finds the page's own wheel handler (${knew} ms)`);
+    } finally { seen.stop(); }
+  }));
+test("row 2271: a map and an inner list that take the wheel are marked for the viewer, also when the page puts new ones in place under a resting mouse", () => mirrored(
+  '<div id="box"><canvas id="map" width="300" height="200"></canvas><ul id="list" style="height:100px;overflow:auto"><li style="height:900px">one</li></ul></div><p style="height:3000px">text</p><script>window.arm = () => { for (const id of ["map", "list"]) document.getElementById(id).addEventListener("wheel", e => e.preventDefault(), { passive: false }); }; arm()</script>', async ({ next, evaluate, input, host, subscription_id }) => {
+    await new Promise(resolve => setTimeout(resolve, 800));
+    const snapshot = await next(0, true), at = tag => elements(snapshot).find(([, t]) => t === tag)[0], text = at("p");
+    const sent = () => [...host.mirror.streams.get(subscription_id).sentWheelNodes ?? []]; let last = snapshot.sequence;
+    const rest = async (ms, done = () => false) => { for (const end = Date.now() + ms; Date.now() < end && !done();) last = (await next(200)).sequence; };
+    await rest(3000, () => sent().length === 2);
+    const old = sent(); assert(old.length === 2 && old.includes(at("ul")), `map and list are marked with the first copy, before any mouse (${old})`);
+    await input(last, { kind: "move", node_id: text, x: 20, y: 10 }); await rest(1200);
+    await evaluate('document.getElementById("box").innerHTML = document.getElementById("box").innerHTML; arm()'); await rest(1200);
+    const fresh = () => { const now = sent(); return now.length === 2 && !now.some(id => old.includes(id)); };
+    const early = fresh(), from = Date.now(); await input(last, { kind: "move", node_id: text, x: 21, y: 11 }); await rest(4000, fresh);
+    console.log(`the new map and list were marked ${Date.now() - from} ms after the mouse moved${early ? " (already before)" : ""}`);
+    assert(fresh(), "the new map and list are marked once the mouse moves");
   }));
 
 // browserfidelity r19 W0-T1 (tldraw): icons drawn as CSS masks into an "SVG stack" by fragment (only the :target element
