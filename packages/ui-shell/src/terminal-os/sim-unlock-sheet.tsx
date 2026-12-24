@@ -31,8 +31,8 @@ const simUnlockStyles = `
 .terminal-os .shell .shell-overlay > .sim-unlock-popup[data-phone-sheet] {
   background: var(--lens);
   opacity: 1;
-  animation: none;
 }
+.terminal-os .shell .shell-overlay > .sim-unlock-popup:not([data-phone-sheet]) { animation: none; }
 .sim-unlock-sheet { display: grid; gap: calc(var(--density-gap) * 1.5); }
 .sim-unlock-sheet .ui-input { background: var(--paper); }
 .terminal-os .shell .sim-unlock-popup .dialog-actions > button { flex: 1; min-height: var(--touch-target); justify-content: center; }

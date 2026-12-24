@@ -224,4 +224,14 @@ test("Row 1167: PhoneModelSheet renders clean display names with zero raw model 
   assert.equal(singleRows[0]?.querySelector("strong")?.textContent, "Fable 5.1")
   assert.equal(singleRows[0]?.querySelector(".phone-model-sheet-caption"), null)
   assert.equal((host.textContent ?? "").includes("claude-fable-5"), false)
+
+  // Row 1394: closed, the sheet moves out from the place it had, above a raised keyboard too.
+  const before = window.matchMedia, scrim = host.querySelector<HTMLElement>(".phone-model-sheet-scrim")!
+  window.matchMedia = ((query: string) => ({ matches: !query.includes(": reduce"), media: query })) as typeof window.matchMedia
+  Object.assign(scrim, { animate: () => ({}) }); scrim.style.height = "300px"
+  try {
+    await act(async () => { view.unmount() })
+    assert.equal(scrim.parentElement, host); assert.equal(scrim.dataset.leaving, ""); assert.equal(scrim.inert, true); assert.equal(scrim.style.height, "300px")
+    scrim.dispatchEvent(new window.Event("animationend")); assert.equal(scrim.isConnected, false)
+  } finally { window.matchMedia = before }
 })

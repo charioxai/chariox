@@ -82,6 +82,7 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
       frame: activeDesktop?.querySelector<HTMLElement>(":scope > .window-layer > .window-frame:not([hidden])") ?? null,
       controls: shell.querySelector<HTMLElement>(".phone-controls"),
       dock: shell.querySelector<HTMLElement>(":scope > .dock"),
+      prompt: shell.querySelector<HTMLElement>(":scope > .prompt-bar:not([data-phone-typing='true'])"),
     }
   })
   useEffect(() => {

@@ -3,6 +3,7 @@
 // Flat, high-contrast, GPU-composited in-app phone keyboard styles.
 // Strictly uses design-token registry tokens (0 design-tokens hits), zero font-size declarations
 // (inherits --ui-text and uses <small> for --ui-text-small), and zero backdrop-filter.
+// The sign-in page shows this keyboard without the shell's styles, so its movements name their length a second time.
 
 export const phoneKeyboardStyles = `
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="window"] > .desktop > .window-layer,
@@ -61,14 +62,21 @@ dialog.ds-modal[data-phone-kbd-open="true"] > .ds-modal-inner[data-phone-sheet] 
   contain: layout paint style;
   will-change: transform, opacity;
   transform: translate3d(0, 0, 0);
+  transition: transform var(--move-duration, 260ms) cubic-bezier(.22, 1, .36, 1);
 }
-/* Avoid toggling inherited pointer-events across all ~135 keyboard key nodes; transform + clip-path keep the hidden deck unclickable. */
+/* Avoid toggling inherited pointer-events across all ~135 keyboard key nodes; transform + clip-path keep the hidden deck unclickable.
+ * A clip that comes from none does not move over time: without allow-discrete it cuts the keys away at once and the way down is not seen. */
 .phone-inapp-kbd[hidden] {
   display: flex;
   opacity: 0;
   clip-path: inset(100% 0 0 0);
   transform: translate3d(0, 100%, 0);
+  transition: transform var(--move-duration, 260ms) cubic-bezier(.22, 1, .36, 1), opacity 0s linear var(--move-duration, 260ms), clip-path 0s linear var(--move-duration, 260ms) allow-discrete;
 }
+@keyframes phone-kbd-leaves { from { transform: translate3d(0, 0, 0); } from, 99.9% { opacity: 1; clip-path: none; } }
+/* At the pace of the dialog, or a gap opens between the two. */
+dialog[data-leaving][data-phone-kbd-open] > .phone-inapp-kbd[hidden] { animation: phone-kbd-leaves var(--move-duration, 260ms) cubic-bezier(0.3, 0.2, 0.6, 0.9); }
+@media (prefers-reduced-motion: reduce) { .phone-inapp-kbd, .phone-inapp-kbd[hidden] { transition: none; } }
 .phone-inapp-kbd-strip {
   display: flex;
   align-items: center;

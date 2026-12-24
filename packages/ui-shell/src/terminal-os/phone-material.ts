@@ -77,7 +77,6 @@ export const phoneMaterial = `
     .shell-overlay
   ) { backdrop-filter: none; -webkit-backdrop-filter: none; }
   .terminal-os .shell .desktop-icon-bubble { transition: none; }
-  .terminal-os[data-look] .shell[data-phone-window="true"] { background: var(--wall), var(--desktop); }
   .terminal-os[data-look] .shell .window-frame:not([data-floating]) { backdrop-filter: none; }
   ${shell} .phone-switcher-layer { background: var(--body-glass); backdrop-filter: none; }
   ${shell} .phone-switcher { background: transparent; box-shadow: none !important; backdrop-filter: none; }
