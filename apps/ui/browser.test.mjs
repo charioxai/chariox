@@ -55,7 +55,8 @@ test("the built terminal starts offline, with one account link and no hosted req
     await form.locator("#relay-client-token").fill("fixture")
     assert.equal(await submit.isEnabled(), true)
     await page.keyboard.press("Escape")
-    assert.equal(await form.count(), 0)
+    // On a phone the closed sheet first moves out (row 1394).
+    await form.waitFor({ state: "detached", timeout: 2000 })
     assert.deepEqual(failures, [])
     await page.close()
   }

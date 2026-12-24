@@ -10,10 +10,11 @@ const sourceWindowBody = (doc: Document, id: string) =>
  * Miniatures copy the presented window; they do not attach a second Room or browser viewer.
  * Runs synchronously by default for desktop overview; when `defer` is set (phone switcher),
  * defers DOM cloning past transition settle and hydrates only the origin card and cards near the viewport.
+ * While `still` is true nothing is copied any more: a list that is on its way out would hold up the page that comes in.
  * The rAF sync loop runs only while a preview has live canvas or video and the document is visible.
  */
-export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: unknown, options?: { readonly defer?: boolean }) {
-  const defer = options?.defer ?? false
+export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: unknown, options?: { readonly defer?: boolean; readonly still?: RefObject<boolean> }) {
+  const defer = options?.defer ?? false, still = options?.still
   const mountPreviews = () => {
     const root = grid.current, view = root?.ownerDocument.defaultView
     if (!root || !view) return
@@ -51,7 +52,7 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
       if (cancelled || paintFrame || doc.hidden) return
       if (!previews.some(({ preview }) => preview.needsFrameSync())) return
       const paint = () => {
-        if (cancelled || doc.hidden) {
+        if (cancelled || still?.current || doc.hidden) {
           paintFrame = 0
           return
         }
@@ -74,11 +75,11 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
     doc.addEventListener("visibilitychange", onVisibilityChange)
 
     const buildOne = (surface: HTMLElement) => {
-      if (built.has(surface)) return false
+      if (still?.current || built.has(surface)) return false
       built.add(surface)
       const source = sourceWindowBody(doc, surface.dataset.previewWindow!)
       if (!source) return false
-      const preview = windowPreview(source, surface, { onRefresh: startPaintLoop })
+      const preview = windowPreview(source, surface, { onRefresh: startPaintLoop, ...(still ? { still } : {}) })
       const card = surface.closest<HTMLElement>(".phone-card-preview")
       if (card) card.dataset.hasPreview = "true"
       previews.push({ preview, card })

@@ -28,6 +28,11 @@ warmHeadStyle("phone-shell", phoneShellStyles)
 const emptyRoomsState: RoomsState = {}
 const noopSubscribe = () => () => {}
 
+/** `leaving`: a window was chosen. The list is not seen any more and stays until the window has come in. */
+type SwitcherPhase = "closed" | "prewarm" | "open" | "leaving"
+/** Taking the list with its copied pages away is long work: it waits until the chosen window and, as a rule, its page are there (ms). */
+const SWITCHER_LEFT_MS = 1200
+
 const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cameraIndicator, agentPresence, audioIndicator, totals, onDesk, onDesks, onChoose, onStart, onClose, onCloseTab, shortcuts, fullscreen, toggleFullscreen, outline, rooms, roomsStore, startOrigin, topBarRight, topBarSlotContext }: {
   desk: Desk | null; name: string; frame?: WindowFrame; usage: ReactNode; /** The machine chip, the one place that picks the machine. */ machine: ReactNode; cameraIndicator?: ReactNode; agentPresence?: ReactNode; audioIndicator?: ReactNode; totals: PersonAgentTotals
   onDesk: () => void; onDesks: () => void; onChoose: (id: string, tab: string) => void; onStart: () => void
@@ -39,17 +44,27 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
 }) {
   const { kernel: selectedMachine } = useSelectedMachine()
   const [menu, setMenu] = useState<"tabs" | "more" | "window" | null>(null)
-  const [switcherPhase, setSwitcherPhase] = useState<"closed" | "prewarm" | "open">("closed")
+  const [{ phase: switcherPhase, list: switcherList }, setSwitcherState] = useState<{ readonly phase: SwitcherPhase; readonly list: number }>({ phase: "closed", list: 0 })
+  // A list opened while the last one is still leaving is a new one.
+  const setSwitcherPhase = useCallback((next: (current: SwitcherPhase) => SwitcherPhase) => setSwitcherState(current => {
+    const phase = next(current.phase)
+    return phase === current.phase ? current : { phase, list: current.phase === "leaving" && phase !== "closed" ? current.list + 1 : current.list }
+  }), [])
+  useEffect(() => {
+    if (switcherPhase !== "leaving") return
+    const timer = setTimeout(() => setSwitcherPhase(() => "closed"), SWITCHER_LEFT_MS)
+    return () => clearTimeout(timer)
+  }, [switcherPhase, setSwitcherPhase])
   const switcher = switcherPhase === "open"
-  const setSwitcher = useCallback((open: boolean) => setSwitcherPhase(open ? "open" : "closed"), [])
+  const setSwitcher = useCallback((open: boolean) => setSwitcherPhase(() => open ? "open" : "closed"), [setSwitcherPhase])
   const switcherButton = useRef<HTMLButtonElement>(null)
   const controlsRef = useRef<HTMLDivElement>(null)
   const barRef = useRef<HTMLElement>(null)
   const prewarmSwitcher = useCallback((target: HTMLElement) => {
     if (target.dataset.action !== "window-switcher") return
-    setSwitcherPhase(current => current === "closed" ? "prewarm" : current)
+    setSwitcherPhase(current => current === "closed" || current === "leaving" ? "prewarm" : current)
     return () => { setSwitcherPhase(current => current === "prewarm" ? "closed" : current) }
-  }, [])
+  }, [setSwitcherPhase])
   useFastTouchTap(controlsRef, Boolean(frame), '[data-action="window-switcher"], [data-window-start], [data-phone-window-menu], .phone-more-trigger, [data-machine-chip]', undefined, prewarmSwitcher)
   useFastTouchTap(barRef, !frame, '[data-action="window-switcher"], [data-action="desk-overview"], .bar-button[aria-label="More"], [data-machine-chip]', undefined, prewarmSwitcher)
   const returnToSwitcherButton = useRef(false)
@@ -88,9 +103,9 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     onDesk()
   }, [setSwitcher, onDesk])
   const handleSwitcherChoose = useCallback((id: string, tabId: string) => {
-    setSwitcher(false)
+    setSwitcherPhase(() => "leaving")
     onChoose(id, tabId)
-  }, [setSwitcher, onChoose])
+  }, [setSwitcherPhase, onChoose])
   const handleSwitcherStart = useCallback(() => {
     setSwitcher(false)
     onStart()
@@ -207,7 +222,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
         {document.fullscreenEnabled && <ActionControl action="shell.fullscreen"><button className="nav-row" role="menuitem" onClick={() => choose(toggleFullscreen)}>{fullscreen ? "Exit full screen" : "Enter full screen"}</button></ActionControl>}
       </>}
     </div>}
-    {switcherPhase !== "closed" && desk && <PhoneSwitcherWithRooms prewarm={switcherPhase === "prewarm"} desk={desk} name={name} dismiss={dismissSwitcher} onDesk={handleSwitcherDesk}
+    {switcherPhase !== "closed" && desk && <PhoneSwitcherWithRooms key={switcherList} prewarm={switcherPhase === "prewarm"} leaving={switcherPhase === "leaving"} desk={desk} name={name} dismiss={dismissSwitcher} onDesk={handleSwitcherDesk}
       onChoose={handleSwitcherChoose} closeWindow={onClose} start={handleSwitcherStart} totals={totals} rooms={rooms} roomsStore={roomsStore} />}
     <PhoneKeyboardHost />
   </>

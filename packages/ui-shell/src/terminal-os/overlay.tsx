@@ -26,8 +26,8 @@ function takesNoInput(node: Element): boolean {
   return false
 }
 
-export const Overlay = memo(function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, deferFocus = false, prewarm = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; readonly deferFocus?: boolean | "after-transition"; readonly prewarm?: boolean; readonly Sheet?: ComponentType<ComponentProps<typeof PhoneSheet>>; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
-  const active = open && !prewarm
+export const Overlay = memo(function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, deferFocus = false, prewarm = false, leaving = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; readonly deferFocus?: boolean | "after-transition"; readonly prewarm?: boolean; /** Chosen from and out of sight: it holds no focus and no key any more, though it is still there. */ readonly leaving?: boolean; readonly Sheet?: ComponentType<ComponentProps<typeof PhoneSheet>>; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
+  const active = open && !prewarm && !leaving
   const panel = useRef<HTMLDivElement | null>(null)
   const opener = useRef(document.activeElement as HTMLElement | null)
   const outsideOpener = useRef(outsideOpenerOf(opener.current))
@@ -85,7 +85,7 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
       }
       const onEnd = (event: TransitionEvent) => { if (event.target === overlayLayer && event.propertyName === "opacity") settle() }
       overlayLayer.addEventListener("transitionend", onEnd)
-      focusTimer = setTimeout(settle, 180)
+      focusTimer = setTimeout(settle, 400)
       focusTransitionCleanup = () => {
         overlayLayer.removeEventListener("transitionend", onEnd)
         if (focusTimer !== null) { clearTimeout(focusTimer); focusTimer = null }
@@ -118,7 +118,7 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
   }, [active, scoped, deferFocus])
   return createPortal(
     <div hidden={!open} inert={prewarm || undefined} data-phone-prewarm={prewarm ? "true" : undefined} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (active && event.target === event.currentTarget) onClose() }}>
-      <div ref={panel} tabIndex={-1} className={className} role={prewarm ? undefined : "dialog"} aria-modal={scoped || prewarm ? undefined : (open || undefined)} aria-hidden={prewarm || undefined} aria-label={label} onKeyDown={key}>
+      <div ref={panel} tabIndex={-1} className={className} role={prewarm || leaving ? undefined : "dialog"} aria-modal={scoped || prewarm || leaving ? undefined : (open || undefined)} aria-hidden={prewarm || leaving || undefined} aria-label={label} onKeyDown={key}>
         {active && !scoped && className !== "phone-switcher" && <Sheet back={dismissible ? onClose : undefined} deferFocus={Boolean(deferFocus)} />}
         {children}
       </div>

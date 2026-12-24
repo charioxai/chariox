@@ -53,7 +53,13 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
     settling = null
   }
 
+  /** A sheet without a scrim of its own lies in a layer that is the shade. */
+  const shadeOf = (sheet: HTMLElement, scrim: HTMLElement | null) => !scrim && sheet.parentElement?.matches(".shell-overlay") ? sheet.parentElement : null
+
   const clearInline = (sheet: HTMLElement, scrim: HTMLElement | null) => {
+    const shade = shadeOf(sheet, scrim)
+    shade?.style.removeProperty("transition")
+    shade?.style.removeProperty("background-color")
     sheet.style.removeProperty("transition")
     sheet.style.removeProperty("transform")
     delete sheet.dataset.sheetDragging
@@ -75,6 +81,8 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
     drag = { id, startY: event.clientY, lastY: event.clientY, lastT: event.timeStamp, height, sheet, scrim, dy: 0, vy: 0 }
     sheet.dataset.sheetDragging = ""
     sheet.style.transition = "none"
+    // A sheet still on its way in is in its place at once: a running animation is stronger than the finger's own transform.
+    for (const running of sheet.getAnimations?.() ?? []) running.finish()
     if (scrim) {
       scrim.dataset.sheetDragging = ""
       scrim.style.transition = "none"
@@ -124,6 +132,7 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
         dismissing = false
         clearSettle()
         clearInline(sheet, scrim)
+        sheet.dataset.sheetGone = ""
         onDismiss()
       }
       const onEnd = (e: TransitionEvent) => { if (e.target === sheet && e.propertyName === "transform") done() }
@@ -135,6 +144,11 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
       if (scrim) {
         scrim.style.transition = `opacity ${OUT_MS}ms linear`
         scrim.style.opacity = "0"
+      }
+      const shade = shadeOf(sheet, scrim)
+      if (shade) {
+        shade.style.transition = `background-color ${OUT_MS}ms linear`
+        shade.style.backgroundColor = "transparent"
       }
       return
     }

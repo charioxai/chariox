@@ -14,7 +14,8 @@ dialog.passkey-popup .ds-modal-footer button {border: var(--px) solid color-mix(
 .sidebar-create-session-dialog footer button:hover,
 dialog.passkey-popup .ds-modal-footer button:hover:not(:disabled) {border-color: color-mix(in srgb, var(--text) 54%, transparent);}
 .sidebar-create-session-dialog footer span {min-width: 0;overflow: hidden;color: var(--muted);font-size: var(--ui-text-small);text-overflow: ellipsis;white-space: nowrap;}
-dialog.passkey-popup .ds-modal-inner {width: min(calc(var(--px)*520), calc(100vw - calc(var(--px)*48)));grid-template-rows: minmax(0, 1fr) auto;animation: none;overflow: auto;}
+dialog.passkey-popup .ds-modal-inner {width: min(calc(var(--px)*520), calc(100vw - calc(var(--px)*48)));grid-template-rows: minmax(0, 1fr) auto;overflow: auto;}
+dialog.passkey-popup .ds-modal-inner:not([data-phone-sheet]) {animation: none;}
 dialog.passkey-popup .ds-modal-footer {padding: 0;border: 0;}
 dialog.passkey-popup .ds-modal-footer button[data-variant="ghost"] { background: transparent; }
 dialog.passkey-popup .ds-modal-body {display: grid;align-content: start;gap: var(--ap-gap);padding: var(--ap-gap-small);margin: calc(var(--px)*-4);color: var(--text);font-size: var(--ui-text-small);}
