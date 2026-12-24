@@ -16,6 +16,17 @@ contained commands `calls` (`calls history`, `calls read <id>`, `calls status`),
 `settings display`, `settings dnd`). For installed Apps such as Camera, discover and request the
 App with `chariox.list_extensions` and `chariox.request_extension`.
 
+What was said in a call is private. Read it only when the person asks about that call. On the phone
+itself use the tool `chariox.call.read`: without arguments it reads the last call, or give `who` (a
+name or a number) or `day`; when several calls fit you get a list, so ask which one they mean. From
+another machine find the call with `calls history '{"kernel":"<phone>"}'` and read it with
+`calls read <id> '{"kernel":"<phone>"}'`. A call that you asked for yourself (`chariox.call.request`) you may read
+once it ended, without a question of the person: the message about its end names the call. The Room then shows the person "Read the call with …". When no message of theirs started your turn or came into it, the kernel refuses with
+`call_text_not_asked`, and `calls history` and `notifications list` show the calls without what was
+said. While the phone is locked `calls read` and `calls history` are refused with
+`call_text_locked`; tell the person to unlock it. An agent that runs outside Chariox is always refused
+with `call_text_only_in_chariox`.
+
 Send one kernel request with `chariox_kernel_request`. The request is `Device`, with a `command`
 naming the area in `op` and the step in `action`:
 

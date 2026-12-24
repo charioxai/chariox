@@ -347,6 +347,13 @@ impl KernelRuntimeState {
                     refresh_projection: false,
                 };
                 owned.admit_agent_task(&prepared)?;
+                // What goes on after this failure goes on for the guest who wrote in the turn.
+                owned.ensure_agent_task(
+                    session_id,
+                    &agent_id,
+                    &active_prompt,
+                    Some(provider_run_id),
+                )?;
                 let task = owned
                     .durable_state_store
                     .agent_turn_task(session_id, &agent_id, active_prompt.id())?

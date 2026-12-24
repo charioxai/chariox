@@ -16,7 +16,7 @@ import { OpenAccountsContext, PaneTurnInfo, TurnClock } from "./pane-turn-info.j
 import { PaneCode, PaneMarkdown, PaneMentionContext, PaneStreamingContext } from "./pane-content.js"
 import { useMarkdownLibrary } from "./markdown-library-chunk.js"
 import { PaneOpenFileContext } from "./pane-references.js"
-import { PaneTool, toolRow, toolHasContent, toolHasDetails, ToolBody, type BackgroundCall, type ToolTiming } from "./pane-tool.js"
+import { PaneTool, PhoneCallRow, toolRow, toolHasContent, toolHasDetails, ToolBody, type BackgroundCall, type PhoneCallRef, type ToolTiming } from "./pane-tool.js"
 import { ActionControl } from "./action-control.js"
 import { ActivityRow, CallRow, CallRun, PaneOpenRowsContext, PaneWaitContext, WaitLine } from "./pane-activity.js"
 import { observeRunTime, type RunTime } from "./pane-tick.js"
@@ -297,9 +297,9 @@ const TurnFailure = memo(function TurnFailure({ outcome, kernelId }: { readonly 
   </div>
 })
 
-/** `folds`: a tool call whose result can wait behind its title (not a plan, not a picture). */
+/** `folds`: a tool call whose result can wait behind its title (not a plan, not a picture, not the link to a phone call). */
 /** `words`: the step in the agent's own words (a call's description, a thought's heading), which its group's line is made of. */
-type ActivitySource = { readonly member: ActivityMember; readonly title: string; readonly summary: string; readonly hint?: string | undefined; readonly toolText?: string; readonly thought?: string; readonly thoughtBody?: string; readonly visual?: { readonly path: string; readonly wide: boolean }; readonly pictured?: boolean; readonly housekeeping?: true; readonly folds?: boolean; readonly timing?: ToolTiming; readonly background?: BackgroundCall; readonly words?: string; readonly job?: true; readonly compactionStartedAt?: number }
+type ActivitySource = { readonly member: ActivityMember; readonly title: string; readonly summary: string; readonly hint?: string | undefined; readonly toolText?: string; readonly thought?: string; readonly thoughtBody?: string; readonly visual?: { readonly path: string; readonly wide: boolean }; readonly pictured?: boolean; readonly housekeeping?: true; readonly folds?: boolean; readonly timing?: ToolTiming; readonly background?: BackgroundCall; readonly words?: string; readonly job?: true; readonly phoneCall?: PhoneCallRef; readonly compactionStartedAt?: number }
 
 // A preview describes the same work until its blob arrives, across pane mounts and partial blob reads.
 const blobActivityPreviews = new WeakMap<Blob, ActivitySource>()
@@ -344,8 +344,8 @@ function toolSource(text: string): ActivitySource {
   // The page a show call kept is drawn where the call was made, above the reply, and splits the calls around it like a picture.
   // The call is known by its tool name, so a stored one whose outline preview has no output yet is not folded and loads on its own.
   const visual = shownVisual(text)
-  const folds = exitPlanModePlan(text) === null && !row.pictured && !isVisualShow(text)
-  return { member: row.member, title: row.title, summary: row.summary, hint: row.hint, toolText: text, folds, ...row.pictured ? { pictured: true } : {}, ...row.housekeeping ? { housekeeping: true as const } : {}, ...visual ? { visual } : {}, ...row.timing ? { timing: row.timing } : {}, ...row.background ? { background: row.background } : {}, ...row.job ? { job: true } : {}, ...row.words ? { words: row.words } : {} }
+  const folds = exitPlanModePlan(text) === null && !row.pictured && !row.phoneCall && !isVisualShow(text)
+  return { member: row.member, title: row.title, summary: row.summary, hint: row.hint, toolText: text, folds, ...row.pictured ? { pictured: true } : {}, ...row.housekeeping ? { housekeeping: true as const } : {}, ...visual ? { visual } : {}, ...row.timing ? { timing: row.timing } : {}, ...row.background ? { background: row.background } : {}, ...row.job ? { job: true } : {}, ...row.phoneCall ? { phoneCall: row.phoneCall } : {}, ...row.words ? { words: row.words } : {} }
 }
 
 // A thought folds with the calls around it. Only a Markdown heading ("## Checking the docs", or the model's bold line "**Checking the docs**")
@@ -454,6 +454,7 @@ const ActivityItem = memo(function ActivityItem({ id, item, source, working, age
     </div>
   }
   if (plan) return <PlanCard plan={plan} />
+  if (source.phoneCall) return <PhoneCallRow call={source.phoneCall} title={source.title} />
   if (source.visual) return <div className="ap-visual-call"><HtmlVisual path={source.visual.path} caption="Page" wide={source.visual.wide} /></div>
   const status = working && source.member.status === "done" ? "running" : source.member.status
   // A pictured call always renders its image in place while keeping raw Input/Output details folded until expanded.

@@ -4,6 +4,7 @@ import type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-tran
 export type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-transport/room-display-types"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 import { readTurnOutcome, turnOutcomeFailed, type TurnOutcome } from "./turn-outcome.js"
+import { callAgentUnavailableOf, type CallAgentUnavailable } from "../phone/kernel-phone.js"
 import { agentStatusState, type AgentStatus } from "../agent-status.js"
 import { parseVaultUnlockDuration, type VaultUnlockDuration } from "../vault/unlock-duration.js"
 import { isPaymentCardInteraction, readPaymentApproval, type PaymentApproval } from "../vault/payment-approval.js"
@@ -166,6 +167,8 @@ export interface RoomInteraction {
     readonly contactName: string | null
     readonly machineId: string
     readonly machineName: string | null
+    /** Why the machine does not offer its call agent for this ringing call. */
+    readonly agentUnavailable?: CallAgentUnavailable
   }
   readonly browserRegion?: RoomBrowserRegion
   readonly browserRoom?: RoomBrowserBinding
@@ -557,11 +560,13 @@ function readInteractionPresentation(raw: Record<string, unknown>): RoomInteract
     : null
   if (choices.length === 0 && !customChoice) return null
   const details = record(raw.call)
+  const agentUnavailable = callAgentUnavailableOf(details?.agent_unavailable)
   const call = details && text(details.machine_id) ? {
     number: text(details.number).trim() || null,
     contactName: text(details.contact_name).trim() || null,
     machineId: text(details.machine_id),
     machineName: text(details.machine_name).trim() || null,
+    ...(agentUnavailable ? { agentUnavailable } : {}),
   } : undefined
   const browserRegion = readRoomBrowserRegion(raw.view)
   const browserTabId = readBrowserTabId(raw)

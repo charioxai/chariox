@@ -267,6 +267,16 @@ pub(crate) struct DurablePromptPrivateState {
     /// and no longer rewrites the prompt from its occurrences.
     #[serde(default, skip_serializing_if = "is_false_bool")]
     queued_text_edited: bool,
+    /// An agent sent this through a kernel request, or a guest of the Room wrote it: not the person whose kernel
+    /// this is, from a client of theirs.
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    not_the_persons: bool,
+    /// When the person wrote into this turn while it ran, once per message that is on its way or arrived.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    person_joined_at_ms: Vec<u64>,
+    /// When a guest of the Room wrote this message, changed it or wrote into its turn, in the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guest_wrote_at_ms: Vec<u64>,
     /// The goal this queued `/goal` prompt starts when its turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_goal: Option<PendingGoal>,
@@ -303,7 +313,30 @@ struct PromptPrivateMetadata {
     queued_notifications: Vec<QueuedNotification>,
     inbox_wakes: Vec<u64>,
     queued_text_edited: bool,
+    not_the_persons: bool,
+    person_joined_at_ms: Vec<u64>,
+    guest_wrote_at_ms: Vec<u64>,
     pending_goal: Option<PendingGoal>,
+    /// Never stored: see [`PromptQueueItem::with_text_for_provider`].
+    text_for_provider: Option<String>,
+}
+
+/// Who wrote in a turn, as far as the words of a call are concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptWriter {
+    /// The person whose kernel this is.
+    Person,
+    /// A guest of the Room, or an agent of theirs.
+    Guest,
+}
+
+impl PromptPrivateMetadata {
+    fn written_by(&mut self, writer: PromptWriter) -> &mut Vec<u64> {
+        match writer {
+            PromptWriter::Person => &mut self.person_joined_at_ms,
+            PromptWriter::Guest => &mut self.guest_wrote_at_ms,
+        }
+    }
 }
 
 /// A `/goal` the owner sent while the agent was busy: it starts when its turn starts, so the goal
@@ -386,6 +419,9 @@ impl DurablePromptPrivateState {
             queued_notifications: metadata.queued_notifications,
             inbox_wakes: metadata.inbox_wakes,
             queued_text_edited: metadata.queued_text_edited,
+            not_the_persons: metadata.not_the_persons,
+            person_joined_at_ms: metadata.person_joined_at_ms,
+            guest_wrote_at_ms: metadata.guest_wrote_at_ms,
             pending_goal: metadata.pending_goal,
         })
     }
@@ -539,6 +575,22 @@ impl PromptQueueItem {
         self
     }
 
+    /// The agent gets `text`; the Room, the history and the files keep only the prompt itself. For the words of a
+    /// phone call, which are kept in one place (row 1967). After a restart it is gone, and so is the call.
+    pub(crate) fn with_text_for_provider(mut self, text: String) -> Self {
+        self.private_metadata
+            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
+            .text_for_provider = Some(text);
+        self
+    }
+
+    pub(crate) fn text_for_provider(&self) -> &str {
+        self.private_metadata
+            .as_deref()
+            .and_then(|metadata| metadata.text_for_provider.as_deref())
+            .unwrap_or(&self.prompt)
+    }
+
     /// MP-08 / MP-10 / MP-11: bind source identities before queue admission.
     /// Public prompt JSON cannot supply or restore this private authority.
     /// Set only by authenticated terminal admission or official native user observation.
@@ -617,6 +669,9 @@ impl PromptQueueItem {
                     && metadata.recovery_operation_id.is_none()
                     && metadata.source_client_id.is_none()
                     && metadata.source_user_id.is_none()
+                    && !metadata.not_the_persons
+                    && metadata.person_joined_at_ms.is_empty()
+                    && metadata.guest_wrote_at_ms.is_empty()
                 {
                     self.private_metadata = None;
                 }
@@ -1321,6 +1376,9 @@ impl PromptQueueItem {
             && private.remote_steer_uncertainty.is_none()
             && !private.local_steer_submitted
             && !private.question_wait_stopped
+            && !private.not_the_persons
+            && private.person_joined_at_ms.is_empty()
+            && private.guest_wrote_at_ms.is_empty()
             && private.pending_goal.is_none()
         {
             self.private_metadata = None;
@@ -1357,7 +1415,12 @@ impl PromptQueueItem {
             queued_notifications: private.queued_notifications.clone(),
             inbox_wakes: private.inbox_wakes.clone(),
             queued_text_edited: private.queued_text_edited,
+            not_the_persons: private.not_the_persons,
+            person_joined_at_ms: private.person_joined_at_ms.clone(),
+            guest_wrote_at_ms: private.guest_wrote_at_ms.clone(),
             pending_goal: private.pending_goal.clone(),
+            // Never written to a file, so nothing comes back.
+            text_for_provider: None,
         }));
         self.restore_remote_steer_outcome_uncertainty(private.remote_steer_uncertainty.clone());
     }
@@ -1377,6 +1440,75 @@ impl PromptQueueItem {
 
     pub fn prompt_origin(&self) -> PromptOrigin {
         self.prompt_origin
+    }
+
+    /// The person wrote this message themselves. `PromptOrigin::Chariox` alone does not say so: a turn that another
+    /// agent's message or an outside event began, a spawning agent's first prompt, a workflow's step and a prompt an
+    /// agent sent through a kernel request or a guest of the Room wrote carry it too, and so do the turns the kernel
+    /// starts for a phone call or an App (`KERNEL_PROMPT_CLIENT_PREFIX`).
+    pub(crate) fn is_the_persons_own(&self) -> bool {
+        let private = self.private_metadata.as_deref();
+        self.prompt_origin == PromptOrigin::Chariox
+            && self.prompt_author.is_none()
+            && self.workflow_run_id.is_none()
+            && !super::is_internal_prompt_echo_id(&self.id)
+            && !private.is_some_and(|metadata| metadata.not_the_persons)
+            && !self.source_client_id().is_some_and(is_not_a_persons_client)
+    }
+
+    /// When the person last spoke in the turn this prompt began: with the prompt itself, or into the running turn.
+    /// Never in a turn that a guest wrote in too: the answer would be for the guest as well (decision 221).
+    pub(crate) fn person_asked_at_ms(&self) -> Option<u64> {
+        if self.a_guest_wrote() {
+            return None;
+        }
+        self.person_joined_at_ms()
+            .max(self.is_the_persons_own().then_some(self.created_at_ms))
+    }
+
+    pub(crate) fn mark_not_the_persons(&mut self) {
+        self.private_metadata
+            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
+            .not_the_persons = true;
+    }
+
+    /// Someone writes into the turn this prompt began, or a guest writes or changes the prompt itself.
+    pub(crate) fn mark_written_by(&mut self, writer: PromptWriter, at_ms: u64) {
+        self.private_metadata
+            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
+            .written_by(writer)
+            .push(at_ms);
+    }
+
+    /// That one message did not arrive; the marks of the other messages stay.
+    pub(crate) fn take_back_written_by(&mut self, writer: PromptWriter, at_ms: u64) {
+        if let Some(metadata) = self.private_metadata.as_deref_mut() {
+            let joined = metadata.written_by(writer);
+            if let Some(index) = joined.iter().position(|joined_at| *joined_at == at_ms) {
+                joined.remove(index);
+            }
+        }
+    }
+
+    /// Whose message this is: `None` for an agent's, an event's or the kernel's own.
+    pub(crate) fn writer(&self) -> Option<PromptWriter> {
+        if self.a_guest_wrote() {
+            Some(PromptWriter::Guest)
+        } else {
+            self.is_the_persons_own().then_some(PromptWriter::Person)
+        }
+    }
+
+    pub(crate) fn a_guest_wrote(&self) -> bool {
+        self.private_metadata
+            .as_deref()
+            .is_some_and(|metadata| !metadata.guest_wrote_at_ms.is_empty())
+    }
+
+    pub(crate) fn person_joined_at_ms(&self) -> Option<u64> {
+        self.private_metadata
+            .as_deref()
+            .and_then(|metadata| metadata.person_joined_at_ms.iter().copied().max())
     }
 
     pub fn is_external(&self) -> bool {
@@ -1452,6 +1584,16 @@ impl PromptQueueItem {
     }
 }
 
+/// The client a Room's kernel-made prompts come from: schedules, phone calls and Apps. No person's client has it.
+pub(crate) const KERNEL_PROMPT_CLIENT_PREFIX: &str = "agent-schedules:";
+
+/// The seats of agents and of the kernel itself: what comes through them is nobody's own word, whoever owns them.
+pub(crate) fn is_not_a_persons_client(client_id: &str) -> bool {
+    ["agent:", "metaagent:", KERNEL_PROMPT_CLIENT_PREFIX]
+        .iter()
+        .any(|seat| client_id.starts_with(seat))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptSubmissionOutcome<T = PromptQueueItem> {
     Started { prompt: T },
@@ -1501,6 +1643,84 @@ pub struct PromptCancellation<T = PromptQueueItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_1936_only_the_persons_own_message_counts_as_the_person_asking() {
+        let prompt = |id: &str| {
+            PromptQueueItem::new(id, "attachment", "agent", "text", PromptStatus::Running)
+        };
+        assert!(prompt("prompt-1").is_the_persons_own());
+        for (what, other) in [
+            (
+                "another agent's message or an event",
+                prompt("agent-event-agent-1-42"),
+            ),
+            (
+                "a workflow's follow-up",
+                prompt("workflow-output-follow-up-1"),
+            ),
+            (
+                "a spawning agent's prompt",
+                prompt("prompt-2").with_prompt_author("lead"),
+            ),
+            (
+                "a text message that came in",
+                prompt("prompt-7").with_prompt_author("Messages"),
+            ),
+            ("an agent's kernel request", {
+                let mut sent = prompt("prompt-8");
+                sent.mark_not_the_persons();
+                sent
+            }),
+            (
+                "the turn for a phone call",
+                prompt("prompt-9").with_source_attribution(
+                    format!("{KERNEL_PROMPT_CLIENT_PREFIX}room"),
+                    "person",
+                ),
+            ),
+            (
+                "a workflow's step",
+                prompt("prompt-3").with_workflow_context("run", "node"),
+            ),
+            (
+                "a schedule",
+                prompt("prompt-4").with_prompt_origin(PromptOrigin::Schedule),
+            ),
+            (
+                "a notification",
+                prompt("prompt-5").with_prompt_origin(PromptOrigin::Notification),
+            ),
+            (
+                "a local trigger",
+                prompt("prompt-6").with_prompt_origin(PromptOrigin::Http),
+            ),
+        ] {
+            assert!(!other.is_the_persons_own(), "{what}");
+            assert_eq!(other.person_asked_at_ms(), None, "{what}");
+            // The person writes into that turn while it runs: from then on they asked. A restart keeps both facts.
+            let mut joined = other.clone();
+            joined.mark_written_by(PromptWriter::Person, 77);
+            assert_eq!(joined.person_asked_at_ms(), Some(77), "{what}");
+            // Decision 221: a guest wrote in it too, so it opens nothing, whoever else wrote.
+            let mut shared = joined.clone();
+            shared.mark_written_by(PromptWriter::Guest, 78);
+            assert_eq!(shared.person_asked_at_ms(), None, "{what}");
+            for kept in [&other, &joined, &shared] {
+                let Some(private) = DurablePromptPrivateState::from_prompt("room", kept) else {
+                    continue;
+                };
+                let mut restored = kept.clone();
+                restored.private_metadata = None;
+                restored.restore_durable_private_state(&private);
+                assert_eq!(
+                    restored.person_asked_at_ms(),
+                    kept.person_asked_at_ms(),
+                    "{what}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn skills_v2_typed_sources_survive_private_restore_without_public_prompt_authority() {

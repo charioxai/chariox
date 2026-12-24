@@ -6,6 +6,7 @@
 import { memo, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
+  callHandOverUnavailable,
   type CallSnapshot,
   type ContactSummary,
   type KernelContactsClient,
@@ -45,6 +46,8 @@ export type PhoneTab = "keypad" | "recents" | "contacts"
 export interface PhoneTabRequest {
   readonly tab: PhoneTab
   readonly nonce: number
+  /** The call whose page Recents opens. */
+  readonly callId?: string
 }
 
 export interface RemoteCallClaim {
@@ -66,8 +69,16 @@ export interface PhoneWindowProps {
   readonly onClaimRemoteCall?: (claim: RemoteCallClaim) => void
   readonly onReleaseRemoteCall?: (kernelId: KernelId, callId: string) => void
   readonly onOpenVoiceSettings?: ((kernelId: KernelId) => void) | undefined
+  /** Opens the phone's Vault window, where the person unlocks it. */
+  readonly onOpenVault?: ((kernelId: KernelId) => void) | undefined
+  /** Makes a full-screen or expanded call small, so the settings page behind it can be used. */
+  readonly onLeaveCall?: (() => void) | undefined
+  /** The phone's screen is locked: the call goes on, handing it over waits for the person. */
+  readonly locked?: boolean | undefined
   readonly now?: () => number
 }
+
+const handOverLocked = { reason: "Unlock the phone to let your agent take over." }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -95,6 +106,9 @@ export const PhoneWindow = memo(function PhoneWindow({
   onClaimRemoteCall,
   onReleaseRemoteCall,
   onOpenVoiceSettings,
+  onOpenVault,
+  onLeaveCall,
+  locked = false,
   now = Date.now,
 }: PhoneWindowProps) {
   useHeadStyle("phone-program", phoneProgramStyles)
@@ -111,6 +125,7 @@ export const PhoneWindow = memo(function PhoneWindow({
     contactsUnavailable: phoneContactsUnavailable,
     readError,
     applyOutcome,
+    forgetCall,
     resync,
     clearReadError,
     syncCount,
@@ -147,14 +162,15 @@ export const PhoneWindow = memo(function PhoneWindow({
   useFastTouchTap(bottomDockRef, showBottomDock, ".phone-pill-tab, .phone-bottom-search")
 
   const [tab, setTab] = useState<PhoneTab>(tabRequest?.tab ?? initialTab)
-  const [recent, setRecent] = useState<CallSnapshot | null>(null)
+  // The call whose page is open; one that a link asked for has no entry of the list yet.
+  const [recent, setRecent] = useState<{ readonly callId: string; readonly entry: CallSnapshot | null } | null>(null)
   const [viewingRecentContact, setViewingRecentContact] = useState(false)
   useEffect(() => {
     setTab(initialTab)
   }, [initialTab])
   useEffect(() => {
     if (!tabRequest) return
-    setRecent(null)
+    setRecent(tabRequest.callId ? { callId: tabRequest.callId, entry: null } : null)
     setViewingRecentContact(false)
     setTab(tabRequest.tab)
     if (tabRequest.tab === "recents" && client?.markMissedSeen) {
@@ -363,8 +379,15 @@ export const PhoneWindow = memo(function PhoneWindow({
   }, [ended, attempt, onReleaseRemoteCall])
 
   const activeContact = activeCall ? matchContactForNumber(activeCall.number, lookupContacts) : null
-  const recentEntry = tab === "recents" ? recent : null
-  const recentDetail = useRecentCallDetail(client, recentEntry)
+  const openRecent = tab === "recents" ? recent : null
+  const recentDetail = useRecentCallDetail(client, openRecent?.callId ?? null, openRecent?.entry ?? null, status?.deleted_calls, status?.texts_locked)
+  const recentEntry = openRecent ? openRecent.entry ?? recentDetail.call : null
+  useEffect(() => {
+    if (!recentDetail.gone) return
+    if (openRecent && !recentEntry) setActionError("This call was deleted.")
+    setRecent(null)
+    setViewingRecentContact(false)
+  }, [recentDetail.gone])
   const recentContact = recentEntry ? matchContactForNumber(recentEntry.number, effectiveContactsData.contacts) : null
   const showRecentContact = recentEntry !== null && recentContact !== null && viewingRecentContact
 
@@ -481,12 +504,14 @@ export const PhoneWindow = memo(function PhoneWindow({
               })
             }}
             onTakeOver={() => runClaimedAction(activeCall.call_id, () => client.takeOver(activeCall.call_id))}
-            canHandToAgent={Boolean(status?.policy?.call_agent || status?.call_agent)}
-            onHandToAgent={() => {
+            kernelId={client.kernelId}
+            handOverUnavailable={locked ? handOverLocked : callHandOverUnavailable(status)}
+            onLeaveCall={onLeaveCall}
+            onHandToAgent={instruction => {
               const callId = activeCall.call_id
               const kernelId = client.kernelId
-              void runAction(async () => {
-                const outcome = await client.handToAgent(callId)
+              return runAction(async () => {
+                const outcome = await client.handToAgent(callId, instruction || undefined)
                 if (outcome.detail.call.handler.kind === "agent") onReleaseRemoteCall?.(kernelId, callId)
                 return outcome
               })
@@ -503,13 +528,22 @@ export const PhoneWindow = memo(function PhoneWindow({
           />
         ) : recentEntry && !showRecentContact ? (
           <RecentNumberInfo
+            key={recentEntry.call_id}
             entry={recentDetail.call ?? recentEntry}
             contactName={recentContact?.name ?? null}
             lines={recentDetail.lines}
             loaded={recentDetail.loaded}
             nowMs={now()}
+            onOpenVault={onOpenVault ? () => onOpenVault(client.kernelId) : undefined}
             onBack={() => { setRecent(null); setViewingRecentContact(false) }}
             onViewContact={recentContact ? () => setViewingRecentContact(true) : undefined}
+            onDelete={async () => {
+              const callId = recentEntry.call_id
+              await client.deleteCall(callId)
+              forgetCall(callId)
+              setRecent(null)
+              setViewingRecentContact(false)
+            }}
             onOpenVoiceSettings={onOpenVoiceSettings ? () => onOpenVoiceSettings(client.kernelId) : undefined}
           />
         ) : tab === "recents" && !showRecentContact ? (
@@ -518,7 +552,7 @@ export const PhoneWindow = memo(function PhoneWindow({
             contacts={lookupContacts}
             filter={recentsFilter}
             busy={busy}
-            onInfo={entry => { setRecent(entry); setViewingRecentContact(false) }}
+            onInfo={entry => { setRecent({ callId: entry.call_id, entry }); setViewingRecentContact(false) }}
             nowMs={now()}
             onFilterChange={setRecentsFilter}
             onCall={handleCall}

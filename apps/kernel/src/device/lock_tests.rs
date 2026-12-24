@@ -1148,6 +1148,9 @@ async fn locked_phone_allows_emergency_calls_incoming_ring_and_privacy_safe_noti
             before_ms: None,
             limit: 5,
         },
+        crate::local::CallCommand::Delete {
+            call_id: "call-1".into(),
+        },
     ] {
         let err = harness
             .dispatch(
@@ -1389,6 +1392,7 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
                         system_prompt_version: None,
                     },
                     agent_unavailable: None,
+                    text_locked: None,
                 },
                 lines: vec![crate::local::CallTranscriptLine {
                     seq: 1,
@@ -1398,6 +1402,8 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
                     is_final: true,
                 }],
             }],
+            deleted_calls: 0,
+            texts_locked: false,
             missed_count: 0,
             default_system_prompt: None,
         }),

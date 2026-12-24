@@ -66,6 +66,10 @@ pub struct AgentTaskExecution {
     pub last_progress_at_ms: u64,
     pub correction_used: bool,
     pub pending_prompt_id: Option<String>,
+    /// A guest of the Room, or an agent of theirs, wrote in one of its turns: what goes on with it is for the guest too,
+    /// so its later turns get no words of a phone call (decision 221).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_a_guest: bool,
 }
 impl AgentTaskExecution {
     /// A queued notification can give its prompt to a retained task before it starts work.
@@ -677,6 +681,10 @@ pub(crate) enum Operation {
         task: String,
         prompt: String,
         now: u64,
+    },
+    /// A guest wrote in the turn of this task that ends now.
+    MarkForAGuest {
+        task: String,
     },
     BindGoalCheckLease {
         task: String,

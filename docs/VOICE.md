@@ -345,7 +345,8 @@ microphone and speaker.
   phone's call agent answers and places calls. Ask it with chariox.call.request (number and goal)."). Any agent of
   the owner asks it with `request_call {number, goal, requester?}` (the tool `chariox.call.request` on this kernel,
   the Call request through the owner's gateway from another kernel; the only Call op open to agents); the call
-  agent places the call and, when it hangs up, sends the asking agent one message with the outcome and the summary.
+  agent places the call and, when it hangs up, sends the asking agent one message that says how the call ended. That
+  agent reads what was said by itself, for this call only (`chariox.call.read` or `read` with its call id).
   No call agent: Agent answers and call requests are refused with "Choose a call agent in Phone settings."; the
   person's own calls work. `instruct` is the person's guidance from every client (typed or dictated): never said
   to the caller, kept on a ringing call for the agent that answers, and listed in the audit row (`guidance`) and the

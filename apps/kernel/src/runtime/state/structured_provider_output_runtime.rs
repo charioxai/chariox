@@ -588,6 +588,11 @@ impl KernelRuntimeState {
         poll_result
             .chunks
             .retain(|chunk| !jobs::is_job_launch_snapshot(&chunk.kind, &chunk.bytes));
+        for chunk in &mut poll_result.chunks {
+            if let Some(row) = call_read::row_without_call_words(&chunk.kind, &chunk.bytes) {
+                chunk.bytes = row;
+            }
+        }
         if !poll_result.chunks.is_empty()
             || !poll_result.completions.is_empty()
             || !poll_result.notices.is_empty()
@@ -993,6 +998,12 @@ impl KernelRuntimeState {
             || poll_result.chunks.last().is_some_and(|chunk| {
                 chunk.kind == crate::terminal::TerminalOutputKind::ProviderTool
             });
+        // Everything that follows the turn has seen the output by now; what is left is what the Room keeps of it.
+        if agent_id.as_deref().is_some_and(|agent_id| {
+            self.turn_holds_call_words(session_id, agent_id, active_prompt.as_ref())
+        }) {
+            call_room::take_out_call_words(&mut poll_result.chunks);
+        }
         let completions = poll_result.completions;
         let prompt_completed = poll_result.prompt_completed;
         if let Some(message) = terminal_failure.as_deref() {

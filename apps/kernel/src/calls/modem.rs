@@ -191,6 +191,14 @@ pub trait ModemBackend: Send + Sync {
     fn send_dtmf(&self, modem_id: &str, call_id: &str, tones: &str) -> ModemFuture<'_, ()>;
 }
 
+fn accept_not_confirmed() -> DaemonError {
+    super::refuse(
+        super::ACCEPT_NOT_CONFIRMED,
+        "The phone could not confirm that it answered the call.",
+        true,
+    )
+}
+
 pub fn validate_modem_id(id: &str) -> Result<&str, DaemonError> {
     validate_numeric_object_id(id, "modem")
 }
@@ -339,6 +347,7 @@ impl MmcliModemBackend {
         args: Vec<String>,
         timeout: Duration,
     ) -> Result<String, DaemonError> {
+        let accepting = args.iter().any(|arg| arg == "--accept");
         let binary = self.mmcli_binary.clone();
         let effective_timeout = timeout.min(self.timeout).max(Duration::from_millis(1));
         let output = tokio::task::spawn_blocking(move || {
@@ -381,6 +390,10 @@ impl MmcliModemBackend {
                     "The call has ended.",
                     false,
                 ));
+            }
+            // The modem did not refuse, it was only slow: the call may be connected, or be so in a moment.
+            if accepting && (reason.contains("timed out") || reason.contains("timeout")) {
+                return Err(accept_not_confirmed());
             }
             return Err(super::refuse(
                 "calls_modem_command_failed",
@@ -962,7 +975,12 @@ impl ModemBackend for MmcliModemBackend {
                             "--hangup".to_string(),
                         ])
                         .await;
-                    Err(error)
+                    // It was accepted: an error of the look afterwards is no refusal.
+                    Err(if super::is_call_already_gone_error(&error) {
+                        error
+                    } else {
+                        accept_not_confirmed()
+                    })
                 }
             }
         })

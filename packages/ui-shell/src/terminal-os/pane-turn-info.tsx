@@ -1,17 +1,19 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createContext, memo, type ReactNode } from "react"
-import { formatSentAt, formatTurnDuration, lastActivityText, liveActivityStep, runningStepWaitNote, type KernelId, type RoomLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
+import { formatSentAt, formatTurnDuration, lastActivityText, liveActivityStep, runningStepWaitNote, type CallAgentRemedy, type KernelId, type RoomLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
 import { useWorkspaceRelative } from "./pane-activity.js"
 import { usePaneNow } from "./pane-tick.js"
 
 /** Opens Settings at a kernel's provider accounts, where a person signs a provider in again. */
 export const OpenAccountsContext = createContext<((kernelId: KernelId) => void) | null>(null)
+/** Opens the settings page that helps a machine's call agent take a call: Wi-Fi, the call agent itself, or its accounts. */
+export const OpenCallAgentRemedyContext = createContext<((kernelId: KernelId, remedy: CallAgentRemedy) => void) | null>(null)
 /** Opens the Messages window on a kernel, optionally focused on a specific thread or pre-filled recipient number. */
 export const OpenMessagesContext = createContext<((kernelId: KernelId, threadId?: string, peer?: string) => void) | null>(null)
 /** Opens the Phone window on a kernel, optionally focused on a specific tab or pre-filling a dial number. */
-export const OpenPhoneContext = createContext<((kernelId: KernelId, target?: string) => void) | null>(null)
+export const OpenPhoneContext = createContext<((kernelId: KernelId, target?: string, callId?: string) => void) | null>(null)
 /** Opens the Contacts window on a kernel, optionally previewing a `.vcf` file path for import. */
 export const OpenContactsContext = createContext<((kernelId: KernelId, importPath?: string) => void) | null>(null)
 /** Opens an installed App window on a kernel, optionally navigating to a specific item; returns false if unavailable. */

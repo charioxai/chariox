@@ -174,6 +174,35 @@ impl LocalRouterTestHarness {
         })
     }
 
+    /// As an agent of another of the owner's kernels, through the gateway; `asked`: its kernel's word that the person
+    /// asked. The answer, or the refusal's code.
+    pub(crate) fn dispatch_from_another_kernels_agent(
+        &self,
+        grant_id: &str,
+        command_id: &str,
+        asked: bool,
+        request: LocalDaemonRequest,
+    ) -> Result<serde_json::Value, String> {
+        let (router, runtime) = (self.router.clone(), self.runtime.handle());
+        // The whole way of a forwarded request is one future, larger than a test thread's stack in a debug build.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    runtime.block_on(async move {
+                        let owner = router.runtime_state().kernel_owner_user_id();
+                        crate::transport::relay_client::forwarded_answer_asked(
+                            &router, &owner, grant_id, command_id, asked, request,
+                        )
+                        .await
+                    })
+                })
+                .expect("the thread starts")
+                .join()
+                .expect("the request is answered")
+        })
+    }
+
     pub(crate) fn dispatch_with_caller(
         &self,
         request: LocalDaemonRequest,

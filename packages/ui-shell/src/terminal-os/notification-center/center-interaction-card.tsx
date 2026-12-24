@@ -26,6 +26,8 @@ export interface CenterInteractionCardProps {
   readonly menu: (interaction: RoomInteraction, overflowActions?: readonly ((close: () => void) => ReactNode)[]) => ReactNode
   /** A call banner supplies its own summary in place of the generic heading and Read button. */
   readonly summary?: ReactNode
+  /** Choices that stay in their place but cannot be taken now; the card says why. */
+  readonly unavailableChoices?: readonly string[]
   /** When true, choices styled as "danger" render with the shared solid .button-danger style (used by call banners). */
   readonly useDangerButton?: boolean
   /** When true, the primary choice renders with the shared solid green .button-success style (used by incoming call banners). */
@@ -50,7 +52,7 @@ const leadingChoice = (interaction: RoomInteraction) =>
 /** Tiled card presentation used in the Notification center (one-row buttons, zero red, lazy-loaded). */
 export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, props: CenterInteractionCardProps): ReactNode {
   const { interaction, failed, now, pending } = ctx
-  const { origin, roomName, machineName, held, actions, menu, summary, useDangerButton = false, useSuccessButton = false, footer } = props
+  const { origin, roomName, machineName, held, actions, menu, summary, unavailableChoices, useDangerButton = false, useSuccessButton = false, footer } = props
   const unlock = Boolean(interaction.customChoice?.secret && interaction.choices.some(choice => choice.unlock !== null))
   const tabId = interaction.browserTabId ?? interaction.browserRegion?.tab_id
   const confirming = interaction.appConfirmation
@@ -93,7 +95,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
     const isPrimary = choice.id === leading
     const isDanger = useDangerButton && choice.style === "danger"
     const isSuccess = useSuccessButton && isPrimary && !isDanger
-    const disabled = held || pending
+    const disabled = held || pending || unavailableChoices?.includes(choice.id)
     buttons.push({
       id: choice.id,
       label: displayLabel,
@@ -141,7 +143,9 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       renderMenu: close => <ActionControl key="reply-interaction" action="interaction.answer"><button type="button" role="menuitem" className="agent-option-choice" data-action="reply-interaction" disabled={disabled} onClick={() => { close(); ctx.onRead() }}>{text}</button></ActionControl>,
     })
   }
-  const { row, overflow } = splitCardActions(buttons)
+  const split = splitCardActions(buttons)
+  // A card with its own summary draws no menu: every button stays in the row.
+  const { row, overflow } = summary ? { row: [...split.row, ...split.overflow], overflow: [] } : split
   const hasInlineReply = Boolean(interaction.customChoice && !unlock && !interaction.customChoice.secret)
   const hasChooseFiles = Boolean(interaction.filePick && actions.grantFiles)
   const hasFooter = hasInlineReply || hasChooseFiles || row.length > 0 || Boolean(footer)

@@ -67,6 +67,7 @@ impl KernelRuntimeState {
             }
         };
         notify_vault_unlocked(&path, crate::local::VaultUnlockSurface::VaultWindow);
+        self.vault_opened_for_call_texts();
         Ok(status)
     }
 

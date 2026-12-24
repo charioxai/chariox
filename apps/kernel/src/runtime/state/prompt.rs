@@ -165,7 +165,7 @@ impl KernelRuntimeOwnedState {
         if let Err(error) = self.block_failed_prompt_task(
             session_id,
             agent_id,
-            prompt_id,
+            &active_prompt,
             Some(provider_run_id),
             message,
         ) {

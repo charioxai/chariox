@@ -1023,11 +1023,16 @@ impl SessionRuntimeStore {
         &self,
         request: ForkAgentRequest,
         caller_user_id: String,
+        caller_agent_id: Option<String>,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
         Option<SessionProjectionAction>,
     ) {
-        let result = match self.state.fork_agent(request, caller_user_id).await {
+        let forked = self
+            .state
+            .fork_agent(request, caller_user_id, caller_agent_id.as_deref())
+            .await;
+        let result = match forked {
             Ok((source_agent_id, agent, provider_run, session)) => {
                 match self.reconcile_room_environment_actors_if_started(session.id()) {
                     Ok(()) => Ok(LocalDaemonResponse::AgentForked {

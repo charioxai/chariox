@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { conversationMaterial } from "./caller-heading.js"
+import { callAgentWhyStyles } from "./call-agent-why.js"
 import { callVoiceFallbackStyles } from "./call-voice-fallback-banner.js"
 import { communicationMaterial } from "../communication-material.js"
 
 // The Phone window shares its Contacts tab with standalone Contacts.
 export const phoneProgramStyles = `
 ${callVoiceFallbackStyles}
+${callAgentWhyStyles}
 .terminal-os .phone-window { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--paper); color: var(--ink); }
 .terminal-os .phone-tab-badge { position: absolute; top: calc(var(--px) * -6); right: calc(var(--px) * -12); display: inline-grid; place-items: center; min-width: calc(var(--px) * 18); height: calc(var(--px) * 18); padding: 0 calc(var(--px) * 5); border-radius: calc(var(--px) * 999); background: color-mix(in srgb, var(--status-unread) 76%, var(--ink)); color: var(--paper); font-weight: 650; line-height: 1; font-variant-numeric: tabular-nums; }
 :root[data-theme="dark"] .terminal-os .phone-tab-badge { background: var(--status-unread); color: var(--paper); }
@@ -167,6 +169,10 @@ ${callVoiceFallbackStyles}
 .terminal-os .phone-detail-text { margin: 0; color: var(--ink); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
 .terminal-os .phone-body[data-phone-view="recent-detail"] { padding-bottom: calc(var(--density-gap) * 3); scroll-padding-bottom: calc(var(--density-gap) * 3); }
 .terminal-os .phone-recent-detail .phone-transcript { max-height: none; }
+.terminal-os .phone-recent-delete { flex: none; margin-inline-start: auto; min-width: calc(44 * var(--px)); min-height: calc(44 * var(--px)); display: grid; place-items: center; color: var(--danger); }
+.terminal-os .phone-delete-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--density-gap); }
+.terminal-os .phone-delete-actions > button { min-height: calc(44 * var(--px)); }
+.terminal-os .phone-delete-error { color: var(--danger); }
 .terminal-os .phone-body[data-phone-view="incall"] { padding-bottom: calc(24 * var(--px)); }
 .terminal-os .phone-body[data-phone-view="incall"]::before { content: ""; flex: 1 0 0; }
 .terminal-os .phone-body[data-phone-view="incall"]::after { content: ""; flex: 2 0 0; }

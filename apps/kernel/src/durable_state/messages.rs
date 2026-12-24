@@ -2,7 +2,7 @@
 //! existing SQLite `DurableKernelStateStore` (row 1039).
 //!
 //! Message text and phone numbers are never included in logs or error messages.
-use super::DurableKernelStateStore;
+use super::{message_lock, DurableKernelStateStore};
 use crate::error::DaemonError;
 use crate::local::{
     MessagesRules, SmsDeliveryState, SmsDirection, SmsMessageRecord, SmsSenderKind,
@@ -11,13 +11,18 @@ use crate::local::{
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
-const RECORD_MESSAGE: &str = "messages.record";
+pub(super) const RECORD_MESSAGE: &str = "messages.record";
 const MARK_THREAD_READ: &str = "messages.thread_read";
 const DELETE_MESSAGE: &str = "messages.message_deleted";
 const DELETE_THREAD: &str = "messages.thread_deleted";
 const SET_RULES: &str = "messages.rules_updated";
 
 const PREVIEW_MAX_CHARS: usize = 140;
+
+/// Whether an event of this kind takes readable words out of the file: they are deleted, or locked once read.
+pub(super) fn takes_words_away(kind: &str) -> bool {
+    [MARK_THREAD_READ, DELETE_MESSAGE, DELETE_THREAD].contains(&kind)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoredSmsRecord {
@@ -107,7 +112,21 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             rules_json TEXT NOT NULL,
             updated_at_ms INTEGER NOT NULL
         );",
-    )
+    )?;
+    for (table, column) in [
+        ("sms_messages", "sealed_body"),
+        ("sms_threads", "last_message_id"),
+    ] {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            connection.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), [])?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> rusqlite::Result<()> {
@@ -115,13 +134,21 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
         |error: serde_json::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     match kind {
         RECORD_MESSAGE => {
-            let record: StoredSmsRecord = serde_json::from_str(payload).map_err(decode)?;
+            let mut record: StoredSmsRecord = serde_json::from_str(payload).map_err(decode)?;
+            let known = record.direction == SmsDirection::Outbound || record.read_at_ms.is_some();
+            let sealed = match known {
+                true => message_lock::seal(tx, &record.message_id, &record.body)?,
+                false => None,
+            };
+            if sealed.is_some() {
+                record.body.clear();
+            }
             let inserted = tx.execute(
                 "INSERT INTO sms_messages (
                     message_id, thread_id, owner_user_id, peer, direction, state, body,
                     timestamp_ms, read_at_ms, sent_by, agent_id, session_id, modem_sms_path,
-                    error_code, error_message
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    error_code, error_message, sealed_body
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(message_id) DO NOTHING",
                 params![
                     record.message_id,
@@ -139,6 +166,7 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
                     record.modem_sms_path,
                     record.error_code,
                     record.error_message,
+                    sealed,
                 ],
             )?;
             if inserted > 0 {
@@ -175,7 +203,9 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
                     params![event.at_ms as i64, event.owner_user_id, event.thread_id],
                 )?;
             }
-            recompute_thread(tx, &event.owner_user_id, &event.thread_id, None)
+            let (owner, thread) = (event.owner_user_id.as_str(), event.thread_id.as_str());
+            message_lock::lock_read(tx, Some((owner, thread)))?;
+            message_lock::repeat_what_is_left(tx, owner, thread)
         }
         DELETE_MESSAGE => {
             let event: DeleteMessageEvent = serde_json::from_str(payload).map_err(decode)?;
@@ -192,7 +222,7 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
                 params![event.owner_user_id, event.message_id],
             )?;
             if let Some(thread_id) = thread_id {
-                recompute_thread(tx, &event.owner_user_id, &thread_id, None)?;
+                message_lock::repeat_what_is_left(tx, &event.owner_user_id, &thread_id)?;
             }
             Ok(())
         }
@@ -202,11 +232,8 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
                 "DELETE FROM sms_messages WHERE owner_user_id = ?1 AND thread_id = ?2",
                 params![event.owner_user_id, event.thread_id],
             )?;
-            tx.execute(
-                "DELETE FROM sms_threads WHERE owner_user_id = ?1 AND thread_id = ?2",
-                params![event.owner_user_id, event.thread_id],
-            )?;
-            Ok(())
+            // Without a text left the conversation goes, and its notice loses the words.
+            message_lock::repeat_what_is_left(tx, &event.owner_user_id, &event.thread_id)
         }
         SET_RULES => {
             let event: SetRulesEvent = serde_json::from_str(payload).map_err(decode)?;
@@ -225,24 +252,32 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
     }
 }
 
-fn recompute_thread(
+pub(super) fn recompute_thread(
     tx: &Transaction<'_>,
     owner_user_id: &str,
     thread_id: &str,
     peer_info: Option<(&str, bool)>,
 ) -> rusqlite::Result<()> {
-    let latest: Option<(String, String, String, i64)> = tx
+    let latest: Option<(String, String, String, i64, String)> = tx
         .query_row(
-            "SELECT peer, body, direction, timestamp_ms
+            "SELECT peer, body, direction, timestamp_ms, message_id
              FROM sms_messages
              WHERE owner_user_id = ?1 AND thread_id = ?2
              ORDER BY timestamp_ms DESC, seq DESC
              LIMIT 1",
             params![owner_user_id, thread_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((msg_peer, body, direction, timestamp_ms)) = latest else {
+    let Some((msg_peer, body, direction, timestamp_ms, message_id)) = latest else {
         tx.execute(
             "DELETE FROM sms_threads WHERE owner_user_id = ?1 AND thread_id = ?2",
             params![owner_user_id, thread_id],
@@ -274,15 +309,16 @@ fn recompute_thread(
     tx.execute(
         "INSERT INTO sms_threads (
             thread_id, owner_user_id, peer, can_reply, last_message_preview,
-            last_message_direction, last_message_at_ms, unread_count
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            last_message_direction, last_message_at_ms, unread_count, last_message_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(thread_id) DO UPDATE SET
             peer = excluded.peer,
             can_reply = excluded.can_reply,
             last_message_preview = excluded.last_message_preview,
             last_message_direction = excluded.last_message_direction,
             last_message_at_ms = excluded.last_message_at_ms,
-            unread_count = excluded.unread_count",
+            unread_count = excluded.unread_count,
+            last_message_id = excluded.last_message_id",
         params![
             thread_id,
             owner_user_id,
@@ -292,12 +328,13 @@ fn recompute_thread(
             direction,
             timestamp_ms,
             unread_count,
+            message_id,
         ],
     )?;
     Ok(())
 }
 
-fn preview_snippet(body: &str) -> String {
+pub(crate) fn preview_snippet(body: &str) -> String {
     let single_line = body.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = single_line.chars();
     let preview: String = chars.by_ref().take(PREVIEW_MAX_CHARS).collect();
@@ -376,14 +413,19 @@ impl DurableKernelStateStore {
         record: StoredSmsRecord,
     ) -> Result<SmsMessageRecord, DaemonError> {
         let message_id = record.message_id.clone();
-        let owner = record.owner_user_id.clone();
+        let (owner, body) = (record.owner_user_id.clone(), record.body.clone());
         self.append_event(
             RECORD_MESSAGE,
             Some(message_id.clone()),
             to_payload(&record)?,
         )?;
-        self.get_sms_message(&owner, &message_id)?
-            .ok_or_else(|| read_error("durable_state.messages.read_after_write"))
+        let mut message = self
+            .get_sms_message(&owner, &message_id)?
+            .ok_or_else(|| read_error("durable_state.messages.read_after_write"))?;
+        // Who writes it knows the words, also while the Vault is closed.
+        message.body = body;
+        message.text_locked = None;
+        Ok(message)
     }
 
     pub(crate) fn mark_sms_thread_read(
@@ -494,15 +536,22 @@ impl DurableKernelStateStore {
         body: &str,
     ) -> Result<bool, DaemonError> {
         let connection = self.lock_connection("durable_state.messages.has_path")?;
-        let exists: i64 = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sms_messages WHERE owner_user_id = ?1 AND modem_sms_path = ?2
-                    AND direction = 'inbound' AND peer = ?3 AND timestamp_ms = ?4 AND body = ?5)",
-                params![owner_user_id, modem_sms_path, peer, timestamp_ms as i64, body],
-                |row| row.get(0),
-            )
-            .map_err(|_| read_error("durable_state.messages.has_path"))?;
-        Ok(exists != 0)
+        let same_place = || {
+            connection
+                .prepare(
+                    "SELECT message_id, body, sealed_body FROM sms_messages
+                     WHERE owner_user_id = ?1 AND modem_sms_path = ?2
+                       AND direction = 'inbound' AND peer = ?3 AND timestamp_ms = ?4",
+                )?
+                .query_map(
+                    params![owner_user_id, modem_sms_path, peer, timestamp_ms as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?
+                .collect::<rusqlite::Result<Vec<(String, String, Option<String>)>>>()
+        };
+        let stored = same_place().map_err(|_| read_error("durable_state.messages.has_path"))?;
+        drop(connection);
+        Ok(message_lock::is_among(&self.text_lock, &stored, body))
     }
 
     pub(crate) fn find_sms_thread(
@@ -511,28 +560,21 @@ impl DurableKernelStateStore {
         thread_id: &str,
     ) -> Result<Option<SmsThreadSummary>, DaemonError> {
         let connection = self.lock_connection("durable_state.messages.find_thread")?;
-        connection
+        let found = connection
             .query_row(
-                "SELECT thread_id, peer, can_reply, last_message_preview,
-                        last_message_direction, last_message_at_ms, unread_count
-                 FROM sms_threads
-                 WHERE owner_user_id = ?1 AND thread_id = ?2",
+                "SELECT t.thread_id, t.peer, t.can_reply, t.last_message_preview,
+                        t.last_message_direction, t.last_message_at_ms, t.unread_count,
+                        m.message_id, m.sealed_body
+                 FROM sms_threads t LEFT JOIN sms_messages m ON m.message_id = t.last_message_id
+                 WHERE t.owner_user_id = ?1 AND t.thread_id = ?2",
                 params![owner_user_id, thread_id],
-                |row| {
-                    Ok(SmsThreadSummary {
-                        thread_id: row.get(0)?,
-                        peer: row.get(1)?,
-                        can_reply: row.get::<_, i64>(2)? != 0,
-                        contact_name: None,
-                        last_message_preview: row.get(3)?,
-                        last_message_direction: parse_direction(&row.get::<_, String>(4)?),
-                        last_message_at_ms: row.get::<_, i64>(5)?.max(0) as u64,
-                        unread_count: row.get::<_, i64>(6)?.max(0).min(u32::MAX as i64) as u32,
-                    })
-                },
+                row_to_thread,
             )
             .optional()
-            .map_err(|_| read_error("durable_state.messages.find_thread"))
+            .map_err(|_| read_error("durable_state.messages.find_thread"))?;
+        drop(connection);
+        let found = message_lock::open_previews(&self.text_lock, found.into_iter().collect());
+        Ok(found.into_iter().next())
     }
 
     pub(crate) fn list_sms_threads(
@@ -544,33 +586,27 @@ impl DurableKernelStateStore {
         let connection = self.lock_connection("durable_state.messages.list_threads")?;
         let mut stmt = connection
             .prepare(
-                "SELECT thread_id, peer, can_reply, last_message_preview,
-                        last_message_direction, last_message_at_ms, unread_count
-                 FROM sms_threads
-                 WHERE owner_user_id = ?1 AND (?2 IS NULL OR last_message_at_ms < ?2)
-                 ORDER BY last_message_at_ms DESC, thread_id ASC
+                "SELECT t.thread_id, t.peer, t.can_reply, t.last_message_preview,
+                        t.last_message_direction, t.last_message_at_ms, t.unread_count,
+                        m.message_id, m.sealed_body
+                 FROM sms_threads t LEFT JOIN sms_messages m ON m.message_id = t.last_message_id
+                 WHERE t.owner_user_id = ?1 AND (?2 IS NULL OR t.last_message_at_ms < ?2)
+                 ORDER BY t.last_message_at_ms DESC, t.thread_id ASC
                  LIMIT ?3",
             )
             .map_err(|_| read_error("durable_state.messages.list_threads"))?;
         let rows = stmt
             .query_map(
                 params![owner_user_id, before_ms.map(|ms| ms as i64), limit as i64,],
-                |row| {
-                    Ok(SmsThreadSummary {
-                        thread_id: row.get(0)?,
-                        peer: row.get(1)?,
-                        can_reply: row.get::<_, i64>(2)? != 0,
-                        contact_name: None,
-                        last_message_preview: row.get(3)?,
-                        last_message_direction: parse_direction(&row.get::<_, String>(4)?),
-                        last_message_at_ms: row.get::<_, i64>(5)?.max(0) as u64,
-                        unread_count: row.get::<_, i64>(6)?.max(0).min(u32::MAX as i64) as u32,
-                    })
-                },
+                row_to_thread,
             )
             .map_err(|_| read_error("durable_state.messages.list_threads"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| read_error("durable_state.messages.list_threads"))
+        let threads = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| read_error("durable_state.messages.list_threads"))?;
+        drop(stmt);
+        drop(connection);
+        Ok(message_lock::open_previews(&self.text_lock, threads))
     }
 
     pub(crate) fn list_sms_thread_messages(
@@ -585,7 +621,7 @@ impl DurableKernelStateStore {
             .prepare(
                 "SELECT seq, message_id, thread_id, peer, direction, state, body,
                         timestamp_ms, read_at_ms, sent_by, agent_id, session_id,
-                        error_code, error_message
+                        error_code, error_message, sealed_body
                  FROM sms_messages
                  WHERE owner_user_id = ?1 AND thread_id = ?2
                    AND (?3 IS NULL OR seq < ?3)
@@ -604,11 +640,13 @@ impl DurableKernelStateStore {
                 row_to_message,
             )
             .map_err(|_| read_error("durable_state.messages.list_messages"))?;
-        let mut messages: Vec<SmsMessageRecord> = rows
+        let mut messages = rows
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| read_error("durable_state.messages.list_messages"))?;
+        drop(stmt);
+        drop(connection);
         messages.reverse();
-        Ok(messages)
+        Ok(message_lock::open_messages(&self.text_lock, messages))
     }
 
     pub(crate) fn get_sms_message(
@@ -617,23 +655,27 @@ impl DurableKernelStateStore {
         message_id: &str,
     ) -> Result<Option<SmsMessageRecord>, DaemonError> {
         let connection = self.lock_connection("durable_state.messages.get_message")?;
-        connection
+        let found = connection
             .query_row(
                 "SELECT seq, message_id, thread_id, peer, direction, state, body,
                         timestamp_ms, read_at_ms, sent_by, agent_id, session_id,
-                        error_code, error_message
+                        error_code, error_message, sealed_body
                  FROM sms_messages
                  WHERE owner_user_id = ?1 AND message_id = ?2",
                 params![owner_user_id, message_id],
                 row_to_message,
             )
             .optional()
-            .map_err(|_| read_error("durable_state.messages.get_message"))
+            .map_err(|_| read_error("durable_state.messages.get_message"))?;
+        drop(connection);
+        let found = message_lock::open_messages(&self.text_lock, found.into_iter().collect());
+        Ok(found.into_iter().next())
     }
 }
 
-fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<SmsMessageRecord> {
-    Ok(SmsMessageRecord {
+/// A message, and its words apart when they are locked.
+fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<(SmsMessageRecord, Option<String>)> {
+    let message = SmsMessageRecord {
         seq: row.get::<_, i64>(0)?.max(0) as u64,
         message_id: row.get(1)?,
         thread_id: row.get(2)?,
@@ -648,5 +690,200 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<SmsMessageRecord>
         session_id: row.get(11)?,
         error_code: row.get(12)?,
         error_message: row.get(13)?,
-    })
+        text_locked: None,
+    };
+    Ok((message, row.get(14)?))
+}
+
+/// A conversation, and the id and locked words of its newest text when they are locked.
+fn row_to_thread(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(SmsThreadSummary, Option<(String, String)>)> {
+    let thread = SmsThreadSummary {
+        thread_id: row.get(0)?,
+        peer: row.get(1)?,
+        can_reply: row.get::<_, i64>(2)? != 0,
+        contact_name: None,
+        last_message_preview: row.get(3)?,
+        last_message_direction: parse_direction(&row.get::<_, String>(4)?),
+        last_message_at_ms: row.get::<_, i64>(5)?.max(0) as u64,
+        unread_count: row.get::<_, i64>(6)?.max(0).min(u32::MAX as i64) as u32,
+        text_locked: None,
+    };
+    let newest: Option<String> = row.get(7)?;
+    Ok((thread, newest.zip(row.get(8)?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::durable_state::StoredNotice;
+
+    fn message(message_id: &str, thread_id: &str, body: &str, at_ms: u64) -> StoredSmsRecord {
+        StoredSmsRecord {
+            message_id: message_id.into(),
+            thread_id: thread_id.into(),
+            owner_user_id: "owner".into(),
+            peer: format!("+1555{thread_id}"),
+            can_reply: true,
+            direction: SmsDirection::Inbound,
+            state: SmsDeliveryState::Received,
+            body: body.into(),
+            timestamp_ms: at_ms,
+            read_at_ms: None,
+            sent_by: SmsSenderKind::Peer,
+            agent_id: None,
+            session_id: None,
+            modem_sms_path: None,
+            error_code: None,
+            error_message: None,
+        }
+    }
+
+    fn notice(thread_id: &str, body: &str) -> StoredNotice {
+        StoredNotice {
+            card_id: format!("sms:owner:{thread_id}"),
+            owner_user_id: "owner".into(),
+            session_id: String::new(),
+            agent_id: format!("sms:{thread_id}"),
+            title: "Message from GONEWORDS".into(),
+            body: Some(body.into()),
+            link: Some("chariox://open-messages/GONEWORDS".into()),
+            priority: Default::default(),
+            created_at_ms: 1_900_000_000_000,
+            read: false,
+            seen_at_ms: None,
+            folded: 0,
+        }
+    }
+
+    fn holds(directory: &std::path::Path, words: &str) -> bool {
+        ["state.sqlite3", "state.sqlite3-wal"].iter().any(|file| {
+            std::fs::read(directory.join(file)).is_ok_and(|bytes| {
+                bytes
+                    .windows(words.len())
+                    .any(|part| part == words.as_bytes())
+            })
+        })
+    }
+
+    /// Row 1968: the log of events keeps everything for good, so a text must not be in it, and a deleted one is gone
+    /// from the whole file.
+    #[test]
+    fn row_1968_a_deleted_message_leaves_no_words_in_the_file() {
+        let dir = crate::test_support::TestWorktree::new("messages-delete");
+        let store = DurableKernelStateStore::open(dir.path().join("state.sqlite3")).unwrap();
+        for index in 0..30 {
+            let body = format!("GONEWORDS number {index}");
+            let id = format!("gone-{index}");
+            store
+                .record_sms_message(message(&id, "0001", &body, 1_000 + index))
+                .unwrap();
+            store.replace_person_notice(notice("0001", &body)).unwrap();
+        }
+        store
+            .record_sms_message(message("one", "0002", "KEPTWORDS", 2_000))
+            .unwrap();
+        store
+            .record_sms_message(message("two", "0002", "GONEWORDS single", 2_001))
+            .unwrap();
+        store
+            .replace_person_notice(notice("0002", "GONEWORDS single"))
+            .unwrap();
+        for event in store.load_events_after(0).unwrap() {
+            let logged = event.payload.to_string();
+            assert!(
+                !logged.contains("WORDS") && !logged.contains("+1555"),
+                "the log holds a text: {logged}"
+            );
+        }
+        // The tables got everything.
+        let kept = store.get_sms_message("owner", "one").unwrap().unwrap();
+        assert_eq!(
+            (kept.body.as_str(), kept.peer.as_str()),
+            ("KEPTWORDS", "+15550002")
+        );
+
+        // In the order of the product: the texts first, then what the notices said of them.
+        store.delete_sms_message("owner", "two").unwrap();
+        store
+            .replace_person_notice(StoredNotice {
+                title: "Message from KEPTWORDS".into(),
+                link: None,
+                ..notice("0002", "KEPTWORDS")
+            })
+            .unwrap();
+        store.delete_sms_thread("owner", "0001").unwrap();
+        store
+            .remove_person_notice("owner", "sms:owner:0001")
+            .unwrap();
+
+        assert!(
+            !holds(dir.path(), "GONEWORDS"),
+            "a deleted text is still in the file"
+        );
+        assert!(holds(dir.path(), "KEPTWORDS"));
+        let threads = store.list_sms_threads("owner", 10, None).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].last_message_preview, "KEPTWORDS");
+
+        // A restart brings nothing back, neither from the log nor from the file.
+        drop(store);
+        let store = DurableKernelStateStore::open(dir.path().join("state.sqlite3")).unwrap();
+        assert!(!holds(dir.path(), "GONEWORDS"));
+        assert!(store.find_sms_thread("owner", "0001").unwrap().is_none());
+        assert!(store.get_sms_message("owner", "two").unwrap().is_none());
+        assert_eq!(
+            store.get_sms_message("owner", "one").unwrap().unwrap().body,
+            "KEPTWORDS"
+        );
+        let notices = store
+            .person_inbox_all_notices("owner", 1_900_000_000_001)
+            .unwrap();
+        let left: Vec<_> = notices.iter().map(|left| left.body.as_deref()).collect();
+        assert_eq!(left, [Some("KEPTWORDS")]);
+    }
+
+    /// An older kernel wrote the texts into the log. The first start takes them out, also after a while on the older
+    /// kernel again; a text that is still there stays readable.
+    #[test]
+    fn row_1968_a_start_takes_old_texts_out_of_the_log() {
+        let dir = crate::test_support::TestWorktree::new("messages-old-log");
+        let path = dir.path().join("state.sqlite3");
+        DurableKernelStateStore::open(path.clone())
+            .unwrap()
+            .record_sms_message(message("one", "0002", "KEPTWORDS", 2_000))
+            .unwrap();
+        for round in 0..2 {
+            let older = Connection::open(&path).unwrap();
+            for (kind, payload) in [
+                (
+                    RECORD_MESSAGE,
+                    serde_json::to_string(&message("old", "0001", "GONEWORDS", 1)).unwrap(),
+                ),
+                (
+                    "person_inbox.notice_replaced",
+                    serde_json::to_string(&notice("0001", "GONEWORDS")).unwrap(),
+                ),
+                ("other.event", r#"{"body":"OTHERWORDS"}"#.to_string()),
+            ] {
+                older
+                    .execute(
+                        "INSERT INTO durable_state_events
+                             (event_id, kind, subject_id, timestamp_ms, payload_json)
+                         VALUES (?1, ?2, 'old', 1, ?3)",
+                        params![format!("{kind}-{round}"), kind, payload],
+                    )
+                    .unwrap();
+            }
+            drop(older);
+            assert!(holds(dir.path(), "GONEWORDS"));
+
+            let store = DurableKernelStateStore::open(path.clone()).unwrap();
+            assert!(!holds(dir.path(), "GONEWORDS"), "round {round}");
+            assert!(holds(dir.path(), "OTHERWORDS"));
+            let kept = store.get_sms_message("owner", "one").unwrap().unwrap();
+            assert_eq!(kept.body, "KEPTWORDS");
+        }
+    }
 }

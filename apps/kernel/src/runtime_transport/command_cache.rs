@@ -91,6 +91,76 @@ impl CachedCommandResult {
     }
 }
 
+impl CachedCommandResult {
+    /// What was said on a call or written in a text message goes into no receipt on disk. True when something was
+    /// taken out.
+    fn drop_private_words(&mut self) -> bool {
+        match self.fingerprint.command_type.as_str() {
+            "call" => self.drop_call_words(),
+            kind if answers_with_messages(kind) => self.drop_messages(),
+            _ => false,
+        }
+    }
+
+    /// Row 1968: only that the request ran is kept. The notices the Inbox answers with hold the text of a message or
+    /// the summary of a call.
+    fn drop_messages(&mut self) -> bool {
+        let Some(mut response) = *self.response_value() else {
+            return false;
+        };
+        // The gateway ledger keeps the answer under `ok`.
+        let answer = if response.get("ok").is_some() {
+            &mut response["ok"]
+        } else {
+            &mut response
+        };
+        if !["Messages", "PersonInbox", "InboxCards"]
+            .iter()
+            .any(|kind| answer.get(kind).is_some())
+        {
+            return false;
+        }
+        *answer = crate::runtime::kernel_gateway::ledger::completed_without_details(answer);
+        self.response = serialized_response(&Some(response));
+        true
+    }
+
+    /// Row 1936: a receipt on disk says that a call request ran and which call it was, never what was said on the
+    /// call. True when something was taken out.
+    fn drop_call_words(&mut self) -> bool {
+        let Some(mut response) = *self.response_value() else {
+            return false;
+        };
+        // The gateway ledger keeps the answer under `ok`.
+        let answer = if response.get("ok").is_some() {
+            &mut response["ok"]
+        } else {
+            &mut response
+        };
+        let Some(stored) = answer.pointer_mut("/Call/result") else {
+            return false;
+        };
+        match serde_json::from_value::<crate::local::CallResult>(stored.clone()) {
+            Ok(mut result) => {
+                let before = result.clone();
+                crate::runtime::router::priority_dispatch::redact_call_words_for_receipt(
+                    &mut result,
+                );
+                if result == before {
+                    return false;
+                }
+                *stored = serde_json::to_value(result).expect("a call result is JSON");
+            }
+            // Another kernel version wrote it: only that the request ran is kept.
+            Err(_) => {
+                *answer = crate::runtime::kernel_gateway::ledger::completed_without_details(answer)
+            }
+        }
+        self.response = serialized_response(&Some(response));
+        true
+    }
+}
+
 fn serialized_response(response: &Option<Value>) -> Option<Arc<RawValue>> {
     response
         .as_ref()
@@ -240,7 +310,9 @@ pub(crate) enum CommandReservation {
 pub(crate) fn request_is_cacheable(request: &LocalDaemonRequest) -> bool {
     // A read is answered again on replay; keeping its result only holds memory.
     // File contents and heartbeats are reads too, so they never enter the cache.
-    if crate::runtime::kernel_gateway::ledger::is_repeatable(request) {
+    if crate::runtime::kernel_gateway::ledger::is_repeatable(request)
+        || crate::runtime::kernel_gateway::ledger::reads_calls(request)
+    {
         return false;
     }
     // Exec byte pages and stdin acknowledgements are owned by the bounded
@@ -544,6 +616,11 @@ impl CommandResultCache {
             .entries
             .retain(|entry| !expired.contains(&entry.entry.command_id));
         retained.compact_after_load |= retained.entries.len() != count;
+        // Up to v0.1.0 the receipts also kept what was said on a call or written in a message: the file is written
+        // anew without it.
+        for entry in &mut retained.entries {
+            retained.compact_after_load |= entry.entry.result.drop_private_words();
+        }
         cache.receipt_retention = Mutex::new(expired);
         if retained.compact_after_load {
             let entries = retained
@@ -1198,17 +1275,26 @@ fn persistent_result_jsonl_bytes(entry: &PersistentCommandResult) -> io::Result<
     Ok(bytes.len().saturating_add(1) as u64)
 }
 
+/// Requests that answer with text messages: those of Messages, and the changes in the Inbox, which answer with every
+/// notice that is left.
+fn answers_with_messages(command_type: &str) -> bool {
+    command_type == "messages" || command_type.starts_with("person_inbox.")
+}
+
 fn should_persist_completed_result(fingerprint: &CommandFingerprint) -> bool {
+    // A change in the Inbox that is repeated after a restart is made again and answers with what is there then.
+    if answers_with_messages(&fingerprint.command_type) {
+        return false;
+    }
     !matches!(
         fingerprint.command_type.as_str(),
         "kernel_browser"
             | "vault.owner"
             | "notes"
-            // A reply to a contacts, location or messages request holds personal data;
-            // contacts and messages keep their own durable stores, and location stays in memory only.
+            // A reply to a contacts or location request holds personal data;
+            // contacts keep their own durable store, and location stays in memory only.
             | "device.contacts"
             | "device.location"
-            | "messages"
             | "credential_enrollment.interaction.request"
             | "interaction.respond"
             | "native_provider.interaction.request"
@@ -1226,6 +1312,21 @@ fn restrict_to_owner(path: &std::path::Path) -> io::Result<()> {
     }
 }
 
+/// The one way a receipt gets into a file, appended or rewritten: the copy in memory may still hold what was said on
+/// a call or written in a message, for a repeated request of the same client.
+fn write_receipt(file: &mut impl Write, entry: &PersistentCommandResult) -> io::Result<()> {
+    let kind = entry.result.fingerprint.command_type.as_str();
+    let written = if kind == "call" || answers_with_messages(kind) {
+        let mut entry = entry.clone();
+        entry.result.drop_private_words();
+        serde_json::to_writer(&mut *file, &entry)
+    } else {
+        serde_json::to_writer(&mut *file, entry)
+    };
+    written.map_err(io::Error::other)?;
+    file.write_all(b"\n")
+}
+
 fn append_persistent_result(path: &PathBuf, entry: &PersistentCommandResult) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = BufWriter::new(
@@ -1235,8 +1336,7 @@ fn append_persistent_result(path: &PathBuf, entry: &PersistentCommandResult) -> 
             .mode(0o600)
             .open(path)?,
     );
-    serde_json::to_writer(&mut file, entry).map_err(io::Error::other)?;
-    file.write_all(b"\n")?;
+    write_receipt(&mut file, entry)?;
     file.flush()
 }
 
@@ -1266,8 +1366,7 @@ fn rewrite_persistent_results(
         Err(error) => return Err(error),
     }
     for entry in entries {
-        serde_json::to_writer(&mut file, entry).map_err(io::Error::other)?;
-        file.write_all(b"\n")?;
+        write_receipt(&mut file, entry)?;
     }
     file.flush()?;
     file.get_ref().sync_all()?;

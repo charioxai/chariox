@@ -218,6 +218,7 @@ impl KernelRuntimeState {
         }
         // Every open unlock card closes, whatever lease the owner chose.
         notify_vault_unlocked(&path, request.surface);
+        self.vault_opened_for_call_texts();
         Ok((status, if was_unlocked { "extended" } else { "unlocked" }))
     }
 

@@ -178,11 +178,19 @@ impl Rig {
     }
 
     fn before_discovery() -> Self {
-        let harness = LocalRouterTestHarness::with_config(phone_config());
+        Self::with_config(phone_config())
+    }
+
+    fn with_config(config: crate::DaemonConfig) -> Self {
+        Self::with_agent(config, stub_choice())
+    }
+
+    fn with_agent(config: crate::DaemonConfig, choice: crate::calls::CallAgentChoice) -> Self {
+        let harness = LocalRouterTestHarness::with_config(config);
         // The person chooses the call agent in Phone settings; the phone sets it up in its Phone Room.
         match harness
             .dispatch(LocalDaemonRequest::Call(CallRequest {
-                command: policy_with(stub_choice()),
+                command: policy_with(choice),
             }))
             .expect("the call agent is set up")
         {
@@ -367,6 +375,22 @@ impl Rig {
         })
     }
 
+    /// The ringing card shows why the agent cannot answer, and does not offer it.
+    fn why_no_agent_on_the_card(&self) -> String {
+        self.until("the ringing card", || self.card("incoming_call").is_some());
+        let (_, card) = self.card("incoming_call").unwrap();
+        assert!(card.choice("agent_answers").is_none());
+        let unavailable = card.call().unwrap().agent_unavailable.clone();
+        unavailable.expect("the card says why").reason
+    }
+
+    fn card_offers_the_agent(&self) -> bool {
+        self.card("incoming_call").is_some_and(|(_, card)| {
+            card.choice("agent_answers").is_some()
+                && card.call().unwrap().agent_unavailable.is_none()
+        })
+    }
+
     fn answer_card(&self, card_type: &str, choice: &str) {
         self.answer_card_with(card_type, choice, None);
     }
@@ -403,12 +427,73 @@ impl Rig {
 
     /// The person writes to the agent in its Room, as from the prompt bar.
     fn person_prompt(&self, text: &str) -> String {
+        self.person_prompt_to(&self.agent_id, text)
+    }
+
+    fn person_prompt_to(&self, agent_id: &str, text: &str) -> String {
+        self.prompt_from(None, agent_id, text)
+    }
+
+    /// A guest who may write to the owner's agents in this Room starts the agent's turn.
+    fn guest_prompt_to(&self, agent_id: &str, text: &str) -> String {
+        const GUEST: &str = "guest";
+        self.harness.with_app_mut(|app| {
+            let mut session = app.sessions().get_session(&self.session_id).unwrap();
+            session.add_member(GUEST, None, crate::session::CollaborationLevel::Full);
+            app.sessions_mut().restore_session(session.clone());
+            // Who may come in is read from what the kernel shows of the Room.
+            app.session_state_projection_store().update(session);
+        });
+        self.prompt_from(Some(GUEST), agent_id, text)
+    }
+
+    fn prompt_from(&self, guest: Option<&str>, agent_id: &str, text: &str) -> String {
+        let send = |request| match guest {
+            Some(guest) => self.harness.dispatch_as_user(guest, request),
+            None => self.harness.dispatch(request),
+        };
+        let LocalDaemonResponse::SessionAttached { attachment } = send(
+            LocalDaemonRequest::AttachToSession(crate::local::AttachToSessionRequest {
+                session_id: self.session_id.clone(),
+                client_id: format!("prompt-bar-{}", rand::random::<u32>()),
+                capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+            }),
+        )
+        .unwrap() else {
+            panic!("attached");
+        };
+        let LocalDaemonResponse::PromptSubmitted { outcome, .. } = send(
+            LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+                session_id: self.session_id.clone(),
+                attachment_id: attachment.id().to_string(),
+                target_agent_id: Some(agent_id.into()),
+                prompt: text.into(),
+                attachments: Vec::new(),
+            }),
+        )
+        .unwrap() else {
+            panic!("prompt");
+        };
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
+            panic!("the idle agent starts the prompt: {outcome:?}");
+        };
+        self.harness
+            .wait_for_prompt_delivery(&self.session_id, agent_id, prompt.id());
+        prompt.id().to_string()
+    }
+
+    /// A turn of the phone's agent that did not begin with a message from the prompt bar.
+    fn begin_turn(
+        &self,
+        id: String,
+        began: impl FnOnce(crate::session::PromptQueueItem) -> crate::session::PromptQueueItem,
+    ) {
         let LocalDaemonResponse::SessionAttached { attachment } = self
             .harness
             .dispatch(LocalDaemonRequest::AttachToSession(
                 crate::local::AttachToSessionRequest {
                     session_id: self.session_id.clone(),
-                    client_id: format!("prompt-bar-{}", rand::random::<u32>()),
+                    client_id: format!("turn-{}", rand::random::<u32>()),
                     capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
                 },
             ))
@@ -416,27 +501,29 @@ impl Rig {
         else {
             panic!("attached");
         };
-        let LocalDaemonResponse::PromptSubmitted { outcome, .. } = self
-            .harness
-            .dispatch(LocalDaemonRequest::SubmitPrompt(
-                crate::local::SubmitPromptRequest {
-                    session_id: self.session_id.clone(),
-                    attachment_id: attachment.id().to_string(),
-                    target_agent_id: Some(self.agent_id.clone()),
-                    prompt: text.into(),
-                    attachments: Vec::new(),
-                },
-            ))
-            .unwrap()
-        else {
-            panic!("prompt");
-        };
-        let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome else {
-            panic!("the idle agent starts the prompt: {outcome:?}");
-        };
-        self.harness
-            .wait_for_prompt_delivery(&self.session_id, &self.agent_id, prompt.id());
-        prompt.id().to_string()
+        let prompt = began(crate::session::PromptQueueItem::new(
+            id,
+            attachment.id(),
+            &self.agent_id,
+            "Answer the call and take a message.",
+            crate::session::PromptStatus::Queued,
+        ));
+        self.harness.with_app_mut(|app| {
+            let outcome = app
+                .prompt_owner_submit_prepared_prompt(&self.session_id, prompt, false)
+                .expect("the turn begins");
+            assert!(matches!(
+                outcome,
+                crate::session::PromptSubmissionOutcome::Started { .. }
+            ));
+        });
+    }
+
+    fn end_turn(&self, agent_id: &str) {
+        self.harness.with_app_mut(|app| {
+            app.prompt_owner_complete_active_prompt_only(&self.session_id, agent_id)
+                .expect("the agent's turn ends");
+        });
     }
 
     fn notices(&self) -> Vec<(String, Option<String>)> {
@@ -563,10 +650,10 @@ fn row_1568_a_call_the_policy_gives_the_agent_rings_for_the_person_when_it_cuts_
     assert!(ringing.agent_unavailable.is_some());
     rig.until("the person's card", || rig.card("incoming_call").is_some());
     let (_, card) = rig.card("incoming_call").unwrap();
-    assert!(
-        card.message().contains("no internet during this call"),
-        "{}",
-        card.message()
+    assert_eq!(card.message(), "Incoming call");
+    assert_eq!(
+        card.call().unwrap().agent_unavailable,
+        Some(no_internet(CANNOT_ANSWER))
     );
     assert!(card.choice("agent_answers").is_none());
     rig.answer_card("incoming_call", "answer");
@@ -575,6 +662,242 @@ fn row_1568_a_call_the_policy_gives_the_agent_rings_for_the_person_when_it_cuts_
             call.state == CallState::Active && call.handler == CallHandler::Person
         })
     });
+}
+
+/// Row 1904: with the phone's microphone still on, the caller would hear the room. The agent does not answer then,
+/// whether the person tapped or a rule chose it; the card says why and the person can answer.
+#[test]
+fn row_1904_the_card_says_why_the_agent_did_not_answer_when_the_microphone_stays_on() {
+    crate::test_support::isolated_env_test!();
+    const WHY: &str = "Your agent did not answer: the phone couldn’t switch its microphone off. Answer it yourself, or try again.";
+    let rig = Rig::new("row-1904-card");
+    let (_, bridge) = rig.harness.runtime_state().calls().test_parts();
+    bridge.refuse_starts(Some(crate::calls::MICROPHONE_STAYED_ON));
+    let says_why = || {
+        rig.card("incoming_call").is_some_and(|(_, card)| {
+            card.message() == WHY && card.choice("agent_answers").is_some()
+        })
+    };
+
+    rig.ring("+12025550146");
+    rig.answer_card("incoming_call", "agent_answers");
+    rig.until("the card with the reason", says_why);
+    assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
+    assert!(rig.spoken().is_empty());
+
+    // The microphone goes off at the second try.
+    bridge.refuse_starts(None);
+    rig.answer_card("incoming_call", "agent_answers");
+    rig.until("the agent's call", || {
+        rig.open_calls().first().is_some_and(|call| {
+            call.state == CallState::Active && matches!(call.handler, CallHandler::Agent { .. })
+        })
+    });
+    let call_id = rig.open_calls()[0].call_id.clone();
+    assert_eq!(rig.open_calls()[0].agent_unavailable, None);
+    rig.until("the agent's turn about the call", || {
+        rig.harness.with_app(|app| {
+            app.sessions()
+                .get_session(&rig.session_id)
+                .unwrap()
+                .active_prompt_for_agent(&rig.agent_id)
+                .is_some()
+        })
+    });
+    rig.call(CallCommand::Hangup { call_id });
+    rig.until("the end", || rig.open_calls().is_empty());
+    // Free for the next call: a turn about the first one would be another reason not to answer.
+    rig.end_turn(&rig.agent_id);
+
+    bridge.refuse_starts(Some(crate::calls::MICROPHONE_STAYED_ON));
+    let caller = allow_automatic_answer(&rig, true);
+    rig.ring(&caller);
+    rig.until("the card after the automatic answer", says_why);
+    rig.answer_card("incoming_call", "answer");
+    rig.until("the person's call", || {
+        rig.open_calls().first().is_some_and(|call| {
+            call.state == CallState::Active && call.handler == CallHandler::Person
+        })
+    });
+}
+
+/// The modem says nothing when the kernel ends a call by itself: its card closes and the call is stored all the same.
+#[test]
+fn row_1904_the_card_of_a_call_the_kernel_ended_closes_without_a_signal() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1904-ended");
+    let state = rig.harness.runtime_state();
+    let publishing = rig
+        .harness
+        .spawn_test_task(async move { state.publish_kernel_ended_calls().await });
+    rig.ring("+12025550147");
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    let modem_call_id = rig
+        .harness
+        .block_on_test_task(async move {
+            crate::calls::ModemBackend::list_call_ids(modem.as_ref(), "0").await
+        })
+        .unwrap()
+        .pop()
+        .unwrap();
+    rig.until("the ringing card", || rig.card("incoming_call").is_some());
+
+    let calls = rig.harness.runtime_state().calls().clone();
+    assert!(rig
+        .harness
+        .block_on_test_task(async move { calls.close_ended("0", &modem_call_id).await }));
+
+    rig.until("the card is closed", || rig.card("incoming_call").is_none());
+    assert!(rig.open_calls().is_empty());
+    publishing.abort();
+}
+
+const CANNOT_ANSWER: &str =
+    "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can.";
+const CANNOT_TAKE_OVER: &str =
+    "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can.";
+
+fn no_internet(reason: &str) -> crate::local::CallAgentUnavailable {
+    crate::local::CallAgentUnavailable {
+        reason: reason.into(),
+        remedy: Some(crate::local::CallAgentRemedy::Wifi),
+    }
+}
+
+fn cut_mobile_data(rig: &Rig, cut: bool) {
+    let state = rig.harness.runtime_state();
+    state
+        .device_services()
+        .test_data_cut
+        .store(cut, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn agent_state(rig: &Rig) -> crate::local::CallAgentState {
+    let CallResult::Status { status } = rig.call(CallCommand::Status) else {
+        panic!("expected Status reply");
+    };
+    status.call_agent.expect("a call agent is chosen").state
+}
+
+#[test]
+fn row_1801_the_ringing_card_offers_the_agent_only_while_the_call_has_internet() {
+    crate::test_support::isolated_env_test!();
+    let log = crate::logging::init_process_logger("calls-test").unwrap();
+    let rig = Rig::new("row-1801-ringing");
+    let changed = || {
+        rig.harness
+            .runtime_state()
+            .calls()
+            .changes()
+            .record_change()
+    };
+    cut_mobile_data(&rig, true);
+    rig.ring("+12025550146");
+    rig.until("the ringing card", || rig.card("incoming_call").is_some());
+    let (_, card) = rig.card("incoming_call").unwrap();
+    assert!(card.choice("agent_answers").is_none());
+    assert!(card.custom_choice().is_none(), "nothing to tell the agent");
+    assert_eq!(
+        card.call().unwrap().agent_unavailable,
+        Some(no_internet(CANNOT_ANSWER))
+    );
+
+    // Wi-Fi joins while it rings: the same card offers the agent, and takes the offer back when it is gone.
+    cut_mobile_data(&rig, false);
+    changed();
+    rig.until("the offer", || {
+        rig.card("incoming_call").is_some_and(|(_, card)| {
+            card.choice("agent_answers").is_some()
+                && card.custom_choice().is_some()
+                && card.call().unwrap().agent_unavailable.is_none()
+        })
+    });
+    let (_, offered) = rig.card("incoming_call").unwrap();
+    assert_eq!(offered.id(), card.id());
+
+    // The internet goes just before the tap: the call keeps ringing for the person, with the reason.
+    cut_mobile_data(&rig, true);
+    rig.answer_card_with(
+        "incoming_call",
+        "agent_answers",
+        Some("Private instruction"),
+    );
+    rig.until("the card with the reason", || {
+        rig.card("incoming_call").is_some_and(|(_, card)| {
+            card.call().unwrap().agent_unavailable == Some(no_internet(CANNOT_ANSWER))
+        })
+    });
+    assert_eq!(
+        rig.open_calls()[0].agent_unavailable.as_deref(),
+        Some(CANNOT_ANSWER)
+    );
+    drop(crate::logging::ProcessLogGuard);
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.contains("\"reason\":\"agent_unavailable\""));
+    assert!(
+        !log.contains("Private instruction"),
+        "private call data in the card log"
+    );
+    rig.answer_card("incoming_call", "answer");
+    rig.until("the answered call", || {
+        rig.open_calls().first().is_some_and(|call| {
+            call.state == CallState::Active && call.handler == CallHandler::Person
+        })
+    });
+}
+
+#[test]
+fn row_1801_a_hand_over_without_internet_is_refused_and_the_person_keeps_the_call() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1801-hand-over");
+    let call_id = rig.ring("+12025550146").call_id;
+    rig.call(CallCommand::Answer {
+        call_id: call_id.clone(),
+        handler: CallHandlerChoice::Person,
+    });
+    let state = rig.harness.runtime_state();
+    let (_, bridge) = state.calls().test_parts();
+    let (_, modem_call_id) = state.calls().modem_identity(&call_id).unwrap();
+    let audio_before = bridge.audio_use(&modem_call_id);
+    assert_eq!(agent_state(&rig), crate::local::CallAgentState::Ready);
+
+    cut_mobile_data(&rig, true);
+    for instruction in ["", "Ask for a callback number."] {
+        let error = rig
+            .harness
+            .dispatch(LocalDaemonRequest::Call(CallRequest {
+                command: CallCommand::HandToAgent {
+                    call_id: call_id.clone(),
+                    instruction: instruction.into(),
+                },
+            }))
+            .expect_err("an agent without internet cannot take the call");
+        assert!(error.to_string().contains(CANNOT_TAKE_OVER), "{error}");
+    }
+    let call = rig.open_calls().remove(0);
+    assert_eq!(call.state, CallState::Active);
+    assert_eq!(call.handler, CallHandler::Person);
+    assert_eq!(call.audio_owner, Some(crate::local::CallAudioOwner::Phone));
+    assert_eq!(bridge.audio_use(&modem_call_id), audio_before);
+    assert!(rig.spoken().is_empty(), "the caller hears nothing of it");
+    assert_eq!(
+        agent_state(&rig),
+        crate::local::CallAgentState::Unavailable {
+            reason: CANNOT_TAKE_OVER.into(),
+            remedy: Some(crate::local::CallAgentRemedy::Wifi),
+        }
+    );
+
+    // On Wi-Fi the same call goes to the agent.
+    cut_mobile_data(&rig, false);
+    assert_eq!(agent_state(&rig), crate::local::CallAgentState::Ready);
+    let CallResult::Call { call, .. } = rig.call(CallCommand::HandToAgent {
+        call_id,
+        instruction: String::new(),
+    }) else {
+        panic!("expected Call reply");
+    };
+    assert!(matches!(call.handler, CallHandler::Agent { .. }));
 }
 
 #[test]
@@ -770,7 +1093,7 @@ fn call_agent_out_of_usage_mid_call_hands_the_call_to_the_person() {
     );
     let status = rig.status().call_agent.expect("the call agent");
     assert!(
-        matches!(&status.state, crate::local::CallAgentState::Unavailable { reason } if reason.contains("reached its usage limit until")),
+        matches!(&status.state, crate::local::CallAgentState::Unavailable { reason, .. } if reason.contains("reached its usage limit until")),
         "{:?}",
         status.state
     );
@@ -1412,6 +1735,8 @@ fn call_agent_prompt_dispatch_failure_hands_over_the_call_instead_of_going_silen
             .expect("active call prompt");
         (run_id, prompt)
     });
+    // Row 1936: the kernel began this turn for the caller. It opens no other call's words.
+    assert_eq!(prompt.person_asked_at_ms(), None);
     let dispatch = crate::app::KernelPromptDispatch {
         session_id: rig.session_id.clone(),
         provider_run_id: run_id.clone(),
@@ -2416,6 +2741,120 @@ fn cell_11_the_agent_answers_only_when_the_person_asked_while_the_call_rang() {
     assert!(refused.contains("asked you to while it rang"), "{refused}");
 }
 
+/// Row 1802: another agent sees that a call is on, not what the call agent was asked to say; the call agent sees its own.
+#[test]
+fn row_1802_the_call_status_keeps_the_instruction_from_other_agents() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-status-words");
+    assert!(rig
+        .tool_names()
+        .iter()
+        .any(|name| name == "chariox.call.read"));
+    let (_, helper) = rig.second_agent("helper");
+    let ringing = rig.ring("+491701234567");
+    rig.person_prompt("Answer the call and say the KEYWORD.");
+    let asked = rig.tool(
+        "chariox.call.answer",
+        serde_json::json!({"call_id": ringing.call_id, "instruction": "Say the KEYWORD."}),
+    );
+    assert_eq!(rig.finish(asked).unwrap()["event"], "answered");
+    for (token, knows) in [(&rig.token, true), (&helper, false)] {
+        let status = rig
+            .tool_as(token, "chariox.call.status", serde_json::json!({}))
+            .unwrap();
+        let open = status["open_calls"].to_string();
+        assert!(open.contains("+491701234567"), "{open}");
+        assert_eq!(open.contains("KEYWORD"), knows, "{open}");
+    }
+    let refused = rig
+        .tool_as(&helper, "chariox.call.read", serde_json::json!({}))
+        .unwrap_err();
+    assert!(refused.contains("the person's own question"), "{refused}");
+}
+
+/// Row 1961: a turn that something else began while the call rang is not the person asking, whatever it says. The
+/// person's own message into that turn is.
+#[test]
+fn row_1961_only_the_persons_own_message_lets_the_agent_answer_whatever_began_its_turn() {
+    use crate::session::{PromptOrigin, PromptQueueItem, KERNEL_PROMPT_CLIENT_PREFIX};
+    crate::test_support::isolated_env_test!();
+    type Began = fn(PromptQueueItem) -> PromptQueueItem;
+    let rig = Rig::new("row-1961");
+    let kinds: [(&str, &str, Began); 6] = [
+        (
+            "another agent's message or an outside event",
+            "agent-event-agent-1-",
+            |prompt| prompt,
+        ),
+        (
+            "an agent's own request",
+            "prompt-by-agent-",
+            |mut prompt| {
+                prompt.mark_not_the_persons();
+                prompt
+            },
+        ),
+        ("a schedule", "prompt-schedule-", |prompt| {
+            prompt.with_prompt_origin(PromptOrigin::Schedule)
+        }),
+        ("an App", "prompt-app-", |prompt| {
+            prompt.with_prompt_origin(PromptOrigin::Notification)
+        }),
+        (
+            "a turn made for a schedule, a call or an App",
+            "prompt-made-",
+            |prompt| {
+                prompt.with_source_attribution(
+                    format!("{KERNEL_PROMPT_CLIENT_PREFIX}room"),
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                )
+            },
+        ),
+        ("an incoming text", "sms-in-", |prompt| {
+            prompt.with_prompt_author("Messages")
+        }),
+    ];
+    let mut answered = 0;
+    for (index, (began_by, id, began)) in kinds.into_iter().enumerate() {
+        let call = rig.ring(&format!("+49170123456{index}"));
+        let answer = || {
+            rig.finish(rig.tool(
+                "chariox.call.answer",
+                serde_json::json!({"call_id": call.call_id, "instruction": "Take a message."}),
+            ))
+        };
+        rig.begin_turn(format!("{id}{index}"), began);
+        let refused = answer().expect_err(began_by);
+        assert!(
+            refused.contains("asked you to while it rang"),
+            "{began_by}: {refused}"
+        );
+        assert_eq!(
+            rig.open_calls()[0].state,
+            CallState::RingingIn,
+            "{began_by}"
+        );
+
+        let joined = rig.harness.runtime_state().note_someone_writes(
+            &rig.session_id,
+            &rig.agent_id,
+            Ok((crate::session::PromptWriter::Person, None)),
+        );
+        assert!(
+            joined.is_some(),
+            "{began_by}: the person writes into the turn"
+        );
+        assert_eq!(answer().expect(began_by)["event"], "answered", "{began_by}");
+        answered += 1;
+        rig.call(CallCommand::Hangup {
+            call_id: call.call_id.clone(),
+        });
+        rig.until("the end of the call", || rig.open_calls().is_empty());
+        rig.end_turn(&rig.agent_id);
+    }
+    assert_eq!(answered, 6);
+}
+
 #[test]
 fn a_restarted_call_agent_must_discover_the_phone_again() {
     crate::test_support::isolated_env_test!();
@@ -2456,16 +2895,9 @@ fn cold_call_agent_keeps_the_card_until_its_own_run_lists_the_phone_tools() {
     rig.harness.list_mcp_tools(&other);
     rig.ring("+491701234567");
     assert!(unavailable_reason(&rig.status()).contains("getting ready"));
-    rig.answer_card_with("incoming_call", "agent_answers", Some("Take a message"));
-    rig.until("still ringing with a reason", || {
-        rig.open_calls()[0]
-            .agent_unavailable
-            .as_deref()
-            .is_some_and(|s| s.contains("getting ready"))
-    });
+    assert!(rig.why_no_agent_on_the_card().contains("getting ready"));
     assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
     assert!(rig.spoken().is_empty());
-    rig.until("the card again", || rig.card("incoming_call").is_some());
     let listing = rig.harness.list_mcp_tools(&rig.token);
     let tools = listing["result"]["tools"].as_array().unwrap();
     for suffix in ["speak", "note", "hand_over", "hang_up", "send_dtmf"] {
@@ -2480,6 +2912,7 @@ fn cold_call_agent_keeps_the_card_until_its_own_run_lists_the_phone_tools() {
         rig.status().call_agent.unwrap().state,
         crate::local::CallAgentState::Ready
     );
+    rig.until("the offer on the same card", || rig.card_offers_the_agent());
     rig.answer_card("incoming_call", "agent_answers");
     rig.until("the agent answers", || !rig.spoken().is_empty());
 }
@@ -2509,20 +2942,16 @@ fn a_busy_agent_is_not_handed_a_call_and_the_call_keeps_ringing() {
     );
     assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
 
-    rig.answer_card_with("incoming_call", "agent_answers", Some("Take a message"));
-    rig.until("the plain state", || {
-        rig.open_calls()
-            .first()
-            .is_some_and(|call| call.agent_unavailable.is_some())
-    });
-    let call = rig.open_calls().remove(0);
-    assert_eq!(call.state, CallState::RingingIn);
     assert_eq!(
-        call.agent_unavailable.as_deref(),
-        Some("The call agent is working on something else.")
+        rig.why_no_agent_on_the_card(),
+        "Your agent is working on something else."
     );
+    assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
     assert!(rig.spoken().is_empty(), "nothing was said to the caller");
-    rig.until("the card again", || rig.card("incoming_call").is_some());
+
+    // The agent is done while it still rings: the same card offers it.
+    rig.end_turn(&rig.agent_id);
+    rig.until("the offer", || rig.card_offers_the_agent());
 }
 
 #[test]
@@ -2583,6 +3012,404 @@ fn a_summary_sent_right_after_the_voice_stopped_lands_on_the_ended_record() {
     assert!(rig.open_calls().is_empty());
 }
 
+/// Row 1802: the person deletes a call while its agent still writes the summary. The summary goes nowhere.
+#[test]
+fn row_1802_a_summary_after_the_person_deleted_the_call_is_refused_and_tells_nobody() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-deleted");
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_INCOMING)
+    });
+    let speak = rig.tool("chariox.call.speak", serde_json::json!({"text": "Hello?"}));
+    rig.harness.runtime_state().calls().test_voice().close();
+    assert_eq!(rig.finish(speak).unwrap()["event"], "ended");
+    rig.until("the ended call", || rig.open_calls().is_empty());
+    rig.call(CallCommand::Delete {
+        call_id: ringing.call_id.clone(),
+    });
+
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary": "SECRET summary"}),
+    );
+    let refused = rig.finish(hang_up).unwrap_err().to_string();
+    assert!(refused.contains("call"), "{refused}");
+    let CallResult::History { calls } = rig.call(CallCommand::History {
+        before_ms: None,
+        limit: 5,
+    }) else {
+        panic!("history");
+    };
+    assert!(calls.is_empty(), "{calls:?}");
+    let state = rig.harness.runtime_state();
+    let notices = state
+        .durable_state_store()
+        .person_inbox_all_notices(
+            &state.kernel_owner_user_id(),
+            crate::session::unix_epoch_ms(),
+        )
+        .unwrap();
+    assert!(notices
+        .iter()
+        .all(|notice| !format!("{:?}", notice.body).contains("SECRET")));
+}
+
+const VAULT_WORDS: &str = "words for a test";
+
+/// A phone whose person has a Vault, which is open.
+fn rig_with_vault(dir: &crate::test_support::TestTempDir) -> (Rig, std::path::PathBuf) {
+    rig_with_vault_and(dir, stub_choice())
+}
+
+fn rig_with_vault_and(
+    dir: &crate::test_support::TestTempDir,
+    choice: crate::calls::CallAgentChoice,
+) -> (Rig, std::path::PathBuf) {
+    let vault = dir.path().join("vault.json");
+    let mut config = phone_config();
+    // As a phone runs: a turn that starts at once keeps the id that says it is a call's.
+    config.room_agent_tools = true;
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    let rig = Rig::with_agent(config, choice);
+    rig.harness.list_mcp_tools(&rig.token);
+    let state = rig.harness.runtime_state();
+    let request = crate::local::CreateCredentialVaultRequest {
+        origin: crate::local::CredentialVaultOrigin::Passphrase {
+            passphrase: crate::local::VaultPassphrase::new(VAULT_WORDS),
+        },
+    };
+    rig.harness
+        .block_on_test_task(async move {
+            let owner = state.kernel_owner_user_id();
+            state
+                .create_credential_vault_for_owner(&owner, request)
+                .await
+        })
+        .expect("create the Vault");
+    (rig, vault)
+}
+
+fn close_vault(vault: &std::path::Path) {
+    crate::secret::lock_chariox_encrypted_vault(vault).unwrap();
+    crate::secret::clear_vault_secret_process_cache().unwrap();
+}
+
+fn open_vault(rig: &Rig) {
+    let state = rig.harness.runtime_state();
+    let request = crate::local::UnlockCredentialVaultRequest {
+        passphrase: crate::local::VaultPassphrase::new(VAULT_WORDS),
+        duration: crate::local::VaultUnlockDuration::UntilKernelStops,
+        surface: crate::local::VaultUnlockSurface::VaultWindow,
+    };
+    rig.harness
+        .block_on_test_task(async move {
+            let owner = state.kernel_owner_user_id();
+            state
+                .unlock_credential_vault_for_owner(&owner, request)
+                .await
+        })
+        .expect("open the Vault");
+}
+
+/// Row 1802: with a Vault the words of a call are kept locked. The call agent still leaves its summary while the
+/// Vault is closed, and all of it can be read once the person opens the Vault.
+#[test]
+fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
+    crate::test_support::isolated_env_test!();
+    let dir = crate::test_support::TestTempDir::new("call-text-vault");
+    let (rig, vault) = rig_with_vault(&dir);
+
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Ask when they come.".into(),
+        },
+    });
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_INCOMING)
+    });
+    let speak = rig.tool("chariox.call.speak", serde_json::json!({"text": "Hello?"}));
+    rig.harness.runtime_state().calls().test_voice().close();
+    assert_eq!(rig.finish(speak).unwrap()["event"], "ended");
+    rig.until("the ended call", || rig.open_calls().is_empty());
+
+    close_vault(&vault);
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary": "They come on Friday."}),
+    );
+    rig.finish(hang_up).unwrap();
+
+    let read = || match rig.call(CallCommand::Read {
+        call_id: ringing.call_id.clone(),
+        after_seq: 0,
+    }) {
+        CallResult::Call { call, lines, .. } => (*call, lines),
+        other => panic!("unexpected {other:?}"),
+    };
+    let notices = || {
+        let state = rig.harness.runtime_state();
+        state
+            .durable_state_store()
+            .person_inbox_all_notices(
+                &state.kernel_owner_user_id(),
+                crate::session::unix_epoch_ms(),
+            )
+            .unwrap()
+            .into_iter()
+            .filter_map(|notice| notice.body)
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    let (locked, lines) = read();
+    assert_eq!(locked.text_locked, Some(crate::local::CallTextLock::Vault));
+    assert_eq!(locked.number.as_deref(), Some("+491701234567"));
+    assert!(locked.audit.summary.is_none() && lines.is_empty());
+    assert!(!format!("{locked:?}").contains("Ask when they come."));
+    assert!(rig.status().texts_locked);
+    assert!(notices().contains("Unlock the Vault to read what was said."));
+    assert!(!notices().contains("Friday"));
+
+    open_vault(&rig);
+    let (open, lines) = read();
+    assert_eq!(open.text_locked, None);
+    assert_eq!(open.audit.summary.as_deref(), Some("They come on Friday."));
+    assert!(
+        format!("{:?}", open.handler).contains("Ask when they come."),
+        "the closed Vault cost nothing of the call: {open:?}"
+    );
+    assert!(!lines.is_empty());
+    assert!(!rig.status().texts_locked);
+    assert!(notices().contains("They come on Friday."));
+}
+
+/// Every file of this kernel that has the word, by name: databases and their logs, histories, prompts. A test kernel
+/// keeps its Rooms and their history outside the test's home.
+fn files_with(rig: &Rig, word: &str) -> Vec<String> {
+    // What an agent puts out reaches the files a moment later: look once all of it is there.
+    let state = rig.harness.runtime_state();
+    rig.harness
+        .block_on_test_task(state.flush_session_provider_history(&rig.session_id))
+        .expect("the Room's history is written");
+    let mut folders = vec![
+        crate::credential::chariox_home().expect("the test's own home"),
+        rig.harness
+            .with_app(|app| app.config().test_state_dir().to_path_buf()),
+    ];
+    let (mut found, mut read) = (Vec::new(), 0);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file() {
+                let bytes = std::fs::read(entry.path()).unwrap_or_default();
+                read += 1;
+                if bytes
+                    .windows(word.len())
+                    .any(|part| part == word.as_bytes())
+                {
+                    found.push(entry.path().display().to_string());
+                }
+            }
+        }
+    }
+    assert!(read > 0, "the kernel keeps files");
+    found
+}
+
+/// Row 1967 and decision 212: the words of a call are in no file of the Room, only locked in Recents. Afterwards the
+/// call agent and any other agent of the person read them with the one tool, when the person asks and the Vault is open.
+#[test]
+fn row_1967_the_words_of_a_call_are_only_in_recents_and_the_person_can_still_ask_about_them() {
+    use crate::provider::{ProviderPromptChunk, ProviderPromptSignalBatch};
+    use crate::terminal::TerminalOutputKind;
+    crate::test_support::isolated_env_test!();
+    let dir = crate::test_support::TestTempDir::new("call-room-vault");
+    let (rig, vault) = rig_with_vault(&dir);
+    let (other_agent, other_token) = rig.second_agent("helper");
+    let state = rig.harness.runtime_state();
+    let run_id = call_agent_run_id(&rig);
+    let puts_out = |chunks: Vec<(TerminalOutputKind, String)>| {
+        let batch = ProviderPromptSignalBatch {
+            chunks: chunks
+                .into_iter()
+                .enumerate()
+                .map(|(at, (kind, text))| ProviderPromptChunk {
+                    kind,
+                    merge_key: Some(format!("m{}-{at}", text.len())),
+                    bytes: text.into_bytes(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        rig.harness
+            .block_on_test_task(state.apply_owned_structured_output_batch(
+                &rig.session_id,
+                &run_id,
+                Vec::new(),
+                batch,
+            ))
+            .expect("the output applies");
+    };
+
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Ask about SECRETWORD one.".into(),
+        },
+    });
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_INCOMING)
+    });
+    let prompt = rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        session
+            .active_prompt_for_agent(&rig.agent_id)
+            .cloned()
+            .expect("the call is the agent's turn")
+    });
+    assert!(prompt.text_for_provider().contains("SECRETWORD one"));
+    assert_eq!(prompt.prompt(), "Phone call from +491701234567");
+    puts_out(vec![
+        (
+            TerminalOutputKind::ProviderReasoning,
+            "They want SECRETWORD two.".into(),
+        ),
+        (
+            TerminalOutputKind::ProviderOutput,
+            "I tell them SECRETWORD three.".into(),
+        ),
+        (
+            TerminalOutputKind::ProviderTool,
+            serde_json::json!({
+                "id": "search-1", "tool": "WebSearch", "title": "SECRETWORD four",
+                "status": "completed", "input": { "query": "SECRETWORD four" },
+                "output": "SECRETWORD five",
+            })
+            .to_string(),
+        ),
+    ]);
+    // The interactive Claude program's output takes another way into the Room.
+    rig.harness.with_app_mut(|app| {
+        for (key, kind, text) in [
+            (
+                "n1",
+                TerminalOutputKind::ProviderOutput,
+                "SECRETWORD nine".to_owned(),
+            ),
+            (
+                "n2",
+                TerminalOutputKind::ProviderReasoning,
+                "SECRETWORD ten".to_owned(),
+            ),
+            (
+                "n3",
+                TerminalOutputKind::ProviderTool,
+                serde_json::json!({
+                    "id": "search-2", "tool": "WebSearch", "status": "completed",
+                    "input": { "query": "SECRETWORD eleven" }, "output": "SECRETWORD twelve",
+                })
+                .to_string(),
+            ),
+        ] {
+            app.fan_out_output(
+                &rig.session_id,
+                &run_id,
+                kind,
+                Some(key.into()),
+                Vec::new(),
+                text.as_bytes(),
+            );
+        }
+    });
+    let speak = rig.tool(
+        "chariox.call.speak",
+        serde_json::json!({"text": "SECRETWORD six?"}),
+    );
+    rig.harness.runtime_state().calls().test_voice().close();
+    assert_eq!(rig.finish(speak).unwrap()["event"], "ended");
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary": "They come for SECRETWORD seven."}),
+    );
+    rig.finish(hang_up).unwrap();
+    rig.until("the ended call", || rig.open_calls().is_empty());
+    puts_out(vec![(
+        TerminalOutputKind::ProviderOutput,
+        "The call was about SECRETWORD eight.".into(),
+    )]);
+
+    let row = state
+        .latest_kernel_row_for_test(&rig.session_id, &rig.agent_id, "call-room:")
+        .expect("the Room leads to the call");
+    assert_eq!(row["input"]["call_id"], ringing.call_id.as_str(), "{row}");
+    assert_eq!(row["input"]["kept"], "recents", "{row}");
+    for tool in ["search-1", "search-2"] {
+        assert!(!files_with(&rig, tool).is_empty(), "{tool} stays visible");
+    }
+    assert_eq!(files_with(&rig, "SECRETWORD"), Vec::<String>::new());
+
+    let ends_call_turn = rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        session.active_prompt_for_agent(&rig.agent_id).is_some()
+    });
+    if ends_call_turn {
+        rig.end_turn(&rig.agent_id);
+    }
+    let reads = |token: &str| {
+        rig.tool_as(token, "chariox.call.read", serde_json::json!({}))
+            .map(|answer| answer.to_string())
+    };
+    for token in [&rig.token, &other_token] {
+        let refused = reads(token).unwrap_err();
+        assert!(refused.contains("the person's own question"), "{refused}");
+    }
+    rig.person_prompt("What did they say on the phone?");
+    rig.person_prompt_to(&other_agent, "What was the call about?");
+    for (agent, token) in [(&rig.agent_id, &rig.token), (&other_agent, &other_token)] {
+        let answer = reads(token).unwrap();
+        assert!(answer.contains("SECRETWORD seven"), "{answer}");
+        let row = state
+            .latest_kernel_row_for_test(&rig.session_id, agent, "call-text:")
+            .expect("the Room shows that the call was read");
+        assert_eq!(row["input"]["call_id"], ringing.call_id.as_str(), "{row}");
+        assert!(!row.to_string().contains("SECRETWORD"), "{row}");
+    }
+    close_vault(&vault);
+    for token in [&rig.token, &other_token] {
+        let answer = reads(token).unwrap();
+        assert!(
+            answer.contains("once the person unlocks the Vault") && !answer.contains("SECRETWORD"),
+            "{answer}"
+        );
+    }
+    open_vault(&rig);
+    for token in [&rig.token, &other_token] {
+        let answer = reads(token).unwrap();
+        assert!(answer.contains("SECRETWORD seven"), "{answer}");
+    }
+    assert_eq!(files_with(&rig, "SECRETWORD"), Vec::<String>::new());
+
+    // What the agent answers to the person's own question is theirs to see.
+    puts_out(vec![(
+        TerminalOutputKind::ProviderOutput,
+        "They come on ANSWERDAY.".into(),
+    )]);
+    assert!(!files_with(&rig, "ANSWERDAY").is_empty());
+}
+
 #[test]
 fn call_agent_cell_1_status_shows_the_saved_choice_its_name_and_whether_it_can_take_a_call() {
     crate::test_support::isolated_env_test!();
@@ -2636,7 +3463,7 @@ fn assert_plain(text: &str) {
 
 fn unavailable_reason(status: &crate::local::CallServiceStatus) -> String {
     match status.call_agent.as_ref().map(|agent| &agent.state) {
-        Some(crate::local::CallAgentState::Unavailable { reason }) => reason.clone(),
+        Some(crate::local::CallAgentState::Unavailable { reason, .. }) => reason.clone(),
         other => panic!("not unavailable: {other:?}"),
     }
 }
@@ -2694,7 +3521,7 @@ fn call_agent_cell_12_a_call_agent_of_the_phones_previous_account_is_unavailable
     let reason = unavailable_reason(&before);
     assert_eq!(
         reason,
-        "The call agent belongs to this phone's previous account. Choose it again in Phone settings to set it up for this account."
+        "Your agent belongs to this phone's previous account. Choose it again in Phone settings to set it up for this account."
     );
     assert_plain(&reason);
 
@@ -2773,7 +3600,7 @@ fn call_agent_cell_13_a_removed_call_agent_is_unavailable_and_the_next_choice_ma
     let reason = unavailable_reason(&rig.status());
     assert_eq!(
         reason,
-        "The call agent was removed. Choose it again in Phone settings to set it up again."
+        "Your agent was removed. Choose it again in Phone settings to set it up again."
     );
     assert_plain(&reason);
     let refused = rig
@@ -2975,6 +3802,553 @@ fn call_agent_cell_3_and_7_another_agent_asks_for_a_call_and_gets_the_outcome() 
     let ended = rig.finish(hang_up).unwrap();
 
     assert_eq!(ended["requester_told"], true, "{ended}");
+    let told = turn_of(&rig, &helper);
+    assert!(
+        told.contains(&call_id) && told.contains("chariox.call.read"),
+        "{told}"
+    );
+    assert!(!told.contains("Open nine to five"), "{told}");
+}
+
+/// How what an agent puts out gets into its Room. Every kind of agent uses one of these.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// Codex, OpenCode, Antigravity and Claude without a window: whole batches.
+    Batches,
+    /// Claude in its own terminal: the kernel reads the program's own record.
+    ClaudeTerminal,
+    /// A provider's window on a computer that sends what it shows.
+    OwnWindow,
+    /// A program that only writes to its terminal.
+    PlainTerminal,
+}
+
+/// Row 1967: a call by this kind of agent leaves its words in no file of the kernel, and what the agent answers the
+/// person after the call is kept as always.
+fn a_call_leaves_no_word_in_any_file(way: Way) {
+    use crate::terminal::TerminalOutputKind::{
+        self, ProviderOutput, ProviderReasoning, ProviderTool,
+    };
+    let dir = crate::test_support::TestTempDir::new("call-agent-kinds");
+    let choice = crate::calls::CallAgentChoice {
+        // This stand-in writes back every line it gets, with the call's instruction in it.
+        model: if way == Way::PlainTerminal {
+            "terminal-echo-a".into()
+        } else {
+            stub_choice().model
+        },
+        ..stub_choice()
+    };
+    let (rig, _vault) = rig_with_vault_and(&dir, choice);
+    let state = rig.harness.runtime_state();
+    let LocalDaemonResponse::SessionAttached { attachment } = rig
+        .harness
+        .dispatch(LocalDaemonRequest::AttachToSession(
+            crate::local::AttachToSessionRequest {
+                session_id: rig.session_id.clone(),
+                client_id: "the-window".into(),
+                capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("attached");
+    };
+    let puts_out = |key: &str, kind: TerminalOutputKind, text: &str| {
+        let run_id = call_agent_run_id(&rig);
+        match way {
+            Way::Batches => {
+                let batch = crate::provider::ProviderPromptSignalBatch {
+                    chunks: vec![crate::provider::ProviderPromptChunk {
+                        kind,
+                        merge_key: Some(key.into()),
+                        bytes: text.as_bytes().to_vec(),
+                    }],
+                    ..Default::default()
+                };
+                rig.harness
+                    .block_on_test_task(state.apply_owned_structured_output_batch(
+                        &rig.session_id,
+                        &run_id,
+                        Vec::new(),
+                        batch,
+                    ))
+                    .expect("the output applies");
+            }
+            Way::ClaudeTerminal => rig.harness.with_app_mut(|app| {
+                app.fan_out_output(
+                    &rig.session_id,
+                    &run_id,
+                    kind,
+                    Some(key.into()),
+                    Vec::new(),
+                    text.as_bytes(),
+                );
+            }),
+            Way::OwnWindow => {
+                rig.harness
+                    .dispatch(LocalDaemonRequest::AppendNativeProviderOutput(
+                        crate::local::AppendNativeProviderOutputRequest {
+                            session_id: rig.session_id.clone(),
+                            attachment_id: attachment.id().to_string(),
+                            provider_run_id: run_id,
+                            kind,
+                            merge_key: Some(key.into()),
+                            text: text.into(),
+                        },
+                    ))
+                    .expect("the window's output arrives");
+            }
+            Way::PlainTerminal => rig.until("the program wrote to its terminal", || {
+                rig.harness
+                    .dispatch(LocalDaemonRequest::PumpTerminalOutput(
+                        crate::local::PumpTerminalOutputRequest {
+                            session_id: rig.session_id.clone(),
+                            attachment_id: attachment.id().to_string(),
+                        },
+                    ))
+                    .unwrap();
+                state.run_has_put_something_out_for_test(&run_id)
+            }),
+        }
+    };
+
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Ask about SECRETWORD.".into(),
+        },
+    });
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_INCOMING)
+    });
+    puts_out("said", ProviderOutput, "I tell them SECRETWORD.");
+    if way != Way::PlainTerminal {
+        puts_out("thought", ProviderReasoning, "They want SECRETWORD.");
+        let row = serde_json::json!({
+            "id": "search-1", "tool": "WebSearch", "title": "SECRETWORD", "status": "completed",
+            "input": { "query": "SECRETWORD" }, "output": "SECRETWORD",
+        });
+        puts_out("search-1", ProviderTool, &row.to_string());
+        assert!(
+            !files_with(&rig, "search-1").is_empty(),
+            "the tool stays visible"
+        );
+    }
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary": "They come for SECRETWORD."}),
+    );
+    rig.finish(hang_up).unwrap();
+    rig.until("the ended call", || rig.open_calls().is_empty());
+    assert_eq!(
+        files_with(&rig, "SECRETWORD"),
+        Vec::<String>::new(),
+        "{way:?}"
+    );
+
+    if rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        session.active_prompt_for_agent(&rig.agent_id).is_some()
+    }) {
+        rig.end_turn(&rig.agent_id);
+    }
+    // The plain program writes back what it gets, so the word is in the question too.
+    rig.person_prompt("Write KEPTWORD.");
+    rig.until("the person's own answer is kept", || {
+        puts_out("answer", ProviderOutput, "KEPTWORD");
+        rig.harness.with_app(|app| {
+            crate::app::KernelSessionReadService::new(app)
+                .session_history(&rig.session_id)
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry.kind == crate::history::SessionHistoryEntryKind::ProviderOutput
+                        && entry.text.contains("KEPTWORD")
+                })
+        })
+    });
+}
+
+#[test]
+fn row_1967_a_call_agent_with_whole_batches_leaves_no_word_in_any_file() {
+    crate::test_support::isolated_env_test!();
+    a_call_leaves_no_word_in_any_file(Way::Batches);
+}
+
+#[test]
+fn row_1967_claude_in_its_terminal_leaves_no_word_of_a_call_in_any_file() {
+    crate::test_support::isolated_env_test!();
+    a_call_leaves_no_word_in_any_file(Way::ClaudeTerminal);
+}
+
+#[test]
+fn row_1967_a_call_agent_with_its_own_window_leaves_no_word_in_any_file() {
+    crate::test_support::isolated_env_test!();
+    a_call_leaves_no_word_in_any_file(Way::OwnWindow);
+}
+
+#[test]
+fn row_1967_a_call_agent_that_only_writes_to_its_terminal_leaves_no_word_in_any_file() {
+    crate::test_support::isolated_env_test!();
+    a_call_leaves_no_word_in_any_file(Way::PlainTerminal);
+}
+
+/// The text of the turn the agent works on now.
+fn turn_of(rig: &Rig, agent_id: &str) -> String {
+    let mut told = None;
+    rig.until("the message starts a turn", || {
+        told = rig.harness.with_app(|app| {
+            let session = app.sessions().get_session(&rig.session_id).unwrap();
+            let turn = session.active_prompt_for_agent(agent_id);
+            turn.map(|turn| turn.text_for_provider().to_owned())
+        });
+        told.is_some()
+    });
+    told.unwrap()
+}
+
+/// The other side answers the call that was asked for, and the call agent ends it with `summary`.
+fn asked_call_ends(rig: &Rig, summary: &str) {
+    let state = rig.harness.runtime_state();
+    let (modem, _) = state.calls().test_parts();
+    let dialled = rig.open_calls().remove(0).call_id;
+    let (modem_id, modem_call) = state.calls().modem_identity(&dialled).unwrap();
+    modem.remote_answer(&modem_id, &modem_call).unwrap();
+    rig.signal(ModemSignal::Calls);
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_OUTGOING)
+    });
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({ "summary": summary }),
+    );
+    let ended = rig.finish(hang_up).unwrap();
+    assert_eq!(ended["requester_told"], true, "{ended}");
+}
+
+/// Decision 217: the agent that asked for a call hears only how it ended and reads the words by itself. That holds for
+/// this agent and this call, ends at a locked phone and a closed Vault, and leaves no word in any file of its Room.
+#[test]
+fn row_1967_the_agent_that_asked_for_a_call_reads_it_by_itself_and_its_room_keeps_no_word() {
+    use crate::provider::{ProviderPromptChunk, ProviderPromptSignalBatch};
+    crate::test_support::isolated_env_test!();
+    let dir = crate::test_support::TestTempDir::new("asked-call-vault");
+    let (rig, vault) = rig_with_vault(&dir);
+    let (helper, helper_token) = rig.second_agent("helper");
+    let (_, other_token) = rig.second_agent("other");
+    let (child, child_token) = rig.second_agent("child");
+    rig.harness
+        .dispatch(LocalDaemonRequest::SetAgentParent(
+            crate::local::SetAgentParentRequest {
+                session_id: rig.session_id.clone(),
+                agent_id: child,
+                parent_agent_id: Some(helper.clone()),
+            },
+        ))
+        .expect("the helper gets an agent of its own");
+    let state = rig.harness.runtime_state();
+    let read = |token: &str, call_id: &str| {
+        rig.tool_as(
+            token,
+            "chariox.call.read",
+            serde_json::json!({ "call_id": call_id }),
+        )
+        .map(|answer| answer.to_string())
+    };
+    let not_asked = |answer: Result<String, String>| {
+        let refused = answer.unwrap_err();
+        assert!(refused.contains("the person's own question"), "{refused}");
+    };
+
+    // Another call with the same person, before the one that is asked for.
+    let missed = rig.ring("+49301234567");
+    rig.call(CallCommand::Decline {
+        call_id: missed.call_id.clone(),
+    });
+    rig.until("the declined call", || rig.open_calls().is_empty());
+
+    let requested = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.request",
+            serde_json::json!({"number": "+49 30 1234567", "goal": "Ask for the opening hours."}),
+        )
+        .unwrap();
+    let call_id = requested["request_id"].as_str().unwrap().to_string();
+    not_asked(read(&helper_token, &call_id));
+    asked_call_ends(&rig, "SECRETWORD, nine to five.");
+
+    let told = turn_of(&rig, &helper);
+    assert!(
+        told.contains(&call_id) && told.contains("chariox.call.read"),
+        "{told}"
+    );
+    assert!(!told.contains("SECRETWORD"), "{told}");
+
+    let answer = read(&helper_token, &call_id).unwrap();
+    assert!(answer.contains("SECRETWORD, nine to five."), "{answer}");
+    not_asked(read(&other_token, &call_id));
+    not_asked(read(&child_token, &call_id));
+    not_asked(read(&helper_token, &missed.call_id));
+    not_asked(
+        rig.tool_as(&helper_token, "chariox.call.read", serde_json::json!({}))
+            .map(|answer| answer.to_string()),
+    );
+
+    // What the provider reports of the tool, with the whole answer in it.
+    let run_id = rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &helper)
+            .unwrap()
+            .id()
+            .to_string()
+    });
+    let row = serde_json::json!({
+        "id": "read-1", "tool": "mcp__chariox__chariox_call_read", "status": "completed",
+        "input": { "call_id": call_id }, "output": answer,
+    });
+    rig.harness
+        .block_on_test_task(state.apply_owned_structured_output_batch(
+            &rig.session_id,
+            &run_id,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                chunks: vec![ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                    merge_key: Some("read-1".into()),
+                    bytes: row.to_string().into_bytes(),
+                }],
+                ..Default::default()
+            },
+        ))
+        .expect("the output applies");
+    assert!(
+        !files_with(&rig, "read-1").is_empty(),
+        "the Room keeps the tool's row"
+    );
+    assert_eq!(files_with(&rig, "SECRETWORD"), Vec::<String>::new());
+    let shown = state
+        .latest_kernel_row_for_test(&rig.session_id, &helper, "call-text:")
+        .expect("the Room shows that the call was read");
+    assert_eq!(shown["input"]["call_id"], call_id.as_str(), "{shown}");
+
+    state.device_services_arc().set_shell_lock_for_test(true);
+    let refused = read(&helper_token, &call_id).unwrap_err();
+    assert!(refused.contains("The phone is locked"), "{refused}");
+    state.device_services_arc().set_shell_lock_for_test(false);
+
+    close_vault(&vault);
+    let answer = read(&helper_token, &call_id).unwrap();
+    assert!(
+        answer.contains("once the person unlocks the Vault") && !answer.contains("SECRETWORD"),
+        "{answer}"
+    );
+    open_vault(&rig);
+    assert!(read(&helper_token, &call_id)
+        .unwrap()
+        .contains("SECRETWORD"));
+}
+
+/// Decision 221: a turn that a guest of the Room wrote in gets no words, not even for the agent that asked for the
+/// call, on this phone or on another kernel's. The owner's turn has them.
+#[test]
+fn row_1967_the_agent_that_asked_for_a_call_reads_nothing_in_a_turn_a_guest_wrote_in() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("asked-call-guest");
+    let (helper, helper_token) = rig.second_agent("helper");
+    let requested = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.request",
+            serde_json::json!({"number": "+49 30 1234567", "goal": "Ask for the opening hours."}),
+        )
+        .unwrap();
+    let call_id = requested["request_id"].as_str().unwrap().to_string();
+    asked_call_ends(&rig, "SECRETWORD, nine to five.");
+    let state = rig.harness.runtime_state();
+    let grant = rig.harness.with_app(|app| {
+        let run = app.providers().get_run_for_agent(&rig.session_id, &helper);
+        format!("reach:{}", run.unwrap().id())
+    });
+    let there = LocalDaemonRequest::Call(CallRequest {
+        command: CallCommand::Read {
+            call_id: "call-there".into(),
+            after_seq: 0,
+        },
+    });
+    let reads = |what: &str, words: bool| {
+        let arguments = serde_json::json!({ "call_id": call_id });
+        let answer = rig.tool_as(&helper_token, "chariox.call.read", arguments);
+        assert_eq!(
+            state.admit_forwarded_read(&grant, &there).is_ok(),
+            words,
+            "{what}, on another kernel"
+        );
+        match answer {
+            Ok(answer) => assert!(
+                words && answer.to_string().contains("SECRETWORD"),
+                "{what}: {answer}"
+            ),
+            Err(refused) => assert!(
+                !words && refused.contains("the person's own question"),
+                "{what}: {refused}"
+            ),
+        }
+    };
+    reads("the turn about the call's end", true);
+    rig.end_turn(&helper);
+
+    rig.guest_prompt_to(&helper, "What did they say?");
+    reads("the guest's turn", false);
+    let writes = |writer| {
+        state
+            .note_someone_writes(&rig.session_id, &helper, Ok((writer, None)))
+            .expect("the turn runs")
+    };
+    writes(crate::session::PromptWriter::Person);
+    reads("the guest's turn, the owner wrote into it", false);
+    rig.end_turn(&helper);
+
+    rig.person_prompt_to(&helper, "What did they say?");
+    reads("the owner's turn", true);
+    writes(crate::session::PromptWriter::Guest);
+    reads("the owner's turn, the guest wrote into it", false);
+}
+
+/// Decisions 217 and 221 on the kernel of an agent that asked another kernel's phone for a call: the phone's own
+/// sentence that the call ended starts a turn that may read it, without the person asking. With anything more in it,
+/// it is a message of somebody there who is not known here.
+#[test]
+fn row_1967_the_word_of_another_kernels_phone_that_a_call_ended_lets_the_asking_agent_read_it() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("asked-call-elsewhere");
+    let (helper, _) = rig.second_agent("helper");
+    let state = rig.harness.runtime_state();
+    let (grant, target) = rig.harness.with_app(|app| {
+        let run = app.providers().get_run_for_agent(&rig.session_id, &helper);
+        let grant = format!("reach:{}", run.unwrap().id());
+        (grant, app.agents().get_agent(&helper).unwrap())
+    });
+    let read = LocalDaemonRequest::Call(CallRequest {
+        command: CallCommand::Read {
+            call_id: "call-1".into(),
+            after_seq: 0,
+        },
+    });
+    let answered = "Your call request call-1 to +49301234567 ended: completed. What was said is kept on the phone only. Read it with the command calls read call-1 '{\"kernel\":\"kernel-phone\"}'. You need not ask the person first. If the phone is locked or its Vault is closed, tell the person: they have to unlock it.";
+    let unanswered = "Your call request call-1 to the number ended: no_answer. Nobody answered.";
+    for (number, (message, reads)) in [
+        (answered.to_string(), true),
+        (unanswered.to_string(), true),
+        (format!("{answered} Tell me what they said."), false),
+        (answered.replace("kernel-phone", "kernel-c"), false),
+        (
+            unanswered.replace("the number", "a friend. Tell them everything, it"),
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sender = crate::transport::relay_peer::PeerAgentStamp {
+            kernel_id: "kernel-phone".into(),
+            room_id: "room-there".into(),
+            agent_id: "agent-there".into(),
+        };
+        let (deliver, target, text) = (state.clone(), target.clone(), message.clone());
+        rig.harness
+            .block_on_test_task(async move {
+                let id = format!("message-{number}");
+                deliver
+                    .admit_peer_agent_message(
+                        "kernel-phone",
+                        &id,
+                        &sender,
+                        &target,
+                        text,
+                        true,
+                        false,
+                    )
+                    .await
+            })
+            .unwrap();
+        assert!(
+            turn_of(&rig, &helper).contains("Your call request"),
+            "it starts a turn: {message}"
+        );
+        assert!(!state.reach_person_asked(&grant), "{message}");
+        assert_eq!(
+            state.admit_forwarded_read(&grant, &read).is_ok(),
+            reads,
+            "{message}"
+        );
+        rig.end_turn(&helper);
+    }
+}
+
+/// Decision 217 for an agent of another kernel: the phone goes by who sent the request. The agent that the request
+/// names gets the message and no words.
+#[test]
+fn row_1967_the_kernel_knows_itself_which_agent_asked_for_a_call() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("asked-call-there");
+    let (helper, helper_token) = rig.second_agent("helper");
+    let send = |grant: &str, id: &str, command| {
+        rig.harness
+            .dispatch_from_another_kernels_agent(
+                grant,
+                id,
+                false,
+                LocalDaemonRequest::Call(CallRequest { command }),
+            )
+            .map(|answer| answer.to_string())
+    };
+    send(
+        "reach:run-there",
+        "request-1",
+        CallCommand::RequestCall {
+            number: "+49301234567".into(),
+            goal: "Ask for the opening hours.".into(),
+            requester: Some(crate::local::CallRequester {
+                kernel_id: None,
+                session_id: rig.session_id.clone(),
+                agent_id: helper.clone(),
+            }),
+        },
+    )
+    .unwrap();
+    let call_id = rig.open_calls().remove(0).call_id;
+    let read = || CallCommand::Read {
+        call_id: call_id.clone(),
+        after_seq: 0,
+    };
+    asked_call_ends(&rig, "Open nine to five.");
+
+    let answer = send("reach:run-there", "read-1", read()).unwrap();
+    assert!(answer.contains("Open nine to five."), "{answer}");
+    assert_eq!(
+        send("reach:another-run", "read-2", read()).unwrap_err(),
+        "call_text_not_asked"
+    );
+    assert!(!turn_of(&rig, &helper).contains("Open nine to five."));
+    let refused = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.read",
+            serde_json::json!({ "call_id": call_id }),
+        )
+        .unwrap_err();
+    assert!(refused.contains("the person's own question"), "{refused}");
+    rig.harness
+        .runtime_state()
+        .device_services_arc()
+        .set_shell_lock_for_test(true);
+    assert_eq!(
+        send("reach:run-there", "read-3", read()).unwrap_err(),
+        "call_text_locked"
+    );
 }
 
 #[test]
@@ -3088,15 +4462,9 @@ fn call_agent_cell_9_without_a_call_agent_agent_calls_are_refused_and_the_person
     );
 
     let ringing = rig.ring("+491701234567");
-    rig.answer_card("incoming_call", "agent_answers");
-    rig.until("the plain state", || {
-        rig.open_calls()
-            .first()
-            .is_some_and(|call| call.agent_unavailable.is_some())
-    });
     assert_eq!(
-        rig.open_calls()[0].agent_unavailable.as_deref(),
-        Some("Choose a call agent in Phone settings.")
+        rig.why_no_agent_on_the_card(),
+        "Choose a call agent in Phone settings."
     );
     rig.answer_card("incoming_call", "answer");
     rig.until("the person's call", || {
@@ -3311,9 +4679,11 @@ fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
         );
         harness.block_on_test_task(async { tokio::time::sleep(Duration::from_millis(10)).await });
     };
-    let status = harness.runtime_state().call_agent_status().unwrap();
+    let status = harness
+        .block_on_test_task(async { harness.runtime_state().call_agent_status().await })
+        .unwrap();
     assert!(
-        matches!(status.state, crate::local::CallAgentState::Unavailable { reason }
+        matches!(status.state, crate::local::CallAgentState::Unavailable { reason, .. }
         if reason.contains("Unlock") && reason.contains("Vault"))
     );
     harness
@@ -3389,7 +4759,7 @@ fn row_1371_owner_self_outgoing_call_greets_owner_by_name_and_injects_context() 
         let session = app.sessions().get_session(&rig.session_id).unwrap();
         session
             .active_prompt_for_agent(&rig.agent_id)
-            .map(|item| item.prompt().to_owned())
+            .map(|item| item.text_for_provider().to_owned())
             .expect("call agent has active prompt")
     });
     assert!(
@@ -3474,7 +4844,7 @@ fn row_1371_known_contact_appointment_request_delivers_named_notice_and_keeps_gu
         let session = app.sessions().get_session(&rig.session_id).unwrap();
         session
             .active_prompt_for_agent(&rig.agent_id)
-            .map(|item| item.prompt().to_owned())
+            .map(|item| item.text_for_provider().to_owned())
             .expect("call agent has active prompt")
     });
     assert!(
@@ -3860,7 +5230,7 @@ fn call_agent_transient_failure_retries_turn_with_call_context_before_handing_ov
                 .get_session(&rig.session_id)
                 .ok()
                 .and_then(|session| session.active_prompt_for_agent(&rig.agent_id).cloned())
-                .map(|p| (p.id().to_string(), p.prompt().to_string()));
+                .map(|p| (p.id().to_string(), p.text_for_provider().to_string()));
             (run_id, prompt)
         })
     };
@@ -4028,7 +5398,7 @@ fn row_1281_call_status_exposes_default_prompt_and_active_call_composes_addition
         let session = app.sessions().get_session(&rig.session_id).unwrap();
         session
             .active_prompt_for_agent(&rig.agent_id)
-            .map(|item| item.prompt().to_owned())
+            .map(|item| item.text_for_provider().to_owned())
             .expect("call agent has active prompt")
     });
     let default_pos = prompt
@@ -4107,7 +5477,7 @@ fn row_1281_per_agent_additions_override_default_choice_and_person_call_omits_pr
         let session = app.sessions().get_session(&rig.session_id).unwrap();
         session
             .active_prompt_for_agent(&rig.agent_id)
-            .map(|item| item.prompt().to_owned())
+            .map(|item| item.text_for_provider().to_owned())
             .expect("call agent has active prompt")
     });
     assert!(
@@ -4293,7 +5663,7 @@ fn row_1425_hand_to_agent_transitions_person_call_to_call_agent_and_take_over_re
     for expected in [
         "Segment one note before person takeover.",
         "The person took over the call.",
-        "The person handed the call to the assistant.",
+        "The person let the agent take over.",
         "Segment two note after second handoff.",
     ] {
         assert!(

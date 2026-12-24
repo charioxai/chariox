@@ -47,7 +47,7 @@ impl KernelRuntimeState {
         Arc::clone(&self.owned.messages_changes)
     }
 
-    fn notify_messages_changed(&self) {
+    pub(super) fn notify_messages_changed(&self) {
         self.owned.messages_changes.record_change();
     }
 
@@ -311,6 +311,7 @@ impl KernelRuntimeState {
                 Ok(MessagesResult::Thread { thread, messages })
             }
             MessagesCommand::Send { to, body } => {
+                self.prepare_call_texts_logged();
                 let before = service.current_revision();
                 let result = service
                     .send_message(owner_user_id, &to, &body, sent_by, agent_id, session_id)
@@ -329,6 +330,7 @@ impl KernelRuntimeState {
                 thread_id,
                 up_to_seq,
             } => {
+                self.prepare_call_texts_logged();
                 let unread_count = service.mark_read(owner_user_id, &thread_id, up_to_seq)?;
                 let _ = self.clear_thread_sms_notice(owner_user_id, &thread_id);
                 self.notify_messages_changed();
@@ -338,7 +340,14 @@ impl KernelRuntimeState {
                 })
             }
             MessagesCommand::DeleteMessage { message_id } => {
+                let thread_id = self
+                    .durable_state_store()
+                    .get_sms_message(owner_user_id, &message_id)?
+                    .map(|message| message.thread_id);
                 let unread_count = service.delete_message(owner_user_id, &message_id)?;
+                if let Some(thread_id) = thread_id {
+                    let _ = self.forget_message_in_sms_notice(owner_user_id, &thread_id);
+                }
                 self.notify_messages_changed();
                 Ok(MessagesResult::Deleted {
                     id: message_id,
@@ -385,7 +394,7 @@ impl KernelRuntimeState {
                 &thread.thread_id,
                 &event.message.message_id,
                 &sender_label,
-                &thread.last_message_preview,
+                &crate::durable_state::messages::preview_snippet(&event.message.body),
             )
             .await;
         self.notify_messages_changed();

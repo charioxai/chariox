@@ -691,7 +691,7 @@ impl KernelRuntimeState {
                     .prompt_state_owner
                     .begin_cancelling_prompt_if_matches(&session, &agent_id, Some(&prompt_id))
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 self.owned
                     .mirror_prompt_owner_agent_state(&session_id, &agent_id)?;
@@ -702,16 +702,16 @@ impl KernelRuntimeState {
                     PromptEnding::InterruptedByRestart(reason),
                 )
                 .await?;
-                Ok::<_, DaemonError>(true)
+                Ok::<_, DaemonError>(Some(prompt))
             }
             .await;
             match cancelled {
-                Ok(true) => {
+                Ok(Some(prompt)) => {
                     summary.unrecoverable_local_prompts_cancelled += 1;
                     if let Err(error) = self.owned.block_failed_prompt_task(
                         &session_id,
                         &agent_id,
-                        &prompt_id,
+                        &prompt,
                         None,
                         reason,
                     ) {
@@ -747,7 +747,7 @@ impl KernelRuntimeState {
                             .notice(),
                     );
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(error) => {
                     log_restart_recovery_failure(&session_id, &agent_id, &prompt_id, &error)
                 }

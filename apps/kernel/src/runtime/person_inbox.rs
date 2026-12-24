@@ -213,6 +213,28 @@ pub(crate) fn locked_incoming_call_inbox_response(
             interaction.retain_choices(|choice| {
                 matches!(choice.id(), "answer" | "decline" | "agent_answers")
             });
+            // The reason may name the person's account, and its settings page needs the unlocked phone.
+            if let Some(call) = interaction.call().cloned() {
+                if let Some(unavailable) = &call.agent_unavailable {
+                    let reason = if unavailable.remedy == Some(crate::local::CallAgentRemedy::Wifi)
+                    {
+                        unavailable.reason.clone()
+                    } else {
+                        crate::runtime::state::calls_runtime::card_copy(
+                            CALL_CARD_TYPE,
+                            "agent_unavailable",
+                            &[],
+                        )
+                    };
+                    interaction = interaction.with_call(crate::local::CallCard {
+                        agent_unavailable: Some(crate::local::CallAgentUnavailable {
+                            reason,
+                            remedy: None,
+                        }),
+                        ..call
+                    });
+                }
+            }
             let card_id = interaction.id().to_owned();
             let origin = inbox.interaction_origin(None, &interaction);
             PersonInboxCard {
@@ -370,6 +392,45 @@ pub(crate) fn notify_person(
     agent_owner_user_id: &str,
     notice: PersonNotice,
 ) -> Result<String, DaemonError> {
+    store_notice(
+        runtime_state,
+        session,
+        agent_id,
+        agent_owner_user_id,
+        notice,
+        "notice_",
+    )
+}
+
+pub(crate) use crate::durable_state::CALL_SUMMARY_NOTICE_PREFIX;
+
+/// Tells the person how an agent's call went. The card's id names the call, so that it goes with the call.
+pub(crate) fn notify_person_of_call(
+    runtime_state: &KernelRuntimeState,
+    session: &RuntimeSession,
+    agent_id: &str,
+    agent_owner_user_id: &str,
+    call_id: &str,
+    notice: PersonNotice,
+) -> Result<String, DaemonError> {
+    store_notice(
+        runtime_state,
+        session,
+        agent_id,
+        agent_owner_user_id,
+        notice,
+        &format!("{CALL_SUMMARY_NOTICE_PREFIX}{call_id}:"),
+    )
+}
+
+fn store_notice(
+    runtime_state: &KernelRuntimeState,
+    session: &RuntimeSession,
+    agent_id: &str,
+    agent_owner_user_id: &str,
+    notice: PersonNotice,
+    card_id_prefix: &str,
+) -> Result<String, DaemonError> {
     if !runtime_state.acts_for_room_owner(session, agent_owner_user_id) {
         return Err(refused(
             "chariox.notify_person notifies the Room's owner; a guest's agent cannot use it. Ask in the Room instead.",
@@ -385,7 +446,10 @@ pub(crate) fn notify_person(
     let stored = runtime_state
         .durable_state_store()
         .record_person_notice(StoredNotice {
-            card_id: format!("notice_{created_at_ms}_{:016x}", rand::random::<u64>()),
+            card_id: format!(
+                "{card_id_prefix}{created_at_ms}_{:016x}",
+                rand::random::<u64>()
+            ),
             owner_user_id: session.owner_user_id().to_owned(),
             session_id: session.id().to_owned(),
             agent_id: agent_id.to_owned(),

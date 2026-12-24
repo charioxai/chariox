@@ -2453,7 +2453,7 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
         let prompt = ClaudeNativePromptInjection {
             id: prompt.id(),
             origin_prompt_id: prompt.id(),
-            prompt: prompt.prompt(),
+            prompt: prompt.text_for_provider(),
             hidden_system_context: &hidden_system_context,
             attachments: prompt.attachments(),
             context_handoff: &|_| String::new(),

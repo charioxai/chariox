@@ -185,7 +185,7 @@ comes from the pack's data. The kernel's tests use fakes for every part: `device
 
 | key | shape | used by |
 |---|---|---|
-| `audio.q6_dsp` | `{card, capture_pcm, playback_pcm, in_call_switches: [..], routes: [{control, front_end}], mic_mux, mic_cut, voice_stream_socket}`; every field left out keeps the reference value | `builtin:qcom-q6-dsp` |
+| `audio.q6_dsp` | `{card, capture_pcm, playback_pcm, in_call_switches: [..], routes: [{control, front_end}], mic_mux, mic_cut, voice_stream_socket, voice_outputs: {earpiece, speaker}}`; every field left out keeps the reference value; `voice_outputs` are the DSP's own switches of the call to the two outputs, a card without them moves a call with its profile | `builtin:qcom-q6-dsp` |
 | `audio.voice_call_profiles` | `{earpiece, speaker}`: the sound card profile names of the two call routes | earpiece/loudspeaker switch (without it the kernel looks for UCM "Voice Call" profiles naming a microphone and the earpiece or the speaker) |
 | `camera.stall_prone_sensors` | `[[node.nick, api.libcamera.path], ..]` | left out of camera discovery (their libcamera node never delivers a frame and stopping it aborts PipeWire) |
 | `camera.flash_leds` | `["white:flash", ..]`, LED class names under `/sys/class/leds` | flash and torch (generic default: `white:flash`, `yellow:flash`) |

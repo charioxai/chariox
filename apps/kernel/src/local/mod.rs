@@ -314,7 +314,7 @@ pub use api::{
     WorkspaceLiveSyncStatus, WorkspaceLiveSyncTargetState, WorkspaceLiveSyncTargetStatus,
     WorkspaceRepoFileEntry, WorkspaceRepoFileListing, WorkspaceWorktreeRecord,
     DEPLOYMENT_CREDENTIAL_ENROLLMENT_SERVICE_SUBJECT_PREFIX, LOCAL_DAEMON_PROTOCOL_VERSION,
-    PASSKEY_REMEMBER_MAX_MINUTES, RUNTIME_CONTROL_CAPABILITIES,
+    PASSKEY_REMEMBER_MAX_MINUTES, PERSON_ASKED_CAPABILITY, RUNTIME_CONTROL_CAPABILITIES,
     SKILLS_REPOSITORY_UPDATE_CAPABILITY, SKILLS_V2_RUNTIME_CAPABILITY,
 };
 pub use api::{
@@ -385,11 +385,12 @@ pub use api::{
     RoomTerminalOperation, RoomTerminalRequest, RoomTerminalResult, UnavailableTerminals,
 };
 pub use api::{
-    CallActor, CallAgentState, CallAgentStatus, CallAudioOwner, CallAudioRoute, CallAudit,
-    CallCard, CallCommand, CallDefaultSystemPrompt, CallDirection, CallEndReason, CallHandler,
-    CallHandlerChoice, CallModemState, CallRequest, CallRequester, CallResult, CallServiceStatus,
-    CallSnapshot, CallState, CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode,
-    CallVoiceStage, CallVoiceStageTiming, CallVoiceTiming, OpenCall, CALL_HISTORY_MAX_LIMIT,
+    CallActor, CallAgentRemedy, CallAgentState, CallAgentStatus, CallAgentUnavailable,
+    CallAudioOwner, CallAudioRoute, CallAudit, CallCard, CallCommand, CallDefaultSystemPrompt,
+    CallDirection, CallEndReason, CallHandler, CallHandlerChoice, CallModemState, CallRequest,
+    CallRequester, CallResult, CallServiceStatus, CallSnapshot, CallState, CallTextLock,
+    CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage, CallVoiceStageTiming,
+    CallVoiceTiming, OpenCall, CALL_HISTORY_MAX_LIMIT,
 };
 pub use api::{
     CoverKernelAccessJobRequest, CoverKernelAccessProcessRequest, CoveredJob, CoveredJobSummary,

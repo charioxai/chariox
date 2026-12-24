@@ -1526,6 +1526,38 @@ async fn a_plain_task_the_limit_cancelled_still_resumes_when_usage_is_back() {
     assert!(team.has_turn(0), "the failure is not a decision to stop");
 }
 
+/// Decision 221: a turn that a guest wrote in and that goes on after the limit is for the guest still: it has no words of
+/// calls, also when the person writes into it.
+#[tokio::test]
+async fn row_1936_a_turn_of_a_guest_that_goes_on_after_the_limit_stays_the_guests() {
+    use crate::session::PromptWriter;
+    for guest in [false, true] {
+        let mut config = config(UsageLimitResume::Automatic);
+        config.room_agent_tools = true;
+        let team = team(config, 1).await;
+        admit_plain_task(&team, 0);
+        let (room, agent) = (&team.session_id, &team.lanes[0].agent_id);
+        if guest {
+            team.rt()
+                .note_someone_writes(room, agent, Ok((PromptWriter::Guest, None)))
+                .expect("the turn runs");
+        }
+
+        team.hit_the_limit(0).await;
+        let reset = team.stop(0).unwrap().resumes_at_ms.unwrap();
+        tick(team.rt(), reset).await;
+        team.rt()
+            .note_someone_writes(room, agent, Ok((PromptWriter::Person, None)))
+            .expect("the work goes on");
+        let session = team.rt().owned.session_store.get_session(room).unwrap();
+        assert_eq!(
+            team.rt().person_asked_at(&session, agent).is_some(),
+            !guest,
+            "guest {guest}: the person wrote into the turn after the limit"
+        );
+    }
+}
+
 /// The task the limit cancelled on a plain turn: nothing was owed on it, so its failure ended it.
 fn failure_cancelled_task(team: &Team, lane: usize) -> String {
     admit_plain_task(team, lane);

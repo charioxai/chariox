@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo } from "react"
+import { memo, useState } from "react"
 import { type CallSnapshot, type CallTranscriptLine, type PhoneContact } from "@chariox/terminal-domain"
 import { formatCallDuration, formatDialNumber, matchContactForNumber } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
@@ -132,13 +132,44 @@ export function formatCallInstruction(raw: string | null | undefined): string | 
 }
 
 function callHandlerLabel(call: CallSnapshot): string | null {
+  const did = call.direction === "outbound" ? "made" : "took"
   switch (call.handler.kind) {
-    case "agent": return "Handled by Agent"
-    case "message_taker": return "Handled by Message taker"
-    case "person": return "Handled by You"
+    case "agent": return `Your agent ${did} this call`
+    case "message_taker": return "The message taker took this call"
+    case "person": return `You ${did} this call`
     default: return null
   }
 }
+
+/** Asks before a call is deleted; the answer cannot be undone. */
+const DeleteCallConfirm = memo(function DeleteCallConfirm({ onCancel, onDelete }: {
+  readonly onCancel: () => void
+  readonly onDelete: () => Promise<void>
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const confirm = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      await onDelete()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="phone-detail-card" role="group" aria-label="Delete this call?" data-call-delete-confirm>
+      <strong>Delete this call?</strong>
+      <p className="phone-detail-text">Deletes this call and its text. What an agent has already read stays in its conversation and with its service.</p>
+      {error ? <p className="phone-detail-text phone-delete-error" role="alert">{error}</p> : null}
+      <div className="phone-delete-actions">
+        <button type="button" className="button-secondary" data-action="phone-delete-cancel" autoFocus disabled={busy} onClick={onCancel}>Cancel</button>
+        <button type="button" className="button-danger" data-solid="true" data-action="phone-delete-confirm" disabled={busy} onClick={() => void confirm()}>{busy ? "Deleting…" : "Delete"}</button>
+      </div>
+    </div>
+  )
+})
 
 export const RecentNumberInfo = memo(function RecentNumberInfo({
   entry,
@@ -148,6 +179,8 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
   nowMs,
   onBack,
   onViewContact,
+  onDelete,
+  onOpenVault,
   onOpenVoiceSettings,
 }: {
   readonly entry: CallSnapshot
@@ -157,14 +190,16 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
   readonly nowMs?: number
   readonly onBack: () => void
   readonly onViewContact?: () => void
+  readonly onDelete: () => Promise<void>
+  readonly onOpenVault?: (() => void) | undefined
   readonly onOpenVoiceSettings?: (() => void) | undefined
 }) {
+  const [asking, setAsking] = useState(false)
   const displayName = contactName?.trim() || entry.contact_name?.trim() || null
   const handlerText = callHandlerLabel(entry)
   const summary = entry.summary?.trim() || null
   const voiceFallback = entry.voice_fallback?.trim() || null
   const instruction = formatCallInstruction(entry.instruction?.trim() || (entry.handler.kind === "agent" ? entry.handler.instruction.trim() : ""))
-  const hasContext = Boolean(summary || instruction || voiceFallback || lines.length > 0)
 
   return (
     <div className="phone-surface phone-recent-detail" data-recent-number-info>
@@ -173,7 +208,18 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
         {onViewContact ? (
           <button type="button" className="button-secondary" data-action="phone-recent-view-contact" onClick={onViewContact}>View contact</button>
         ) : null}
+        <button
+          type="button"
+          className="button-secondary phone-recent-delete"
+          data-action="phone-delete-call"
+          aria-label="Delete call"
+          aria-expanded={asking}
+          onClick={() => setAsking(value => !value)}
+        >
+          <Icon name="trash" />
+        </button>
       </div>
+      {asking ? <DeleteCallConfirm onCancel={() => setAsking(false)} onDelete={onDelete} /> : null}
       <div className="phone-incall-head">
         {displayName ? <strong>{displayName}</strong> : null}
         <span>{formatDialNumber(entry.number) || "Unknown caller"}</span>
@@ -199,12 +245,21 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
       ) : null}
       {lines.length > 0 ? (
         <div className="phone-detail-section">
-          <small className="phone-detail-label">Transcript</small>
-          <CallTranscript lines={lines} label="Call transcript" />
+          <small className="phone-detail-label">Text of the call</small>
+          <CallTranscript lines={lines} label="Text of the call" />
         </div>
       ) : null}
-      {loaded && !hasContext ? (
-        <p className="phone-empty" data-call-detail-empty>No transcript or summary was saved for this call.</p>
+      {entry.text_locked ? (
+        <div className="phone-empty" data-call-detail-locked={entry.text_locked}>
+          <p>{entry.text_locked === "vault"
+            ? "Unlock the Vault to read what was said."
+            : "This text was locked with a Vault that is no longer here. It cannot be read."}</p>
+          {entry.text_locked === "vault" && onOpenVault ? (
+            <button type="button" className="button-secondary" data-action="phone-open-vault" onClick={onOpenVault}>Open Vault</button>
+          ) : null}
+        </div>
+      ) : loaded && lines.length === 0 ? (
+        <p className="phone-empty" data-call-detail-empty>No text was kept of this call.</p>
       ) : null}
     </div>
   )

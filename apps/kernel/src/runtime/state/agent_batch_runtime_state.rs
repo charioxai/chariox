@@ -15,7 +15,9 @@ impl KernelRuntimeState {
                 message: "slice admission target count mismatch".to_string(),
             });
         }
+        let for_a_guest = self.is_carried_out_elevated_for_a_guest();
         for request in &mut requests {
+            request.works_for_a_guest |= for_a_guest;
             request.kernel_ref = self.settle_kernel_ref(request.kernel_ref.take()).await?;
         }
         // Checkouts made for agents that are then refused are removed with the refusal.

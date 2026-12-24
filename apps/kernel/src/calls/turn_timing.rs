@@ -101,6 +101,11 @@ impl TurnTimer {
         }
     }
 
+    /// The open turn is not timed: its reply waited for the person, not for the voice.
+    pub fn set_aside(&mut self) {
+        self.current = None;
+    }
+
     /// The caller's turn ended (the voice's endpoint decision): a reply turn starts at the last voiced frame.
     pub fn endpoint(&mut self, at: Instant) {
         if let Some(turn) = self.current.take() {

@@ -1056,6 +1056,8 @@ async fn manager_flushes_gemini_transcript_deltas_into_one_line_per_turn() {
     assert_eq!(
         actions,
         vec![
+            mark(DuplexMark::CallerWords),
+            mark(DuplexMark::CallerWords),
             transcript("user", "Is Monday free?"),
             mark(DuplexMark::ResponseStarted),
             play(&[1, 2, 3, 4], GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ),

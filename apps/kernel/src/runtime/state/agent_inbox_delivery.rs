@@ -1,6 +1,7 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: durable intent before official provider I/O.
 use super::*;
 use crate::durable_state::agent_lifecycle::{self as ledger, ExecutionState, Operation, Outcome};
+use crate::session::PromptWriter;
 /// Rows one wake may carry beyond its lead; later rows get the next wake.
 const MAX_WAKE_BATCH: usize = 63;
 /// How long a steer waits for the running turn's provider lane.
@@ -505,6 +506,7 @@ impl KernelRuntimeState {
                 text,
                 shown,
                 workflow,
+                for_a_guest,
             } = self.wake_batch(room, agent, &event, &batch, work.as_deref(), &tasks, None)?;
             let workflow_attachment = workflow.as_ref().map(|(run, _)| {
                 crate::scheduler::runtime::workflow_prompt_source_attachment_id(run)
@@ -534,10 +536,17 @@ impl KernelRuntimeState {
             )
             .with_durable_operation(&prompt_id, format!("event:{}", event.sequence))
             .with_attachments(attachments);
-            let prompt = match workflow {
+            let mut prompt = match workflow {
                 Some((run, node)) => prompt.with_workflow_context(run, node),
                 None => prompt,
             };
+            let from_a_guests_agent = std::iter::once(&event)
+                .chain(&batch)
+                .any(|row| self.is_from_a_guests_agent(row));
+            // A running turn is not the guest's because work for a guest wakes in it.
+            if from_a_guests_agent || (for_a_guest && active.is_none()) {
+                prompt.mark_written_by(PromptWriter::Guest, crate::session::unix_epoch_ms());
+            }
             if let Some(active) = active.as_ref().filter(|_| leased) {
                 self.steer_leased_inbox_event(
                     room,
@@ -659,9 +668,22 @@ impl KernelRuntimeState {
                         Some(sequence),
                     );
                 }
+                // Before the delivery, as for a message of the person or a guest.
+                let wrote = from_a_guests_agent
+                    .then(|| {
+                        let turn = dispatch.target_active_prompt_id.as_deref();
+                        self.note_someone_writes(room, agent, Ok((PromptWriter::Guest, turn)))
+                    })
+                    .flatten();
                 let result = self
                     .enqueue_prompt_dispatch_with_acceptance(&dispatch)
                     .await;
+                if matches!(
+                    result,
+                    Ok(false) | Err(DaemonError::ProviderPromptSteerRejected { .. })
+                ) {
+                    self.note_it_did_not_arrive(room, agent, wrote);
+                }
                 if self.is_shutting_down() && !matches!(result, Ok(true)) {
                     return Ok(InboxDeliveryOutcome::Settled);
                 }
@@ -1926,6 +1948,8 @@ pub(super) struct WakeBatch {
     pub text: String,
     pub shown: Vec<u64>,
     pub workflow: Option<(String, String)>,
+    /// It wakes a task that a guest wrote in.
+    pub for_a_guest: bool,
 }
 
 impl KernelRuntimeState {
@@ -1990,7 +2014,8 @@ impl KernelRuntimeState {
             }
         };
         let rows: Vec<_> = std::iter::once(lead).chain(batch).cloned().collect();
-        let workflow = match ledger::batch_woken_task(tasks, &rows, prompt) {
+        let woken = ledger::batch_woken_task(tasks, &rows, prompt);
+        let workflow = match woken {
             Some(task) => self.owned.agent_workflow_task_context(task)?,
             None => None,
         };
@@ -1998,6 +2023,7 @@ impl KernelRuntimeState {
             text,
             shown,
             workflow,
+            for_a_guest: woken.is_some_and(|task| task.for_a_guest),
         })
     }
 }

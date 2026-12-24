@@ -228,6 +228,7 @@ pub const RUNTIME_CONTROL_CAPABILITIES: &[&str] = &[
     "agent_deadline_v1",
     "outside_steer_events_v1",
     "framed_plaintext_v1",
+    super::PERSON_ASKED_CAPABILITY,
     crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_CAPABILITY,
     crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_PULL_CAPABILITY,
     crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_OPENCODE_CAPABILITY,

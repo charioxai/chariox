@@ -77,9 +77,10 @@ pub(crate) use messages::StoredSmsRecord;
 #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 pub(crate) use person_inbox::DEVICE_NOTICE_PREFIX;
 pub(crate) use person_inbox::{
-    PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, APP_NOTIFY_NOTICE_PREFIX,
-    CLOUD_MACHINE_NOTICE_PREFIX, KERNEL_PRESENCE_NOTICE_PREFIX, PHONE_NOTICE_PREFIX, RETENTION_MS,
-    USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
+    sms_card_id, PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, APP_NOTIFY_NOTICE_PREFIX,
+    CALL_SUMMARY_NOTICE_PREFIX, CLOUD_MACHINE_NOTICE_PREFIX, KERNEL_PRESENCE_NOTICE_PREFIX,
+    PHONE_NOTICE_PREFIX, RETENTION_MS, USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN,
+    WORKFLOW_START_NOTICE_PREFIX,
 };
 pub(crate) use usage_alerts::StoredUsageAlertRule;
 mod event_connection_imports;
@@ -108,6 +109,10 @@ mod writer_latency_tests;
 use writer_fence::fenced_writer_error;
 pub(crate) mod acquired_machines;
 mod answer_turns;
+mod log_words;
+mod message_lock;
+mod text_lock;
+pub(crate) use text_lock::locked_words;
 pub(crate) mod messages;
 pub(crate) mod notification_target;
 mod steered_prompts;
@@ -181,6 +186,7 @@ pub struct DurableKernelStateStore {
     workflow_instruction_root: Option<Arc<Path>>,
     deleted_agents: Arc<Mutex<agent_subtree_deletion::DeletedAgents>>,
     active_release_cache: Arc<app_active_release::ActiveReleaseMetadataCache>,
+    text_lock: Arc<text_lock::TextLock>,
 }
 
 /// How long a finished record stays readable before the next write or the next start drops it.
@@ -713,6 +719,10 @@ impl DurableKernelStateStore {
             operation: "durable_state.messages",
             message: error.to_string(),
         })?;
+        log_words::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.log_words",
+            message: error.to_string(),
+        })?;
         local_ui_state::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.local_ui_state",
             message: error.to_string(),
@@ -782,6 +792,11 @@ impl DurableKernelStateStore {
             operation: "durable_state.calls",
             message: error.to_string(),
         })?;
+        let text_lock =
+            text_lock::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.text_lock",
+                message: error.to_string(),
+            })?;
         trigger_firings::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.trigger_firings",
             message: error.to_string(),
@@ -854,6 +869,7 @@ impl DurableKernelStateStore {
             workflow_instruction_root: None,
             deleted_agents: Default::default(),
             active_release_cache: Default::default(),
+            text_lock: Arc::new(text_lock),
         })
     }
 
@@ -2355,6 +2371,67 @@ fn collect_ready_durable_batch(
     batch
 }
 
+/// What rusqlite gives every connection.
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runs `write` so that SQLite overwrites what it deletes with zeros instead of leaving it in the file's free space.
+/// Only for what a person can delete for good: it costs a write for every freed page.
+fn overwriting_deleted<T>(
+    connection: &Connection,
+    write: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    connection.execute_batch("PRAGMA secure_delete=ON;")?;
+    let written = write();
+    connection.execute_batch("PRAGMA secure_delete=OFF;")?;
+    written
+}
+
+/// The write-ahead log still holds the pages as they were before a deletion. A reader in the way is not waited for:
+/// the log then empties with a later checkpoint.
+fn empty_write_ahead_log(connection: &Connection) {
+    let _ = connection.busy_timeout(Duration::from_millis(250));
+    let emptied = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+        row.get::<_, i64>(0)
+    });
+    let _ = connection.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    if emptied != Ok(0) {
+        crate::logging::warn_with_fields(
+            "durable_state.deleted",
+            "a deleted call or message leaves the log file with a later checkpoint",
+            serde_json::json!({ "result": format!("{emptied:?}") }),
+        );
+    }
+}
+
+/// After a commit that took words away for good: the state file and its log keep no earlier version of them. The
+/// answer to the writes comes after this, so "deleted" is true when it is said.
+fn clean_after_commit(connection: &Connection, batch: &[DurableWriteRequest]) {
+    let deletes_for_good = batch.iter().any(|request| match &request.operation {
+        DurableWriteOperation::Call(
+            calls::CallWrite::Delete { .. } | calls::CallWrite::Lock { .. },
+        ) => true,
+        DurableWriteOperation::Event {
+            kind, subject_id, ..
+        } => {
+            messages::takes_words_away(kind)
+                || person_inbox::changes_sms_notice(kind, subject_id.as_deref())
+        }
+        _ => false,
+    });
+    let rewrites = batch.iter().any(|request| {
+        matches!(
+            request.operation,
+            DurableWriteOperation::Call(calls::CallWrite::Rewrite)
+        )
+    });
+    if rewrites {
+        text_lock::rewrite_file(connection);
+    }
+    if deletes_for_good || rewrites {
+        empty_write_ahead_log(connection);
+    }
+}
+
 fn commit_durable_write_batch(
     connection: &mut Connection,
     batch: Vec<DurableWriteRequest>,
@@ -2425,7 +2502,7 @@ fn commit_durable_write_batch(
                         kind,
                         subject_id,
                         *timestamp_ms as i64,
-                        payload_json
+                        log_words::without_words(kind, payload_json)
                     ],
                 )
                 .and_then(|_| {
@@ -2435,8 +2512,15 @@ fn commit_durable_write_batch(
                     event_connection_imports::apply_event(&transaction, kind, payload_json)?;
                     decision_holders::apply_event(&transaction, kind, payload_json)?;
                     owner_view::apply_event(&transaction, kind, payload_json)?;
-                    person_inbox::apply_event(&transaction, kind, payload_json)?;
-                    messages::apply_event(&transaction, kind, payload_json)?;
+                    if kind.starts_with("person_inbox.") || kind.starts_with("messages.") {
+                        overwriting_deleted(&transaction, || {
+                            person_inbox::apply_event(&transaction, kind, payload_json)?;
+                            messages::apply_event(&transaction, kind, payload_json)
+                        })?;
+                    } else {
+                        person_inbox::apply_event(&transaction, kind, payload_json)?;
+                        messages::apply_event(&transaction, kind, payload_json)?;
+                    }
                     if kind == crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND {
                         let prompt_state =
                             crate::durable_prompt_state::DurablePromptStateEventPayload::decode(
@@ -2630,6 +2714,9 @@ fn commit_durable_write_batch(
         send_durable_batch_error(batch, DurableWriteError::from_sqlite(&error));
         return;
     }
+    let committed_in = commit_started.elapsed();
+    let synced_for = sync_timing::sync_us().saturating_sub(sync_started);
+    clean_after_commit(connection, &batch);
     let batch_len = batch.len() as u64;
     let max_event_sequence = batch
         .iter()
@@ -2653,8 +2740,8 @@ fn commit_durable_write_batch(
         .fetch_max(batch_len, Ordering::AcqRel);
     for (request, sequence) in batch.into_iter().zip(results) {
         if let Some(observation) = &request.observation {
-            observation.record_durable_commit(commit_started.elapsed());
-            observation.record_fsync(sync_timing::sync_us().saturating_sub(sync_started));
+            observation.record_durable_commit(committed_in);
+            observation.record_fsync(synced_for);
         }
         let _ = request.response.send(Ok(sequence));
     }

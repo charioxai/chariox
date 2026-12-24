@@ -142,7 +142,11 @@ fn ringing_card_prefers_the_contacts_name_and_handles_withheld_numbers() {
                 "number": (!number.is_empty()).then_some(number),
                 "contact_name": name,
                 "machine_id": "machine-test",
-                "machine_name": null
+                "machine_name": null,
+                "agent_unavailable": {
+                    "reason": "Choose a call agent in Phone settings.",
+                    "remedy": "call_agent"
+                }
             })
         );
     }
@@ -378,77 +382,44 @@ fn row_1546_a_blocked_number_never_rings_while_the_address_book_is_silent() {
     );
 }
 
-const NO_DATA: &str =
-    "Incoming call. There’s no internet during this call, so your agent can’t answer";
-
 fn choice_ids(card: &crate::session::RuntimeInteraction) -> Vec<&str> {
     card.choices().iter().map(|choice| choice.id()).collect()
 }
 
-fn cut_mobile_data(harness: &LocalRouterTestHarness, cut: bool) {
-    harness
-        .runtime_state()
-        .device_services()
-        .test_data_cut
-        .store(cut, std::sync::atomic::Ordering::SeqCst);
-}
-
 #[test]
-fn row_1568_a_call_that_cuts_mobile_data_says_so_and_is_answered_or_declined_by_hand() {
-    let harness = LocalRouterTestHarness::new();
-    let (modem, _) = harness.runtime_state().calls().test_parts();
-    signal(&harness, ModemSignal::Modems);
-    for (choice, state) in [
-        ("answer", crate::calls::ModemCallState::Active),
-        ("decline", crate::calls::ModemCallState::Terminated),
-    ] {
-        cut_mobile_data(&harness, true);
-        let (modem_call, scope, card) = ring(&harness, ANNA);
-        assert_eq!(card.message(), NO_DATA);
-        assert_eq!(choice_ids(&card), ["answer", "decline"]);
-        assert!(card.custom_choice().is_none(), "nothing to tell the agent");
-        tap(&harness, &scope, &card, choice);
-        wait_until(&harness, choice, || {
-            modem
-                .get_call("0", &modem_call)
-                .map_or(choice == "decline", |call| call.state == state)
-        });
-        let _ = modem.remote_hangup("0", &modem_call);
-        signal(&harness, ModemSignal::Calls);
-        settle(&harness);
-        assert!(ringing_cards(&harness, "phone").is_empty());
-        assert!(open_calls(&harness).is_empty());
-
-        // The next call with data is offered to the agent as before.
-        cut_mobile_data(&harness, false);
-        let (modem_call, _, card) = ring(&harness, ANNA);
-        assert_eq!(card.message(), "Incoming call");
-        assert_eq!(choice_ids(&card), ["answer", "decline", "agent_answers"]);
-        assert!(card.custom_choice().is_some());
-        modem.remote_hangup("0", &modem_call).unwrap();
-        signal(&harness, ModemSignal::Calls);
-        settle(&harness);
-    }
-}
-
-#[test]
-fn row_1568_data_cut_after_the_card_came_up_leaves_the_call_to_the_person_with_the_reason() {
+fn row_1801_without_a_call_agent_the_ringing_card_says_so_and_names_the_setting() {
     let harness = LocalRouterTestHarness::new();
     signal(&harness, ModemSignal::Modems);
     let (_, scope, card) = ring(&harness, ANNA);
-    assert_eq!(choice_ids(&card), ["answer", "decline", "agent_answers"]);
-    cut_mobile_data(&harness, true);
-    tap(&harness, &scope, &card, "agent_answers");
-    wait_until(&harness, "the card with the reason", || {
-        ringing_cards(&harness, "phone")
-            .first()
-            .is_some_and(|(_, card)| card.message() == NO_DATA)
-    });
-    let (scope, card) = ringing_cards(&harness, "phone").remove(0);
+    assert_eq!(card.message(), "Incoming call");
     assert_eq!(choice_ids(&card), ["answer", "decline"]);
+    assert!(card.custom_choice().is_none(), "nothing to tell the agent");
     assert_eq!(
-        open_calls(&harness)[0].agent_unavailable.as_deref(),
-        Some("There’s no internet during this call, so your agent can’t answer")
+        card.call().unwrap().agent_unavailable,
+        Some(crate::local::CallAgentUnavailable {
+            reason: "Choose a call agent in Phone settings.".into(),
+            remedy: Some(crate::local::CallAgentRemedy::CallAgent),
+        })
+    );
+    // The locked screen says no more than that the agent cannot answer.
+    let LocalDaemonResponse::PersonInbox { cards, .. } =
+        crate::runtime::person_inbox::locked_incoming_call_inbox_response(
+            &harness.runtime_state(),
+            &client("phone"),
+        )
+        .unwrap()
+    else {
+        panic!("inbox");
+    };
+    let crate::local::PersonInboxCardBody::NeedsYou { interaction } = &cards[0].body else {
+        panic!("ringing card");
+    };
+    assert_eq!(
+        interaction.call().unwrap().agent_unavailable,
+        Some(crate::local::CallAgentUnavailable {
+            reason: "Your agent can’t answer this call.".into(),
+            remedy: None,
+        })
     );
     tap(&harness, &scope, &card, "answer");
     wait_until(&harness, "the answered call", || {
@@ -500,7 +471,6 @@ fn ringing_card_info_log_traces_the_winning_choice_and_external_closures_without
         ("elsewhere", "answered_elsewhere"),
         ("direct_decline", "declined"),
         ("ended", "call_ended"),
-        ("agent_answers", "agent_unavailable"),
     ] {
         let incoming = modem.simulate_incoming_call("0", "+491705550101").unwrap();
         let id = harness.block_on_test_task(async {
@@ -515,13 +485,13 @@ fn ringing_card_info_log_traces_the_winning_choice_and_external_closures_without
         });
         let (scope, card) = ringing_cards(&harness, "phone").remove(0);
         assert_eq!(card.title(), Some("Private Contact"));
-        let explicit = matches!(action, "answer" | "decline" | "agent_answers");
+        let explicit = matches!(action, "answer" | "decline");
         if explicit {
             let request = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
                 session_id: scope,
                 interaction_id: card.id().into(),
                 choice_id: action.into(),
-                custom_reply: (action == "agent_answers").then(|| "Private instruction".into()),
+                custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
             });
@@ -578,12 +548,7 @@ fn ringing_card_info_log_traces_the_winning_choice_and_external_closures_without
         }
     }
     let log = serde_json::json!(records()).to_string();
-    for private in [
-        "491705550101",
-        "Private Contact",
-        "Private instruction",
-        "private-client-id",
-    ] {
+    for private in ["491705550101", "Private Contact", "private-client-id"] {
         assert!(!log.contains(private), "private call data in the card log");
     }
 }
@@ -733,7 +698,11 @@ fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_a
             "number": "+491701234567",
             "contact_name": null,
             "machine_id": "machine-test",
-            "machine_name": "mobian"
+            "machine_name": "mobian",
+            "agent_unavailable": {
+                "reason": "Choose a call agent in Phone settings.",
+                "remedy": "call_agent"
+            }
         })
     );
     assert_eq!(wire.to_string().matches("mobian").count(), 1);
@@ -748,7 +717,7 @@ fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_a
         "the card names the kernel and the modem call it rings for"
     );
     let choices: Vec<&str> = card.choices().iter().map(|choice| choice.id()).collect();
-    assert_eq!(choices, ["answer", "decline", "agent_answers"]);
+    assert_eq!(choices, ["answer", "decline"]);
     let ringing = open_calls(&harness).remove(0);
     assert_eq!(ringing.state, CallState::RingingIn);
 
@@ -1030,81 +999,6 @@ fn only_the_kernel_owner_uses_the_phone() {
         )
         .unwrap_err();
     assert!(error.to_string().contains("owner"), "{error}");
-}
-
-#[test]
-fn agent_answers_is_offered_and_until_agents_take_calls_it_leaves_the_call_ringing_with_the_reason()
-{
-    let harness = LocalRouterTestHarness::new();
-    let (modem, _) = harness.runtime_state().calls().test_parts();
-    signal(&harness, ModemSignal::Modems);
-    modem.simulate_incoming_call("0", "+491701234567").unwrap();
-    signal(&harness, ModemSignal::Calls);
-    wait_until(&harness, "the ringing card", || {
-        !ringing_cards(&harness, "phone").is_empty()
-    });
-    let (scope, card) = ringing_cards(&harness, "laptop").remove(0);
-    let agent_answers = card
-        .choices()
-        .iter()
-        .find(|choice| choice.id() == "agent_answers")
-        .expect("Agent answers is offered");
-    assert_eq!(agent_answers.label(), "Let agent answer");
-
-    harness
-        .dispatch_with_caller(
-            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
-                session_id: scope,
-                interaction_id: card.id().into(),
-                choice_id: "agent_answers".into(),
-                custom_reply: None,
-                passkey: None,
-                passkey_remember_minutes: None,
-            }),
-            client("laptop"),
-        )
-        .expect("the choice is taken");
-
-    wait_until(&harness, "the plain state", || {
-        open_calls(&harness)
-            .first()
-            .is_some_and(|call| call.agent_unavailable.is_some())
-    });
-    let ringing = open_calls(&harness).remove(0);
-    assert_eq!(
-        ringing.state,
-        CallState::RingingIn,
-        "the call keeps ringing"
-    );
-    assert_eq!(
-        ringing.agent_unavailable.as_deref(),
-        Some("Choose a call agent in Phone settings.")
-    );
-    // The card is up again with all its choices, and Answer still works.
-    wait_until(&harness, "the card again", || {
-        ringing_cards(&harness, "phone").len() == 1
-    });
-    let (scope, again) = ringing_cards(&harness, "phone").remove(0);
-    let choices: Vec<&str> = again.choices().iter().map(|choice| choice.id()).collect();
-    assert_eq!(choices, ["answer", "decline", "agent_answers"]);
-    harness
-        .dispatch_with_caller(
-            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
-                session_id: scope,
-                interaction_id: again.id().into(),
-                choice_id: "answer".into(),
-                custom_reply: None,
-                passkey: None,
-                passkey_remember_minutes: None,
-            }),
-            client("phone"),
-        )
-        .expect("answer on the card");
-    wait_until(&harness, "the answered call", || {
-        open_calls(&harness)
-            .first()
-            .is_some_and(|call| call.state == CallState::Active)
-    });
 }
 
 #[test]
@@ -1551,4 +1445,76 @@ fn an_ended_call_is_deleted_from_modem_manager_once_stored_and_an_open_or_unknow
             reason: CallEndReason::Missed
         }
     );
+}
+
+/// Row 1802: the person deletes an ended call. Its entry and its Inbox card go, on every client; a call that is
+/// not over stays.
+#[test]
+fn row_1802_the_person_deletes_an_ended_call_and_not_one_that_still_rings() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let incoming = modem.simulate_incoming_call("0", "+491705550189").unwrap();
+    signal(&harness, ModemSignal::Calls);
+    wait_until(&harness, "the ringing card", || {
+        !ringing_cards(&harness, "phone").is_empty()
+    });
+    let call_id = open_calls(&harness).remove(0).call_id;
+    let delete = |client: &str, call_id: &str| {
+        try_call(
+            &harness,
+            client,
+            CallCommand::Delete {
+                call_id: call_id.into(),
+            },
+        )
+    };
+    let refused = delete("phone", &call_id).unwrap_err().to_string();
+    assert!(refused.contains("not over yet"), "{refused}");
+    assert_eq!(open_calls(&harness).len(), 1);
+
+    modem.remote_hangup("0", &incoming.id).unwrap();
+    signal(&harness, ModemSignal::Calls);
+    let state = harness.runtime_state();
+    let owner = state.kernel_owner_user_id();
+    let cards = || {
+        state
+            .durable_state_store()
+            .person_inbox_all_notices(&owner, crate::session::unix_epoch_ms())
+            .unwrap()
+            .iter()
+            .filter(|notice| notice.is_phone_missed_call())
+            .count()
+    };
+    wait_until(&harness, "the missed call's card", || cards() == 1);
+    let status = || match call(&harness, "laptop", CallCommand::Status) {
+        CallResult::Status { status } => (status.missed_count, status.deleted_calls),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(status(), (1, 0));
+
+    // From another machine, and once more: the answer is the same.
+    for client in ["laptop", "phone"] {
+        assert_eq!(
+            delete(client, &call_id).unwrap(),
+            CallResult::Deleted {
+                call_id: call_id.clone()
+            }
+        );
+    }
+    assert_eq!(status(), (0, 1));
+    assert_eq!(cards(), 0);
+    let CallResult::History { calls } = call(
+        &harness,
+        "phone",
+        CallCommand::History {
+            before_ms: None,
+            limit: 10,
+        },
+    ) else {
+        panic!("expected history");
+    };
+    assert!(calls.is_empty(), "{calls:?}");
+    let unknown = delete("phone", "call-unknown").unwrap_err().to_string();
+    assert!(unknown.contains("There is no such call."), "{unknown}");
 }

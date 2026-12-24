@@ -4,10 +4,11 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
+import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { readLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
 import { mount } from "./shell-test-support.js"
-import { PaneTurnInfo, TurnClock } from "./pane-turn-info.js"
+import { OpenPhoneContext, PaneTurnInfo, TurnClock } from "./pane-turn-info.js"
 import { ActivityRow, PaneWaitContext } from "./pane-activity.js"
 import { RoomTranscript } from "./room-transcript.js"
 
@@ -126,4 +127,40 @@ test("a settled turn keeps the message nobody confirmed and says so in full righ
     assert.ok(html.includes(`role="status"><p>${note}</p>`), "as a plain line, not folded behind a label")
     if (answer) assert.match(html, /ap-final/, "the answer is still the answer")
   }
+})
+
+test("row 1967: the Room's line about a phone call opens exactly that call, next to the agent's other steps", async t => {
+  const tool = (index: number, row: object) => ({ entry_index: index, entry: { kind: "provider_tool", text: JSON.stringify(row), merge_key: `t${index}` } })
+  const turn = {
+    turn_id: "turn-call", started_at_ms: 1_000, completed_at_ms: 9_000, lifecycle: "completed",
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Phone call from Mia Berg" } },
+    entries: [
+      tool(2, { id: "s1", tool: "chariox.call.speak", status: "completed", input: {}, output: "The text of this call is in Recents." }),
+      tool(3, { id: "call-room:call-7", tool: "chariox.call.text", status: "completed", input: { with: "Mia Berg", call_started_at_ms: 2_000, call_id: "call-7", kept: "recents" } }),
+      tool(4, { id: "s2", tool: "chariox.call.note", status: "completed", input: {}, output: "The text of this call is in Recents." }),
+      tool(5, { id: "call-text:call-8:p", tool: "chariox.call.text", status: "completed", input: { with: "Ben Kohl", call_started_at_ms: 3_000, call_id: "call-8", kernel_id: "phone-2" } }),
+    ],
+  } as unknown as SessionHistoryOutlineTurn
+  const opened: unknown[] = []
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+  await act(async () => {
+    root.render(<OpenPhoneContext.Provider value={(...target) => { opened.push(target) }}>
+      <RoomTranscript
+        agentId="a1"
+        transcript={{ turns: [turn], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+        session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+      />
+    </OpenPhoneContext.Provider>)
+  })
+  const row = host.querySelector<HTMLButtonElement>("[data-phone-call-row='call-7']")
+  const there = host.querySelector<HTMLButtonElement>("[data-phone-call-row='call-8']")
+  assert.ok(row && there, host.innerHTML)
+  assert.equal(row.textContent, "The text of this call is in Recents")
+  await act(async () => { row.click() })
+  assert.deepEqual(opened, [["k1", "recents", "call-7"]])
+  await act(async () => { there.click() })
+  assert.deepEqual(opened[1], ["phone-2", "recents", "call-8"], "a call of another machine's phone opens there")
 })

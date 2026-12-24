@@ -219,7 +219,10 @@
       "agent_start_no_phone_controls": "The call agent couldn’t connect to Phone. Try setting it up again.",
       "agent_start_failed": "The call agent couldn’t start. Try setting it up again.",
       "agent_start_progress": "The call agent is getting ready. Try again in a moment.",
-      "agent_no_data": "There’s no internet during this call, so your agent can’t answer",
+      "agent_no_data": "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can.",
+      "agent_no_data_in_call": "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can.",
+      "agent_unavailable": "Your agent can’t answer this call.",
+      "agent_microphone_on": "Your agent did not answer: the phone couldn’t switch its microphone off. Answer it yourself, or try again.",
       "decline_failed": "Could not decline the call on the network. Try declining again.",
       "answer_failed": "Could not answer the call. Try again.",
       "action_failed": "That call action did not go through. Try again."
@@ -397,7 +400,9 @@
       "kernel_relay_link_lost_title": "This machine lost its connection",
       "kernel_relay_link_lost_body": "Your other machines and devices cannot reach this machine. This notice goes when the connection is back.",
       "kernel_degraded_title": "This machine is degraded",
-      "kernel_degraded_body": "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover."
+      "kernel_degraded_body": "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover.",
+      "call_text_locked_body": "Unlock the Vault to read what was said.",
+      "call_text_other_vault_body": "This text was locked with a Vault that is no longer here. It cannot be read."
     }
   },
   {

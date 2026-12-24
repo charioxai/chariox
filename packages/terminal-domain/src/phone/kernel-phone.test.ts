@@ -7,6 +7,8 @@ import { phoneHistoryResource } from "../data/window-resources.js"
 import type { KernelEventRecord, KernelId, KernelLink, KernelLinkStatus, KernelRequest } from "../platform/kernel-link.js"
 import { shareKernelLinks } from "../platform/shared-kernel-links.js"
 import {
+  callAgentUnavailableOf,
+  callHandOverUnavailable,
   CALL_AGENT_PROMPT_ADDITIONS_MAX_CHARS,
   callAudioOwnerOf,
   callHandToAgentRequest,
@@ -34,6 +36,8 @@ import {
   kernelSupportsHandToAgent,
   handToAgentMinimumProtocolVersion,
   handToAgentUpdateNeededMessage,
+  deleteCallMinimumProtocolVersion,
+  deleteCallUpdateNeededMessage,
   callAnswerRequest,
   callPlaceRequest,
   callSendDtmfRequest,
@@ -559,6 +563,24 @@ test("designated call agent status, set_policy, and instruct requests match the 
   })
 })
 
+test("row 1801: the reason and the page that helps come from the machine; an unknown page leaves the reason", () => {
+  assert.deepEqual(callAgentUnavailableOf({ reason: "On Wi-Fi it can.", remedy: "wifi" }), { reason: "On Wi-Fi it can.", remedy: "wifi" })
+  assert.deepEqual(callAgentUnavailableOf({ reason: "Later.", remedy: "new_page" }), { reason: "Later." })
+  assert.equal(callAgentUnavailableOf({ reason: " " }), undefined)
+
+  const agent = { provider: "claude", model: "m", account_id: null }
+  const status = { voice_capable: true, open_calls: [], missed_count: 0 }
+  assert.equal(callHandOverUnavailable(null), undefined, "not known yet")
+  assert.equal(callHandOverUnavailable(status), undefined, "a machine that does not tell")
+  assert.equal(callHandOverUnavailable({ ...status, policy: { call_agent: null }, call_agent: null })?.remedy, "call_agent")
+  assert.equal(callHandOverUnavailable({ ...status, policy: { call_agent: agent }, call_agent: { ...agent, availability: { state: "ready" } } }), null)
+  assert.equal(callHandOverUnavailable({ ...status, policy: { call_agent: agent } }), null, "an older machine that names only the choice")
+  assert.deepEqual(
+    callHandOverUnavailable({ ...status, call_agent: { ...agent, availability: { state: "unavailable", reason: "On Wi-Fi it can.", remedy: "wifi" } } }),
+    { reason: "On Wi-Fi it can.", remedy: "wifi" },
+  )
+})
+
 // What the web receives for a call refusal (OSS kernel_protocol.rs maps the calls `RelayTransport` refusal to `local_transport_error`
 // and keeps its display text; browser-kernel-errors.ts appends the code suffix).
 const callRefusal = (code: string, message: string, retryable: boolean) =>
@@ -975,4 +997,51 @@ test("Row 1364: phoneStatusOf preserves CallAudit.voice_fallback from wire and m
   })
   assert.ok(withoutFallback)
   assert.equal(withoutFallback.open_calls[0]?.voice_fallback, undefined, "blank voice_fallback is omitted")
+})
+
+test("row 1802: deleting a call asks the phone once, and an older phone is named as the reason", async () => {
+  const sent: unknown[] = []
+  let reply: () => unknown = () => ({ Call: { result: { event: "deleted", call_id: "c-1" } } })
+  let protocol = deleteCallMinimumProtocolVersion
+  const client = createKernelPhoneClient("k" as KernelId, {
+    send: async <T,>(request: KernelRequest): Promise<T> => { sent.push(request); return reply() as T },
+    status: () => ({ state: "ready", protocol }) as KernelLinkStatus,
+  })
+  await client.deleteCall("c-1")
+  assert.deepEqual(sent, [{ Call: { command: { op: "delete", call_id: "c-1" } } }])
+
+  const updateNeeded = (error: unknown) =>
+    error instanceof PhoneServiceError && error.code === "protocol_update_required" && error.message === deleteCallUpdateNeededMessage
+  reply = () => { throw callRefusal("call_unsupported_operation", "This phone does not support that call action.", false) }
+  await assert.rejects(client.deleteCall("c-1"), updateNeeded)
+  protocol = deleteCallMinimumProtocolVersion - 1
+  await assert.rejects(client.deleteCall("c-1"), updateNeeded)
+  assert.equal(sent.length, 2, "an older phone is not asked")
+
+  protocol = deleteCallMinimumProtocolVersion
+  reply = () => { throw callRefusal("call_still_open", "This call is not over yet. Hang up, then delete it.", false) }
+  await assert.rejects(client.deleteCall("c-1"), (error: unknown) =>
+    error instanceof PhoneServiceError && error.code === "call_still_open" && /not over yet/.test(error.message))
+})
+
+test("row 1802: a call whose text is locked says why, also with a reason of a later phone", () => {
+  const call = (text_locked?: unknown) => ({
+    call_id: "c-1", direction: "incoming", number: "+12025550123", contact_name: null, state: { phase: "ended", reason: "remote_ended" },
+    handler: { kind: "person" }, audio: { muted: false, speaker: false }, started_at_ms: 1, answered_at_ms: 2, ended_at_ms: 3,
+    audit: { voice_mode: "none" }, ...(text_locked === undefined ? {} : { text_locked }),
+  })
+  const read = (text_locked?: unknown, texts_locked?: unknown) => {
+    const status = phoneStatusOf({
+      modem: { state: "watching" }, open_calls: [{ call: call(text_locked), lines: [] }],
+      ...(texts_locked === undefined ? {} : { texts_locked }),
+    })
+    assert.ok(status)
+    return status
+  }
+  assert.equal(read().open_calls[0]!.text_locked, undefined)
+  assert.equal(read().texts_locked, undefined)
+  assert.equal(read("vault").open_calls[0]!.text_locked, "vault")
+  assert.equal(read("other_vault").open_calls[0]!.text_locked, "other_vault")
+  assert.equal(read("later_reason").open_calls[0]!.text_locked, "vault")
+  assert.equal(read("vault", true).texts_locked, true)
 })

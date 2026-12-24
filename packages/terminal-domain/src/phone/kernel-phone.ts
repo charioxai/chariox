@@ -84,6 +84,15 @@ export interface CallSnapshot {
   readonly summary?: string
   readonly system_prompt_version?: string
   readonly missed: boolean
+  /** Protocol 1081: the call has a text that is not in this answer: the Vault is closed, or it is another Vault's. */
+  readonly text_locked?: CallTextLock
+}
+
+export type CallTextLock = "vault" | "other_vault"
+
+/** A later machine may know another reason; the text is locked all the same. */
+export function callTextLockOf(value: unknown): CallTextLock | undefined {
+  return value == null ? undefined : value === "other_vault" ? "other_vault" : "vault"
 }
 
 export interface CallTranscriptLine {
@@ -101,10 +110,19 @@ export interface CallAgentConfig {
   readonly system_prompt_additions?: string | null
 }
 
+/** The settings page that helps a call agent that cannot take a call. */
+export type CallAgentRemedy = "wifi" | "call_agent" | "accounts"
+
+/** Why the call agent cannot take a call, in the machine's plain words. */
+export interface CallAgentUnavailable {
+  readonly reason: string
+  readonly remedy?: CallAgentRemedy
+}
+
 export type CallAgentAvailability =
   | { readonly state: "ready" }
   | { readonly state: "busy" }
-  | { readonly state: "unavailable"; readonly reason: string }
+  | { readonly state: "unavailable" } & CallAgentUnavailable
 
 export interface CallAgentStatus {
   readonly provider: string
@@ -133,6 +151,10 @@ export interface PhoneStatus {
   readonly modem_name?: string
   readonly open_calls: readonly CallSnapshot[]
   readonly missed_count: number
+  /** Protocol 1077: how many deleted calls the phone remembers; a shown call list is read again when it changes. */
+  readonly deleted_calls?: number
+  /** Protocol 1081: kept texts cannot be read while the Vault is closed; an open call is read again when it changes. */
+  readonly texts_locked?: boolean
   readonly policy?: CallPolicy
   readonly call_agent?: CallAgentStatus | null
   readonly default_system_prompt?: CallDefaultSystemPrompt | null
@@ -270,6 +292,7 @@ export const callSnapshotOf: Read<CallSnapshot> = value => {
     ...given("summary", audit.summary),
     ...given("system_prompt_version", audit.system_prompt_version),
     missed,
+    ...given("text_locked", callTextLockOf(value.text_locked)),
   }
 }
 
@@ -297,16 +320,36 @@ export const callTranscriptLineOf: Read<CallTranscriptLine> = value => {
   return { seq: value.seq, speaker: value.speaker, text: value.text, at_ms: atMs, final: isFinal }
 }
 
+/** An unknown remedy leaves the reason without a page to open. */
+export const callAgentUnavailableOf: Read<CallAgentUnavailable> = value => {
+  if (!isRecord(value) || !words(value.reason) || !value.reason.trim()) return undefined
+  const { remedy } = value
+  return remedy === "wifi" || remedy === "call_agent" || remedy === "accounts"
+    ? { reason: value.reason, remedy }
+    : { reason: value.reason }
+}
+
+/** Why the person cannot hand this machine's call to the call agent now; null when they can, undefined while not known. */
+export function callHandOverUnavailable(status: PhoneStatus | null | undefined): CallAgentUnavailable | null | undefined {
+  if (!status || (status.policy === undefined && status.call_agent === undefined)) return undefined
+  if (!status.policy?.call_agent && !status.call_agent) {
+    return { reason: "Choose a call agent in Phone settings.", remedy: "call_agent" }
+  }
+  const availability = status.call_agent?.availability
+  if (availability?.state === "busy") return { reason: "Your agent is working on something else." }
+  return availability?.state === "unavailable"
+    ? { reason: availability.reason, ...given("remedy", availability.remedy) }
+    : null
+}
+
 function readCallAgentAvailability(value: unknown): CallAgentAvailability | undefined {
   if (value === "ready") return { state: "ready" }
   if (value === "busy") return { state: "busy" }
   if (isRecord(value)) {
     if (value.state === "ready") return { state: "ready" }
     if (value.state === "busy") return { state: "busy" }
-    if (value.state === "unavailable" && words(value.reason)) return { state: "unavailable", reason: value.reason }
-    if (isRecord(value.unavailable) && words(value.unavailable.reason)) {
-      return { state: "unavailable", reason: value.unavailable.reason }
-    }
+    const unavailable = callAgentUnavailableOf(value.state === "unavailable" ? value : value.unavailable)
+    if (unavailable) return { state: "unavailable", ...unavailable }
   }
   return undefined
 }
@@ -361,7 +404,7 @@ export const phoneStatusOf: Read<PhoneStatus> = value => {
   if (voiceCapable === undefined || !optional(inner.modem_name, words)) return undefined
   const openCalls = listOf(inner.open_calls ?? [], openCallOf)
   const missedCount = inner.missed_count === undefined ? 0 : whole(inner.missed_count) ? inner.missed_count : undefined
-  if (!openCalls || missedCount === undefined) return undefined
+  if (!openCalls || missedCount === undefined || !optional(inner.deleted_calls, whole)) return undefined
   const rawPolicy = isRecord(inner.policy) ? inner.policy : undefined
   const policyCallAgent = rawPolicy
     ? (rawPolicy.call_agent === null ? null : callAgentConfigOf(rawPolicy.call_agent))
@@ -395,6 +438,8 @@ export const phoneStatusOf: Read<PhoneStatus> = value => {
     ...given("modem_name", inner.modem_name),
     open_calls: openCalls,
     missed_count: missedCount,
+    ...given("deleted_calls", inner.deleted_calls),
+    ...given("texts_locked", inner.texts_locked === true ? true : undefined),
     ...given("policy", policy),
     ...(callAgent !== undefined ? { call_agent: callAgent } : {}),
     ...(defaultSystemPrompt !== undefined ? { default_system_prompt: defaultSystemPrompt } : {}),

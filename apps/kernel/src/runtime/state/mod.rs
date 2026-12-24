@@ -164,6 +164,8 @@ mod visual;
 mod visual_preview;
 pub(crate) mod voice_slices_tools;
 pub(crate) use agent_process_watch::{WatchedHandover, WatchedProcessTransfer};
+pub(crate) use call_read::CALL_TEXT_ROW;
+pub(crate) use call_room::room_keeps;
 pub(crate) use card_action_state::APPROVE_CHOICE_ID;
 #[cfg(test)]
 pub(crate) use critical_approval_passkey::critical_approval_audit_payload;
@@ -943,6 +945,11 @@ mod owner_handoff_runtime;
 pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGATION_KIND};
 mod call_agent_failure;
 mod call_agent_stall;
+mod call_read;
+mod call_room;
+mod call_text_lock;
+mod call_texts;
+pub(crate) use call_texts::is_started_for_a_guest;
 mod call_tools;
 pub(crate) mod calls_runtime;
 mod declined_workspace_trust_runtime;
@@ -1258,6 +1265,7 @@ impl KernelRuntimeState {
             .write()
             .bind_outside_events(durable_state_store.clone());
         room_terminals.bind_outside_events(durable_state_store.clone());
+        call_text_lock::connect(&durable_state_store, &config_projection);
         let workspace_live_sync_journal =
             match crate::git_observer::WorkspaceLiveSyncJournal::restore_from_durable_state(
                 &durable_state_store,
