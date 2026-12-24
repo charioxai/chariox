@@ -9944,7 +9944,8 @@ inside that place. The page paints that colour over the video (the hole) and dec
   screen, and takes every film off the screen when it locks. The film lies on the lowest layer: the lock screen, an
   incoming call, menus and every card of Chariox lie above it whatever the page does. It shows only while the Browser's
   host renews its permission (300 ms), under the rules of a direct display lease: a protected field, a navigation or a
-  scroll takes it away before the next picture.
+  scroll takes it away before the next picture. When the host
+  is only late, the last permitted picture stands still for at most 0.7 s more and nothing new is shown.
 - Kernels that can do this advertise the capability `display_film_v1`. Agents and guests cannot send the request.
 
 Focused checks: `cargo test -p chariox-kernel --lib row1363`, `cargo test -p chariox-kernel-display --features
