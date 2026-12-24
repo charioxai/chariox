@@ -64,10 +64,10 @@ test("only what the person changed is changed when the machine's list is another
 })
 
 test("ticks for an agent that is gone do not go to another agent", async () => {
-  const then = machine({ b: ["mail"] }), { session, now } = await reopened(memory(), then)
-  session.toggle("mcp:mail"); session.toggle("mcp:search")
+  const then = machine({ b: ["mail"] }, ["search", "mail", "maps"]), { session, now } = await reopened(memory(), then)
+  session.toggle("mcp:maps")
   await then.answer()
-  assert.deepEqual(now(), { phase: "ready", agentId: "b", rows: ["search", "mail"], applied: ["mcp:mail"], draft: ["mcp:mail"] })
+  assert.deepEqual(now(), { phase: "ready", agentId: "b", rows: ["search", "mail", "maps"], applied: ["mcp:mail"], draft: ["mcp:mail"] })
   session.close()
 })
 
