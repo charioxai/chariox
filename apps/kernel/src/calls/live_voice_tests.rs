@@ -2531,6 +2531,47 @@ async fn row_1845_an_unmute_before_the_new_answer_does_not_play_the_old_one() {
     assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
 }
 
+/// Coughs and street noise far apart are no words, however many they are: the service answers none of them, so the answer
+/// that waits for the unmute stays, whole (row 1845).
+#[tokio::test]
+async fn row_1845_scattered_noise_of_the_caller_never_drops_a_waiting_answer() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let (phone, call_id, conversation, _ear) =
+        talking_with_an_ear("row1845-live-gemini-noise", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let sent = line.total_bytes_written();
+    let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+    phone.mute(&call_id, true).await;
+    phone.caller_speaks();
+    pause().await;
+    voice.says("Yes, it is hot.", 300);
+    pause().await;
+    // 100 ms each with a pause between them, 600 ms in all.
+    for _ in 0..6 {
+        phone.voice.speech(5);
+        phone.voice.silence(10);
+    }
+    pause().await;
+    assert_eq!(line.total_bytes_written(), sent, "it waits");
+
+    phone.mute(&call_id, false).await;
+    until("the caller hears the answer whole", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        about(line.total_bytes_written() - sent, 300),
+        "the whole answer: {}",
+        line.total_bytes_written() - sent
+    );
+    let lines = phone.agent_lines(&call_id);
+    assert!(
+        lines.ends_with(&["Yes, it is hot.".to_owned()]),
+        "{lines:?}"
+    );
+}
+
 /// The service starts its next reply while the one before still plays, as after a look at something: the mute lets the
 /// first go on for the person and holds the second for both (row 1845).
 #[tokio::test]
