@@ -3,10 +3,13 @@
 import type { AgentRef } from "../prompt-target.js"
 import type { KernelConnectivity } from "../navigator/kernels-store.js"
 import type { RelayTokenIssuer } from "../platform/kernel-link.js"
+import { savingStopped } from "../failure/saving-stopped.js"
 
 /** Why a request to an agent did not go through: the kernel said no, the kernel cannot be reached, the sign-in or pairing behind the connection ended, the kernel is too old for this client, or the browser could not keep the copy a send is recovered from. */
 export type PromptFailureCause =
   | { readonly kind: "refused"; readonly reason: string }
+  /** Row 2135: the machine can no longer save, so it takes nothing new; its notice in the Notification center says what to do. */
+  | { readonly kind: "saving-stopped" }
   | { readonly kind: "offline" }
   | { readonly kind: "signed-out"; readonly issuer: RelayTokenIssuer }
   | { readonly kind: "needs-update" }
@@ -26,6 +29,7 @@ export interface PromptFailureText { readonly what: string; readonly todo: strin
 
 /** The cause as the kernel's connection shows it now; a connected kernel that failed a request refused it. */
 export function promptFailureCause(connectivity: KernelConnectivity | undefined, error: unknown): PromptFailureCause {
+  if (savingStopped(error)) return { kind: "saving-stopped" }
   switch (connectivity?.state) {
     case "offline": case "unknown": case "connecting": case "reconnecting": case "unreachable": return { kind: "offline" }
     case "access-expired": return { kind: "signed-out", issuer: connectivity.issuer }

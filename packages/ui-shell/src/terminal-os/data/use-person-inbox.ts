@@ -7,6 +7,7 @@ import {
   desktopAppsResource,
   personInboxResource,
   setInboxCardStateRequest,
+  savingStopped,
   type AppNotificationRule,
   type AppNotificationRuleEntry,
   type DesktopApp,
@@ -347,7 +348,12 @@ export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNo
       }
     },
     send: async (kernelId, cardIds, update) => {
-      const response = await navigator.requestKernel(kernelId, setInboxCardStateRequest(cardIds, update))
+      const response = await navigator.requestKernel(kernelId, setInboxCardStateRequest(cardIds, update)).catch((error: unknown) => {
+        // Seen is recorded by looking, not by a press: a machine that can no longer save has its own notice, and no second one follows from reading it.
+        if ("seen" in update && savingStopped(error)) return null
+        throw error
+      })
+      if (response === null && "seen" in update) return
       if (!response || typeof response !== "object" || !("PersonInbox" in response)) throw new Error("The machine did not confirm the change.")
       return (response as { PersonInbox: PersonInbox }).PersonInbox
     },
