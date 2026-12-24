@@ -216,11 +216,12 @@ impl GeminiLiveCodec {
                 .get("inputTranscription")
                 .and_then(|node| node.get("text"))
                 .and_then(Value::as_str)
+                .map(without_sound_markers)
                 .filter(|text| !text.is_empty())
             {
                 events.push(DuplexEvent::TranscriptDelta {
                     role: "user".to_owned(),
-                    text: input_text.to_owned(),
+                    text: input_text,
                 });
             }
 
@@ -308,6 +309,34 @@ impl GeminiTurnTracker {
             _ => true,
         })
     }
+}
+
+/// The caller's words without the markers Gemini writes for sounds that are no words, such as `<noise>`: nobody said them.
+fn without_sound_markers(text: &str) -> String {
+    let mut words = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        let (before, from) = rest.split_at(start);
+        words.push_str(before);
+        let marker = from[1..]
+            .find('>')
+            .map(|end| &from[1..=end])
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphabetic() || matches!(c, '_' | '-' | ' ' | '/'))
+            });
+        match marker {
+            Some(name) => rest = &from[name.len() + 2..],
+            None => {
+                words.push('<');
+                rest = &from[1..];
+            }
+        }
+    }
+    words.push_str(rest);
+    words
 }
 
 fn parse_pcm_sample_rate(mime: &str) -> Option<u32> {
