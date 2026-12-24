@@ -4383,6 +4383,7 @@ mod receipt_reconciliation {
         let receipt = query_remote_prompt_worker_receipt_with_transport(
             &runtime,
             &dispatch,
+            true,
             move |_config, target, request| async move {
                 assert!(
                     app_during_send.try_lock().is_ok(),
@@ -4418,6 +4419,7 @@ mod receipt_reconciliation {
         let completed_receipt = query_remote_prompt_worker_receipt_with_transport(
             &runtime,
             &dispatch,
+            true,
             move |_config, _target, _request| async move {
                 assert!(app.try_lock().is_ok());
                 Ok(RelayPeerResponse::LeasedPromptReceiptQueried {
@@ -4441,6 +4443,7 @@ mod receipt_reconciliation {
         let no_receipt = query_remote_prompt_worker_receipt_with_transport(
             &runtime,
             &dispatch,
+            true,
             |_config, _target, _request| async move {
                 Ok(RelayPeerResponse::LeasedPromptReceiptQueried { receipt: None })
             },

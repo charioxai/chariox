@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::transport::relay_peer::{
+    LeasedPromptReceipt, LeasedPromptReceiptPhase, LeasedPromptRejection,
+};
 
 #[test]
 fn native_refresh_pending_retries_only_the_exact_pre_admission_relay_error() {
@@ -616,17 +619,86 @@ impl NoRoomWorker {
     }
 
     async fn refuse(&self, request_id: String) {
+        self.fail(request_id, "peer_dedup_capacity_exhausted").await;
+    }
+
+    async fn fail(&self, request_id: String, code: &str) {
         crate::transport::relay_client::resolve_pending_peer_error_for_test(
             &self.runtime.owned.relay_state,
             request_id,
             CANCELLATION_GUARD_WORKER_ID.to_string(),
             chariox_relay::protocol::RelayError {
-                code: "peer_dedup_capacity_exhausted".into(),
-                message: "peer replay window is at capacity; retry shortly".into(),
-                retryable: true,
+                code: code.into(),
+                message: format!("the worker test answers {code}"),
+                retryable: code != "leased_agent_not_found",
             },
         )
         .await;
+    }
+
+    async fn answer(&self, request_id: String, response: RelayPeerResponse) {
+        let encrypted = crate::transport::relay_crypto::encrypt_payload_for_peer(
+            &self.worker.relay_private_key,
+            &self.home_public_key,
+            &serde_json::to_vec(&response).unwrap(),
+        )
+        .unwrap();
+        crate::transport::relay_client::resolve_pending_peer_response_for_test(
+            &self.runtime.owned.relay_state,
+            request_id,
+            CANCELLATION_GUARD_WORKER_ID.to_string(),
+            encrypted,
+        )
+        .await;
+    }
+
+    async fn answer_receipt(&self, request_id: String, receipt: Option<LeasedPromptReceipt>) {
+        self.answer(
+            request_id,
+            RelayPeerResponse::LeasedPromptReceiptQueried { receipt },
+        )
+        .await;
+    }
+
+    async fn accept(&self, request_id: String, prompt: String, run: &str) {
+        self.answer(
+            request_id,
+            RelayPeerResponse::LeasedPromptSubmitted {
+                provider_run_id: run.into(),
+                outcome: crate::session::PromptSubmissionOutcome::Started {
+                    prompt: PromptQueueItem::new(
+                        "worker-prompt",
+                        "worker-attachment",
+                        CANCELLATION_GUARD_LEASED_AGENT_ID,
+                        prompt,
+                        PromptStatus::Running,
+                    ),
+                },
+            },
+        )
+        .await;
+    }
+
+    /// The prompt goes out on the direct connection, which breaks before any answer.
+    async fn lose_the_submission(&mut self) -> String {
+        let (id, request) = self.request().await;
+        let (home_prompt_id, _) = submitted_prompt(request);
+        self.fail(
+            id,
+            crate::transport::relay_client::PEER_DIRECT_DISCONNECTED_CODE,
+        )
+        .await;
+        home_prompt_id
+    }
+
+    fn receipt(&self, phase: LeasedPromptReceiptPhase, run: &str) -> LeasedPromptReceipt {
+        LeasedPromptReceipt {
+            home_prompt_id: self.active_prompt().unwrap().id().to_string(),
+            worker_provider_run_id: run.into(),
+            phase,
+            target_home_prompt_id: None,
+            execution_lease_id: Some("lease-no-room".into()),
+        }
     }
 
     fn active_prompt(&self) -> Option<PromptQueueItem> {
@@ -640,6 +712,188 @@ impl NoRoomWorker {
             .owned
             .prompt_state_owner
             .active_prompt_for_agent(&session, &self.agent_id)
+    }
+}
+
+fn submitted_prompt(request: RelayPeerRequest) -> (String, String) {
+    match request {
+        RelayPeerRequest::SubmitLeasedPrompt {
+            leased_agent_id,
+            prompt,
+            git_context: Some(context),
+            ..
+        } => {
+            assert_eq!(leased_agent_id, CANCELLATION_GUARD_LEASED_AGENT_ID);
+            (context.home_prompt_id, prompt)
+        }
+        other => panic!("expected the prompt: {other:?}"),
+    }
+}
+
+fn asks_whether_it_arrived(request: &RelayPeerRequest, prompt: &str) -> bool {
+    matches!(request, RelayPeerRequest::GetLeasedPromptReceipt { leased_agent_id, home_prompt_id }
+        if leased_agent_id == CANCELLATION_GUARD_LEASED_AGENT_ID && home_prompt_id == prompt)
+}
+
+fn asks_for_the_final_word(request: &RelayPeerRequest, prompt: &str) -> bool {
+    matches!(request, RelayPeerRequest::ReconcileLeasedPromptReceipt { home_prompt_id, .. }
+        if home_prompt_id == prompt)
+}
+
+/// Row 2104: the person does not have to send a message again that never arrived. The worker is
+/// asked until it is back; on its word the same prompt goes to the same leased agent.
+#[tokio::test]
+async fn a_prompt_that_never_arrived_is_sent_again_on_the_workers_word() {
+    let mut world = NoRoomWorker::new().await;
+    let prompt_id = world.lose_the_submission().await;
+    for _ in 0..2 {
+        let (id, request) = world.request().await;
+        assert!(
+            asks_whether_it_arrived(&request, &prompt_id),
+            "without the worker's word nothing is sent again: {request:?}"
+        );
+        assert!(
+            world
+                .active_prompt()
+                .unwrap()
+                .durable_delivery_reconciliation_pending(),
+            "in doubt until the worker answers, also for a home that restarts now"
+        );
+        world.fail(id, "target_not_connected").await;
+    }
+    let (id, request) = world.request().await;
+    assert!(asks_whether_it_arrived(&request, &prompt_id), "{request:?}");
+    world.answer_receipt(id, None).await;
+
+    let (id, request) = world.request().await;
+    let (again, prompt) = submitted_prompt(request);
+    assert_eq!(
+        again, prompt_id,
+        "the worker can tell a late copy by its id"
+    );
+    assert!(prompt.contains("say hello"));
+    assert!(!world
+        .active_prompt()
+        .unwrap()
+        .durable_delivery_reconciliation_pending());
+    world.accept(id, prompt, "run-second-try").await;
+    let run = world.submission.await.unwrap().unwrap();
+    assert_eq!(run.as_deref(), Some("run-second-try"));
+    assert!(world.requests.try_recv().is_err(), "sent once more");
+}
+
+#[tokio::test]
+async fn a_prompt_that_arrived_is_not_sent_again_when_its_answer_is_lost() {
+    let mut world = NoRoomWorker::new().await;
+    let prompt_id = world.lose_the_submission().await;
+    let (id, request) = world.request().await;
+    assert!(asks_whether_it_arrived(&request, &prompt_id), "{request:?}");
+    let running = world.receipt(LeasedPromptReceiptPhase::Active, "run-first-try");
+    world.answer_receipt(id, Some(running.clone())).await;
+    let (id, request) = world.request().await;
+    assert!(asks_for_the_final_word(&request, &prompt_id), "{request:?}");
+    world.answer_receipt(id, Some(running)).await;
+    let run = world.submission.await.unwrap().unwrap();
+    assert_eq!(run.as_deref(), Some("run-first-try"));
+    assert!(world.requests.try_recv().is_err(), "never sent again");
+}
+
+#[tokio::test]
+async fn a_prompt_whose_answer_is_lost_twice_is_not_sent_a_third_time() {
+    let mut world = NoRoomWorker::new().await;
+    let prompt_id = world.lose_the_submission().await;
+    let (id, _) = world.request().await;
+    world.answer_receipt(id, None).await;
+    assert_eq!(world.lose_the_submission().await, prompt_id);
+    let (id, request) = world.request().await;
+    assert!(asks_for_the_final_word(&request, &prompt_id), "{request:?}");
+    let never = world.receipt(
+        LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::NotReceived),
+        "",
+    );
+    world.answer_receipt(id, Some(never)).await;
+    let ended = world.submission.await.unwrap();
+    assert!(
+        matches!(ended, Err(DaemonError::RemotePromptRejected { .. })),
+        "{ended:?}"
+    );
+    assert!(world.requests.try_recv().is_err());
+}
+
+/// A worker that restarted no longer holds the leased agent. Its final word fences off a late copy
+/// before the home looks for a new leased agent; here none is to be found.
+#[tokio::test]
+async fn a_worker_without_the_agent_gives_its_final_word_before_the_agent_is_renewed() {
+    let mut world = NoRoomWorker::new().await;
+    let prompt_id = world.lose_the_submission().await;
+    let (id, request) = world.request().await;
+    assert!(asks_whether_it_arrived(&request, &prompt_id), "{request:?}");
+    world.fail(id, "leased_agent_not_found").await;
+    let (id, request) = world.request().await;
+    assert!(asks_for_the_final_word(&request, &prompt_id), "{request:?}");
+    let never = world.receipt(
+        LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::NotReceived),
+        "",
+    );
+    world.answer_receipt(id, Some(never)).await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(60), &mut world.submission)
+        .await
+        .expect("the renewal ends")
+        .unwrap()
+        .expect_err("there is no worker to renew the agent on");
+    assert!(
+        !matches!(ended, DaemonError::RemotePromptRejected { .. })
+            && !remote_prompt_error_is_reconciliation_pending(&ended),
+        "the renewal's own error, not the lost submission's: {ended:?}"
+    );
+    assert!(
+        world.requests.try_recv().is_err(),
+        "the lost agent is not sent the prompt"
+    );
+}
+
+#[tokio::test]
+async fn stop_while_the_worker_is_asked_keeps_the_prompt_from_going_out_again() {
+    let mut world = NoRoomWorker::new().await;
+    let prompt_id = world.lose_the_submission().await;
+    let (id, request) = world.request().await;
+    assert!(asks_whether_it_arrived(&request, &prompt_id), "{request:?}");
+    world
+        .runtime
+        .owned
+        .begin_remote_prompt_cancellation(&world.session_id, &world.agent_id, &world.attachment_id)
+        .unwrap();
+    world
+        .runtime
+        .end_stopped_remote_prompt(&world.session_id, &world.agent_id, &prompt_id)
+        .unwrap()
+        .expect("Stop ends the turn at home");
+    world.answer_receipt(id, None).await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), &mut world.submission)
+        .await
+        .expect("a stopped prompt does not wait")
+        .unwrap();
+    assert!(
+        matches!(ended, Err(DaemonError::NoActivePrompt { .. })),
+        "{ended:?}"
+    );
+    while let Ok(envelope) = world.requests.try_recv() {
+        let RelayEnvelope::DaemonPeerRequest {
+            encrypted_request, ..
+        } = envelope
+        else {
+            continue;
+        };
+        let sent = crate::transport::relay_crypto::decrypt_payload_for_private_key(
+            &world.worker.relay_private_key,
+            &encrypted_request,
+        )
+        .unwrap();
+        let request: RelayPeerRequest = serde_json::from_slice(&sent.plaintext).unwrap();
+        assert!(
+            !matches!(request, RelayPeerRequest::SubmitLeasedPrompt { .. }),
+            "the stopped prompt was sent again"
+        );
     }
 }
 
@@ -665,31 +919,7 @@ async fn a_prompt_refused_for_lack_of_room_is_sent_again_and_arrives_once() {
     let RelayPeerRequest::SubmitLeasedPrompt { prompt, .. } = request else {
         panic!("a refused prompt must be sent again: {request:?}");
     };
-    let response = RelayPeerResponse::LeasedPromptSubmitted {
-        provider_run_id: "run-with-room".into(),
-        outcome: crate::session::PromptSubmissionOutcome::Started {
-            prompt: PromptQueueItem::new(
-                "worker-prompt",
-                "worker-attachment",
-                CANCELLATION_GUARD_LEASED_AGENT_ID,
-                prompt,
-                PromptStatus::Running,
-            ),
-        },
-    };
-    let encrypted = crate::transport::relay_crypto::encrypt_payload_for_peer(
-        &world.worker.relay_private_key,
-        &world.home_public_key,
-        &serde_json::to_vec(&response).unwrap(),
-    )
-    .unwrap();
-    crate::transport::relay_client::resolve_pending_peer_response_for_test(
-        &world.runtime.owned.relay_state,
-        id,
-        CANCELLATION_GUARD_WORKER_ID.to_string(),
-        encrypted,
-    )
-    .await;
+    world.accept(id, prompt, "run-with-room").await;
     let run = world.submission.await.unwrap().unwrap();
     assert_eq!(run.as_deref(), Some("run-with-room"));
     assert!(world.requests.try_recv().is_err(), "sent once more");
@@ -778,24 +1008,12 @@ async fn a_question_refused_for_lack_of_room_is_asked_again_in_its_time() {
     world.refuse(id).await;
     let (id, request) = world.request().await;
     assert!(matches!(request, RelayPeerRequest::Ping { .. }));
-    let encrypted = crate::transport::relay_crypto::encrypt_payload_for_peer(
-        &world.worker.relay_private_key,
-        &world.home_public_key,
-        &serde_json::to_vec(&RelayPeerResponse::Pong {
-            value: "room?".into(),
-            daemon_id: CANCELLATION_GUARD_WORKER_ID.into(),
-            relay_peer_protocol_version: None,
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    crate::transport::relay_client::resolve_pending_peer_response_for_test(
-        &world.runtime.owned.relay_state,
-        id,
-        CANCELLATION_GUARD_WORKER_ID.to_string(),
-        encrypted,
-    )
-    .await;
+    let pong = RelayPeerResponse::Pong {
+        value: "room?".into(),
+        daemon_id: CANCELLATION_GUARD_WORKER_ID.into(),
+        relay_peer_protocol_version: None,
+    };
+    world.answer(id, pong).await;
     assert!(matches!(
         asked.await.unwrap(),
         Ok(RelayPeerResponse::Pong { .. })
