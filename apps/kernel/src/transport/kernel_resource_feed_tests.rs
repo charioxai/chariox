@@ -1518,10 +1518,10 @@ mod device {
     use super::*;
     use crate::device::test_bus::PrivateBus;
     use crate::device::test_services::{
-        modem, modem_gains, modem_leaves, properties_changed, ModemTexts, ObjectsWorld,
-        UPowerWorld, DISCHARGING, DISPLAY_DEVICE, LEVEL_NONE, LOCK_NONE, MESSAGING_INTERFACE,
-        MODEM_3GPP_INTERFACE, MODEM_INTERFACE, MODEM_MANAGER, MODEM_MANAGER_PATH, MODEM_PATH,
-        REGISTERED_HOME, UPOWER_DEVICE,
+        modem, modem_gains, modem_leaves, network_without_modem, properties_changed, ModemTexts,
+        ObjectsWorld, UPowerWorld, DISCHARGING, DISPLAY_DEVICE, LEVEL_NONE, LOCK_NONE,
+        MESSAGING_INTERFACE, MODEM_3GPP_INTERFACE, MODEM_INTERFACE, MODEM_MANAGER,
+        MODEM_MANAGER_PATH, MODEM_PATH, REGISTERED_HOME, UPOWER_DEVICE,
     };
     use crate::device::{DeviceEnvironment, DeviceServices};
     use std::sync::atomic::Ordering;
@@ -1889,6 +1889,7 @@ mod device {
             bus = Some(system);
         });
         let bus = bus.unwrap();
+        let _network = network_without_modem(&bus).await;
         let modems = ObjectsWorld::default();
         let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
         // ModemManager runs and has no modem yet: the watch is refused, and still followed.

@@ -13,6 +13,7 @@ pub(crate) const UPOWER_DEVICE: &str = "org.freedesktop.UPower.Device";
 pub(crate) const DISPLAY_DEVICE: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 pub(crate) const NETWORK_MANAGER: &str = "org.freedesktop.NetworkManager";
 pub(crate) const NETWORK_MANAGER_PATH: &str = "/org/freedesktop/NetworkManager";
+const NETWORK_SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
 pub(crate) const MODEM_MANAGER: &str = "org.freedesktop.ModemManager1";
 pub(crate) const MODEM_MANAGER_PATH: &str = "/org/freedesktop/ModemManager1";
 pub(crate) const MODEM_PATH: &str = "/org/freedesktop/ModemManager1/Modem/0";
@@ -209,6 +210,45 @@ impl NetworkManager {
     #[zbus(property)]
     fn state(&self) -> u32 {
         self.0 .0.lock().unwrap().1
+    }
+}
+
+/// NetworkManager as on a phone whose modem it has not taken up: mobile data is on, and it has
+/// neither a device nor a saved connection.
+pub(crate) async fn network_without_modem(bus: &PrivateBus) -> Connection {
+    let service = bus.connect().await;
+    let server = service.object_server();
+    server
+        .at(NETWORK_MANAGER_PATH, NetworkWithoutModem)
+        .await
+        .unwrap();
+    server
+        .at(NETWORK_SETTINGS_PATH, NoSavedConnections)
+        .await
+        .unwrap();
+    service.request_name(NETWORK_MANAGER).await.unwrap();
+    service
+}
+
+struct NetworkWithoutModem;
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager")]
+impl NetworkWithoutModem {
+    #[zbus(property)]
+    fn wwan_enabled(&self) -> bool {
+        true
+    }
+    fn get_devices(&self) -> Vec<OwnedObjectPath> {
+        Vec::new()
+    }
+}
+
+struct NoSavedConnections;
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Settings")]
+impl NoSavedConnections {
+    fn list_connections(&self) -> Vec<OwnedObjectPath> {
+        Vec::new()
     }
 }
 
