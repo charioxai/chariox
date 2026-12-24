@@ -71,10 +71,12 @@ pub const PLAYBACK_MIXER: &str = "VOICE_PLAYBACK_TX Audio Mixer MultiMedia4";
 pub const PERSON_EARPIECE: &str = "SLIMBUS_0_RX Audio Mixer MultiMedia1";
 pub const PERSON_SPEAKER: &str = "QUAT_MI2S_RX Audio Mixer MultiMedia1";
 
-/// The two outputs of the call itself, and what the phone's sound profile sets besides to make the loudspeaker sound: at
-/// its quietest, until the phone's volume program gives it the call's level.
+/// The two outputs of the call itself. The chip has exactly one, and a write to either SELECTS it whatever the value,
+/// "off" too (q6voice_put_mixer; seen on the phone, row 2238): only "on" is ever written, to the wanted one.
 pub const VOICE_EARPIECE: &str = "SLIMBUS_0_RX Voice Mixer VoiceMMode1";
 pub const VOICE_SPEAKER: &str = "QUAT_MI2S_RX Voice Mixer VoiceMMode1";
+/// What the phone's sound profile sets besides to make the loudspeaker sound: at its quietest, until the phone's volume
+/// program gives it the call's level.
 pub const VOICE_SPEAKER_LEVELS: [&str; 2] = ["Speaker Volume", "Digital Volume"];
 pub const VOICE_SPEAKER_AMP: &str = "Amp DSP Switch";
 
@@ -512,11 +514,9 @@ impl DspCallBridge {
         };
         let set = |wanted: &[(&String, &str)]| {
             // Every switch is tried: a way back that stops half-way helps nobody.
-            let failed = wanted
-                .iter()
-                .filter_map(|(control, value)| self.mixer.set(control, value).err())
-                .next();
-            failed.map_or(Ok(()), Err)
+            wanted.iter().fold(Ok(()), |tried, (control, value)| {
+                tried.and(self.mixer.set(control, value))
+            })
         };
         let holds = |wanted: &[(&String, &str)]| {
             let now = self.mixer.read()?;
@@ -535,22 +535,21 @@ impl DspCallBridge {
                 .collect();
             set(&quiet)?;
             holds(&quiet)?;
-            let moved = [
-                (&names.earpiece, OFF),
+            set(&[(&names.speaker, ON), (&names.speaker_amp, ON)])?;
+            holds(&[
                 (&names.speaker, ON),
+                (&names.earpiece, OFF),
                 (&names.speaker_amp, ON),
-            ];
-            set(&moved)?;
-            holds(&moved)
+            ])
         } else {
             // Silent before its level goes back up.
-            let moved = [
-                (&names.speaker, OFF),
-                (&names.speaker_amp, OFF),
+            let amp = before[&names.speaker_amp].as_str();
+            let set_moved = set(&[(&names.earpiece, ON), (&names.speaker_amp, amp)]);
+            holds(&[
                 (&names.earpiece, ON),
-            ];
-            let set_moved = set(&moved);
-            holds(&moved)?;
+                (&names.speaker, OFF),
+                (&names.speaker_amp, amp),
+            ])?;
             let levels: Vec<_> = names
                 .speaker_levels
                 .iter()
