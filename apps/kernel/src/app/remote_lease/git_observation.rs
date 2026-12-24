@@ -66,33 +66,62 @@ impl<'a> RemoteLeaseRuntime<'a> {
         }
     }
 
-    pub(crate) fn observe_leased_git_after(
+    /// Takes what is known from before the turn. Git itself runs in `LeasedGitAfter::observe`,
+    /// without the app lock: it can hang for as long as the worktree's disk or monitor does.
+    pub(crate) fn begin_leased_git_after(
         &mut self,
         leased_agent_id: &str,
         provider_run_id: &str,
-    ) -> Result<
-        (
-            Vec<RemoteGitObservation>,
-            Option<crate::git_observer::WorkspaceLiveSyncChange>,
-        ),
-        DaemonError,
-    > {
-        let _leased_agent = self
-            .app
-            .leased_agents
-            .get(leased_agent_id)
-            .cloned()
-            .ok_or_else(|| DaemonError::LeasedAgentNotFound {
+    ) -> Result<Option<LeasedGitAfter>, DaemonError> {
+        if !self.app.leased_agents.contains_key(leased_agent_id) {
+            return Err(DaemonError::LeasedAgentNotFound {
                 leased_agent_id: leased_agent_id.to_string(),
-            })?;
-        let Some(before) = self
-            .app
-            .remote_git_turn_snapshots
+            });
+        }
+        let snapshots = self.app.remote_git_turn_snapshots.clone();
+        Ok(snapshots
             .remove_for_provider_run(provider_run_id)
-        else {
-            return Ok((Vec::new(), None));
-        };
-        let candidates = self.app.remote_git_turn_snapshots.candidates_for(&before);
+            .map(|before| LeasedGitAfter {
+                candidates: snapshots.candidates_for(&before),
+                before,
+                snapshots,
+            }))
+    }
+
+    #[cfg(test)]
+    fn observe_leased_git_after(
+        &mut self,
+        leased_agent_id: &str,
+        provider_run_id: &str,
+    ) -> Result<LeasedGitChanges, DaemonError> {
+        Ok(self
+            .begin_leased_git_after(leased_agent_id, provider_run_id)?
+            .map(LeasedGitAfter::observe)
+            .unwrap_or_default())
+    }
+}
+
+pub(crate) type LeasedGitChanges = (
+    Vec<RemoteGitObservation>,
+    Option<crate::git_observer::WorkspaceLiveSyncChange>,
+);
+
+/// A leased turn whose changes are still to be looked up. A turn whose list is not complete yet
+/// goes back to the snapshots under its own message, so a later turn's snapshot stays untouched.
+pub(crate) struct LeasedGitAfter {
+    before: crate::git_observer::GitTurnSnapshot,
+    candidates: crate::git_observer::GitAttributionCandidates,
+    snapshots: crate::git_observer::GitTurnSnapshotStore,
+}
+
+impl LeasedGitAfter {
+    pub(crate) fn observe(self) -> LeasedGitChanges {
+        let Self {
+            before,
+            candidates,
+            snapshots,
+        } = self;
+        let provider_run_id = before.provider_run_id.clone();
         let after_context = crate::git_observer::GitTurnContext {
             session_id: before.session_id.clone(),
             agent_id: before.agent_id.clone(),
@@ -124,9 +153,9 @@ impl<'a> RemoteLeaseRuntime<'a> {
             else {
                 if attempts >= retry_delays_ms.len() {
                     if before.workspace_live_sync_tracked {
-                        self.app.remote_git_turn_snapshots.insert(before);
+                        snapshots.insert(before);
                     }
-                    return Ok((Vec::new(), None));
+                    return (Vec::new(), None);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(retry_delays_ms[attempts]));
                 attempts += 1;
@@ -165,13 +194,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     "after_status_fingerprint": after.status_fingerprint.as_str(),
                 }),
             );
-            self.app.remote_git_turn_snapshots.insert(before);
-            return Ok((Vec::new(), None));
+            snapshots.insert(before);
+            return (Vec::new(), None);
         }
-        Ok((
+        (
             crate::git_observer::observations_after_turn(before, after, candidates),
             tracked_change,
-        ))
+        )
     }
 }
 

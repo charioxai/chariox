@@ -1448,14 +1448,24 @@ impl KernelRuntimeState {
     > {
         let leased_agent_id = leased_agent_id.to_string();
         let provider_run_id = provider_run_id.to_string();
-        self.with_app_side_effect(move |app| {
-            let mut runtime = RemoteLeaseRuntime::new(app);
-            if require_authorization {
-                runtime.consume_leased_agent_authorization(&leased_agent_id)?;
-            }
-            runtime.observe_leased_git_after(&leased_agent_id, &provider_run_id)
-        })
-        .await
+        let turn = self
+            .with_app_side_effect(move |app| {
+                let mut runtime = RemoteLeaseRuntime::new(app);
+                if require_authorization {
+                    runtime.consume_leased_agent_authorization(&leased_agent_id)?;
+                }
+                runtime.begin_leased_git_after(&leased_agent_id, &provider_run_id)
+            })
+            .await?;
+        let Some(turn) = turn else {
+            return Ok(Default::default());
+        };
+        tokio::task::spawn_blocking(move || turn.observe())
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "observe leased git after a turn",
+                message: error.to_string(),
+            })
     }
 
     pub(crate) async fn cancel_relay_leased_prompt(
