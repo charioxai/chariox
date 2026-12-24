@@ -7,6 +7,7 @@ import { userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
+import { requireUnlocked, takeLock } from "./lock.mjs"
 import { recoverUpgrade, upgradeRelease } from "./upgrade.mjs"
 
 const FORMAT = "chariox.machine-install.v1"
@@ -19,12 +20,6 @@ export function validateRequest(r) {
   if (!/^[a-z][a-z0-9-]{0,47}$/.test(r.installId ?? "")) fail("install ID must be 1-48 lowercase letters, digits or hyphens")
   if (!Number.isInteger(r.port) || r.port < 1024 || r.port > 65534 || [43117, 43118, 43119, 43120].includes(r.port)) fail("choose a distinct unprivileged loopback port, other than the ordinary 43118 default")
   if (!/^sha256:[a-f0-9]{64}$/.test(r.releaseDigest ?? "")) fail("a pinned signed release digest is required")
-}
-function installLockDiagnostic(lock) {
-  return `another install operation owns this install ID: ${lock}; wait for it to finish. If interrupted, first confirm no installer for this install ID is running, then remove only this empty lock directory and retry the same Setup command.`
-}
-function installLocked(lock) {
-  throw Object.assign(new Error(installLockDiagnostic(lock)), { exitCode: 75 })
 }
 async function metadata(path) {
   return lstat(path).catch(e => e.code === "ENOENT" ? null : Promise.reject(e))
@@ -183,7 +178,7 @@ async function pendingRemoval(root, marker, serviceManager) {
 // MP-08 / MP-11: absence is a read-only target fact, never inferred from a connection failure.
 async function inspectMachine(r, home, stage, serviceManager) {
   const parent = await existingTree(home, ".local/share/chariox/machines")
-  if (parent && await metadata(join(parent, `.${r.installId}.lock`))) installLocked(join(parent, `.${r.installId}.lock`))
+  if (parent) await requireUnlocked(join(parent, `.${r.installId}.lock`))
   const unitDir = await existingTree(home, ".config/systemd/user")
   const root = parent ? join(parent, r.installId) : null
   const service = `chariox-machine-${r.installId}.service`, unit = unitDir ? join(unitDir, service) : null
@@ -254,10 +249,7 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
     if (binding.format !== FORMAT || binding.installId !== r.installId || binding.port !== r.port || binding.service !== service) fail("kernel state belongs to another installation")
   }
   const lock = join(installParent, `.${r.installId}.lock`)
-  await mkdir(lock, { mode: 0o700 }).catch(error => {
-    if (error.code !== "EEXIST") throw error
-    installLocked(lock)
-  })
+  await takeLock(lock)
   let scratch
   try {
     const info = await serviceManager(["show", service, "--property=LoadState", "--property=FragmentPath", "--property=DropInPaths"], true)

@@ -290,15 +290,14 @@ test("MP-11 a missing unit without proven removal intent cannot be adopted", asy
   assert.ok((await readFile(join(h.root, "install.json"))).length)
 })
 
-test("MP-07 / MP-11 occupied install lock reports its path and guarded recovery without changing ownership", async t => {
+test("MP-07 / MP-11 an unmarked lock made just now is refused with its path and stays as it is", async t => {
   const h = await harness(t)
   const lock = join(h.home, ".local/share/chariox/machines/.byom-test.lock")
   await mkdir(lock, {recursive: true, mode: 0o700})
   await assert.rejects(runMachine(h.request, h.options), error => {
     assert.match(error.message, /another install operation owns this install ID/)
     assert.ok(error.message.includes(lock), "diagnostic identifies the exact lock")
-    assert.match(error.message, /no installer.*running/i)
-    assert.match(error.message, /empty lock directory.*retry/i)
+    assert.doesNotMatch(error.message, /remove/, "nobody is asked to delete a folder")
     return true
   })
   assert.deepEqual(await readdir(lock), [])

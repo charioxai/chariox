@@ -96,12 +96,20 @@ export async function deviceEnroll(binary, input, env, openBrowser, notice) {
     }
   })
   const timer = setTimeout(() => { failure = new Error("device enrollment timed out"); stop() }, 660_000)
+  // The person may stop here, or lose the connection. End the wait, so that Setup puts everything back in order.
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"]
+  const stopped = () => { failure = new Error("Setup was stopped before this machine was approved. Start it again at any time."); stop() }
+  for (const signal of signals) process.once(signal, stopped)
   try {
-    await new Promise((yes, no) => { child.once("error", () => no(new Error("kernel could not start enrollment"))); child.once("close", code => code === 0 ? yes() : no(new Error("kernel enrollment refused"))) })
+    await new Promise((yes, no) => { child.once("error", () => no(new Error("kernel could not start enrollment"))); child.once("close", code => code === 0 ? yes() : no(failure ?? new Error("kernel enrollment refused"))) })
     await pending
     if (failure || !identity || buffer.trim()) throw failure ?? new Error("kernel enrollment incomplete")
     return identity
-  } finally { clearTimeout(timer); if (child.exitCode === null && child.signalCode === null) stop() }
+  } finally {
+    clearTimeout(timer)
+    for (const signal of signals) process.off(signal, stopped)
+    if (child.exitCode === null && child.signalCode === null) stop()
+  }
 }
 function kernelHome(home, id) { return `${home}/.chariox/dev/machines/${id}` }
 function kernelEnv(home, id, port) {
