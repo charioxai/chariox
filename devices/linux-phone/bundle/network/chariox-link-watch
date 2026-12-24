@@ -44,7 +44,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Optional, Protocol, Sequence
 
 POLL_SECS = float(os.environ.get("CHARIOX_LINK_POLL_SECS", "4"))
@@ -87,6 +87,21 @@ LEFT_BY_DRIVER_RE = re.compile(r"driver doesn't support chan-switch with channel
 # new entry in its list, as after a channel change.
 MOVED_RE = re.compile(r"disconnect from AP \S+ for new (?:auth|assoc) to")
 LOST_RE = re.compile(r"disconnect(?:ing)?$|\blost$|(?:deauthenticated|disassociated) from")
+# The phone's own kernel ended the connection after a damaged beacon (no key was checked; row 2240).
+SELF_DISCONNECT_RE = re.compile(r"AP (?:\S+ )?appears to change mode .* disconnect")
+KERNEL_AP_RE = re.compile(
+    r"(?:associating to AP|associate with|authenticate with|RX (?:Re)?[Aa]ssocResp from) ([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})"
+)
+SELF_DISCONNECT_WINDOW_SECS = 15.0
+# First retry soon (within ~5 s), then growing pauses, never giving up on a saved key that has worked before.
+SAVED_WIFI_RETRY_SECS = (2.0, 5.0, 10.0, 20.0, 40.0, 60.0, 120.0)
+# After this many failed handshakes without a kernel self-disconnect, the router's key may have changed:
+# mark it so the person can be asked, and keep retrying quietly on a slower cadence.
+NON_SELF_FAILURES_TO_ASK = 3
+SAVED_WIFI_QUIET_RETRY_SECS = (60.0, 120.0)
+SCREEN_POLL_SECS = 2.0
+BACKLIGHT_DIR = os.environ.get("CHARIOX_BACKLIGHT_DIR", "/sys/class/backlight")
+SCREEN_STATE_FILE = os.environ.get("CHARIOX_SCREEN_STATE_FILE", "")
 # The note that a step has Wi-Fi switched off; systemd names the folder (StateDirectory=).
 STEP_FILE = os.path.join(os.environ.get("STATE_DIRECTORY", "/var/lib/chariox-link-watch"), "wifi-off.json")
 BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
@@ -103,6 +118,16 @@ HEALTH_FILE = os.environ.get("CHARIOX_LINK_HEALTH_FILE", "/run/chariox/link-heal
 COMMAND_TIMEOUT_SECS = 30
 BSSID_RE = re.compile(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}")
 MODEM_UNAVAILABLE_TOKENS = ("not available", "no suitable device", "wwan is disabled", "wwan", "disabled")
+
+
+@dataclass(frozen=True)
+class SavedWifi:
+    """One saved Wi-Fi connection profile reported by NetworkManager."""
+
+    name: str
+    autoconnect: bool
+    active: bool
+    last_used: int = 0
 
 
 @dataclass(frozen=True)
@@ -124,6 +149,8 @@ class Observation:
     preferred_5ghz_bssid: Optional[str] = None
     wifi_radio_on: Optional[bool] = None
     wwan_radio_on: Optional[bool] = None
+    wifi_device_autoconnect: Optional[bool] = None
+    wifi_profiles: tuple[SavedWifi, ...] = ()
 
     @property
     def airplane_mode(self) -> bool:
@@ -174,6 +201,12 @@ class System(Protocol):
     def wifi_device_path(self, device: str) -> Optional[str]: ...
     def leave_out(self, device: str, bssid: Optional[str]) -> bool: ...
     def left_on_purpose(self) -> bool: ...
+    def recent_self_disconnect(self) -> tuple[bool, Optional[str]]: ...
+    def active_wifi_connection(self, device: str) -> Optional[str]: ...
+    def wifi_device_autoconnect(self, device: str) -> Optional[bool]: ...
+    def wifi_radios(self) -> tuple[Optional[bool], Optional[bool]]: ...
+    def call_active_now(self) -> bool: ...
+    def screen_on(self) -> Optional[bool]: ...
     def sleep(self, seconds: float) -> None: ...
     def now(self) -> float: ...
 
@@ -330,13 +363,16 @@ def parse_observation(
             wifi_connection = fields[3] or None
             break
     mobile_profile, data_on, active = None, False, False
+    wifi_profiles: list[SavedWifi] = []
     for line in connections.splitlines():
         fields = split_terse(line)
         if len(fields) >= 4 and fields[1] == "gsm":
             mobile_profile = fields[0]
             data_on = fields[2] == "yes"
             active = fields[3] == "yes"
-            break
+        elif len(fields) >= 4 and fields[1] in ("802-11-wireless", "wifi"):
+            last_used = int(fields[4]) if len(fields) >= 5 and fields[4].isdigit() else 0
+            wifi_profiles.append(SavedWifi(fields[0], fields[2] == "yes", fields[3] == "yes", last_used))
     freq_mhz, signal, preferred_5ghz = parse_wifi_scan(wifi_scan) if associated and wifi_scan else (None, None, None)
     wifi_radio_on, wwan_radio_on = parse_radio(radios) if radios else (None, None)
     return Observation(
@@ -355,13 +391,26 @@ def parse_observation(
         preferred_5ghz_bssid=preferred_5ghz,
         wifi_radio_on=wifi_radio_on,
         wwan_radio_on=wwan_radio_on,
+        wifi_profiles=tuple(wifi_profiles),
     )
 
 
 DEVICE_PATH = r"^(/org/freedesktop/NetworkManager/Devices/\d+): "
 ACTIVE_AP_RE = re.compile(DEVICE_PATH + r".*'ActiveAccessPoint': <objectpath '([^']*)'>")
-DEVICE_STATE_RE = re.compile(DEVICE_PATH + r"\S+\.Device\.StateChanged \(\D*(?:32 )?(\d+),")
+DEVICE_STATE_RE = re.compile(
+    DEVICE_PATH + r"\S+\.Device\.StateChanged \(\D*(?:32 )?(\d+),\s*(?:uint32 )?(\d+),\s*(?:uint32 )?(\d+)"
+)
+AP_ADDED_RE = re.compile(DEVICE_PATH + r"\S+\.Device\.Wireless\.AccessPointAdded\b")
+DEVICE_DISCONNECTED = 30
+DEVICE_PREPARE = 40
+DEVICE_CONFIG = 50
+DEVICE_NEED_AUTH = 60
 DEVICE_ACTIVATED = 100
+DEVICE_DEACTIVATING = 110
+DEVICE_FAILED = 120
+REASON_NO_SECRETS = 7
+REASON_SUPPLICANT_DISCONNECT = 8
+REASON_USER_REQUESTED = 39
 
 
 class AccessPointGuard:
@@ -381,6 +430,8 @@ class AccessPointGuard:
         self.active_path: Optional[str] = None
         self.losses: dict[str, list[float]] = {}
         self.left_out: Optional[str] = None
+        self.left_out_ssid: Optional[str] = None
+        self.holding_for_retry: Optional[str] = None
         self.until = 0.0
         self.alone_since: Optional[float] = None
         self.clean = False  # the Wi-Fi program has confirmed that it leaves nothing out
@@ -391,8 +442,14 @@ class AccessPointGuard:
         state = DEVICE_STATE_RE.match(line)
         if state:
             if state.group(1) == self.device_path:
-                self.activated = int(state.group(2)) == DEVICE_ACTIVATED
-                if not self.activated and self.left_out:
+                new_state = int(state.group(2))
+                reason = int(state.group(4))
+                self.activated = new_state == DEVICE_ACTIVATED
+                if self.activated:
+                    self.holding_for_retry = None
+                elif self.left_out and (
+                    reason == REASON_USER_REQUESTED or self.holding_for_retry is None
+                ):
                     self._allow("the Wi-Fi was changed, switched off or restarted")
             return False
         active = ACTIVE_AP_RE.match(line)
@@ -413,6 +470,64 @@ class AccessPointGuard:
             return False
         return bool(lost) and self._count_loss(lost)
 
+    def _has_other_ap(self, seen: Sequence[AccessPoint], bssid: str, ssid: Optional[str]) -> bool:
+        return any(
+            ap.bssid != bssid and (not ssid or ap.ssid == ssid)
+            for ap in seen
+        )
+
+    def exclude_now(self, connection: str, bssid: str) -> bool:
+        """Immediately leave out a BSSID that caused a kernel self-disconnect, only while another AP of the same SSID is in range."""
+        if not self.device:
+            return False
+        target = bssid.upper()
+        seen = self.system.access_points()
+        bad = next((ap for ap in seen if ap.bssid == target), None)
+        ssid = bad.ssid if bad is not None else None
+        if bad is None or not ssid or not self._has_other_ap(seen, target, ssid):
+            logging.info("link-watch: access point had a self-disconnect, but no other one of the network is in range; not leaving it out")
+            return False
+        now = self.system.now()
+        self.clean = False
+        if not self.system.leave_out(self.device, target):
+            logging.warning("link-watch: access point had a self-disconnect but could not be left out")
+            return False
+        self.left_out = target
+        self.left_out_ssid = ssid
+        self.connection = connection
+        self.holding_for_retry = connection
+        self.until = now + LEAVE_OUT_SECS
+        self.alone_since = None
+        self.unconfirmed = None
+        logging.info(
+            "link-watch: access point left out for %.0f min after a kernel self-disconnect; trying another one of the network first",
+            LEAVE_OUT_SECS / 60,
+        )
+        return True
+
+    def ensure_for_retry(self, connection: str) -> None:
+        """Before a saved-Wi-Fi retry, confirm the exclusion still helps (time left and another AP still visible)."""
+        if self.left_out is None or self.holding_for_retry != connection:
+            return
+        now = self.system.now()
+        if now >= self.until:
+            self._allow("the time is over")
+            return
+        near = self.system.access_points()
+        if not self._has_other_ap(near, self.left_out, self.left_out_ssid):
+            self._allow("no other one can be used")
+            return
+        if self.device:
+            # wpa_supplicant goes through interface_disabled -> inactive after no-secrets; re-send before connecting.
+            self.system.leave_out(self.device, self.left_out)
+
+    def release_retry(self, why: str) -> None:
+        """End any exclusion held for a saved-Wi-Fi retry when the retry is cancelled."""
+        if self.holding_for_retry is not None:
+            self.holding_for_retry = None
+            if self.left_out:
+                self._allow(why)
+
     def _count_loss(self, path: str) -> bool:
         seen = self.system.access_points()
         lost = next((ap for ap in seen if ap.path == path), None)
@@ -424,13 +539,15 @@ class AccessPointGuard:
         # Told while the phone is not on it, so this never ends a working connection.
         if len(times) < LOSSES_TO_LEAVE_OUT or lost.in_use or not self.device:
             return False
-        if not any(ap.ssid == lost.ssid and ap.bssid != lost.bssid for ap in seen):
+        if not self._has_other_ap(seen, lost.bssid, lost.ssid):
             return False
         self.clean = False
         if not self.system.leave_out(self.device, lost.bssid):
             logging.warning("link-watch: an access point dropped the phone %d times but could not be left out", len(times))
             return True  # without an answer it may be left out all the same: the next look undoes it
-        self.left_out, self.until, self.alone_since, self.unconfirmed = lost.bssid, now + LEAVE_OUT_SECS, now, None
+        self.left_out, self.left_out_ssid, self.until, self.alone_since, self.unconfirmed = (
+            lost.bssid, lost.ssid, now + LEAVE_OUT_SECS, now, None
+        )
         logging.info(
             "link-watch: access point left out for %.0f min after %d lost connections in %.0f s; another one of the network is used",
             LEAVE_OUT_SECS / 60, len(times), now - times[0],
@@ -454,7 +571,24 @@ class AccessPointGuard:
         now = self.system.now()
         if now >= self.until:
             self._allow("the time is over")
-        elif not seen.wifi_associated or seen.wifi_connection != self.connection:
+            return
+        if self.holding_for_retry is not None:
+            if seen.wifi_associated and seen.wifi_connection == self.holding_for_retry:
+                self.holding_for_retry = None
+                self.connection = seen.wifi_connection
+            elif (
+                seen.airplane_mode
+                or seen.wifi_radio_on is False
+                or (seen.wifi_connection is not None and seen.wifi_connection != self.holding_for_retry)
+            ):
+                self._allow("the Wi-Fi was changed, switched off or restarted")
+                return
+            else:
+                near = self.system.access_points()
+                if not self._has_other_ap(near, self.left_out, self.left_out_ssid):
+                    self._allow("no other one can be used")
+                return
+        if not seen.wifi_associated or seen.wifi_connection != self.connection:
             self._allow("the Wi-Fi was changed, switched off or restarted")
         else:
             near = self.system.access_points()
@@ -463,7 +597,7 @@ class AccessPointGuard:
                 return
             if self.alone_since is None:
                 self.alone_since = now
-            if now - self.alone_since >= ALONE_SECS or not any(ap.bssid != self.left_out for ap in near):
+            if now - self.alone_since >= ALONE_SECS or not self._has_other_ap(near, self.left_out, self.left_out_ssid):
                 self._allow("no other one can be used")
 
     def wait_secs(self, wait: float) -> float:
@@ -487,7 +621,9 @@ class AccessPointGuard:
             self._lift()
 
     def _allow(self, why: str) -> None:
-        self.left_out, self.alone_since, self.clean, self.unconfirmed = None, None, False, why
+        self.left_out, self.left_out_ssid, self.holding_for_retry, self.alone_since, self.clean, self.unconfirmed = (
+            None, None, None, None, False, why
+        )
         self.losses.clear()
         self._lift()
         if not self.clean:
@@ -500,10 +636,267 @@ class AccessPointGuard:
             self.unconfirmed = None
 
 
+class SavedWifiRetry:
+    """Recovers a saved Wi-Fi connection after NetworkManager blocks it on no-secrets (row 2240).
+
+    NetworkManager 1.52 treats a local disconnect during 4-way handshake (such as mac80211 disconnecting on a
+    corrupt beacon missing VHT) as a wrong PSK, enters need-auth -> failed (no-secrets), and blocks autoconnect
+    indefinitely. This retries the saved profile with growing pauses without touching saved settings or keys,
+    trying another AP of the same network first on a kernel self-disconnect, while always deferring to user
+    choices (radio off, airplane mode, manual disconnect, autoconnect off, or choosing another network).
+    """
+
+    def __init__(self, system: System) -> None:
+        self.system = system
+        self.connection: Optional[str] = None
+        self.ssid: Optional[str] = None
+        self.attempt = 0
+        self.next_try_at: Optional[float] = None
+        self.non_self_failures = 0
+        self.ask_user = False
+        self.last_connected_conn: Optional[str] = None
+        self._saw_need_auth_conn: Optional[str] = None
+        self._saw_need_auth_was_activated = False
+        self._pending_failure: Optional[tuple[str, bool, bool, Optional[str]]] = None
+        self._ap_added = False
+        self._known_bssids: set[str] = set()
+        self._last_screen_on: Optional[bool] = None
+        self._last_call_active = False
+
+    @property
+    def active(self) -> bool:
+        return self.connection is not None
+
+    @property
+    def needs_fresh_checks(self) -> bool:
+        return self.connection is not None or self._pending_failure is not None
+
+    def event(self, line: str, guard: AccessPointGuard) -> bool:
+        """Inspect a NetworkManager D-Bus signal; return True if tick() should run right away."""
+        state = DEVICE_STATE_RE.match(line)
+        if state:
+            dev_path = state.group(1)
+            if guard.device_path and dev_path != guard.device_path:
+                return False
+            new_state, old_state, reason = int(state.group(2)), int(state.group(3)), int(state.group(4))
+            if reason == REASON_USER_REQUESTED:
+                self._saw_need_auth_conn = None
+                self._saw_need_auth_was_activated = False
+                self._pending_failure = None
+                self.cancel("Wi-Fi was disconnected by hand", guard)
+                return False
+            if new_state == DEVICE_NEED_AUTH and reason == REASON_SUPPLICANT_DISCONNECT:
+                conn = (
+                    guard.connection
+                    or self.connection
+                    or self.last_connected_conn
+                    or (self.system.active_wifi_connection(guard.device) if guard.device else None)
+                )
+                self._saw_need_auth_conn = conn
+                self._saw_need_auth_was_activated = old_state == DEVICE_ACTIVATED
+                return False
+            if new_state == DEVICE_FAILED and reason == REASON_NO_SECRETS:
+                conn = (
+                    self._saw_need_auth_conn
+                    or self.connection
+                    or guard.connection
+                    or self.last_connected_conn
+                    or (self.system.active_wifi_connection(guard.device) if guard.device else None)
+                )
+                was_activated = self._saw_need_auth_was_activated or old_state == DEVICE_ACTIVATED
+                self._saw_need_auth_conn = None
+                self._saw_need_auth_was_activated = False
+                if not conn:
+                    return False
+                self_disc, bad_bssid = self.system.recent_self_disconnect()
+                self._pending_failure = (conn, was_activated, self_disc, bad_bssid)
+                return True
+            return False
+        added = AP_ADDED_RE.match(line)
+        if added and self.connection is not None and (not guard.device_path or added.group(1) == guard.device_path):
+            self._ap_added = True
+            return True
+        return False
+
+    def screen_woke(self) -> Optional[bool]:
+        """In-process screen-on check: None when polling is not needed, False while screen stays off, True when it turned on."""
+        if self.connection is None or self._last_screen_on is not False:
+            return None
+        return self.system.screen_on() is True
+
+    def check(self, seen: Observation, guard: AccessPointGuard) -> None:
+        now = self.system.now()
+        # 1. Connected or connecting to a network.
+        if seen.wifi_associated and seen.wifi_connection:
+            self.last_connected_conn = seen.wifi_connection
+            self._pending_failure = None
+            if self.connection is not None:
+                if seen.wifi_connection == self.connection:
+                    logging.info("link-watch: saved Wi-Fi connected again after %d attempt(s)", self.attempt)
+                    self._clear()
+                else:
+                    self.cancel("another network was chosen", guard)
+            return
+        if seen.wifi_connecting and seen.wifi_connection:
+            if self.connection is not None and seen.wifi_connection != self.connection:
+                self.cancel("another network was chosen", guard)
+                self._pending_failure = None
+                return
+
+        # 2. User choices always win: radio off, airplane mode, or manual device disconnect.
+        if seen.airplane_mode:
+            self._pending_failure = None
+            self.cancel("airplane mode is on", guard)
+            return
+        if seen.wifi_radio_on is False and not self.system.step_open:
+            self._pending_failure = None
+            self.cancel("Wi-Fi was switched off", guard)
+            return
+        if seen.wifi_device_autoconnect is False:
+            self._pending_failure = None
+            self.cancel("Wi-Fi was disconnected by hand", guard)
+            return
+
+        # 3. Handle a newly observed no-secrets failure.
+        if self._pending_failure is not None:
+            conn, was_activated, self_disc, bad_bssid = self._pending_failure
+            self._pending_failure = None
+            self._handle_failure(seen, guard, conn, was_activated, self_disc, bad_bssid, now)
+
+        if self.connection is None:
+            return
+
+        # 4. Re-check profile still exists and still has autoconnect enabled.
+        profile = next((p for p in seen.wifi_profiles if p.name == self.connection), None)
+        if seen.wifi_profiles and (profile is None or not profile.autoconnect):
+            self.cancel("autoconnect is off", guard)
+            return
+
+        # 5. Immediate restart triggers: call ended, screen turned on, or a new/returning AP appeared.
+        restarted_why: Optional[str] = None
+        if self._last_call_active and not seen.call_active:
+            restarted_why = "call ended"
+        cur_screen = self.system.screen_on()
+        if self._last_screen_on is False and cur_screen is True:
+            restarted_why = restarted_why or "screen turned on"
+        self._last_screen_on = cur_screen
+        self._last_call_active = seen.call_active
+        if self._ap_added:
+            self._ap_added = False
+            near = self.system.access_points()
+            relevant = [ap.bssid for ap in near if not self.ssid or ap.ssid == self.ssid]
+            new_bssids = set(relevant) - self._known_bssids
+            self._known_bssids = set(relevant)
+            if new_bssids:
+                restarted_why = restarted_why or "access point appeared in scan"
+        if restarted_why is not None:
+            self.attempt = 0
+            self.next_try_at = now
+            logging.info("link-watch: %s; retrying saved Wi-Fi now", restarted_why)
+
+        # 6. Execute a due retry when not already connecting.
+        if seen.wifi_connecting or self.next_try_at is None or now < self.next_try_at:
+            return
+        guard.ensure_for_retry(self.connection)
+        self.attempt += 1
+        schedule = SAVED_WIFI_QUIET_RETRY_SECS if self.ask_user else SAVED_WIFI_RETRY_SECS
+        self.next_try_at = now + schedule[min(self.attempt, len(schedule) - 1)]
+        target = replace(seen, wifi_connection=self.connection)
+        ok, detail = self.system.step("wifi_up", target)
+        logging.info(
+            "link-watch: step=wifi_up result=%s%s",
+            "ok" if ok else "failed",
+            f" ({detail})" if detail else "",
+        )
+
+    def _handle_failure(
+        self,
+        seen: Observation,
+        guard: AccessPointGuard,
+        conn: str,
+        was_activated: bool,
+        self_disc: bool,
+        bad_bssid: Optional[str],
+        now: float,
+    ) -> None:
+        profile = next((p for p in seen.wifi_profiles if p.name == conn), None)
+        if profile is None or not profile.autoconnect:
+            logging.info("link-watch: Wi-Fi failed with no-secrets but autoconnect is off; leaving it alone")
+            return
+        worked_before = profile.last_used > 0 or was_activated or self.connection == conn
+        if not worked_before and not self_disc:
+            logging.info(
+                "link-watch: Wi-Fi key has never worked and the kernel did not disconnect by itself; leaving it for the person"
+            )
+            return
+        if self.connection != conn:
+            self.connection = conn
+            self.attempt = 0
+            self.non_self_failures = 0
+            self.ask_user = False
+            self.ssid = None
+        excluded = False
+        if self_disc and bad_bssid:
+            excluded = guard.exclude_now(conn, bad_bssid)
+            if guard.left_out_ssid:
+                self.ssid = guard.left_out_ssid
+        near = self.system.access_points()
+        if self.ssid is None and bad_bssid:
+            match = next((ap for ap in near if ap.bssid == bad_bssid.upper()), None)
+            if match and match.ssid:
+                self.ssid = match.ssid
+        self._known_bssids = {ap.bssid for ap in near if not self.ssid or ap.ssid == self.ssid}
+        self._last_screen_on = self.system.screen_on()
+        self._last_call_active = seen.call_active
+        if self_disc:
+            delay = SAVED_WIFI_RETRY_SECS[min(self.attempt, len(SAVED_WIFI_RETRY_SECS) - 1)]
+            logging.info(
+                "link-watch: saved Wi-Fi dropped by kernel self-disconnect (no-secrets); retrying in %.0f s%s",
+                delay,
+                " (other access point first)" if excluded else "",
+            )
+        else:
+            self.non_self_failures += 1
+            if self.non_self_failures >= NON_SELF_FAILURES_TO_ASK and not self.ask_user:
+                self.ask_user = True
+                logging.info(
+                    "link-watch: saved Wi-Fi failed %d handshakes without a kernel self-disconnect; the key may have changed (asking the person, continuing quiet retries)",
+                    self.non_self_failures,
+                )
+            schedule = SAVED_WIFI_QUIET_RETRY_SECS if self.ask_user else SAVED_WIFI_RETRY_SECS
+            delay = schedule[min(self.attempt, len(schedule) - 1)]
+            logging.info("link-watch: saved Wi-Fi blocked by no-secrets; retrying in %.0f s", delay)
+        self.next_try_at = now + delay
+
+    def cancel(self, why: str, guard: AccessPointGuard) -> None:
+        was_active = self.connection is not None
+        self._clear()
+        guard.release_retry(why)
+        if was_active:
+            logging.info("link-watch: stopping automatic Wi-Fi retries (%s)", why)
+
+    def _clear(self) -> None:
+        self.connection = None
+        self.ssid = None
+        self.attempt = 0
+        self.next_try_at = None
+        self.non_self_failures = 0
+        self.ask_user = False
+        self._ap_added = False
+        self._known_bssids.clear()
+
+    def wait_secs(self, wait: float) -> float:
+        if self.connection is None or self.next_try_at is None:
+            return wait
+        remaining = max(0.5, self.next_try_at - self.system.now())
+        return min(wait, remaining)
+
+
 class Watcher:
     def __init__(self, system: System) -> None:
         self.system = system
         self.guard = AccessPointGuard(system)
+        self.retry = SavedWifiRetry(system)
         self.bad_polls = 0
         self.degraded_since: Optional[float] = None
         self.cooldown_until = 0.0
@@ -518,10 +911,42 @@ class Watcher:
         self.roam_cooldown_until = 0.0
         self.prefer_5ghz_polls = 0
 
+    def on_event(self, line: str) -> bool:
+        """Route one NetworkManager D-Bus signal to both guards; True wakes the loop immediately."""
+        woke_guard = self.guard.event(line)
+        woke_retry = self.retry.event(line, self.guard)
+        return woke_guard or woke_retry
+
+    def _enrich_for_retry(self, seen: Observation) -> Observation:
+        """While recovering a saved Wi-Fi, read radios, device autoconnect, and call state even if mobile data is online."""
+        if not self.retry.needs_fresh_checks:
+            return seen
+        wifi_on, wwan_on = seen.wifi_radio_on, seen.wwan_radio_on
+        if wifi_on is None or wwan_on is None:
+            r_wifi, r_wwan = self.system.wifi_radios()
+            if wifi_on is None:
+                wifi_on = r_wifi
+            if wwan_on is None:
+                wwan_on = r_wwan
+        dev_auto = seen.wifi_device_autoconnect
+        if dev_auto is None and seen.wifi_device:
+            dev_auto = self.system.wifi_device_autoconnect(seen.wifi_device)
+        call_active = seen.call_active
+        if not call_active and seen.online:
+            call_active = self.system.call_active_now()
+        return replace(
+            seen,
+            wifi_radio_on=wifi_on,
+            wwan_radio_on=wwan_on,
+            wifi_device_autoconnect=dev_auto,
+            call_active=call_active,
+        )
+
     def tick(self) -> Observation:
         self.system.finish_step()
-        seen = self.system.observe()
+        seen = self._enrich_for_retry(self.system.observe())
         self.guard.check(seen)
+        self.retry.check(seen, self.guard)
         bad = seen.wifi_hung or not seen.online
         if not bad:
             if self.degraded_since is not None:
@@ -755,11 +1180,12 @@ class Watcher:
                 "wifi_radio": self._radio_word(seen.wifi_radio_on),
                 "wwan_radio": self._radio_word(seen.wwan_radio_on),
                 "airplane_mode": seen.airplane_mode,
+                "wifi_auth_ask": self.retry.ask_user,
             }
         )
 
     def next_wait_secs(self, seen: Observation) -> float:
-        wait = self.guard.wait_secs(self._next_poll_secs(seen))
+        wait = self.retry.wait_secs(self.guard.wait_secs(self._next_poll_secs(seen)))
         return min(wait, POLL_SECS) if self.system.step_open else wait
 
     def _next_poll_secs(self, seen: Observation) -> float:
@@ -880,6 +1306,7 @@ class NetworkEventMonitor:
         self._unavailable = False
         self._retry_at = 0.0
         self.on_line: Callable[[str], bool] = lambda line: False
+        self.wake_check: Callable[[], Optional[bool]] = lambda: None
 
     @staticmethod
     def _default_spawn() -> Optional[subprocess.Popen]:
@@ -949,14 +1376,22 @@ class NetworkEventMonitor:
                     return False
                 continue
             assert self._reader is not None
+            woke_now = self.wake_check()
+            if woke_now is True:
+                return True
+            select_timeout = min(remaining, SCREEN_POLL_SECS) if woke_now is False else remaining
             try:
-                readable, _, _ = select.select([self._reader.fd], [], [], remaining)
+                readable, _, _ = select.select([self._reader.fd], [], [], select_timeout)
             except (OSError, ValueError):
                 self._reset_proc()
                 self._retry_at = self._clock() + MONITOR_RETRY_SECS
                 return True
             if not readable:
-                return False
+                if self.wake_check() is True:
+                    return True
+                if self._clock() >= deadline:
+                    return False
+                continue
             lines, eof = self._reader.read_lines()
             # Every line goes to on_line, in order.
             if any([self.on_line(line) or is_nm_link_event(line) for line in lines]):
@@ -1039,6 +1474,11 @@ class NmSystem:
         self._note_read = False
         self._on_again_at = 0.0
         self.kernel_log = KernelLog()
+        self._pending_by_driver = False
+        self._pending_moved = False
+        self._last_kernel_bssid: Optional[str] = None
+        self._last_self_disconnect_at: Optional[float] = None
+        self._last_self_disconnect_bssid: Optional[str] = None
 
     def _run(self, *argv: str, check: bool = False, timeout: int = COMMAND_TIMEOUT_SECS) -> subprocess.CompletedProcess:
         try:
@@ -1117,7 +1557,7 @@ class NmSystem:
 
     def observe(self) -> Observation:
         devices = self._run("nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status").stdout
-        connections = self._run("nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT,ACTIVE", "connection", "show").stdout
+        connections = self._run("nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT,ACTIVE,TIMESTAMP", "connection", "show").stdout
         wifi = parse_observation("unknown", devices, None, connections)
         wifi_check = None
         wifi_scan = ""
@@ -1172,17 +1612,87 @@ class NmSystem:
         # Without wpa_cli nothing can ever have been left out.
         return wpa_ok(done) or (bssid is None and done.returncode == 127)
 
+    def _poll_kernel_log(self) -> None:
+        now = self.now()
+        for line in self.kernel_log.new_lines():
+            ap_match = KERNEL_AP_RE.search(line)
+            if ap_match:
+                self._last_kernel_bssid = ap_match.group(1).upper()
+            if SELF_DISCONNECT_RE.search(line):
+                self._last_self_disconnect_at = now
+                self._last_self_disconnect_bssid = self._last_kernel_bssid
+                self._pending_moved = False
+            elif LEFT_BY_DRIVER_RE.search(line):
+                self._pending_by_driver = True
+            elif MOVED_RE.search(line):
+                self._pending_moved = True
+            elif LOST_RE.search(line):
+                self._pending_moved = False  # an older move does not hide a loss
+
     def left_on_purpose(self) -> bool:
         """Whether the phone or its Wi-Fi driver ended the connection itself since this was last asked."""
-        by_driver = moved = False
-        for line in self.kernel_log.new_lines():
-            if LEFT_BY_DRIVER_RE.search(line):
-                by_driver = True
-            elif MOVED_RE.search(line):
-                moved = True
-            elif LOST_RE.search(line):
-                moved = False  # an older move does not hide a loss
-        return by_driver or moved
+        self._poll_kernel_log()
+        said = self._pending_by_driver or self._pending_moved
+        self._pending_by_driver = self._pending_moved = False
+        return said
+
+    def recent_self_disconnect(self) -> tuple[bool, Optional[str]]:
+        """Whether mac80211 recently disconnected by itself (corrupt beacon / mode change) and which BSSID."""
+        self._poll_kernel_log()
+        if (
+            self._last_self_disconnect_at is not None
+            and self.now() - self._last_self_disconnect_at <= SELF_DISCONNECT_WINDOW_SECS
+        ):
+            return True, self._last_self_disconnect_bssid or self._last_kernel_bssid
+        return False, self._last_kernel_bssid
+
+    def active_wifi_connection(self, device: str) -> Optional[str]:
+        name = self._run("nmcli", "-t", "-g", "GENERAL.CONNECTION", "device", "show", device, timeout=PROBE_TIMEOUT_SECS).stdout.strip()
+        return name if name and name != "--" else None
+
+    def wifi_device_autoconnect(self, device: str) -> Optional[bool]:
+        raw = self._run("nmcli", "-t", "-g", "GENERAL.AUTOCONNECT", "device", "show", device, timeout=PROBE_TIMEOUT_SECS).stdout.strip().lower()
+        if raw == "yes":
+            return True
+        if raw == "no":
+            return False
+        return None
+
+    def wifi_radios(self) -> tuple[Optional[bool], Optional[bool]]:
+        return self._radios()
+
+    def call_active_now(self) -> bool:
+        return any(state in ACTIVE_CALL_STATES or state == UNREADABLE_CALL for state in self.call_states())
+
+    def screen_on(self) -> Optional[bool]:
+        """In-process screen-on check (backlight or kiosk screen state file); None when no screen exists."""
+        if SCREEN_STATE_FILE:
+            try:
+                with open(SCREEN_STATE_FILE, encoding="utf-8") as file:
+                    data = json.load(file)
+                if "screen_blanked" in data:
+                    return not bool(data["screen_blanked"])
+            except (OSError, ValueError, TypeError):
+                pass
+        try:
+            entries = sorted(os.listdir(BACKLIGHT_DIR))
+        except OSError:
+            return None
+        for entry in entries:
+            base = os.path.join(BACKLIGHT_DIR, entry)
+            try:
+                with open(os.path.join(base, "bl_power"), encoding="utf-8") as file:
+                    power = int(file.read().strip())
+                if power != 0:
+                    return False
+                try:
+                    with open(os.path.join(base, "actual_brightness"), encoding="utf-8") as file:
+                        return int(file.read().strip()) > 0
+                except (OSError, ValueError):
+                    return True
+            except (OSError, ValueError):
+                continue
+        return None
 
     def _wpa_cli(self, device: str, *command: str) -> subprocess.CompletedProcess:
         # The answer comes back through a socket of wpa_cli's own. This service has a private /tmp, where the Wi-Fi
@@ -1340,6 +1850,8 @@ class NmSystem:
         elif name == "mobile_reconnect":
             self._run("nmcli", "connection", "down", "id", observation.mobile_profile or "")
             done = self._run("nmcli", "--wait", "0", "connection", "up", "id", observation.mobile_profile or "")
+        elif name == "wifi_up" and connection:
+            done = self._run("nmcli", "--wait", "0", "connection", "up", "id", connection)
         elif name == "reconnect" and device:
             self._run("nmcli", "device", "disconnect", device)
             done = self._run("nmcli", "--wait", "6", "connection", "up", "id", connection) if connection else self._run(
@@ -1386,7 +1898,8 @@ def main(
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     watcher = Watcher(make_system())
     monitor = make_monitor()
-    monitor.on_line = watcher.guard.event
+    monitor.on_line = watcher.on_event
+    monitor.wake_check = watcher.retry.screen_woke
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     logging.info(
         "link-watch: event-driven D-Bus watch (idle fallback %.0f s, wifi %.0f s, degraded %.0f s)",

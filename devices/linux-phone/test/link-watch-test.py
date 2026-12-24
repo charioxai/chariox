@@ -55,10 +55,37 @@ class FakeSystem:
         self.obeys = True
         self.step_open = False
         self.on_purpose = False  # the phone or its Wi-Fi driver leaves the access point itself
+        self.self_disconnect = False
+        self.self_disconnect_bssid = None
+        self.active_conn = None
+        self.dev_autoconnect = True
+        self.radios = (True, True)
+        self.in_call = False
+        self.screen = True
 
     def left_on_purpose(self):
         said, self.on_purpose = self.on_purpose, False
         return said
+
+    def recent_self_disconnect(self):
+        said, bssid = self.self_disconnect, self.self_disconnect_bssid
+        self.self_disconnect = False
+        return said, bssid
+
+    def active_wifi_connection(self, device):
+        return self.active_conn
+
+    def wifi_device_autoconnect(self, device):
+        return self.dev_autoconnect
+
+    def wifi_radios(self):
+        return self.radios
+
+    def call_active_now(self):
+        return self.in_call
+
+    def screen_on(self):
+        return self.screen
 
     def finish_step(self, last=False):
         pass
@@ -1909,6 +1936,341 @@ exit 0
         lines = log_file.read_text().splitlines()
         self.assertIn("mmcli -m any -e", lines)
         self.assertGreaterEqual(lines.count("nmcli --wait 0 connection up id Mobile data"), 3)
+
+
+class SavedWifiRetryTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        mod.HEALTH_FILE = os.path.join(self.dir.name, "run", "link-health.json")
+        self.saved_home = mod.SavedWifi("Home", True, False, 1798100000)
+        self.ap5 = mod.AccessPoint(AP + "5", "Home", WEAK, False)
+        self.ap24 = mod.AccessPoint(AP + "2", "Home", BETTER, False)
+
+    def health(self):
+        return json.loads(pathlib.Path(mod.HEALTH_FILE).read_text())
+
+    def _obs(self, *, associated=False, conn=None, connecting=False, online=True, radio_on=True, wwan_on=True,
+             call_active=False, dev_auto=True, profiles=None):
+        return Obs(
+            "full" if online else "none",
+            "wlan0",
+            conn,
+            associated,
+            "full" if associated else None,
+            "Mobile data",
+            True,
+            online and not associated,
+            call_active=call_active,
+            wifi_connecting=connecting,
+            wifi_radio_on=radio_on,
+            wwan_radio_on=wwan_on,
+            wifi_device_autoconnect=dev_auto,
+            wifi_profiles=tuple(profiles if profiles is not None else [self.saved_home]),
+        )
+
+    def _trigger_no_secrets(self, watcher, system, *, old_state=mod.DEVICE_ACTIVATED, self_disc=True, bssid=WEAK):
+        system.self_disconnect = self_disc
+        system.self_disconnect_bssid = bssid
+        watcher.on_event(state_line(mod.DEVICE_NEED_AUTH, old_state, mod.REASON_SUPPLICANT_DISCONNECT))
+        woke = watcher.on_event(state_line(mod.DEVICE_FAILED, mod.DEVICE_NEED_AUTH, mod.REASON_NO_SECRETS))
+        self.assertTrue(woke)
+
+    def test_kernel_self_disconnect_excludes_bad_ap_and_retries_soon_even_on_call_with_mobile_online(self):
+        connected = self._obs(associated=True, conn="Home", call_active=True)
+        disc = self._obs(associated=False, conn=None, online=True, call_active=True)
+        system = FakeSystem([connected, disc, disc, connected])
+        system.near = [self.ap5, self.ap24]
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO) as logs:
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, self_disc=True, bssid=WEAK)
+            watcher.tick()
+            self.assertEqual(watcher.guard.left_out, WEAK)
+            self.assertIn(WEAK, system.told)
+            self.assertLessEqual(watcher.next_wait_secs(disc), 5.0)
+            system.clock += mod.SAVED_WIFI_RETRY_SECS[0]
+            watcher.tick()
+            self.assertEqual(system.steps, ["wifi_up"])
+            self.assertEqual(watcher.guard.left_out, WEAK)
+            watcher.tick()
+        self.assertFalse(watcher.retry.active)
+        self.assertEqual(watcher.guard.left_out, WEAK)
+        self.assertIsNone(watcher.guard.holding_for_retry)
+        text = "\n".join(logs.output)
+        self.assertNotIn("Home", text)
+        self.assertNotIn(WEAK.lower(), text.lower())
+        self.assertFalse(self.health()["wifi_auth_ask"])
+
+    def test_single_ap_is_never_excluded_but_still_retried_with_growing_pauses(self):
+        connected = self._obs(associated=True, conn="Home")
+        disc = self._obs(associated=False, conn=None)
+        system = FakeSystem([connected] + [disc] * 20)
+        system.near = [self.ap5]
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, self_disc=True, bssid=WEAK)
+            watcher.tick()
+            self.assertIsNone(watcher.guard.left_out)
+            self.assertEqual(system.told, [None])
+            waits = []
+            for _ in range(4):
+                w = watcher.next_wait_secs(disc)
+                waits.append(w)
+                system.clock += w
+                watcher.tick()
+        self.assertEqual(system.steps, ["wifi_up"] * 4)
+        self.assertEqual(waits, list(mod.SAVED_WIFI_RETRY_SECS[:4]))
+        self.assertTrue(watcher.retry.active)
+
+    def test_exclusion_ends_when_time_is_over_or_other_half_is_gone(self):
+        connected = self._obs(associated=True, conn="Home")
+        disc = self._obs(associated=False, conn=None)
+        system = FakeSystem([connected, disc, disc])
+        system.near = [self.ap5, self.ap24]
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, self_disc=True, bssid=WEAK)
+            watcher.tick()
+            self.assertEqual(watcher.guard.left_out, WEAK)
+            system.near = [self.ap5]
+            watcher.tick()
+            self.assertIsNone(watcher.guard.left_out)
+            self.assertIsNone(system.told[-1])
+
+        system2 = FakeSystem([connected, disc, disc])
+        system2.near = [self.ap5, self.ap24]
+        watcher2 = mod.Watcher(system2)
+        with self.assertLogs(level=logging.INFO):
+            watcher2.tick()
+            self._trigger_no_secrets(watcher2, system2, self_disc=True, bssid=WEAK)
+            watcher2.tick()
+            self.assertEqual(watcher2.guard.left_out, WEAK)
+            system2.clock += mod.LEAVE_OUT_SECS + 1
+            watcher2.tick()
+            self.assertIsNone(watcher2.guard.left_out)
+
+    def test_never_worked_wrong_key_is_not_retried_so_person_is_asked(self):
+        never_used = mod.SavedWifi("Cafe", True, False, 0)
+        disc = self._obs(associated=False, conn=None, profiles=[never_used])
+        system = FakeSystem([disc] * 5)
+        system.active_conn = "Cafe"
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, old_state=mod.DEVICE_CONFIG, self_disc=False, bssid=WEAK)
+            watcher.tick()
+            system.clock += 30
+            watcher.tick()
+        self.assertFalse(watcher.retry.active)
+        self.assertEqual(system.steps, [])
+
+    def test_changed_router_key_asks_after_three_non_self_failures_and_keeps_quiet_retries(self):
+        connected = self._obs(associated=True, conn="Home")
+        disc = self._obs(associated=False, conn=None)
+        system = FakeSystem([connected] + [disc] * 10)
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, self_disc=False, bssid=WEAK)
+            watcher.tick()
+            self.assertFalse(watcher.retry.ask_user)
+            self.assertFalse(self.health()["wifi_auth_ask"])
+            self._trigger_no_secrets(watcher, system, old_state=mod.DEVICE_CONFIG, self_disc=False, bssid=WEAK)
+            watcher.tick()
+            self.assertFalse(watcher.retry.ask_user)
+            self._trigger_no_secrets(watcher, system, old_state=mod.DEVICE_CONFIG, self_disc=False, bssid=WEAK)
+            watcher.tick()
+            self.assertTrue(watcher.retry.ask_user)
+            self.assertTrue(self.health()["wifi_auth_ask"])
+            self.assertGreaterEqual(watcher.next_wait_secs(disc), mod.SAVED_WIFI_QUIET_RETRY_SECS[0])
+            system.clock += mod.SAVED_WIFI_QUIET_RETRY_SECS[0]
+            watcher.tick()
+            self.assertEqual(system.steps, ["wifi_up"])
+
+    def test_ap_added_screen_on_and_call_end_restart_retries_immediately(self):
+        connected = self._obs(associated=True, conn="Home", call_active=True)
+        disc_call = self._obs(associated=False, conn=None, call_active=True)
+        disc_done = self._obs(associated=False, conn=None, call_active=False)
+
+        system = FakeSystem([connected, disc_call, disc_done])
+        watcher = mod.Watcher(system)
+        with self.assertLogs(level=logging.INFO):
+            watcher.tick()
+            self._trigger_no_secrets(watcher, system, self_disc=True, bssid=WEAK)
+            watcher.tick()
+            watcher.retry.attempt = 5
+            watcher.retry.next_try_at = system.clock + 120.0
+            watcher.tick()
+        self.assertEqual(system.steps, ["wifi_up"])
+
+        system2 = FakeSystem([connected, disc_done, disc_done])
+        system2.screen = False
+        watcher2 = mod.Watcher(system2)
+        with self.assertLogs(level=logging.INFO):
+            watcher2.tick()
+            self._trigger_no_secrets(watcher2, system2, self_disc=True, bssid=WEAK)
+            watcher2.tick()
+            watcher2.retry.attempt = 5
+            watcher2.retry.next_try_at = system2.clock + 120.0
+            self.assertFalse(watcher2.retry.screen_woke())
+            system2.screen = True
+            self.assertTrue(watcher2.retry.screen_woke())
+            watcher2.tick()
+        self.assertEqual(system2.steps, ["wifi_up"])
+
+        system3 = FakeSystem([connected, disc_done, disc_done])
+        system3.near = [self.ap5]
+        watcher3 = mod.Watcher(system3)
+        with self.assertLogs(level=logging.INFO):
+            watcher3.tick()
+            self._trigger_no_secrets(watcher3, system3, self_disc=True, bssid=WEAK)
+            watcher3.tick()
+            watcher3.retry.attempt = 5
+            watcher3.retry.next_try_at = system3.clock + 120.0
+            system3.near = [self.ap5, self.ap24]
+            woke = watcher3.on_event(
+                f"{WIFI}: org.freedesktop.NetworkManager.Device.Wireless.AccessPointAdded (objectpath '{AP}2',)"
+            )
+            self.assertTrue(woke)
+            watcher3.tick()
+        self.assertEqual(system3.steps, ["wifi_up"])
+
+    def test_user_choices_always_win_and_hold_across_watcher_restart(self):
+        connected = self._obs(associated=True, conn="Home")
+        disc = self._obs(associated=False, conn=None)
+
+        s = FakeSystem([connected, disc, disc])
+        s.near = [self.ap5, self.ap24]
+        w = mod.Watcher(s)
+        with self.assertLogs(level=logging.INFO):
+            w.tick()
+            self._trigger_no_secrets(w, s, self_disc=True, bssid=WEAK)
+            w.tick()
+            self.assertTrue(w.retry.active)
+            w.on_event(state_line(mod.DEVICE_DISCONNECTED, mod.DEVICE_ACTIVATED, mod.REASON_USER_REQUESTED))
+            s.clock += 10
+            w.tick()
+        self.assertFalse(w.retry.active)
+        self.assertIsNone(w.guard.left_out)
+        self.assertEqual(s.steps, [])
+
+        s = FakeSystem([connected, disc, self._obs(associated=False, conn=None, dev_auto=False)])
+        w = mod.Watcher(s)
+        with self.assertLogs(level=logging.INFO):
+            w.tick()
+            self._trigger_no_secrets(w, s, self_disc=True, bssid=WEAK)
+            w.tick()
+            s.clock += 10
+            w.tick()
+        self.assertFalse(w.retry.active)
+        self.assertEqual(s.steps, [])
+
+        s = FakeSystem([connected, disc, self._obs(associated=False, conn=None, radio_on=False, wwan_on=True)])
+        w = mod.Watcher(s)
+        with self.assertLogs(level=logging.INFO):
+            w.tick()
+            self._trigger_no_secrets(w, s, self_disc=True, bssid=WEAK)
+            w.tick()
+            s.clock += 10
+            w.tick()
+        self.assertFalse(w.retry.active)
+        self.assertEqual(s.steps, [])
+
+        s = FakeSystem([connected, disc, self._obs(associated=False, conn=None, radio_on=False, wwan_on=False)])
+        w = mod.Watcher(s)
+        with self.assertLogs(level=logging.INFO):
+            w.tick()
+            self._trigger_no_secrets(w, s, self_disc=True, bssid=WEAK)
+            w.tick()
+            s.clock += 10
+            w.tick()
+        self.assertFalse(w.retry.active)
+        self.assertEqual(s.steps, [])
+
+        no_auto = mod.SavedWifi("Home", False, False, 1798100000)
+        s = FakeSystem([connected, self._obs(associated=False, conn=None, profiles=[no_auto])])
+        w = mod.Watcher(s)
+        with self.assertLogs(level=logging.INFO):
+            w.tick()
+            self._trigger_no_secrets(w, s, self_disc=True, bssid=WEAK)
+            w.tick()
+            s.clock += 10
+            w.tick()
+        self.assertFalse(w.retry.active)
+        self.assertEqual(s.steps, [])
+
+        s = FakeSystem([connected, disc, self._obs(associated=False, conn="Work", connecting=True)])
+        w = mod.Watcher(s)
+        with self.assertLogs(level=logging.INFO):
+            w.tick()
+            self._trigger_no_secrets(w, s, self_disc=True, bssid=WEAK)
+            w.tick()
+            s.clock += 10
+            w.tick()
+        self.assertFalse(w.retry.active)
+        self.assertEqual(s.steps, [])
+
+        s_reboot = FakeSystem([disc, disc, disc])
+        w_reboot = mod.Watcher(s_reboot)
+        with self.assertLogs(level=logging.INFO):
+            logging.info("start")
+            for _ in range(3):
+                w_reboot.tick()
+                s_reboot.clock += 10
+        self.assertEqual(s_reboot.steps, [])
+        self.assertFalse(w_reboot.retry.active)
+
+    def test_kernel_log_recognises_corrupt_beacon_mode_change_and_bssid(self):
+        ours, kernel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        ours.setblocking(False)
+        self.addCleanup(kernel.close)
+        self.addCleanup(ours.close)
+        system = mod.NmSystem()
+        system.kernel_log.fd = ours.fileno()
+        for num, line in enumerate((
+            f"wlan0: associating to AP {WEAK.lower()} with corrupt beacon",
+            "wlan0: VHT information is missing, disabling VHT",
+            "wlan0: AP appears to change mode (expected VHT, found HT), disconnect",
+        )):
+            kernel.send(f"6,{num},1000,-;{line}\n".encode())
+        self_disc, bssid = system.recent_self_disconnect()
+        self.assertTrue(self_disc)
+        self.assertEqual(bssid, WEAK)
+
+    def test_kernel_log_vht_missing_alone_is_not_a_self_disconnect(self):
+        ours, kernel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        ours.setblocking(False)
+        self.addCleanup(kernel.close)
+        self.addCleanup(ours.close)
+        system = mod.NmSystem()
+        system.kernel_log.fd = ours.fileno()
+        for num, line in enumerate((
+            f"wlan0: associating to AP {WEAK.lower()} with corrupt beacon",
+            "wlan0: VHT information is missing, disabling VHT",
+        )):
+            kernel.send(f"6,{num},1000,-;{line}\n".encode())
+        self_disc, bssid = system.recent_self_disconnect()
+        self.assertFalse(self_disc)
+        self.assertEqual(bssid, WEAK)
+
+    def test_screen_on_reads_backlight_and_kiosk_state_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bl = pathlib.Path(tmp) / "panel0"
+            bl.mkdir()
+            (bl / "bl_power").write_text("4\n")
+            (bl / "actual_brightness").write_text("0\n")
+            old_bl, old_sf = mod.BACKLIGHT_DIR, mod.SCREEN_STATE_FILE
+            mod.BACKLIGHT_DIR, mod.SCREEN_STATE_FILE = tmp, ""
+            self.addCleanup(setattr, mod, "BACKLIGHT_DIR", old_bl)
+            self.addCleanup(setattr, mod, "SCREEN_STATE_FILE", old_sf)
+            nm = mod.NmSystem()
+            self.assertFalse(nm.screen_on())
+            (bl / "bl_power").write_text("0\n")
+            (bl / "actual_brightness").write_text("120\n")
+            self.assertTrue(nm.screen_on())
 
 
 if __name__ == "__main__":
