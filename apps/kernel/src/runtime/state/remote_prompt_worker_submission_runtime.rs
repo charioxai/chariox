@@ -73,7 +73,11 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
         &dispatch.prompt_id,
         "submission_account_resolution_started",
     );
-    remote_prompt_account_if_needed(state, dispatch).await?;
+    // Until the worker has named the current format, only the question for it may be sent there.
+    let mut account_waits_for_format = !remote_worker_format_current(state, dispatch)?;
+    if !account_waits_for_format {
+        remote_prompt_account_if_needed(state, dispatch).await?;
+    }
     #[cfg(test)]
     super::remote_prompt_dispatch_execution_runtime::record_remote_prompt_dispatch_test_stage(
         &dispatch.prompt_id,
@@ -95,6 +99,10 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
         );
         let outcome = match state.confirm_remote_worker_format(&dispatch.agent_id).await {
             Ok(()) => {
+                if account_waits_for_format && remote_worker_format_current(state, dispatch)? {
+                    account_waits_for_format = false;
+                    remote_prompt_account_if_needed(state, dispatch).await?;
+                }
                 state
                     .submit_remote_prompt_attempt_with_outcome(
                         dispatch,
@@ -626,6 +634,16 @@ pub(super) fn remote_prompt_error_is_account_missing(error: &DaemonError) -> boo
             if matches!(*operation, "read relay peer response" | "read temporary relay peer response")
                 && code == crate::transport::relay_peer::REMOTE_PROVIDER_ACCOUNT_MISSING_CODE
     )
+}
+
+fn remote_worker_format_current(
+    state: &KernelRuntimeState,
+    dispatch: &crate::app::KernelRemotePromptDispatch,
+) -> Result<bool, DaemonError> {
+    let agent = state.owned.agent_store.get_agent(&dispatch.agent_id)?;
+    Ok(agent
+        .remote_execution()
+        .is_none_or(|binding| binding.relay_peer_protocol_compatible()))
 }
 
 /// Row 577: a cold launch needs the worker to hold its own tracked copy of the account;

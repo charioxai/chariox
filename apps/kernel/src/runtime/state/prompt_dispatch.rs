@@ -2287,7 +2287,6 @@ fn remote_steer_binding_identity_matches(
         && current.leased_agent_id == expected.leased_agent_id
         && current.relay_url == expected.relay_url
         && current.relay_token == expected.relay_token
-        && current.relay_peer_protocol_version == expected.relay_peer_protocol_version
 }
 
 async fn send_remote_queued_prompt_steer(

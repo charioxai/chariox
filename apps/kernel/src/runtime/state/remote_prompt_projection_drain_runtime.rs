@@ -901,6 +901,8 @@ fn remote_projection_delivery_key(binding: &crate::agent::RemoteAgentBinding) ->
     format!("{}:{}", binding.worker_kernel_id, binding.leased_agent_id)
 }
 
+/// The lease is the identity. The connection format is not part of it: an updated worker names a
+/// new one on the same lease, and a renewed lease always has new ids.
 pub(super) fn same_remote_prompt_worker_binding(
     current: &crate::agent::RemoteAgentBinding,
     expected: &crate::agent::RemoteAgentBinding,
@@ -911,7 +913,6 @@ pub(super) fn same_remote_prompt_worker_binding(
         && current.leased_agent_id == expected.leased_agent_id
         && current.relay_url == expected.relay_url
         && current.relay_token == expected.relay_token
-        && current.relay_peer_protocol_version == expected.relay_peer_protocol_version
 }
 
 pub(super) fn completed_receipt_projection_matches(

@@ -35,7 +35,6 @@ pub(super) fn dispatch_workflow_prompt(
 ) -> Result<Option<crate::app::KernelRemotePromptDispatch>, DaemonError> {
     let target_agent = app.agents().get_agent(target_agent_id)?;
     if let Some(remote_execution) = target_agent.remote_execution().cloned() {
-        app.ensure_remote_agent_binding_protocol(&remote_execution)?;
         let session = app.sessions().get_session(session_id)?;
         let workspace_live_sync_mode =
             crate::provider::provider_workspace_live_sync_mode_for_session(

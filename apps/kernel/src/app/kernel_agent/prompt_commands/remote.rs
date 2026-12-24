@@ -512,15 +512,12 @@ impl<'a> KernelAgentService<'a> {
             return Ok(Some(active));
         }
         let agent = self.app.agents().get_agent(agent_id)?;
-        let remote_execution =
-            agent
-                .remote_execution()
-                .ok_or_else(|| DaemonError::LocalTransport {
-                    operation: "advance remote queued prompt",
-                    message: format!("agent `{agent_id}` lost its remote binding"),
-                })?;
-        self.app
-            .ensure_remote_agent_binding_protocol(remote_execution)?;
+        if agent.remote_execution().is_none() {
+            return Err(DaemonError::LocalTransport {
+                operation: "advance remote queued prompt",
+                message: format!("agent `{agent_id}` lost its remote binding"),
+            });
+        }
         let workflow_context = crate::app::RemoteWorkflowTurnContextResolver::new(self.app)
             .remote_workflow_turn_context_for_prompt(session_id, agent_id, &peeked)?;
         let (_session, next_candidate) =
@@ -599,7 +596,6 @@ impl<'a> KernelAgentService<'a> {
                     operation: "admit remote queued prompt",
                     message: format!("agent `{agent_id}` lost its remote binding"),
                 })?;
-        self.app.ensure_remote_agent_binding_protocol(&remote)?;
         let (_, Some(active)) =
             self.activate_next_queued_prompt_for_mirror(session_id, agent_id, Some(&candidate))?
         else {

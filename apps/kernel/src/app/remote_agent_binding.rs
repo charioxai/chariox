@@ -528,24 +528,6 @@ impl DaemonApp {
         }
         config
     }
-
-    pub(crate) fn ensure_remote_agent_binding_protocol(
-        &self,
-        remote_execution: &RemoteAgentBinding,
-    ) -> Result<(), DaemonError> {
-        if remote_execution.relay_peer_protocol_compatible() {
-            return Ok(());
-        }
-        Err(DaemonError::LocalTransport {
-            operation: "dispatch remote agent prompt",
-            message: format!(
-                "remote worker `{}` has an incompatible or legacy relay peer protocol {:?}; rebind the remote agent before dispatch (current protocol {})",
-                remote_execution.worker_kernel_id,
-                remote_execution.relay_peer_protocol_version,
-                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
-            ),
-        })
-    }
 }
 
 /// The worker's profile for the account: the home's stable id when the worker made its copy, or the worker's own id when it already held a login from this account (a transfer installed it). Never an alias.
