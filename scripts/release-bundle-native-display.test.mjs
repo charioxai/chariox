@@ -87,15 +87,26 @@ test('the release build refuses a worker that does not report its identity', () 
   assert.match(workflow, /unsigned\/bin\/chariox-app-node-worker identity --node "\$\(which node\)"/);
 });
 
-// Both workers print their identity as camelCase JSON (serde camelCase), which the kernel parses;
-// every worker check must grep that field name, not a snake_case spelling the worker never prints.
+// Each worker check must grep the exact field name its identity struct prints:
+// AotRuntimeIdentity (WASM worker) uses serde camelCase ("workerBuild"), while
+// NodeRuntimeIdentity (Node worker) uses snake_case ("worker_build").
 test('both worker identity checks look for the field the worker prints', () => {
-  for (const worker of ['chariox-app-wasm-worker', 'chariox-app-node-worker']) {
+  const nodeConfig = readFileSync(
+    new URL('../packages/app-runtime/src/worker_process/node_config.rs', import.meta.url),
+    'utf8',
+  );
+  const nodeIdentityBlock = nodeConfig.match(/#\[derive[\s\S]*?pub struct NodeRuntimeIdentity \{[\s\S]*?\}/)?.[0] ?? '';
+  assert.doesNotMatch(nodeIdentityBlock, /rename_all\s*=\s*"camelCase"/);
+  assert.match(nodeIdentityBlock, /pub worker_build: String/);
+
+  for (const [worker, field] of [
+    ['chariox-app-wasm-worker', 'workerBuild'],
+    ['chariox-app-node-worker', 'worker_build'],
+  ]) {
     const checks = workflow.split('\n').filter((line) => line.includes(worker) && line.includes(' identity') && line.includes('| grep'));
     assert.equal(checks.length, 2, `${worker}: one check after the build and one after macOS signing`);
-    for (const line of checks) assert.match(line, /grep -q "\\"workerBuild\\""/, line);
+    for (const line of checks) assert.match(line, new RegExp(`grep -q "\\\\"${field}\\\\""`), line);
   }
-  assert.doesNotMatch(workflow, /worker_build/);
 });
 
 test('the macOS release job starts the signed workers under the hardened runtime', () => {

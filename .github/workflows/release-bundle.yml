@@ -148,7 +148,7 @@ jobs:
       - name: Check the WASM App worker starts
         run: unsigned/bin/chariox-app-wasm-worker identity | grep -q "\"workerBuild\""
       - name: Check the Node App worker starts
-        run: unsigned/bin/chariox-app-node-worker identity --node "$(which node)" | grep -q "\"workerBuild\""
+        run: unsigned/bin/chariox-app-node-worker identity --node "$(which node)" | grep -q "\"worker_build\""
       - name: Check Linux kernel startup without display libraries
         if: startsWith(matrix.platform, 'linux-')
         run: |
@@ -511,7 +511,7 @@ jobs:
           # The kernel's WASM App worker must still start under the hardened runtime with only allow-jit.
           "$RUNNER_TEMP/signed/bin/chariox-app-wasm-worker" identity | grep -q "\"workerBuild\""
           # The kernel's Node App worker must also start under the hardened runtime.
-          "$RUNNER_TEMP/signed/bin/chariox-app-node-worker" identity --node "$(which node)" | grep -q "\"workerBuild\""
+          "$RUNNER_TEMP/signed/bin/chariox-app-node-worker" identity --node "$(which node)" | grep -q "\"worker_build\""
           # MP-07 / MP-11: exercise Setup's JavaScriptCore after signing too.
           test "$("$RUNNER_TEMP/signed/bin/chariox-setup" --version)" = "Chariox Setup $VERSION"
       - name: Pack and sign built-in Mail
