@@ -1,0 +1,147 @@
+name: Linux x64 program trial
+
+# One trial run of the linux-x64 release build with pinned libyuv 1883 (af6ac82) through every check, without signing.
+# Starts only on a push to l22lic/x64-program-trial, uses no environment and no secret, and publishes nothing. Never merged.
+on:
+  push:
+    branches:
+      - l22lic/x64-program-trial
+
+permissions:
+  contents: read
+
+concurrency:
+  group: x64-program-trial
+  cancel-in-progress: true
+
+env:
+  BUN_VERSION: '1.4.2'
+  NODE_VERSION: '24.20.0'
+  PNPM_VERSION: '9.15.0'
+  RUST_TOOLCHAIN: '1.99.1'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            # The oldest supported runner sets the glibc floor (2.35).
+            runner: ubuntu-22.04
+            glibc_floor: "2.35"
+            # The Room browser's resize and native capture run through this kernel ELF's native display worker.
+            kernel_features: --features chariox-kernel/native-display
+            minimal_image: ubuntu:22.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120 # 90 in release-bundle.yml; the trial shows total minutes through all checks
+    env:
+      VERSION: 0.1.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Start measuring
+        run: |
+          nohup bash -c 'while :; do
+            memory="$(free -m | awk "/^Mem:/{print \$7}") $(free -m | awk "/^Swap:/{print \$3}")"
+            echo "$(date -u +%T) $(df -m / | tail -n 1 | awk "{print \$4}") $memory"; sleep 10; done' > "$RUNNER_TEMP/samples.txt" 2>&1 &
+          echo $! > "$RUNNER_TEMP/samples.pid"
+      - name: Install native display build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libwebp-dev nasm pkg-config xz-utils
+      - name: Build pinned LGPL FFmpeg display codec libraries
+        run: |
+          CHARIOX_GLIBC_FLOOR=${{ matrix.glibc_floor }} bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
+          echo "CHARIOX_NATIVE_DISPLAY_INCLUDE=$RUNNER_TEMP/display-codecs/include" >> "$GITHUB_ENV"
+      - name: Build pinned libyuv static library
+        run: |
+          bash apps/kernel/slice-linux-docker/display-codecs/build-libyuv.sh --output "$RUNNER_TEMP/display-codecs"
+          echo "CHARIOX_NATIVE_DISPLAY_LIB=$RUNNER_TEMP/display-codecs/lib" >> "$GITHUB_ENV"
+      # Compiling the kernel for release needs more than the runner's 16 GB of memory.
+      - name: Free disk space and add swap for the kernel build
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /chariox-swap
+          sudo chmod 600 /chariox-swap
+          sudo mkswap /chariox-swap
+          sudo swapon /chariox-swap
+      - name: Build the kernel, relay and helpers
+        env:
+          CHARIOX_RELEASE_VERSION: ${{ env.VERSION }}
+          CHARIOX_SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          bins=(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker chariox-app-node-worker)
+          cargo build --release --locked ${{ matrix.kernel_features }} -p chariox-kernel -p chariox-relay -p chariox-app-package -p chariox-app-wasm-worker -p chariox-app-node-worker "${bins[@]/#/--bin=}"
+          mkdir -p unsigned/bin
+          cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker} unsigned/bin/
+          mkdir -p unsigned/lib/chariox/display-codecs
+          cp \
+            "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" \
+            "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" \
+            "$RUNNER_TEMP/display-codecs/lib/libva.so.2" \
+            "$RUNNER_TEMP/display-codecs/lib/libva-drm.so.2" \
+            "$RUNNER_TEMP/display-codecs/lib/libdrm.so.2" \
+            "$RUNNER_TEMP/display-codecs/lib/COPYING.LGPLv2.1" \
+            "$RUNNER_TEMP/display-codecs/lib/COPYING.VAAPI-MIT" \
+            "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" \
+            unsigned/lib/chariox/display-codecs/
+      - name: Check the WASM App worker starts
+        run: unsigned/bin/chariox-app-wasm-worker identity | grep -q "\"workerBuild\""
+      - name: Check the Node App worker starts
+        run: unsigned/bin/chariox-app-node-worker identity --node "$(which node)" | grep -q "\"worker_build\""
+      - name: Check Linux kernel startup without display libraries
+        run: |
+          label_lines="$(node scripts/lib/drill-docker-owner.mjs labels release-bundle "$$")"
+          mapfile -t labels <<< "$label_lines"
+          docker run --rm "${labels[@]}" -v "$PWD/unsigned:/bundle:ro" ${{ matrix.minimal_image }} /bundle/bin/chariox-kernel --help
+      - name: Compile the CLI/TUI into one executable
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @chariox/cli run build
+          pnpm --filter @chariox/cli run test:compile
+          bun apps/cli/scripts/compile.mjs --target ${{ matrix.platform }} --outfile unsigned/bin/chariox --version "$VERSION"
+          mkdir -p "$RUNNER_TEMP/sourcemaps" && mv unsigned/bin/*.map "$RUNNER_TEMP/sourcemaps/"
+          node apps/cli/scripts/release-smoke.mjs unsigned/bin/chariox "$VERSION"
+      - name: Compile generic Chariox Setup (MP-07 / MP-08 / MP-11)
+        env:
+          SETUP_PUBLIC_KEY: d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a # the public test key of RFC 8032, nobody's own
+        run: |
+          node scripts/build-chariox-setup.mjs --version "$VERSION" --public-key "$SETUP_PUBLIC_KEY" --target ${{ matrix.platform }} --output "$RUNNER_TEMP/setup"
+          cp "$RUNNER_TEMP/setup/chariox-setup" unsigned/bin/
+      - name: Check the programs run on other processors than this one
+        run: |
+          files=(unsigned/bin/* "$RUNNER_TEMP"/display-codecs/with-names/*)
+          sudo apt-get install -y --no-install-recommends qemu-user
+          node scripts/check-program-processor.mjs "${files[@]}"
+      - name: Check Linux release ELF portability across distros
+        run: |
+          node scripts/lib/linux-elf-portability.mjs \
+            --platform "${{ matrix.platform }}" \
+            --glibc-floor "${{ matrix.glibc_floor }}" \
+            --require-elf \
+            unsigned/bin/* unsigned/lib/chariox/display-codecs/*.so.*
+      - name: Report disk, memory and sizes
+        if: always()
+        run: |
+          kill "$(cat "$RUNNER_TEMP/samples.pid")" || true
+          echo "::notice::${{ matrix.platform }} lowest: $(awk 'NF == 4 { if ($4 > w) w = $4; if (!d || $2 < d) d = $2; if (!m || $3 < m) m = $3 } END { printf "disk %d MB, memory %d MB, most swap in use %d MB", d, m, w }' "$RUNNER_TEMP/samples.txt")"
+          echo "::notice::${{ matrix.platform }} programs (KB): $(du -k unsigned/bin/* | awk '{ sub(".*/", "", $2); printf "%s %s; ", $2, $1 }')"
