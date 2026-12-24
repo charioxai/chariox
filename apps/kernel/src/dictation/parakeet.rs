@@ -11,6 +11,7 @@ use crate::phone_cores::SpeechCores;
 use crate::runtime::bounded_process::{BoundedChildExt as _, BoundedCommandExt as _};
 
 pub(super) const ID: &str = "parakeet-tdt-0.6b-v3-int8";
+const LIBRARY_NEW: &str = "speech-library.new";
 
 pub(super) fn ready(model: &Path) -> bool {
     [
@@ -41,6 +42,14 @@ fn command(mode: &str) -> Command {
     command
 }
 
+/// Removes what an unpacking left that ended with the machine; it takes up to 0.7 GB.
+pub(super) fn clear_interrupted(dir: &Path) {
+    for name in [format!("{ID}.new"), LIBRARY_NEW.to_owned()] {
+        // Mostly there is none.
+        let _ = std::fs::remove_dir_all(dir.join(name));
+    }
+}
+
 pub(super) fn install(archive: &Path, model: &Path) -> Result<(), String> {
     let output = command("install")
         .arg(archive)
@@ -57,7 +66,7 @@ pub(super) fn install(archive: &Path, model: &Path) -> Result<(), String> {
 
 /// Unpacks the checked packages beside `library`, tries them, and only then gives them that name.
 pub(super) fn install_library(wheels: &[PathBuf], library: &Path) -> Result<(), String> {
-    let new = library.with_file_name("speech-library.new");
+    let new = library.with_file_name(LIBRARY_NEW);
     let mut unpack = command("library");
     unpack.arg(&new).args(wheels);
     let mut check = command("check");

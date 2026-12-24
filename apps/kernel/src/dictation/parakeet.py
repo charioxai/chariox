@@ -6,15 +6,25 @@ import struct
 import sys
 
 
+def end_with_caller():
+    """An unpacking that outlived a killed kernel would write beside the next one. The thread that starts it waits for it."""
+    import ctypes
+
+    PR_SET_PDEATHSIG = 1
+    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+
+
 def install(archive, directory):
     import shutil
     import tarfile
-    import tempfile
 
     names = {"encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"}
-    with tempfile.TemporaryDirectory(dir=directory.parent) as temp:
-        staging = Path(temp) / "model"
-        staging.mkdir()
+    staging = directory.with_name(directory.name + ".new")
+    end_with_caller()
+    # Left by an installation that was interrupted.
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir()
+    try:
         with tarfile.open(archive, "r|bz2") as bundle:
             for member in bundle:
                 name = Path(member.name).name
@@ -24,17 +34,19 @@ def install(archive, directory):
                     names.remove(name)
         if names:
             raise ValueError("Incomplete Parakeet archive")
-        # A previous interrupted or damaged installation may have left an incomplete
-        # directory. Only replace it after all four files have been read from the pinned archive.
-        if directory.is_dir():
-            directory.rename(Path(temp) / "incomplete")
+        # A damaged installation may have left an incomplete directory. Only replace it after all four files have
+        # been read from the pinned archive.
+        shutil.rmtree(directory, ignore_errors=True)
         staging.rename(directory)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def library(directory, *wheels):
     import shutil
     import zipfile
 
+    end_with_caller()
     # Left by an installation that was interrupted.
     shutil.rmtree(directory, ignore_errors=True)
     for wheel in wheels:

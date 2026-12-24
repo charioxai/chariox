@@ -124,3 +124,102 @@ fn row_1409_a_load_that_waits_for_its_turn_does_not_begin_once_the_phone_is_used
     engine.warm(Path::new("model")).unwrap();
     assert!(engine.is_loaded());
 }
+
+/// The packed model with these files in it.
+fn packed(dir: &Path, names: &[&str]) -> PathBuf {
+    let archive = dir.join("model.part");
+    let pack = "import io,sys,tarfile
+with tarfile.open(sys.argv[1], 'w:bz2') as bundle:
+    for name in sys.argv[2:]:
+        file = tarfile.TarInfo('model/' + name); file.size = 3
+        bundle.addfile(file, io.BytesIO(b'new'))";
+    let made = Command::new("/usr/bin/python3")
+        .args(["-I", "-c", pack])
+        .arg(&archive)
+        .args(names)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    archive
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn row_1974_an_interrupted_unpacking_leaves_nothing_behind() {
+    const FILES: [&str; 4] = [
+        "decoder.int8.onnx",
+        "encoder.int8.onnx",
+        "joiner.int8.onnx",
+        "tokens.txt",
+    ];
+    let dir = TestTempDir::new("unpacking");
+    let dir = dir.path();
+    let (model, new) = (dir.join(ID), dir.join(format!("{ID}.new")));
+    let interrupted = |folder: &Path| {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("encoder.int8.onnx"), "half").unwrap();
+    };
+    let unpack = |archive: &Path| {
+        let mut unpack = command("install");
+        unpack.arg(archive).arg(&model).output().unwrap().status
+    };
+    interrupted(&new);
+    // An archive that is not complete takes nothing away and leaves nothing.
+    interrupted(&model);
+    assert!(!unpack(&packed(dir, &FILES[..3])).success());
+    assert_eq!(names_in(dir), ["model.part", ID]);
+    assert_eq!(names_in(&model), FILES[1..2]);
+    interrupted(&new);
+    assert!(unpack(&packed(dir, &FILES)).success());
+    assert_eq!(names_in(dir), ["model.part", ID]);
+    assert_eq!(names_in(&model), FILES);
+    assert_eq!(std::fs::read(model.join(FILES[1])).unwrap(), b"new");
+    // Nobody tries again: it goes when the machine starts. What was fetched stays.
+    interrupted(&new);
+    interrupted(&dir.join(LIBRARY_NEW));
+    clear_interrupted(dir);
+    assert_eq!(names_in(dir), ["model.part", ID]);
+}
+
+#[test]
+fn row_1974_an_unpacking_ends_with_the_kernel_that_started_it() {
+    let dir = TestTempDir::new("unpacking");
+    let archive = dir.path().join("model.part");
+    // Nobody ever writes into it, so the unpacking waits.
+    let made = Command::new("/usr/bin/mkfifo").arg(&archive).status();
+    assert!(made.unwrap().success());
+    let (new, model) = (dir.path().join(format!("{ID}.new")), dir.path().join(ID));
+    let mut unpacking = std::thread::spawn(move || {
+        let unpacking = command("install").arg(archive).arg(model).spawn().unwrap();
+        while !new.is_dir() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unpacking
+    })
+    .join()
+    .unwrap();
+    let started = Instant::now();
+    let ended = loop {
+        if let Some(status) = unpacking.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            unpacking.kill().unwrap();
+            unpacking.wait().unwrap();
+            panic!("it goes on alone");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&ended),
+        Some(9)
+    );
+}

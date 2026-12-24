@@ -70,6 +70,7 @@ impl Better {
             None if fits_this_machine() => (library_in(dir), ModelSpec::speech_library()),
             None => return None,
         };
+        parakeet::clear_interrupted(dir);
         let engine = Arc::new(parakeet::Parakeet::new(library.clone()));
         Some(Self::with_parts(
             ModelSpec::parakeet(),
