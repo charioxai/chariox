@@ -95,3 +95,46 @@ async fn a_kernel_that_stopped_saving_says_so_once_for_the_machine() {
     let after = change(&card.card_id, InboxCardChange::Seen {});
     assert!(notice(&after[0]).seen_at_ms.is_some());
 }
+
+/// The one-time line in an open Room: the owner is pointed to the notice, a guest is told whose it is.
+#[tokio::test]
+async fn an_open_room_points_only_the_owner_to_the_notice_of_a_stopped_writer() {
+    let (_root, runtime, session_id, ..) =
+        runtime_with_active_prompt_and_config(DaemonConfig::for_tests(), &[]).await;
+    let attachments = &runtime.owned.attachment_store;
+    let owners = attachments.list_session_attachment_ids(&session_id);
+    let guest = attachments
+        .attach(
+            &mut runtime.owned.session_store.write(),
+            crate::attachment::AttachRequest::for_user(
+                &session_id,
+                "guest-client",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+                "guest-user",
+            ),
+        )
+        .unwrap();
+    let before = runtime.owned.terminal_stream.notice_records().len();
+    runtime.owned.durable_state_store.fence_writer().unwrap();
+    runtime.announce_durable_writer_condition();
+    runtime.announce_durable_writer_condition();
+
+    let said: Vec<_> = runtime
+        .owned
+        .terminal_stream
+        .notice_records()
+        .split_off(before)
+        .into_iter()
+        .map(|record| (record.recipient_attachment_ids, record.message))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (owners, copy("kernel_saving_stopped_refusal").to_owned()),
+            (
+                vec![guest.id().to_owned()],
+                copy("kernel_saving_stopped_guest_refusal").to_owned()
+            ),
+        ]
+    );
+}

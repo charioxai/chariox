@@ -81,7 +81,7 @@ impl KernelRuntimeState {
         // on the pending-end worker, which this pass never waits for.
         crate::runtime::process_resources::nudge_pending_ends();
         progress.stage("schedule runtime services", MAINTENANCE_STALL_THRESHOLD);
-        self.owned.announce_durable_writer_condition();
+        self.announce_durable_writer_condition();
         self.observe_saving_stopped();
         self.refresh_user_domain_grants();
         self.schedule_room_browser_health();

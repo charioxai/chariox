@@ -1,6 +1,7 @@
 //! Runtime notice fan-out to terminal streams and history projections.
 
 use super::*;
+use crate::durable_state::storage_full::DurableWriterCondition;
 
 impl KernelRuntimeState {
     pub(crate) fn announce_relay_registration_refusal(&self, message: &str) -> bool {
@@ -28,6 +29,51 @@ impl KernelRuntimeState {
         notified
     }
 
+    /// Tell every attached session once when kernel storage fills, has space
+    /// again, or stops saving, so the owner sees why changes are refused. With
+    /// no session attached the change waits for one.
+    pub(super) fn announce_durable_writer_condition(&self) {
+        let attachments = &self.owned.attachment_store;
+        let sessions = attachments.list_attached_session_ids();
+        if sessions.is_empty() {
+            return;
+        }
+        let Some(condition) = self.durable_state_store().take_writer_condition_change() else {
+            return;
+        };
+        for session_id in sessions {
+            let recipients = attachments.list_session_attachment_ids(&session_id);
+            if condition != DurableWriterCondition::Stopped {
+                self.owned
+                    .record_notice(&session_id, None, recipients, condition.notice());
+                continue;
+            }
+            // Only the owner has the notice this points to. The two sentences go to their readers
+            // alone, not into the Room's shared history, where a guest would read the owner's.
+            let (owners, guests): (Vec<_>, Vec<_>) = recipients.into_iter().partition(|id| {
+                attachments
+                    .get_attachment(id)
+                    .is_ok_and(|attachment| self.acts_for_kernel_owner(attachment.owner_user_id()))
+            });
+            let guest_words = crate::session::runtime_card_copy(
+                "notify_person_notice_origin_agent",
+                "kernel_saving_stopped_guest_refusal",
+            );
+            for (recipients, words) in [(owners, Some(condition.notice())), (guests, guest_words)] {
+                // A record without recipients would go to everyone.
+                if let (false, Some(words)) = (recipients.is_empty(), words) {
+                    self.owned.terminal_stream.record_notice(
+                        &session_id,
+                        None,
+                        None,
+                        recipients,
+                        words,
+                    );
+                }
+            }
+        }
+    }
+
     pub(crate) fn record_meta_migration_notice(&self, session_id: &str, agent_id: &str) {
         self.owned.record_notice_for_agent(session_id, None, Some(agent_id),
             self.owned.attachment_store.list_session_attachment_ids(session_id),
@@ -36,25 +82,6 @@ impl KernelRuntimeState {
 }
 
 impl KernelRuntimeOwnedState {
-    /// Tell every attached session once when kernel storage fills, has space
-    /// again, or stops saving, so the owner sees why changes are refused. With
-    /// no session attached the change waits for one.
-    pub(super) fn announce_durable_writer_condition(&self) {
-        let sessions = self.attachment_store.list_attached_session_ids();
-        if sessions.is_empty() {
-            return;
-        }
-        let Some(condition) = self.durable_state_store.take_writer_condition_change() else {
-            return;
-        };
-        for session_id in sessions {
-            let recipients = self
-                .attachment_store
-                .list_session_attachment_ids(&session_id);
-            self.record_notice(&session_id, None, recipients, condition.notice());
-        }
-    }
-
     pub(super) fn record_notice(
         &self,
         session_id: &str,
