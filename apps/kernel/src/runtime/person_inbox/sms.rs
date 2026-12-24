@@ -108,9 +108,9 @@ impl KernelRuntimeState {
         {
             return Ok(());
         }
+        // Also one the person dismissed: it is not shown any more, but its words are still in the file.
         if store
-            .person_inbox_state(owner_user_id, unix_epoch_ms())?
-            .notices
+            .person_inbox_all_notices(owner_user_id, unix_epoch_ms())?
             .iter()
             .any(|notice| notice.card_id == id)
         {
