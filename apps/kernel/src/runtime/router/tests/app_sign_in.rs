@@ -629,10 +629,10 @@ fn unreachable(ended: &Value) {
 }
 
 /// The whole way in the real Mail, running as its own process: the agent names an address, the
-/// person confirms one card and signs in, and Mail keeps the account.
+/// provider page opens directly without a pre-sign-in confirmation card, and Mail keeps the account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Mail bundled in apps/mail/test-bundle and the built App worker"]
-async fn an_agent_adds_an_account_to_the_real_mail_with_one_card() {
+async fn an_agent_adds_an_account_to_the_real_mail_without_a_card() {
     let mut machine = Machine::new(json!({}));
     let state = machine.router.runtime_state();
     let apps = machine.root.join("apps");
@@ -716,7 +716,7 @@ async fn an_agent_adds_an_account_to_the_real_mail_with_one_card() {
     let open = state.session_snapshot_projection(&machine.room, 0).unwrap();
     assert!(
         open.session.active_interactions().is_empty(),
-        "one card was the only one"
+        "no confirmation card was raised"
     );
     for text in [&started, &ended, &kept] {
         assert!(!text.to_string().contains("made-up"), "no token: {text}");
@@ -819,6 +819,29 @@ async fn card_276_mail_sign_in_needs_no_pre_card_and_locked_vault_still_refuses(
         (name, prev)
     })
     .collect();
+    struct LockedVaultCleanup {
+        root: std::path::PathBuf,
+        vault_path: std::path::PathBuf,
+        saved_env: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+    impl Drop for LockedVaultCleanup {
+        fn drop(&mut self) {
+            *TEST_TOKEN_ENDPOINT.lock().unwrap() = None;
+            for (name, prev) in &self.saved_env {
+                match prev {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            let _ = crate::secret::lock_chariox_encrypted_vault(&self.vault_path);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+    let _cleanup = LockedVaultCleanup {
+        root: root.clone(),
+        vault_path: vault_path.clone(),
+        saved_env,
+    };
     *TEST_TOKEN_ENDPOINT.lock().unwrap() = Some(Arc::new(StandInTokens));
 
     let mut config = DaemonConfig::for_tests().with_session_history_root(root.join("history"));
@@ -909,14 +932,4 @@ async fn card_276_mail_sign_in_needs_no_pre_card_and_locked_vault_still_refuses(
         store.app_accounts(OWNER, "installed").unwrap().is_empty(),
         "locked Vault must not bind any account"
     );
-
-    *TEST_TOKEN_ENDPOINT.lock().unwrap() = None;
-    for (name, prev) in saved_env {
-        match prev {
-            Some(value) => std::env::set_var(name, value),
-            None => std::env::remove_var(name),
-        }
-    }
-    let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
-    let _ = std::fs::remove_dir_all(&root);
 }

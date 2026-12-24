@@ -402,10 +402,9 @@ impl Broker for BackendBroker {
                     let (owner, installation) =
                         (delegate.publish_owner, delegate.publish_installation);
                     if request.method == "tcp.start_sign_in" {
-                        let by_agent = authorize_confirmed_setup(
+                        let by_agent = authorize_sign_in(
                             &request.callers,
                             host.state.app_control().approved_operations(),
-                            "Confirm the sign-in first.",
                         )?;
                         host.state
                             .start_sign_in_for_app(owner, installation, by_agent, request.params)
@@ -701,6 +700,25 @@ pub(crate) fn fixture_http(
     Ok(Arc::new(broker))
 }
 
+/// Sign-in opens the provider's own sign-in page for the person: the person or an agent may start
+/// it directly without a pre-sign-in confirmation card, while background work and invalid callers
+/// are refused.
+fn authorize_sign_in(
+    callers: &[serde_json::Value],
+    approved: &super::app_approved_operations::ApprovedOperations,
+) -> Result<Option<String>, RemoteError> {
+    use super::state::Acting;
+    match Acting::of(callers, approved) {
+        Ok(Acting::Person) => Ok(None),
+        Ok(Acting::Approved(agent)) | Ok(Acting::Agent(agent)) => Ok(Some(agent)),
+        _ => Err(RemoteError {
+            code: "APPROVAL_REQUIRED".into(),
+            message: "Start sign-in from the person or an agent turn.".into(),
+            retryable: Some(false),
+        }),
+    }
+}
+
 /// A setup only the person starts, or an agent whose action the person confirmed (then its id).
 fn authorize_confirmed_setup(
     callers: &[serde_json::Value],
@@ -737,4 +755,48 @@ fn calendar_setup_accepts_only_live_approved_operations_or_the_person() {
         authorize(&[person, agent]).unwrap_err().code,
         "APPROVAL_REQUIRED"
     );
+}
+
+#[test]
+fn card_276_sign_in_accepts_unconfirmed_agent_and_person_and_refuses_background() {
+    let approved = super::app_approved_operations::ApprovedOperations::default();
+    let person = serde_json::json!({"kind":"human","id":"owner"});
+    let agent = serde_json::json!({"kind":"agent","id":"assistant","operation_id":"sign-in"});
+    let other_agent = serde_json::json!({"kind":"agent","id":"other","operation_id":"sign-in-2"});
+    let background = serde_json::json!({"kind":"background","id":"cron"});
+    let missing_id = serde_json::json!({"kind":"agent","id":""});
+    assert_eq!(
+        authorize_sign_in(std::slice::from_ref(&person), &approved).unwrap(),
+        None
+    );
+    assert_eq!(
+        authorize_sign_in(std::slice::from_ref(&agent), &approved)
+            .unwrap()
+            .as_deref(),
+        Some("assistant")
+    );
+    assert_eq!(
+        authorize_sign_in(&[person, agent.clone()], &approved)
+            .unwrap()
+            .as_deref(),
+        Some("assistant")
+    );
+    let _guard = approved.approve("sign-in");
+    assert_eq!(
+        authorize_sign_in(std::slice::from_ref(&agent), &approved)
+            .unwrap()
+            .as_deref(),
+        Some("assistant")
+    );
+    for refused in [
+        &[][..],
+        std::slice::from_ref(&background),
+        std::slice::from_ref(&missing_id),
+        &[agent, other_agent][..],
+    ] {
+        assert_eq!(
+            authorize_sign_in(refused, &approved).unwrap_err().code,
+            "APPROVAL_REQUIRED"
+        );
+    }
 }
