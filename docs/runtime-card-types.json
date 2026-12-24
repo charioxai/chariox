@@ -403,7 +403,10 @@
       "phone_sign_in_place_unknown": "not known",
       "phone_sign_out_label": "Sign out",
       "phone_may_sign_in_title": "{phone} may now sign in other devices",
-      "phone_may_sign_in_body": "If this was not you, turn it off in Settings, Machines."
+      "phone_may_sign_in_body": "If this was not you, turn it off in Settings, Machines.",
+      "phone_sign_in_dismissed_by": "Dismissed by {agent}.",
+      "phone_sign_in_snoozed_by": "Snoozed by {agent}.",
+      "phone_sign_in_agent_unknown": "an agent"
     }
   },
   {

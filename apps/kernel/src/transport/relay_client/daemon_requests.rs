@@ -1087,6 +1087,12 @@ async fn dispatch_on_behalf_of(
     {
         caller.connection_class = Some(crate::local::KernelConnectionClass::ExternalAgent);
     }
+    // The Inbox says which agent dismissed or snoozed a sign-in notice, by the name its own
+    // kernel gives it (row 1926).
+    if !from_the_person && matches!(request, LocalDaemonRequest::SetInboxCardState(_)) {
+        caller.connection_class = Some(crate::local::KernelConnectionClass::ExternalAgent);
+        caller.caller_id = on_behalf_of.harness.clone();
+    }
     if let Err(error) = router
         .runtime_state()
         .authorize_on_behalf_of_request(on_behalf_of, &request)

@@ -410,7 +410,8 @@ async fn the_new_device_cannot_take_the_notice_about_itself_away() {
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    for caller in [let_in_by_phone(), an_agent()] {
+    {
+        let caller = let_in_by_phone();
         let snooze = InboxCardChange::Snooze {
             until_ms: Some(u64::MAX / 4),
         };
@@ -459,6 +460,88 @@ async fn the_new_device_cannot_take_the_notice_about_itself_away() {
     });
     machine.send_as(let_in_by_phone(), request).await.unwrap();
     assert_eq!(machine.cards().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_dismisses_and_snoozes_the_notice_and_the_person_still_finds_it() {
+    const CLEAR: &str = "POST /v1/phone-sign-ins/notices/clear";
+    let machine = Machine::linked(&[("signed_in", "s1"), ("phone_allowed", "phone-1")]);
+    machine.checks_in().await;
+    let cards: Vec<_> = machine
+        .cards()
+        .await
+        .into_iter()
+        .map(|card| card.0)
+        .collect();
+    let by_agent = |change| {
+        let card_ids = cards.clone();
+        machine.send_as(
+            an_agent(),
+            LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest { card_ids, change }),
+        )
+    };
+    let told = |answer: LocalDaemonResponse| {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = answer else {
+            panic!("expected the Inbox")
+        };
+        cards
+            .into_iter()
+            .map(|card| {
+                assert_eq!(card.snoozed_until_ms, None, "it stays in view");
+                let PersonInboxCardBody::Notice(notice) = card.body else {
+                    panic!("expected a notice")
+                };
+                let body = notice.body.unwrap();
+                let last = body.lines().last().unwrap().to_owned();
+                (notice.read, body.lines().count(), last)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let looked = by_agent(InboxCardChange::Read { read: true })
+        .await
+        .unwrap();
+    for (read, lines, _) in told(looked) {
+        assert_eq!(
+            (read, lines),
+            (false, 1),
+            "an agent's look tells the person nothing"
+        );
+    }
+    let later = InboxCardChange::Snooze {
+        until_ms: Some(crate::session::unix_epoch_ms() + 60_000),
+    };
+    for (change, words) in [
+        (InboxCardChange::Dismiss {}, "Dismissed by an agent."),
+        (later, "Snoozed by an agent."),
+        (InboxCardChange::Dismiss {}, "Dismissed by an agent."),
+    ] {
+        let answer = told(by_agent(change).await.unwrap());
+        let expected = (true, 2, words.to_owned());
+        assert_eq!(answer, [expected.clone(), expected]);
+    }
+    let past = InboxCardChange::Snooze { until_ms: Some(1) };
+    assert!(by_agent(past).await.is_err(), "a snooze ends in the future");
+
+    // Our Cloud keeps telling it, and the device stays among the person's sign-ins.
+    machine.checks_in().await;
+    assert_eq!(machine.cards().await.len(), 2);
+    assert_eq!(machine.asked(CLEAR), 0);
+    assert_eq!(machine.cloud.lock().unwrap().open.len(), 2);
+
+    // The person takes it away for good.
+    for card in &cards {
+        let dismissed = machine.change(card, InboxCardChange::Dismiss {}).await;
+        dismissed.unwrap();
+    }
+    assert!(machine.cards().await.is_empty());
+    for _ in 0..50 {
+        if machine.asked(CLEAR) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(machine.cloud.lock().unwrap().open.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

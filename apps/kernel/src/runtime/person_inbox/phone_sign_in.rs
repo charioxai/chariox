@@ -144,10 +144,21 @@ fn plan(
     Plan { raise, clear }
 }
 
-/// The notice about a new device is for the person at a device that was there before. The device it
-/// tells about, and an agent, cannot take it away or say it was read.
-fn may_settle(caller: &KernelCaller) -> bool {
-    !caller.let_in_by_phone() && !caller.is_agent()
+/// The notice as an agent leaves it: read, and saying who dismissed or snoozed it. None when the
+/// change takes nothing away. A later agent's word replaces the earlier one.
+fn set_aside(notice: &StoredNotice, change: &InboxCardChange, agent: &str) -> Option<StoredNotice> {
+    let key = match change {
+        InboxCardChange::Dismiss {} => "phone_sign_in_dismissed_by",
+        InboxCardChange::Snooze { until_ms: Some(_) } => "phone_sign_in_snoozed_by",
+        _ => return None,
+    };
+    let told = notice.body.as_deref()?.lines().next()?;
+    let by = worded(key)?.replace("{agent}", &cloud_machine::one_line(agent));
+    Some(StoredNotice {
+        body: Some(format!("{told}\n{by}")),
+        read: true,
+        ..notice.clone()
+    })
 }
 
 /// Reads, snoozes, dismisses or signs out what the cards tell. Signing out waits until the
@@ -160,7 +171,9 @@ pub(crate) async fn set_inbox_card_state(
     if request.change == (InboxCardChange::SignOut {}) {
         return sign_out(runtime_state, request, caller).await;
     }
-    if !may_settle(caller) {
+    // The notice about a new device is for the person at a device that was there before: the device
+    // it tells about cannot take it away or say it was read.
+    if caller.let_in_by_phone() {
         let asked = request.card_ids.len();
         request
             .card_ids
@@ -177,6 +190,8 @@ pub(crate) async fn set_inbox_card_state(
                 "This notice stays until the person dismisses it on a device that was signed in before, or on their phone.",
             ));
         }
+    } else if caller.is_agent() {
+        return set_state_for_agent(runtime_state, request, caller);
     }
     let told = match request.change {
         InboxCardChange::Dismiss {} => OwnedInbox::read(runtime_state, caller, unix_epoch_ms())?
@@ -199,6 +214,47 @@ pub(crate) async fn set_inbox_card_state(
         });
     }
     Ok(answer)
+}
+
+/// An agent of the person may dismiss and snooze these notices too. The person still finds them in
+/// the list, with the agent's name, and the connected service keeps telling them: only the person
+/// takes one away for good. What an agent reads stays unread.
+fn set_state_for_agent(
+    runtime_state: &KernelRuntimeState,
+    mut request: SetInboxCardStateRequest,
+    caller: &KernelCaller,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    let inbox = OwnedInbox::read(runtime_state, caller, unix_epoch_ms())?;
+    let (notices, rest): (Vec<_>, Vec<_>) = request
+        .card_ids
+        .into_iter()
+        .partition(|id| told_by(id).is_some() && inbox.card_owner(id).is_some());
+    request.card_ids = rest;
+    let change = request.change.clone();
+    let answer = execute_set_inbox_card_state(runtime_state, request, caller)?;
+    let agent = match runtime_state.agent_named(caller) {
+        Some(agent) => agent,
+        None => worded("phone_sign_in_agent_unknown")
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    let changed: Vec<_> = inbox
+        .state
+        .notices
+        .iter()
+        .filter(|notice| notices.contains(&notice.card_id))
+        .filter_map(|notice| set_aside(notice, &change, &agent))
+        .collect();
+    if changed.is_empty() {
+        return Ok(answer);
+    }
+    for notice in changed {
+        runtime_state
+            .durable_state_store()
+            .replace_person_notice(notice)?;
+    }
+    runtime_state.record_person_inbox_change();
+    execute_person_inbox_request(runtime_state, caller)
 }
 
 /// A card can have left this machine when the device was signed out on another one. The connected

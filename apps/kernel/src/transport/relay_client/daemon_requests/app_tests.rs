@@ -2330,3 +2330,92 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
         );
     }
 }
+
+/// Row 1926: an agent of another of the person's machines dismisses the notice about a new
+/// sign-in. It stays in the list with that agent's name.
+#[tokio::test]
+async fn a_forwarded_dismissal_of_a_sign_in_notice_names_the_agent() {
+    let root = TestRoot::new();
+    let app = crate::DaemonApp::bootstrap(root.config()).unwrap();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 1);
+    let state = router.runtime_state();
+    let owner = state.kernel_owner_user_id();
+    let inbox = state.provider_account_authority_owner_user_id(&owner);
+    let card_id = format!(
+        "phone-sign-in:signed_in:{}:s1",
+        crate::session::unix_epoch_ms()
+    );
+    let store = state.durable_state_store();
+    let notice = crate::durable_state::StoredNotice {
+        card_id: card_id.clone(),
+        owner_user_id: inbox.clone(),
+        session_id: String::new(),
+        agent_id: card_id.clone(),
+        title: "Firefox on Windows was signed in with Sam's phone".into(),
+        body: Some("Place: not known. If this was not you, sign it out.".into()),
+        link: None,
+        priority: crate::local::PersonInboxPriority::High,
+        created_at_ms: crate::session::unix_epoch_ms(),
+        read: false,
+        seen_at_ms: None,
+        folded: 0,
+    };
+    store.replace_person_notice(notice).unwrap();
+    let dismiss = |grant_id: &str, command_id: &str| {
+        let on_behalf_of = crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "Garden/planner (Chariox agent)".into(),
+            assistant: false,
+        };
+        let request =
+            LocalDaemonRequest::SetInboxCardState(crate::local::SetInboxCardStateRequest {
+                card_ids: vec![card_id.clone()],
+                change: crate::local::InboxCardChange::Dismiss {},
+            });
+        let (router, owner, command_id) = (&router, owner.clone(), command_id.to_owned());
+        async move {
+            let outcome = dispatch_on_behalf_of(
+                router,
+                &AtomicU64::new(1),
+                KernelCaller::for_relay_request(Some(caller(&owner)))
+                    .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+                request,
+                Some(command_id),
+                &CommandResultCache::default(),
+                &on_behalf_of,
+                "paired-gateway-key",
+            )
+            .await;
+            if let RelayDispatchOutcome::RelayError(error) = outcome {
+                panic!("the dismissal is taken, got {error:?}");
+            }
+        }
+    };
+    let shown = || {
+        store
+            .person_inbox_state(&inbox, crate::session::unix_epoch_ms())
+            .unwrap()
+            .notices
+    };
+
+    dismiss("reach:remote-run-1", "gw-agent").await;
+    let kept = shown().remove(0);
+    let body = kept.body.unwrap_or_default();
+    assert!(
+        kept.read && body.ends_with("\nDismissed by Garden/planner."),
+        "{body}"
+    );
+
+    let person = format!(
+        "{}{owner}",
+        crate::runtime::state::reach::OWNER_GRANT_PREFIX
+    );
+    dismiss(&person, "gw-person").await;
+    assert!(
+        shown().is_empty(),
+        "the person's own dismissal takes it away"
+    );
+}
