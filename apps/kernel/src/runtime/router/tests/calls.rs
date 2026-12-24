@@ -646,12 +646,18 @@ fn row_1546_the_first_drawn_ringing_screen_of_each_call_is_logged_once_with_its_
     assert_eq!(drawn().len(), 1, "a call that ended first is not logged");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn row_1546_the_display_program_is_told_once_which_call_has_its_screen_drawn() {
     crate::test_support::isolated_env_test!();
     let session = tempfile::tempdir().unwrap();
-    std::env::set_var("XDG_RUNTIME_DIR", session.path());
+    // A deeply nested test root can exceed the Unix socket path limit.
+    let directory = std::fs::File::open(session.path()).unwrap();
+    let runtime = std::path::PathBuf::from(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&directory)
+    ));
+    std::env::set_var("XDG_RUNTIME_DIR", &runtime);
     let harness = LocalRouterTestHarness::new();
     let state = harness.runtime_state();
     signal(&harness, ModemSignal::Modems);
@@ -667,10 +673,8 @@ fn row_1546_the_display_program_is_told_once_which_call_has_its_screen_drawn() {
     state.call_screen_drawn(card.id(), 0);
     end(&scope, &card);
 
-    let path = session
-        .path()
-        .join(crate::calls::kiosk_screen::KIOSK_SCREEN_SOCKET);
-    let display_program = std::os::unix::net::UnixDatagram::bind(path).unwrap();
+    let path = runtime.join(crate::calls::kiosk_screen::KIOSK_SCREEN_SOCKET);
+    let display_program = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
     display_program.set_nonblocking(true).unwrap();
     let told = || {
         let mut message = [0; 64];
@@ -690,9 +694,6 @@ fn row_1546_the_display_program_is_told_once_which_call_has_its_screen_drawn() {
     // Nobody reads any more: the kernel does not wait.
     let filler = std::os::unix::net::UnixDatagram::unbound().unwrap();
     filler.set_nonblocking(true).unwrap();
-    let path = session
-        .path()
-        .join(crate::calls::kiosk_screen::KIOSK_SCREEN_SOCKET);
     while filler.send_to(b"0", &path).is_ok() {}
     let (_, _, card) = ring(&harness, "+491705550103");
     let started = Instant::now();
