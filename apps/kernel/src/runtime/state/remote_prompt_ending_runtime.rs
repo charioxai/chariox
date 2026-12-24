@@ -271,13 +271,7 @@ impl KernelRuntimeOwnedState {
         let task_blocked = prompt.workflow_run_id().is_none();
         if task_blocked {
             // The ledger blocks a Working task once.
-            self.block_failed_prompt_task(
-                session_id,
-                agent_id,
-                prompt.id(),
-                None,
-                &failure.reason,
-            )?;
+            self.block_failed_prompt_task(session_id, agent_id, prompt, None, &failure.reason)?;
         }
         let mut dispatches = WorkflowPromptDispatches::default();
         if let (Some(run_id), Some(node_run_id)) =

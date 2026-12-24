@@ -109,10 +109,11 @@ impl KernelRuntimeOwnedState {
         &self,
         room: &str,
         agent: &str,
-        prompt: &str,
+        turn: &crate::session::PromptQueueItem,
         run: Option<&str>,
         diagnostic: &str,
     ) -> Result<(), DaemonError> {
+        let prompt = turn.id();
         if !self.config_projection.snapshot().room_agent_tools {
             return Ok(());
         }
@@ -128,6 +129,8 @@ impl KernelRuntimeOwnedState {
                     })
             });
         if let Some(task) = task {
+            // Resume or a fresh agent goes on with it, after the turn itself is gone.
+            self.keep_guest_mark(&task, turn)?;
             if let Some(event) = self
                 .durable_state_store
                 .agent_event_for_prompt(room, agent, prompt)?

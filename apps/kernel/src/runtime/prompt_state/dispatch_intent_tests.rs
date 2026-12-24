@@ -105,7 +105,14 @@ fn row_1936_a_message_in_doubt_counts_for_a_guest_and_for_the_person_only_when_i
             "{error:?}"
         );
     }
-    for refused in [relay("no_active_prompt"), relay("prompt_steer_rejected")] {
+    for refused in [
+        relay("no_active_prompt"),
+        relay("prompt_steer_rejected"),
+        DaemonError::ProviderPromptSteerRejected {
+            source: Box::new(relay("timeout")),
+        },
+        DaemonError::OpenCodeSteerConflict,
+    ] {
         assert!(
             !stays(Person, Err(&refused)) && !stays(Guest, Err(&refused)),
             "{refused:?}"

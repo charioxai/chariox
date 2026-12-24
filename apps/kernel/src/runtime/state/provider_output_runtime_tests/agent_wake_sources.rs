@@ -6540,8 +6540,13 @@ async fn row_1936_work_a_guest_wrote_in_stays_the_guests_after_a_wait() {
 #[tokio::test]
 async fn row_1936_a_fresh_agent_goes_on_with_a_guests_turn_as_the_guests() {
     use crate::session::PromptWriter;
-    for guest in [false, true] {
-        let f = fixture(&format!("fresh-agent-for-a-guest-{guest}"), true).await;
+    // The switch fails while the turn runs, or already when the turn is delivered.
+    for (guest, at_delivery) in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = fixture(
+            &format!("fresh-agent-for-a-guest-{guest}-{at_delivery}"),
+            true,
+        )
+        .await;
         // The fresh agent starts with the same provider: the one that a test kernel has.
         f.app
             .lock()
@@ -6564,24 +6569,39 @@ async fn row_1936_a_fresh_agent_goes_on_with_a_guests_turn_as_the_guests() {
                 .note_someone_writes(&f.room, &f.agent, Ok((PromptWriter::Guest, None)))
                 .expect("the turn runs");
         }
-        let ending = owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&session(), &f.agent)
-            .expect("the turn runs");
-        owned
-            .ensure_agent_task(&f.room, &f.agent, &ending, Some(&f.run))
-            .unwrap();
-        f.store()
-            .agent_lifecycle(Operation::Block {
-                task: task.task_id.clone(),
-                prompt: task.prompt_id.clone(),
-                reason: "The provider switch cannot fit the request in the new provider's turn."
-                    .into(),
-            })
-            .unwrap();
-        owned
-            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
-            .unwrap();
+        let reason = "The provider switch cannot fit the request in the new provider's turn.";
+        if at_delivery {
+            owned
+                .settle_failed_local_prompt_without_advance(
+                    &f.room,
+                    &f.agent,
+                    &f.prompt_id,
+                    &f.run,
+                    reason,
+                    None,
+                )
+                .unwrap()
+                .expect("the turn ends");
+        } else {
+            let ending = owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session(), &f.agent)
+                .expect("the turn runs");
+            owned
+                .ensure_agent_task(&f.room, &f.agent, &ending, Some(&f.run))
+                .unwrap();
+            f.store()
+                .agent_lifecycle(Operation::Block {
+                    task: task.task_id.clone(),
+                    prompt: task.prompt_id.clone(),
+                    reason: reason.into(),
+                })
+                .unwrap();
+            owned
+                .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+                .unwrap();
+        }
+        assert_eq!(f.task(&task.task_id).for_a_guest, guest, "guest {guest}");
 
         f.runtime
             .try_resolve_agent_task_owner_action(
@@ -6610,7 +6630,11 @@ async fn row_1936_a_fresh_agent_goes_on_with_a_guests_turn_as_the_guests() {
                     .and_then(|queued| queued.front().cloned())
             })
             .expect("it has the work");
-        assert_eq!(prompt.a_guest_wrote(), guest, "guest {guest}");
+        assert_eq!(
+            prompt.a_guest_wrote(),
+            guest,
+            "guest {guest}, at delivery {at_delivery}"
+        );
     }
 }
 

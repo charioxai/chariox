@@ -111,18 +111,7 @@ impl KernelRuntimeOwnedState {
             };
             task
         };
-        if !task.for_a_guest
-            && super::call_texts::a_guest_wrote(
-                prompt,
-                &self.attachment_store,
-                &self.config_projection,
-            )
-        {
-            self.durable_state_store
-                .agent_lifecycle(Operation::MarkForAGuest {
-                    task: task.task_id.clone(),
-                })?;
-        }
+        self.keep_guest_mark(&task, prompt)?;
         // A workflow node turn dispatched before an upgrade keeps its live node, so
         // the run stays supervised and its continuation stays in the invocation.
         let live_run = prompt.workflow_run_id().is_some_and(|run| {
