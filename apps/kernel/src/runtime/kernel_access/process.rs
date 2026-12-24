@@ -112,15 +112,6 @@ impl ProcessIdentity {
 }
 
 pub(crate) fn ancestry(peer: &ProcessIdentity) -> io::Result<Vec<ProcessIdentity>> {
-    ancestry_up_to(peer, None)
-}
-
-/// The chain from `peer` up to `last` when it is above it. What is above `last` is not read: a
-/// kernel that hides itself from its own user is above every process it starts.
-pub(crate) fn ancestry_up_to(
-    peer: &ProcessIdentity,
-    last: Option<&ProcessIdentity>,
-) -> io::Result<Vec<ProcessIdentity>> {
     let mut chain = Vec::new();
     let mut current = peer.clone();
     let mut stopped_parent = None;
@@ -130,10 +121,7 @@ pub(crate) fn ancestry_up_to(
             return Err(invalid());
         }
         chain.push(current.clone());
-        if parent <= 1
-            || parent == current.pid
-            || last.is_some_and(|last| current.same_process(last))
-        {
+        if parent <= 1 || parent == current.pid {
             break;
         }
         match inspect_parent(parent)? {
@@ -158,6 +146,59 @@ pub(crate) fn ancestry_up_to(
         }
     }
     Ok(chain)
+}
+
+/// Whether `ancestor` started `peer`, itself or through other programs. Unlike `ancestry`, this
+/// goes on past a process that hides its program from its own user, as another kernel does: the
+/// OS still says who started it.
+pub(crate) fn descends_from(
+    peer: &ProcessIdentity,
+    ancestor: &ProcessIdentity,
+) -> io::Result<bool> {
+    let mut links = Vec::new();
+    let mut pid = peer.pid;
+    let found = loop {
+        let (parent, start) = match parent_and_start(pid) {
+            // On macOS another user's process does not say: this user's processes end below it.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && !links.is_empty() => {
+                break false;
+            }
+            link => link?,
+        };
+        if links.is_empty() && start != peer.start
+            || links.len() == 128
+            || links.iter().any(|&(known, ..)| known == pid)
+        {
+            return Err(invalid());
+        }
+        links.push((pid, parent, start));
+        if pid == ancestor.pid {
+            break start == ancestor.start;
+        }
+        if parent <= 1 {
+            break false;
+        }
+        pid = parent;
+    };
+    // A pid reused or a parent replaced during the walk proves nothing.
+    for (pid, parent, start) in links {
+        if parent_and_start(pid)? != (parent, start) {
+            return Err(invalid());
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(target_os = "linux")]
+fn parent_and_start(pid: u32) -> io::Result<(u32, u64)> {
+    #[cfg(test)]
+    fault::check(pid)?;
+    parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(classify)?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parent_and_start(pid: u32) -> io::Result<(u32, u64)> {
+    inspect(pid).map(|(identity, parent)| (parent, identity.start))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -941,22 +982,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn ancestry_up_to_a_known_process_does_not_need_what_is_above_it() {
-        // As a user's kernel started from a shell: it hides itself, and its provider's launcher
-        // and server are below it.
-        let tree = NonDumpableTree::start("known-ancestor");
+    fn descent_is_known_across_a_process_that_hides_itself() {
+        // As a provider of another kernel of the same user: that kernel hides itself.
+        let tree = NonDumpableTree::start("descent");
         let _exe_guard = tree.ensure_unreadable_exe();
-        let launcher = inspect(tree.shell).unwrap().0;
-        let server = inspect(tree.child).unwrap().0;
-        assert!(ancestry(&server).is_err());
-        assert_eq!(
-            ancestry_up_to(&server, Some(&launcher)).unwrap(),
-            [server.clone(), launcher.clone()]
-        );
-        assert!(
-            ancestry_up_to(&launcher, Some(&server)).is_err(),
-            "a process that is not above it does not end the walk"
-        );
+        let provider = inspect(tree.child).unwrap().0;
+        assert!(ancestry(&provider).is_err());
+        let me = inspect(std::process::id()).unwrap().0;
+        assert!(descends_from(&provider, &me).unwrap());
+        assert!(!descends_from(&me, &provider).unwrap());
+        let mut reused = me.clone();
+        reused.start += 1;
+        assert!(!descends_from(&provider, &reused).unwrap());
+        assert!(descends_from(&reused, &me).is_err());
     }
 
     #[cfg(target_os = "linux")]

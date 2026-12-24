@@ -4,7 +4,7 @@ use super::RuntimeProviderRun;
 use crate::error::DaemonError;
 #[cfg(target_os = "macos")]
 use crate::runtime::bounded_process::BoundedCommandExt as _;
-use crate::runtime::kernel_access::process::{ancestry_up_to, inspect, ProcessIdentity};
+use crate::runtime::kernel_access::process::{descends_from, inspect, ProcessIdentity};
 use std::net::IpAddr;
 use std::net::SocketAddr;
 
@@ -65,15 +65,11 @@ fn holder(launcher: &ProcessIdentity, endpoint: &str) -> Holder {
     let [owner] = candidates.as_slice() else {
         return Holder::Unconfirmed;
     };
-    let Ok(ancestry) = ancestry_up_to(owner, Some(launcher)) else {
-        return Holder::Unconfirmed;
-    };
     // exec may change the executable, but never the birth identity.
-    if !ancestry
-        .iter()
-        .any(|ancestor| ancestor.same_process(launcher))
-    {
-        return Holder::Other;
+    match descends_from(owner, launcher) {
+        Ok(true) => {}
+        Ok(false) => return Holder::Other,
+        Err(_) => return Holder::Unconfirmed,
     }
     if owner.uid == launcher.uid && owner.alive() {
         Holder::Launched(owner.clone())
