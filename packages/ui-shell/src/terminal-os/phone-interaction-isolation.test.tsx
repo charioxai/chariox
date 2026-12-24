@@ -10416,7 +10416,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   // Standalone (no .phone-controls): sets data-inline-header="true" on .kernel-browser-window.
   await act(async () => root.render(
     <section className="kernel-browser-window" data-phone="true">
-      <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={false} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} />
+      <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={false} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} onListShown={noop} />
     </section>,
   ))
   const standaloneWin = mountNode.querySelector<HTMLElement>(".kernel-browser-window")!
@@ -10427,7 +10427,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
     <div className="shell">
       <div className="phone-bar-host"><div className="phone-controls" /></div>
       <section className="kernel-browser-window" data-phone="true">
-        <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={false} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} />
+        <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={false} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} onListShown={noop} />
       </section>
     </div>,
   ))
@@ -10445,7 +10445,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
     <div className="shell">
       <div className="phone-bar-host"><div className="phone-controls" /></div>
       <section className="kernel-browser-window" data-phone="true">
-        <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={true} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} />
+        <PhoneBrowserPages addressRef={addrRef} url="https://example.com" editing={true} loading={false} headerAvailable={true} controller={fakeController} historyAvailable={false} session={null} label={() => "Example"} onUrlChange={noop} onUrlFocus={noop} onUrlBlur={noop} onSubmit={noop} onHistory={noop} onReload={noop} onNewTab={noop} onSelectTab={noop} onCloseTab={noop} onListShown={noop} />
       </section>
     </div>,
   ))
