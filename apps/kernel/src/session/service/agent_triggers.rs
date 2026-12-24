@@ -259,6 +259,42 @@ impl SessionService {
         Ok(trigger.clone())
     }
 
+    /// Only an HTTP trigger has an address that strangers could open.
+    pub(crate) fn require_trigger_address(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.agent_trigger_session_mut(session_id)?
+            .agent_triggers()
+            .iter()
+            .find(|trigger| trigger.id() == trigger_id)
+            .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?
+            .http_options()
+            .map(|_| ())
+            .ok_or_else(|| DaemonError::LocalTransport {
+                operation: "agent trigger update",
+                message: "only an HTTP trigger has an address to open to everybody".to_string(),
+            })
+    }
+
+    /// Lets strangers open an HTTP trigger's public address, or shuts it again.
+    pub(crate) fn open_agent_trigger_to_everybody(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+        open: bool,
+    ) -> Result<AgentTrigger, DaemonError> {
+        let trigger = self
+            .agent_trigger_session_mut(session_id)?
+            .agent_triggers_mut()
+            .iter_mut()
+            .find(|trigger| trigger.id() == trigger_id)
+            .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?;
+        trigger.set_open_to_everybody(open);
+        Ok(trigger.clone())
+    }
+
     /// Sets the availability of each listed notification trigger; true when any changed.
     pub(crate) fn set_notification_trigger_availability(
         &mut self,

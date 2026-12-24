@@ -106,11 +106,41 @@ pub(super) async fn handle_prepared_daemon_request(
         client_public_key,
         daemon_private_key,
         caller_identity,
+        visitor,
         encrypted_request,
         request_memory: _request_memory,
         framed,
     } = prepared;
     let (request_kind, command_id, bind_import_response, result) = match message {
+        message
+            if visitor.is_some()
+                || super::trigger_visitor::is_visitor(caller_identity.as_ref()) =>
+        {
+            let answered = match (message, visitor, caller_identity.as_ref()) {
+                (ParsedRelayClientMessage::Request(request), Some(admitted), Some(identity)) => {
+                    let kind = relay_request_kind(&request.request);
+                    super::trigger_visitor::answer(router, identity, admitted, request.request)
+                        .await
+                        .map(|response| (kind, response))
+                }
+                _ => Err(relay_error(
+                    "authorization_denied",
+                    "a visitor of an agent's address cannot do this",
+                    false,
+                )),
+            };
+            match answered {
+                Ok((kind, response)) => {
+                    (kind, None, false, RelayDispatchOutcome::Response(response))
+                }
+                Err(error) => (
+                    "agent_trigger.public_visitor",
+                    None,
+                    false,
+                    RelayDispatchOutcome::RelayError(error),
+                ),
+            }
+        }
         ParsedRelayClientMessage::Request(request) => {
             if let Err(error) = validate_cli_relay_sender_key(&request.request, &client_public_key)
             {

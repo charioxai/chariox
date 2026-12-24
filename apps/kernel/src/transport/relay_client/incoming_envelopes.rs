@@ -558,7 +558,10 @@ async fn handle_parsed_incoming_envelope_inner(
             resume_from_event_id,
             heartbeat_interval_ms,
         } => {
-            if chariox_relay::frame_transport::is_display_scope(subscription_scope.as_deref()) {
+            // A visitor's subscription goes the ordinary way also for a display: it is refused there.
+            if chariox_relay::frame_transport::is_display_scope(subscription_scope.as_deref())
+                && !super::trigger_visitor::is_visitor(caller_identity.as_ref())
+            {
                 return super::browser_display::enqueue_subscribe(
                     router,
                     outgoing_tx,

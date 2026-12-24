@@ -933,4 +933,7 @@ pub use workspace::*;
 /// Local 1079 (row 1860, relay peer unchanged): every visitor of a trigger's page has an agent of their own.
 /// `ReadAgentVisitorAccess` -> `AgentVisitorAccessRead {refused}`, the invocation `visitors_refused`,
 /// `takes_visitors` on the visitor's page and `new_conversation` on its turns.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1079;
+/// Local 1095 (row 2091, relay peer unchanged): strangers at an agent's public address. A relay ticket of the
+/// kind `visitor` (capability `agent_trigger_visitor_v1`), `open_to_everybody` on `UpdateAgentTrigger` and on a
+/// trigger (off, left out while off), the invocation `limit_reached`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1095;

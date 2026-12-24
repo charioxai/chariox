@@ -360,6 +360,23 @@ impl SessionRuntimeCommandExecutor {
                     .create_agent_trigger(request, &caller_user_id)
                     .await
             }),
+            // An agent, whatever it was told, does not open its owner's address to strangers.
+            LocalDaemonRequest::UpdateAgentTrigger(request)
+                if request.open_to_everybody == Some(true)
+                    && !(terminal_caller && caller_metaagent_id.is_none()) =>
+            {
+                Box::pin(async move {
+                    (
+                        Err(DaemonError::LocalTransport {
+                            operation: "update agent trigger",
+                            message:
+                                "only a person at their own client can open an address to everybody"
+                                    .into(),
+                        }),
+                        None,
+                    )
+                })
+            }
             LocalDaemonRequest::UpdateAgentTrigger(request) => Box::pin(async move {
                 self.store
                     .update_agent_trigger(request, &caller_user_id)

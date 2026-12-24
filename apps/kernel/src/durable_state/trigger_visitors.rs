@@ -552,6 +552,28 @@ impl DurableKernelStateStore {
         })
     }
 
+    /// How many requests pages sent to this trigger since then; a program's do not count.
+    pub(crate) fn page_requests_since(
+        &self,
+        session_id: &str,
+        trigger_id: &str,
+        since_ms: u64,
+    ) -> Result<u64, DaemonError> {
+        self.lock_connection("durable_state.trigger_visitors")?
+            .query_row(
+                "SELECT COUNT(*) FROM durable_visitor_requests
+                 WHERE session_id = ?1 AND trigger_id = ?2 AND from_page = 1 AND sent_at_ms >= ?3",
+                params![
+                    session_id,
+                    trigger_id,
+                    i64::try_from(since_ms).unwrap_or(i64::MAX)
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count as u64)
+            .map_err(failed)
+    }
+
     /// A visitor's requests, newest first, older than `before`.
     pub(crate) fn visitor_requests(
         &self,

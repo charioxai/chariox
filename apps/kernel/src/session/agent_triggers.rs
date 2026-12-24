@@ -229,6 +229,10 @@ pub struct AgentTrigger {
     /// agent hears each run once, and the listener comes back when the responsible changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaced_listener: Option<ReplacedListener>,
+    /// Protocol 1095: strangers may open this HTTP trigger's public address. Off until the owner
+    /// turns it on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    open_to_everybody: bool,
     #[serde(skip)]
     dispatch_in_flight: bool,
     #[serde(skip)]
@@ -270,6 +274,7 @@ impl AgentTrigger {
             dispatch_generation: 0,
             responsible_for: None,
             replaced_listener: None,
+            open_to_everybody: false,
         })
     }
 
@@ -309,6 +314,7 @@ impl AgentTrigger {
             dispatch_generation: 0,
             responsible_for: None,
             replaced_listener: None,
+            open_to_everybody: false,
         }
     }
 
@@ -351,6 +357,7 @@ impl AgentTrigger {
             dispatch_generation: 0,
             responsible_for: None,
             replaced_listener: None,
+            open_to_everybody: false,
         }
     }
 
@@ -588,6 +595,15 @@ impl AgentTrigger {
             }
             self.enabled = enabled;
         }
+    }
+
+    pub fn open_to_everybody(&self) -> bool {
+        self.open_to_everybody
+    }
+
+    /// Only an HTTP trigger has an address to open.
+    pub(crate) fn set_open_to_everybody(&mut self, open: bool) {
+        self.open_to_everybody = open && self.http_options().is_some();
     }
 
     pub fn http_options(&self) -> Option<&super::AgentHttpOptions> {

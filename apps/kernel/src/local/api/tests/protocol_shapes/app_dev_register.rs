@@ -80,6 +80,6 @@ fn app_dev_register_snapshot_and_default_source() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "4a2b01027fca85af7a53b03348144d7a75940c1485a876ed5aae0d74120f3d53"
+        "3ba12359330669077a0ed380d1c00760e38792be24989afc8b769654542ce186"
     );
 }

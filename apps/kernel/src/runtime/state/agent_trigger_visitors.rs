@@ -35,7 +35,7 @@ struct VisitorTask {
 }
 
 impl KernelRuntimeOwnedState {
-    fn http_trigger(
+    pub(super) fn http_trigger(
         &self,
         session_id: &str,
         trigger_id: &str,

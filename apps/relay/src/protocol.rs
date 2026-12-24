@@ -556,6 +556,9 @@ impl RelayEnvelope {
 /// connection to: the connect-time form of a request's `target_not_connected`.
 pub const TARGET_NOT_CONNECTED_REASON: &str = "target daemon is not connected to relay";
 
+/// The `Close` reason a visitor gets when the kernel behind the address does not know visitors.
+pub const VISITORS_NOT_SUPPORTED_REASON: &str = "target daemon takes no visitors";
+
 #[cfg(test)]
 mod tests {
     use super::*;
