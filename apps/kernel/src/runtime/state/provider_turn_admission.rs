@@ -73,7 +73,10 @@ impl KernelRuntimeState {
             .await;
     }
 
-    async fn run_provider_turn_admission_with(&self, mut sample_pressure: impl FnMut() -> bool) {
+    pub(super) async fn run_provider_turn_admission_with(
+        &self,
+        mut sample_pressure: impl FnMut() -> bool,
+    ) {
         let mut next_worker_retry = tokio::time::Instant::now();
         let mut memory_available_since = None;
         let waiter_notify = self

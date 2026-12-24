@@ -1341,13 +1341,14 @@ impl PromptStateOwner {
         Some(cancelled)
     }
 
-    /// Takes the active prompt `prompt_id` for its removal; `None` when another turn has the slot
-    /// or `take` refuses its status.
+    /// Takes the active prompt `prompt_id` for its removal and fences its slot in the same step;
+    /// `None` when another turn or none has the slot, or `take` refuses its status. Then nothing is
+    /// fenced: a prompt that waited for that fence would have nobody to start it.
     fn take_active_prompt_for_removal(
         &self,
         session: &RuntimeSession,
         agent_id: &str,
-        prompt_id: Option<&str>,
+        prompt_id: &str,
         take: TurnTake,
     ) -> Option<PromptQueueItem> {
         let mut owner =
@@ -1355,11 +1356,15 @@ impl PromptStateOwner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = owner.ensure_agent_state(session, agent_id);
         let active = state.active_prompt.as_ref()?;
-        if prompt_id.is_some_and(|prompt_id| active.id() != prompt_id)
+        if active.id() != prompt_id
             || (take == TurnTake::Cancelling && active.status() != PromptStatus::Cancelling)
         {
             return None;
         }
+        self.removing_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(PromptStateKey::new(session.id(), agent_id));
         state.take_active_prompt()
     }
 
@@ -4466,9 +4471,10 @@ impl PromptStateOwner {
         self.held_ended_turn(session_id, agent_id)
     }
 
-    /// The one way a turn ends: fences the agent's slot, then, under the writes every other
-    /// prompt-state write takes, takes the turn (`prompt_id`, else whichever is active, as `take`
-    /// allows) and builds its ended record with `ended`. `None` when no such turn is active.
+    /// The one way a turn ends: under the writes every other prompt-state write takes, takes the
+    /// turn (`prompt_id`, else the one active now, as `take` allows), fences its slot and builds
+    /// its ended record with `ended`. `None` when that turn is gone; one that began while this
+    /// waited for the writes is not meant.
     /// Until the returned removal commits or drops, checkpoints wait.
     pub(crate) fn begin_turn_removal(
         &self,
@@ -4482,25 +4488,19 @@ impl PromptStateOwner {
             .turn_removals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = PromptStateKey::new(session.id(), agent_id);
-        self.removing_turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key.clone());
-        let writes = self.lock_prompt_state_writes();
-        let Some(taken) = self.take_active_prompt_for_removal(session, agent_id, prompt_id, take)
-        else {
-            drop(writes);
-            self.removing_turns
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
-            return None;
+        let prompt_id = match prompt_id {
+            Some(prompt_id) => prompt_id.to_owned(),
+            None => self
+                .active_prompt_for_agent(session, agent_id)?
+                .id()
+                .to_owned(),
         };
+        let writes = self.lock_prompt_state_writes();
+        let taken = self.take_active_prompt_for_removal(session, agent_id, &prompt_id, take)?;
         let ended_turn = ended(&taken);
         Some(TurnRemoval {
             owner: self,
-            key,
+            key: PromptStateKey::new(session.id(), agent_id),
             session: session.clone(),
             taken,
             ended_turn,
