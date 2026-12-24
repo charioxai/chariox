@@ -1,8 +1,9 @@
 import { executeAppCommand } from "@chariox/kernel-client/shell-app-command"
 import { isTuiOnlyAppCommand } from "./app-command-catalog.js"
-import { defaultKernelEndpoint, parseArgs } from "./cli-options.js"
+import { parseArgs } from "./cli-options.js"
 import { isAppDeveloperCommand, runAppDeveloperCommand, type AppDeveloperDeps } from "./app-developer.js"
 import { LocalIpcClient } from "./ipc.js"
+import { kernelClientFor } from "./kernels-command.js"
 import { AppFileInstaller, formatInstallOperation, terminalPhases } from "./app-install-file.js"
 
 type AppCommandClient = {
@@ -17,8 +18,12 @@ type ConnectionOptions = {
   targetDaemonAlias?: string
 }
 
+/** This computer's kernel, asked the way `chariox request` asks it: an agent's shell by its run's credential, every other
+ * program by the access the person granted. A remote kernel is asked with the relay authorization the command names. */
+type AppCommandTarget = { socket: string | undefined } | { endpoint: string; options: ConnectionOptions }
+
 type AppCommandDeps = {
-  createClient: (endpoint: string, options: ConnectionOptions) => AppCommandClient
+  createClient: (target: AppCommandTarget) => AppCommandClient
   write: (message: string) => void
   developer?: AppDeveloperDeps
   /** Test seams for following an install operation. */
@@ -27,14 +32,14 @@ type AppCommandDeps = {
 }
 
 const connectionFlags = new Set([
-  "--socket", "--kernel-url", "--relay-url", "--relay-token", "--relay-token-issuer",
+  "--socket", "--relay-url", "--relay-token", "--relay-token-issuer",
   "--target-daemon-id", "--target-daemon-alias", "--terminal-pairing-link", "--pairing-link",
 ])
 
 export async function runAppCommand(
   argv: readonly string[],
   deps: AppCommandDeps = {
-    createClient: (endpoint, options) => new LocalIpcClient(endpoint, options),
+    createClient: target => "socket" in target ? kernelClientFor(target.socket) : new LocalIpcClient(target.endpoint, target.options),
     write: (message) => { process.stdout.write(message) },
   },
 ): Promise<boolean> {
@@ -68,20 +73,19 @@ export async function runAppCommand(
   if (!options.relayUrl && (options.relayToken || options.relayTokenIssuer || options.targetDaemonId || options.targetDaemonAlias)) {
     throw new Error("relay credentials and targets require --relay-url")
   }
-  if (options.socketPath && options.kernelUrl) {
-    throw new Error("--socket cannot be used together with --kernel-url")
-  }
   let client: AppCommandClient | undefined
   const send = (request: Record<string, unknown>) => {
-    client ??= deps.createClient(
-      options.relayUrl ?? options.kernelUrl ?? options.socketPath ?? defaultKernelEndpoint(),
-      {
-        ...(options.relayToken ? { relayAuthToken: options.relayToken } : {}),
-        ...(options.relayTokenIssuer ? { relayAuthorizationIssuer: options.relayTokenIssuer } : {}),
-        ...(options.targetDaemonId ? { targetDaemonId: options.targetDaemonId } : {}),
-        ...(options.targetDaemonAlias ? { targetDaemonAlias: options.targetDaemonAlias } : {}),
-      },
-    )
+    client ??= deps.createClient(options.relayUrl
+      ? {
+          endpoint: options.relayUrl,
+          options: {
+            ...(options.relayToken ? { relayAuthToken: options.relayToken } : {}),
+            ...(options.relayTokenIssuer ? { relayAuthorizationIssuer: options.relayTokenIssuer } : {}),
+            ...(options.targetDaemonId ? { targetDaemonId: options.targetDaemonId } : {}),
+            ...(options.targetDaemonAlias ? { targetDaemonAlias: options.targetDaemonAlias } : {}),
+          },
+        }
+      : { socket: options.socketPath })
     return client.send(request)
   }
   try {
