@@ -161,7 +161,11 @@ fn bind(snapshot: &mut CallSnapshot, binding: &AgentBinding) {
 
 /// How long the agent's voice may take to start when the person hands over a call (row 1802).
 pub const HAND_OVER_LIMIT: std::time::Duration =
-    std::time::Duration::from_secs(if cfg!(any(test, feature = "test-support")) { 2 } else { 5 });
+    std::time::Duration::from_secs(if cfg!(any(test, feature = "test-support")) {
+        2
+    } else {
+        5
+    });
 
 /// One hand-over of a call at a time, from the press until the agent has the call or could not start.
 struct HandingOver<'a>(&'a CallService, String);

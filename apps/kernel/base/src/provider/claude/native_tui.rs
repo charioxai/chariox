@@ -178,10 +178,7 @@ impl ClaudeTerminalPaneFiles {
 
 /// The card behind Claude's own permission dialog in a native run: that dialog is its
 /// terminal face, so the terminal's pane adapter opens no second one for it.
-pub fn claude_native_permission_interaction_id(
-    provider_run_id: &str,
-    request_id: &str,
-) -> String {
+pub fn claude_native_permission_interaction_id(provider_run_id: &str, request_id: &str) -> String {
     format!(
         "{}{request_id}",
         claude_native_permission_prefix(provider_run_id)

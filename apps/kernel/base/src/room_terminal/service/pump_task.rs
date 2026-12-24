@@ -144,11 +144,7 @@ impl RoomTerminalService {
 
     /// Stop under this terminal's lock. A pump that already cloned its handle
     /// sees `removed` before it can parse or queue a save after deletion.
-    pub fn stop_owner(
-        &self,
-        owner: &TerminalOwner,
-        removed: bool,
-    ) -> Result<(), DaemonError> {
+    pub fn stop_owner(&self, owner: &TerminalOwner, removed: bool) -> Result<(), DaemonError> {
         self.stop_owner_with(owner, removed, removed)
     }
 

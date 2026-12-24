@@ -211,10 +211,7 @@ pub struct CpuInstrumentedFuture<F> {
     inner: F,
 }
 
-pub fn instrument_future<F: Future>(
-    subsystem: CpuSubsystem,
-    inner: F,
-) -> CpuInstrumentedFuture<F> {
+pub fn instrument_future<F: Future>(subsystem: CpuSubsystem, inner: F) -> CpuInstrumentedFuture<F> {
     CpuInstrumentedFuture { subsystem, inner }
 }
 

@@ -13,14 +13,12 @@ use super::{AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, Runt
 
 pub const MANAGED_PROVIDER_ISOLATION_ENV: &str = "CHARIOX_MANAGED_PROVIDER_ISOLATION";
 pub const MANAGED_SLICE_SERVICE_ROOT_ENV: &str = "CHARIOX_MANAGED_SLICE_SERVICE_ROOT";
-pub const MANAGED_SLICE_PUBLICATION_ROOT_ENV: &str =
-    "CHARIOX_MANAGED_SLICE_PUBLICATION_ROOT";
+pub const MANAGED_SLICE_PUBLICATION_ROOT_ENV: &str = "CHARIOX_MANAGED_SLICE_PUBLICATION_ROOT";
 #[cfg(any(target_os = "linux", any(test, feature = "test-support")))]
 const CLAUDE_SANDBOX_ENV: &str = "IS_SANDBOX";
 #[cfg(target_os = "linux")]
 pub const MANAGED_PROVIDER_HOME_ENV: &str = "CHARIOX_MANAGED_PROVIDER_HOME";
-pub const MANAGED_PROVIDER_ISOLATION_MARKER_ENV: &str =
-    "CHARIOX_MANAGED_PROVIDER_ISOLATION_ACTIVE";
+pub const MANAGED_PROVIDER_ISOLATION_MARKER_ENV: &str = "CHARIOX_MANAGED_PROVIDER_ISOLATION_ACTIVE";
 const MANAGED_WORKSPACE_ROOT_COUNT_ENV: &str = "CHARIOX_MANAGED_WORKSPACE_ROOT_COUNT";
 const MANAGED_WORKSPACE_ROOT_ENV_PREFIX: &str = "CHARIOX_MANAGED_WORKSPACE_ROOT_";
 #[cfg(any(target_os = "linux", any(test, feature = "test-support")))]
@@ -1722,9 +1720,7 @@ pub fn managed_isolated_utility_command(
     command_from_provider_launch(launch)
 }
 
-pub fn command_from_provider_launch(
-    launch: ProviderLaunchResult,
-) -> Result<Command, DaemonError> {
+pub fn command_from_provider_launch(launch: ProviderLaunchResult) -> Result<Command, DaemonError> {
     let program = launch
         .pty_program
         .ok_or_else(|| isolation_error("managed utility launch did not expose an executable"))?;

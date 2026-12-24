@@ -91,9 +91,7 @@ pub struct RegisteredObservationForTest {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub struct ObservationHoldForTest<'a>(
-    #[allow(dead_code)] std::sync::MutexGuard<'a, Observation>,
-);
+pub struct ObservationHoldForTest<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, Observation>);
 
 #[cfg(any(test, feature = "test-support"))]
 impl RegisteredObservationForTest {

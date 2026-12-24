@@ -197,10 +197,7 @@ impl DaemonApp {
         Ok(())
     }
 
-    pub fn unset_user_config_value(
-        &mut self,
-        path: impl AsRef<str>,
-    ) -> Result<(), DaemonError> {
+    pub fn unset_user_config_value(&mut self, path: impl AsRef<str>) -> Result<(), DaemonError> {
         let path = path.as_ref().trim().to_string();
         self.config.unset_user_config_value(&path)?;
         crate::runtime::process_resources::configure(
@@ -217,4 +214,3 @@ impl DaemonApp {
         Ok(())
     }
 }
-

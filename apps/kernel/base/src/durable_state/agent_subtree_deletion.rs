@@ -114,9 +114,7 @@ impl DurableKernelStateStore {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn deletion_history_query_plans(
-        &self,
-    ) -> Result<(Vec<String>, Vec<String>), DaemonError> {
+    pub fn deletion_history_query_plans(&self) -> Result<(Vec<String>, Vec<String>), DaemonError> {
         let operation = "durable_state.deletion_history_query_plans";
         let connection = self.lock_connection(operation)?;
         let explain =

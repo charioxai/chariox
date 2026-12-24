@@ -1,7 +1,7 @@
 //! MP-08 / MP-09 / MP-10 / MP-11: the public Vault storage/input entry points.
 use super::*;
-use crate::credential::CharioxCredentialRegistry;
 use crate::config::UserCredentialConfig;
+use crate::credential::CharioxCredentialRegistry;
 
 fn factor(id: &str, injection: serde_json::Value) -> UserCredentialConfig {
     serde_json::from_value(serde_json::json!({

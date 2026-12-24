@@ -177,9 +177,7 @@ pub fn opencode_session_id_from_values(lines: &[Value]) -> Option<String> {
         .find_map(|value| string_field(value, &["sessionID", "sessionId", "id"]))
 }
 
-pub fn opencode_observed_turn_from_value(
-    value: &Value,
-) -> Option<ObservedExternalProviderTurn> {
+pub fn opencode_observed_turn_from_value(value: &Value) -> Option<ObservedExternalProviderTurn> {
     let role_text = string_field(value, &["role", "type"]);
     let text = text_from_content(value.get("content").or_else(|| value.get("message"))?)
         .and_then(|text| clean_observed_turn_text(role_text.as_deref(), text))?;
@@ -192,9 +190,7 @@ pub fn opencode_observed_turn_from_value(
     })
 }
 
-pub fn opencode_observed_turns_from_value(
-    value: &Value,
-) -> Vec<ObservedExternalProviderTurn> {
+pub fn opencode_observed_turns_from_value(value: &Value) -> Vec<ObservedExternalProviderTurn> {
     if value.get("parts").and_then(Value::as_array).is_some() {
         return opencode_message_observed_turns(value);
     }

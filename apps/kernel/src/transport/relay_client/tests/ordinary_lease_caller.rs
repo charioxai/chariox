@@ -1,6 +1,6 @@
+use super::support::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::support::*;
 
 fn assert_unauthorized(result: Result<RelayPeerResponse, crate::error::DaemonError>) {
     match result {

@@ -56,10 +56,7 @@ pub struct AttachedProviderTranscriptCursorStore {
 }
 
 impl AttachedProviderTranscriptCursorStore {
-    pub fn get(
-        &self,
-        key: &AttachedProviderTranscriptCursorKey,
-    ) -> ExternalProviderObservedCursor {
+    pub fn get(&self, key: &AttachedProviderTranscriptCursorKey) -> ExternalProviderObservedCursor {
         self.inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

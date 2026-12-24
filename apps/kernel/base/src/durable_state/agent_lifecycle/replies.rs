@@ -12,10 +12,7 @@ pub fn is_reply_outcome(occurrence: &str) -> bool {
 
 /// A named reply is committed with the ordinary outgoing message. A sequence
 /// alone conveys no authority: both endpoints must match the original request.
-pub fn settle_named_reply(
-    tx: &Transaction<'_>,
-    reply: &InboxEvent,
-) -> Result<(), DaemonError> {
+pub fn settle_named_reply(tx: &Transaction<'_>, reply: &InboxEvent) -> Result<(), DaemonError> {
     let Some((sequence, text)) = reply.payload["message"]
         .as_str()
         .and_then(|message| message.strip_prefix("Reply to message "))
@@ -229,11 +226,7 @@ fn forget_turn_outcome(tx: &Transaction<'_>, sequence: i64) -> Result<(), Daemon
     Ok(())
 }
 
-pub fn reconcile_source(
-    tx: &Transaction<'_>,
-    room: &str,
-    source: &str,
-) -> Result<(), DaemonError> {
+pub fn reconcile_source(tx: &Transaction<'_>, room: &str, source: &str) -> Result<(), DaemonError> {
     let mut query = tx.prepare(
         "SELECT i.sequence,i.agent_id FROM agent_reply_turns l JOIN agent_inbox i ON i.sequence=l.sequence WHERE l.task_id=?1 AND i.room_id=?2",
     ).map_err(sql)?;

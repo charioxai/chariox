@@ -1263,10 +1263,7 @@ pub fn take_opencode(run_id: &str) -> Option<crate::provider::OpenCodeHandover> 
 
 /// Takes the turn over as the next program does, and returns what the handover file said.
 #[cfg(any(test, feature = "test-support"))]
-pub fn adopt_opencode_for_tests(
-    run_id: &str,
-    turn: crate::provider::OpenCodeHandover,
-) -> String {
+pub fn adopt_opencode_for_tests(run_id: &str, turn: crate::provider::OpenCodeHandover) -> String {
     let sent = [ProviderHandover {
         session_id: String::new(),
         agent_id: None,
@@ -2909,13 +2906,7 @@ fn replace_program() -> Option<String> {
                 .iter()
                 .flat_map(crate::runtime::process_resources::ReleasedJobs::pids),
         )
-        .chain(
-            prepared
-                .handover
-                .watched
-                .iter()
-                .map(WatchedHandover::pid),
-        )
+        .chain(prepared.handover.watched.iter().map(WatchedHandover::pid))
         .chain(
             prepared
                 .handover

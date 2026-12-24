@@ -1,20 +1,20 @@
 use super::*;
-use std::sync::Arc;
-use chariox_kernel_base::managed_context::outbound_service::ArtifactRootCleanup;
-use chariox_kernel_base::managed_context::outbound_service::BULK_TRANSFER_SLOTS;
 use crate::config::DaemonConfig;
-use chariox_kernel_base::managed_context::outbound_service::MAX_OUTBOUND_OPERATIONS;
+use crate::managed_bootstrap::ManagedKernelContextPlan;
+use crate::managed_context::owner_managed::*;
+use crate::runtime::terminal_pairings::public_key_thumbprint;
+use crate::transport::relay_client::RelayClientState;
+use chariox_kernel_base::managed_context::outbound_service::create_private_directory;
+use chariox_kernel_base::managed_context::outbound_service::ArtifactRootCleanup;
 use chariox_kernel_base::managed_context::outbound_service::ManagedContextOutboundOperationPhase;
 use chariox_kernel_base::managed_context::outbound_service::ManagedContextOutboundOperationStore;
 use chariox_kernel_base::managed_context::outbound_service::ManagedContextTransferTarget;
 use chariox_kernel_base::managed_context::outbound_service::ManagedContextTransferTicket;
-use crate::managed_bootstrap::ManagedKernelContextPlan;
-use crate::transport::relay_client::RelayClientState;
-use tokio::sync::RwLock;
-use chariox_kernel_base::managed_context::outbound_service::create_private_directory;
+use chariox_kernel_base::managed_context::outbound_service::BULK_TRANSFER_SLOTS;
+use chariox_kernel_base::managed_context::outbound_service::MAX_OUTBOUND_OPERATIONS;
 use std::fs;
-use crate::runtime::terminal_pairings::public_key_thumbprint;
-use crate::managed_context::owner_managed::*;
+use std::sync::Arc;
+use tokio::sync::RwLock;
 
 fn write_owner_metadata(store: &ManagedContextOutboundOperationStore, context_id: &str) {
     write_owner_metadata_for_ticket(
@@ -93,9 +93,7 @@ fn mp08_mp11_durable_terminal_metadata_reclaims_capacity_across_restarts() {
     assert!(!root
         .join(".operations/context-retention-0000-owner.json")
         .exists());
-    assert!(
-        fs::read_dir(root.join(".operations")).unwrap().count() < MAX_OUTBOUND_OPERATIONS * 3
-    );
+    assert!(fs::read_dir(root.join(".operations")).unwrap().count() < MAX_OUTBOUND_OPERATIONS * 3);
 }
 
 #[test]
@@ -643,10 +641,11 @@ async fn mp08_mp11_source_owner_operation_status_and_binding_survive_restart() {
                 crate::managed_context::owner_managed::OwnerManagedSourceProject {
                     project_id: session.project_id().to_string(),
                     repositories: vec![OwnerManagedRepositorySelection {
-                role: crate::managed_context::development::DevelopmentRepositoryRole::Primary,
-                workspace_id: session.workspace_id().to_string(),
-                worktree_id: None,
-            }],
+                        role:
+                            crate::managed_context::development::DevelopmentRepositoryRole::Primary,
+                        workspace_id: session.workspace_id().to_string(),
+                        worktree_id: None,
+                    }],
                 },
             ],
         };
@@ -666,8 +665,7 @@ async fn mp08_mp11_source_owner_operation_status_and_binding_survive_restart() {
     drop(project_permit);
     store.finish(&project_plan.context_id);
     for (runtime_owner, allowed) in [("local", true), ("foreign-owner", false)] {
-        let workspace =
-            crate::test_support::TestWorktree::new("owner-admission-legacy-foreign");
+        let workspace = crate::test_support::TestWorktree::new("owner-admission-legacy-foreign");
         let response = runtime
             .create_session_response(
                 workspace

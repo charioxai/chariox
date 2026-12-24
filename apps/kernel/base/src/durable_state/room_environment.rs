@@ -57,10 +57,7 @@ impl DurableKernelStateStore {
     }
 }
 
-pub fn apply(
-    transaction: &Transaction<'_>,
-    write: &RoomEnvironmentWrite,
-) -> rusqlite::Result<u64> {
+pub fn apply(transaction: &Transaction<'_>, write: &RoomEnvironmentWrite) -> rusqlite::Result<u64> {
     transaction.execute(
         "INSERT INTO durable_room_environments (owner_id, session_id, payload_json) VALUES (?1, ?2, ?3)
          ON CONFLICT(owner_id, session_id) DO UPDATE SET payload_json = excluded.payload_json",

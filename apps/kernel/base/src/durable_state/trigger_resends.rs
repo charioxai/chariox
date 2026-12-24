@@ -77,9 +77,7 @@ impl DurableKernelStateStore {
             .map_err(storage_error)
     }
 
-    pub fn admitted_trigger_resends(
-        &self,
-    ) -> Result<Vec<TriggerResendReceipt>, DaemonError> {
+    pub fn admitted_trigger_resends(&self) -> Result<Vec<TriggerResendReceipt>, DaemonError> {
         let connection = self.lock_connection("durable_state.trigger_resends")?;
         let mut statement = connection
             .prepare("SELECT session_id, original_prompt_id FROM durable_trigger_resends")

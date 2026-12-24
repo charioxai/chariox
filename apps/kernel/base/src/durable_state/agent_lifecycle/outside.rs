@@ -33,9 +33,7 @@ pub fn is_public_code(code: &str) -> bool {
 }
 
 mod model;
-pub use model::{
-    CountedInbox, Mutation, OpenDecision, Part, Recipient, RunState, SettledTurn,
-};
+pub use model::{CountedInbox, Mutation, OpenDecision, Part, Recipient, RunState, SettledTurn};
 mod producers;
 use producers::identity;
 pub use producers::{publish_deadline, publish_task};

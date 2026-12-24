@@ -123,10 +123,7 @@ impl SessionService {
     }
 
     /// Gives every address of this session that can be guessed a key.
-    pub fn key_guessable_agent_addresses(
-        &mut self,
-        session_id: &str,
-    ) -> Result<(), DaemonError> {
+    pub fn key_guessable_agent_addresses(&mut self, session_id: &str) -> Result<(), DaemonError> {
         for trigger in self
             .agent_trigger_session_mut(session_id)?
             .agent_triggers_mut()
@@ -585,11 +582,7 @@ impl SessionService {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn replace_agent_trigger_for_test(
-        &mut self,
-        session_id: &str,
-        trigger: AgentTrigger,
-    ) {
+    pub fn replace_agent_trigger_for_test(&mut self, session_id: &str, trigger: AgentTrigger) {
         let session = self.agent_trigger_session_mut(session_id).unwrap();
         session.remove_agent_trigger(trigger.id());
         session.add_agent_trigger(trigger);

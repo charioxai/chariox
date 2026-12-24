@@ -311,8 +311,7 @@ pub fn attach_antigravity_steer_hooks(
     Ok(Some(root))
 }
 
-pub fn create_antigravity_steer_hook_root() -> Result<AntigravitySteerHookRoot, DaemonError>
-{
+pub fn create_antigravity_steer_hook_root() -> Result<AntigravitySteerHookRoot, DaemonError> {
     let root_path = allocate_private_root()?;
     let root = AntigravitySteerHookRoot {
         path: root_path,

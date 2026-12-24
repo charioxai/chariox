@@ -127,11 +127,7 @@ impl FileSource {
     }
 
     /// Deletes a file whose revision is still `expect_revision`, or an empty folder.
-    pub async fn delete(
-        &self,
-        path: &str,
-        expect_revision: Option<&str>,
-    ) -> Result<(), LinkError> {
+    pub async fn delete(&self, path: &str, expect_revision: Option<&str>) -> Result<(), LinkError> {
         match self {
             Self::Local(machine) => {
                 let (machine, path, expect) = (

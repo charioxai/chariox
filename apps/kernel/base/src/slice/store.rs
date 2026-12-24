@@ -462,10 +462,7 @@ impl SliceStore {
         }
     }
 
-    pub fn replay_backup_restore_started(
-        &self,
-        transaction: SliceBackupRestoreTransactionRecord,
-    ) {
+    pub fn replay_backup_restore_started(&self, transaction: SliceBackupRestoreTransactionRecord) {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1598,10 +1595,7 @@ fn pending_backup_restore_for_slice<'a>(
         .find(|transaction| transaction.source_slice_id == slice_id)
 }
 
-pub fn unacknowledged_backup_restore_error(
-    slice_name: &str,
-    transaction_id: &str,
-) -> DaemonError {
+pub fn unacknowledged_backup_restore_error(slice_name: &str, transaction_id: &str) -> DaemonError {
     DaemonError::LocalTransport {
         operation: "slice.backup.restore",
         message: format!(

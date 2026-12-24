@@ -22,4 +22,3 @@ pub fn select_next_queued_prompt_candidate(
 ) -> Option<PromptQueueItem> {
     expected_next.cloned().or(fallback_next)
 }
-

@@ -150,12 +150,7 @@ impl Better {
         (library + model).saturating_sub(there) + STAYS_FREE
     }
 
-    pub fn status(
-        &self,
-        dir: &Path,
-        small_ready: bool,
-        in_use: bool,
-    ) -> DictationBetterModel {
+    pub fn status(&self, dir: &Path, small_ready: bool, in_use: bool) -> DictationBetterModel {
         let all: u64 = self.wheels.iter().map(|part| part.size_bytes).sum();
         let state = if self.ready(dir) {
             DictationModelState::Ready
@@ -300,4 +295,3 @@ fn gigabytes(bytes: u64) -> String {
     let tenths = bytes.div_ceil(100_000_000);
     format!("{}.{}", tenths / 10, tenths % 10)
 }
-

@@ -120,11 +120,7 @@ pub struct EffectReceipt {
 impl EffectReceipt {
     /// Consumes the approval inside the caller's writer transaction, so it is
     /// spent atomically with whatever that transaction admits.
-    pub fn consume_in(
-        &self,
-        connection: &Connection,
-        now_ms: u64,
-    ) -> Result<(), &'static str> {
+    pub fn consume_in(&self, connection: &Connection, now_ms: u64) -> Result<(), &'static str> {
         let changed = connection
             .execute(
                 "UPDATE app_validations SET state='consumed', updated_ms=?7

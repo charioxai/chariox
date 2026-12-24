@@ -1,8 +1,8 @@
 //! A slice start rebinds every attached agent to the restarted worker, but relaunches a provider
 //! only for a native terminal that was running. Real local relay and worker kernel.
+use super::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::*;
 
 #[test]
 fn a_restarted_slice_leaves_a_chariox_agent_provider_to_its_next_prompt() {

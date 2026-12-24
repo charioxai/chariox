@@ -1,10 +1,10 @@
 //! Row 1280: a test site signs its kernels in under its own identity, so the site's kernels and a
 //! person's kernel have different owners. A provider login reaches a test kernel from another
 //! kernel of the same site and never from the person's. Every login here is made up.
-#[allow(unused_imports)]
-use crate::app::DaemonAppUpperExt as _;
 use super::*;
 use crate::account_profile::{ProviderAccountAuthState, ProviderAccountProfileRegistry};
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 
 const LOGIN: &str = "sk-ant-oat01-SYNTHETIC-TEST-SITE-NEVER-PUBLISH";
 const SITE_REALM: &str = "copy-realm";

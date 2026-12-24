@@ -1180,8 +1180,7 @@ pub const AGENT_CANCELLED_REASON: &str = "Stopped by an agent";
 pub const DEADLINE_CANCELLED_REASON: &str = "deadline reached";
 /// The owner's Stop ended this task, and the agent is moving to a new parent: it stays stopped
 /// until the moved team runs within the new parent's limits.
-pub const HANDING_OVER_REASON: &str =
-    "Stopped by you, moving to a new parent";
+pub const HANDING_OVER_REASON: &str = "Stopped by you, moving to a new parent";
 /// The owner's Stop ended this task, and the agent then got a new parent: it is reachable again.
 pub const HANDED_OVER_REASON: &str = "Stopped by you, then given a new parent";
 

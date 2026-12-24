@@ -146,9 +146,7 @@ impl KernelCaller {
 /// client with a user id is a terminal (web, remote TUI); kernels, machines
 /// and hosted services are relay peers; a client without a user id, or no
 /// identity, is unauthenticated.
-pub fn relay_connection_class(
-    identity: Option<&RelayCallerIdentity>,
-) -> KernelConnectionClass {
+pub fn relay_connection_class(identity: Option<&RelayCallerIdentity>) -> KernelConnectionClass {
     match identity.map(|identity| (identity.subject_kind, identity.user_id.is_some())) {
         Some((RelaySubjectKind::Client, true)) => KernelConnectionClass::Terminal,
         Some((RelaySubjectKind::Client, false)) | None => KernelConnectionClass::Unauthenticated,

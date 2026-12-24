@@ -19,9 +19,7 @@ pub struct BackgroundWriter {
 }
 
 impl BackgroundWriter {
-    pub fn start(
-        mut write: impl FnMut(WriteAction) + Send + 'static,
-    ) -> std::io::Result<Self> {
+    pub fn start(mut write: impl FnMut(WriteAction) + Send + 'static) -> std::io::Result<Self> {
         let (sender, requests) = mpsc::sync_channel::<Request>(QUEUED_RECORDS);
         let worker = thread::Builder::new()
             .name("chariox-log-writer".into())

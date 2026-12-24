@@ -249,10 +249,9 @@ impl CallAgentChoice {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned);
-        let system_prompt_additions =
-            super::call_prompt::validate_and_normalize_prompt_additions(
-                self.system_prompt_additions.as_deref(),
-            )?;
+        let system_prompt_additions = super::call_prompt::validate_and_normalize_prompt_additions(
+            self.system_prompt_additions.as_deref(),
+        )?;
         Ok(Self {
             provider,
             model,

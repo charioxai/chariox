@@ -356,10 +356,7 @@ impl ClaudeHandover {
         &self.credentials
     }
 
-    pub fn set_credentials(
-        &mut self,
-        credentials: crate::provider::ProviderCredentialEnvironment,
-    ) {
+    pub fn set_credentials(&mut self, credentials: crate::provider::ProviderCredentialEnvironment) {
         self.credentials = credentials;
     }
 
@@ -372,9 +369,7 @@ impl ClaudeHandover {
 /// Hands a running turn over to the next kernel program: the process and its
 /// pipes are left running and open. Gives the state back when there is no
 /// turn to continue, so it stops as for a restart.
-pub fn hand_over(
-    mut state: ClaudeRuntimeState,
-) -> Result<ClaudeHandover, Box<ClaudeRuntimeState>> {
+pub fn hand_over(mut state: ClaudeRuntimeState) -> Result<ClaudeHandover, Box<ClaudeRuntimeState>> {
     if state.process_parked
         || state.active_turn_id.is_none()
         || !matches!(state.child.try_wait(), Ok(None))

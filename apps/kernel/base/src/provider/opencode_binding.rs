@@ -247,10 +247,7 @@ fn ensure_configured_mcp_servers_connected(
 }
 
 /// The run's own rules, then what the person allowed for this conversation: the last match counts.
-pub fn session_rules(
-    run: &RuntimeProviderRun,
-    allowed: &[serde_json::Value],
-) -> serde_json::Value {
+pub fn session_rules(run: &RuntimeProviderRun, allowed: &[serde_json::Value]) -> serde_json::Value {
     let mut rules = opencode_session_permission_rules(run);
     if !run.read_only_discovery() {
         if let Some(rules) = rules.as_array_mut() {

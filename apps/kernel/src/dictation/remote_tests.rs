@@ -1,15 +1,15 @@
 //! MP-08 / MP-10 / MP-11: the real service entry point, Vault lookup and HTTP adapter.
 use super::*;
 use crate::app::DaemonAppLifecycleExt as _;
-use crate::local::DICTATION_SAMPLE_RATE_HZ;
+use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
 use crate::error::DaemonError;
 use crate::local::DictationCommand;
 use crate::local::DictationKeyState;
+use crate::local::DictationProvider;
 use crate::local::DictationResult;
 use crate::local::DictationStatus;
+use crate::local::DICTATION_SAMPLE_RATE_HZ;
 use std::time::Duration;
-use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
-use crate::local::DictationProvider;
 
 fn fake_service(status: u16, body: &'static str) -> (String, std::thread::JoinHandle<Vec<u8>>) {
     use std::io::{Read, Write};

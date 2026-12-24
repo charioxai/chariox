@@ -1,13 +1,13 @@
 //! Expired consumed owner operations must not reuse Cloud's unique context ID.
 use super::test_artifact_helpers::{persisted_test_artifact, write_persisted_test_artifact};
 use super::*;
-use std::sync::Arc;
-use std::collections::BTreeSet;
 use crate::config::DaemonConfig;
-use std::sync::Mutex;
-use std::fs;
-use crate::runtime::terminal_pairings::public_key_thumbprint;
 use crate::config::PersistedCloudRelayProfile;
+use crate::runtime::terminal_pairings::public_key_thumbprint;
+use std::collections::BTreeSet;
+use std::fs;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 #[tokio::test(flavor = "current_thread")]
 async fn r2_owner_authorization_recovers_or_stays_terminal_by_binding_state() {

@@ -26,4 +26,3 @@ pub async fn issue_cloud_account_client_runtime_token(
     session_profile.machine_credential = None;
     issue_cloud_runtime_token(&session_profile, subject, "client", options).await
 }
-

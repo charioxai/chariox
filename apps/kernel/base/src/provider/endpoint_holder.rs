@@ -27,10 +27,7 @@ pub fn capture(launcher: &ProcessIdentity, endpoint: &str) -> Option<ProcessIden
 
 /// Before the kernel sends a provider anything: another agent's or another kernel's server on
 /// the run's port would take the message, its folder and its conversation as its own.
-pub fn refuse_other_program(
-    run: &RuntimeProviderRun,
-    endpoint: &str,
-) -> Result<(), DaemonError> {
+pub fn refuse_other_program(run: &RuntimeProviderRun, endpoint: &str) -> Result<(), DaemonError> {
     let Some(launcher) = run.launched_process().identity() else {
         return Ok(());
     };

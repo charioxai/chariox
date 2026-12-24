@@ -367,10 +367,10 @@ fn apply(
 
 mod events;
 
-#[cfg(test)]
-mod tests;
 #[cfg(any(test, feature = "test-support"))]
 mod test_fixtures;
+#[cfg(test)]
+mod tests;
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn fixture_catalog(
@@ -387,11 +387,7 @@ pub fn fixture_event_catalog(store: &DurableKernelStateStore) -> Arc<EventCatalo
 /// Another active installation of the fixture package, for an owner who
 /// already trusts its publisher (after `fixture_catalog`).
 #[cfg(any(test, feature = "test-support"))]
-pub fn fixture_installation(
-    store: &DurableKernelStateStore,
-    owner: &str,
-    installation_id: &str,
-) {
+pub fn fixture_installation(store: &DurableKernelStateStore, owner: &str, installation_id: &str) {
     test_fixtures::install_package(store, owner, installation_id, test_fixtures::package());
 }
 
@@ -415,7 +411,12 @@ pub fn fixture_named_installation(
     installation_id: &str,
 ) {
     test_fixtures::trust_publisher(store, owner);
-    test_fixtures::install_package(store, owner, installation_id, test_fixtures::inbox_package());
+    test_fixtures::install_package(
+        store,
+        owner,
+        installation_id,
+        test_fixtures::inbox_package(),
+    );
 }
 
 /// `fixture_inbox_installation` with its release staged, so the incoming event's declared
@@ -540,11 +541,13 @@ pub fn fixture_stage_tool_release(store: &DurableKernelStateStore) {
 /// Stages the tool fixture's release again as an update of `installation`
 /// (at generation 1) and approves it, without starting it.
 #[cfg(any(test, feature = "test-support"))]
-pub fn fixture_stage_approved_tool_update(
-    store: &DurableKernelStateStore,
-    installation: &str,
-) {
-    test_fixtures::stage_approved_update(store, "alice", installation, test_fixtures::tool_package())
+pub fn fixture_stage_approved_tool_update(store: &DurableKernelStateStore, installation: &str) {
+    test_fixtures::stage_approved_update(
+        store,
+        "alice",
+        installation,
+        test_fixtures::tool_package(),
+    )
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -577,7 +580,8 @@ pub fn fixture_room_event_catalog(
     owner: &str,
 ) -> Arc<EventCatalog> {
     let (bytes, publisher) = test_fixtures::package();
-    let catalog = test_fixtures::catalog_for_owner(store, owner, (bytes.clone(), publisher.clone()));
+    let catalog =
+        test_fixtures::catalog_for_owner(store, owner, (bytes.clone(), publisher.clone()));
     stage_fixture_release(store, &bytes, publisher);
     catalog
 }

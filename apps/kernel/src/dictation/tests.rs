@@ -10,18 +10,18 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use super::*;
-use chariox_kernel_base::dictation::audio::AudioError;
-use chariox_kernel_base::dictation::audio::AudioUploads;
-use crate::local::DICTATION_SAMPLE_RATE_HZ;
 use crate::error::DaemonError;
 use crate::local::DictationCommand;
+use crate::local::DictationModelState;
 use crate::local::DictationProvider;
 use crate::local::DictationResult;
 use crate::local::DictationStatus;
-use std::time::Duration;
+use crate::local::DICTATION_SAMPLE_RATE_HZ;
+use chariox_kernel_base::dictation::audio::AudioError;
+use chariox_kernel_base::dictation::audio::AudioUploads;
 use chariox_kernel_base::dictation::engine::SpeechEngine;
 use chariox_kernel_base::dictation::engine::WhisperEngine;
-use crate::local::DictationModelState;
+use std::time::Duration;
 
 pub const OWNER: &str = "user-a";
 const FAILING: &str = "fail";

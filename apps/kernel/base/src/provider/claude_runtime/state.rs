@@ -144,9 +144,7 @@ impl ClaudeRuntimeState {
         &self.spawn_gate
     }
 
-    pub fn metadata_discovery_credentials(
-        &self,
-    ) -> crate::provider::ProviderCredentialEnvironment {
+    pub fn metadata_discovery_credentials(&self) -> crate::provider::ProviderCredentialEnvironment {
         let mut selected = crate::provider::ProviderCredentialEnvironment::default();
         for (name, value) in self.provider_credential_env.iter() {
             if matches!(name, "ANTHROPIC_API_KEY" | "CLAUDE_CODE_OAUTH_TOKEN") {

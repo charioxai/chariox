@@ -139,9 +139,7 @@ impl Drop for TemporaryPeerTestTrace {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn relay_discovery_test_trace_checkpoint(
-    relay_url: &str,
-) -> RelayDiscoveryTestTraceCheckpoint {
+pub fn relay_discovery_test_trace_checkpoint(relay_url: &str) -> RelayDiscoveryTestTraceCheckpoint {
     let events = RELAY_DISCOVERY_TEST_TRACE_EVENTS.get_or_init(|| Mutex::new(VecDeque::new()));
     let _events = events
         .lock()

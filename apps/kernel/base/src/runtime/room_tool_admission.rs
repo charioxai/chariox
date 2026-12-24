@@ -108,11 +108,7 @@ pub fn workflow_execution_target(
     }
 }
 
-pub fn owns_object(
-    actor: &AgentInstance,
-    creator: Option<&str>,
-    agents: &[AgentInstance],
-) -> bool {
+pub fn owns_object(actor: &AgentInstance, creator: Option<&str>, agents: &[AgentInstance]) -> bool {
     creator == Some(actor.id())
         || creator.is_some_and(|id| {
             agents

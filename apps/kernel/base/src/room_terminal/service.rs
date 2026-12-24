@@ -25,9 +25,9 @@ use super::types::{
     RoomTerminalOutcome, RoomTerminalOutput, RoomTerminalSnapshot, RoomTerminalSummary,
     RoomTerminalWaitResult, RoomTerminalWatch, TerminalActor, TerminalScope,
 };
+use crate::boundary_stores::ManagedKernelQuiescenceGate;
 use crate::error::DaemonError;
 use crate::pty::{PtyManager, PtySpawnRequest};
-use crate::boundary_stores::ManagedKernelQuiescenceGate;
 use crate::session::unix_epoch_ms;
 
 #[cfg(unix)]

@@ -17,11 +17,7 @@ pub struct BrowserNoteSelection {
     pub hint: String,
 }
 impl BrowserNoteObservation {
-    pub fn validate(
-        &self,
-        target: Option<&str>,
-        document: Option<&str>,
-    ) -> Result<(), String> {
+    pub fn validate(&self, target: Option<&str>, document: Option<&str>) -> Result<(), String> {
         if target.is_some_and(|id| self.target_id != id)
             || document.is_some_and(|id| self.document_id != id)
             || self.target_id.is_empty()

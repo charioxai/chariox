@@ -11,7 +11,11 @@ use super::{observation_for_key, Observation, ProcessSample};
 /// How long no process of a command may have run for the person and the parent to hear of it.
 pub const STILL_AFTER_MS: u64 = 10 * 60 * 1000;
 /// How often the processes are looked at: a look reads two small files per process.
-const LOOK_EVERY_MS: u64 = if cfg!(any(test, feature = "test-support")) { 300 } else { 15_000 };
+const LOOK_EVERY_MS: u64 = if cfg!(any(test, feature = "test-support")) {
+    300
+} else {
+    15_000
+};
 
 /// What the processor did for a process so far: its time, and how often it was switched to.
 type Ran = (u64, u64);

@@ -465,11 +465,7 @@ impl EventConnectionRegistry {
         )
     }
 
-    pub fn remove(
-        &self,
-        owner_user_id: &str,
-        connection_id: &str,
-    ) -> Result<bool, DaemonError> {
+    pub fn remove(&self, owner_user_id: &str, connection_id: &str) -> Result<bool, DaemonError> {
         let mut state = self.lock_state()?;
         let key = (owner_user_id.to_string(), connection_id.to_string());
         if !state.connections.contains_key(&key) {

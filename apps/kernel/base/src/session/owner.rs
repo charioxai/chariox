@@ -383,10 +383,7 @@ impl SessionStateStore {
             .commit_publication_runtime_configuration(session)
     }
 
-    pub fn restore_ended_session(
-        &self,
-        session_id: &str,
-    ) -> Result<RuntimeSession, DaemonError> {
+    pub fn restore_ended_session(&self, session_id: &str) -> Result<RuntimeSession, DaemonError> {
         self.service_mut()
             .transition_session(session_id, super::SessionStatus::Parked)
     }

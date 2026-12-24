@@ -152,9 +152,7 @@ pub use types::{
 pub use types::{
     DurablePromptDeliveryPhase, DurablePromptPrivateState, PendingGoal, QueuedNotification,
 };
-pub use workflow_definition::{
-    WorkflowCodeSourceDescriptor, WorkflowCodeStructureReplacement,
-};
+pub use workflow_definition::{WorkflowCodeSourceDescriptor, WorkflowCodeStructureReplacement};
 pub use workflow_graph::{
     DEFAULT_WORKFLOW_ENDPOINT_MAX_INSTANCES, MAX_WORKFLOW_ENDPOINT_INSTANCES,
 };

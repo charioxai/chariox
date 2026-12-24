@@ -119,11 +119,7 @@ pub fn rearmed(db: &Connection, room: &str, agent: &str) -> Result<(), DaemonErr
 /// The worker refused the shifted deadline for good, so the value it holds is the one that
 /// stops the agent: the deadline, and the owner's limit behind it, go back to that value. A
 /// worker that already reached it is reached here by the next tick.
-pub fn worker_kept_held(
-    db: &Connection,
-    room: &str,
-    agent: &str,
-) -> Result<(), DaemonError> {
+pub fn worker_kept_held(db: &Connection, room: &str, agent: &str) -> Result<(), DaemonError> {
     let held: Option<i64> = db
         .query_row(
             "SELECT held_ms FROM agent_deadline_worker_held WHERE room_id=?1 AND agent_id=?2",

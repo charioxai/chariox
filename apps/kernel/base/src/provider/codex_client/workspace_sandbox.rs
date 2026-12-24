@@ -23,9 +23,7 @@ pub struct PendingWorkspaceApproval {
 
 #[cfg(unix)]
 impl WorkspaceApprovalState {
-    pub fn pending_goal_approval(
-        &self,
-    ) -> Option<&crate::provider::NativeApprovalGoal> {
+    pub fn pending_goal_approval(&self) -> Option<&crate::provider::NativeApprovalGoal> {
         self.pending.as_ref()?.handover.as_ref()?.goal.as_ref()
     }
 }

@@ -1,7 +1,7 @@
 //! MP-08 / MP-10 / MP-11: one delivery reaching a workflow endpoint and an agent.
+use super::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::*;
 
 #[test]
 fn event_path_one_delivery_runs_a_workflow_and_an_agent_once() {

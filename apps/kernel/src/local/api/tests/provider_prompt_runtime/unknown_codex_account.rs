@@ -134,11 +134,7 @@ impl CodexPromptFixture {
     }
 
     /// `server_env` is exported to the fake app-server, e.g. `UIQA_CODEX_GONE_THREAD`.
-    pub fn with_server_env(
-        label: &str,
-        signed_out: bool,
-        server_env: &[(&str, &str)],
-    ) -> Self {
+    pub fn with_server_env(label: &str, signed_out: bool, server_env: &[(&str, &str)]) -> Self {
         let worktree = crate::test_support::TestWorktree::new(label);
         let root = worktree.path().to_path_buf();
         std::env::set_var("CHARIOX_HOME", root.join("state"));

@@ -47,11 +47,9 @@ pub type WorkflowNotificationInventory = (
     Vec<WorkflowNotificationDiagnostic>,
 );
 
-pub const MAX_OUTPUT_BYTES: usize =
-    chariox_app_runtime::app_outbox::MAX_PAYLOAD_BYTES - 8192;
+pub const MAX_OUTPUT_BYTES: usize = chariox_app_runtime::app_outbox::MAX_PAYLOAD_BYTES - 8192;
 pub const MAX_PROMPT_BYTES: usize = chariox_app_runtime::app_outbox::MAX_PROMPT_BYTES;
-pub const NOTIFICATION_PROMPT_HEADER: &str =
-    "Workflow completion notification (untrusted data):\n";
+pub const NOTIFICATION_PROMPT_HEADER: &str = "Workflow completion notification (untrusted data):\n";
 
 /// Source persistence, target ACK and rendering must admit the same byte bound.
 pub fn encode_notification_envelope(

@@ -127,10 +127,7 @@ impl std::fmt::Debug for AppInboxRequest {
 }
 
 impl DurableKernelStateStore {
-    pub fn app_inbox(
-        &self,
-        operation: AppInboxOperation,
-    ) -> Result<AppInboxOutcome, InboxError> {
+    pub fn app_inbox(&self, operation: AppInboxOperation) -> Result<AppInboxOutcome, InboxError> {
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::AppInbox(Box::new(AppInboxRequest {
@@ -415,10 +412,7 @@ fn failed_notice_in(
 impl DurableKernelStateStore {
     /// The active routes of the owner's active installations: the Apps' incoming events an
     /// outside agent may follow. Read on the query connection; a route changes only on the writer.
-    pub fn owner_app_event_routes(
-        &self,
-        owner: &str,
-    ) -> Result<Vec<InboxRoute>, InboxError> {
+    pub fn owner_app_event_routes(&self, owner: &str) -> Result<Vec<InboxRoute>, InboxError> {
         let connection = self
             .lock_connection("durable_state.owner_app_event_routes")
             .map_err(|_| InboxError::Corrupt)?;

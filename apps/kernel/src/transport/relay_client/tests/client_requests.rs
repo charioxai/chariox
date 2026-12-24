@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
+use super::support::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::support::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn proxied_session_requests_are_handled_through_relay() {

@@ -8,9 +8,9 @@ use crate::terminal::TerminalOutputKind;
 
 use super::item::is_codex_tool_item;
 use super::tool_update::render_codex_tool_transcript_update;
+use crate::boundary_helpers::{read_workspace_picture, WorkspacePicture};
 use crate::extension::RemoteExtensionManifest;
 use crate::provider::codex_runtime::CodexOutputChunk;
-use crate::boundary_helpers::{read_workspace_picture, WorkspacePicture};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CodexToolTranscriptState {

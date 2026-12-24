@@ -241,10 +241,7 @@ pub fn apps_giving_way_in(
     Ok(giving_way)
 }
 
-pub fn holdings_in(
-    connection: &Connection,
-    account: &str,
-) -> rusqlite::Result<StoredHoldings> {
+pub fn holdings_in(connection: &Connection, account: &str) -> rusqlite::Result<StoredHoldings> {
     let count = |statement: &str| -> rusqlite::Result<u64> {
         let found: i64 = connection.query_row(statement, [account], |row| row.get(0))?;
         Ok(u64::try_from(found).unwrap_or_default())
@@ -314,10 +311,7 @@ impl DurableKernelStateStore {
     }
 
     /// Apps in which more than one of `accounts` has something stored.
-    pub fn apps_in_several(
-        &self,
-        accounts: &[&str],
-    ) -> Result<Vec<AppInSeveral>, DaemonError> {
+    pub fn apps_in_several(&self, accounts: &[&str]) -> Result<Vec<AppInSeveral>, DaemonError> {
         let found = {
             let connection = self.lock_connection("owner.enroll")?;
             active_apps_in(&connection, self.path(), accounts)?

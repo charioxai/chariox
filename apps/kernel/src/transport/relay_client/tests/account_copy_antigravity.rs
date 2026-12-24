@@ -1,8 +1,8 @@
 //! Native Antigravity copy over the public source router and encrypted relay transaction.
-#[allow(unused_imports)]
-use crate::app::DaemonAppUpperExt as _;
 use super::*;
 use crate::account_profile::{ProviderAccountAuthState, ProviderAccountProfileRegistry};
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 
 fn write_fake_agy_cli(path: &Path) {
     let script = r#"#!/bin/sh

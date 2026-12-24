@@ -283,9 +283,7 @@ pub fn antigravity_acp_login_args(account_env: &BTreeMap<String, String>) -> Vec
     args
 }
 
-pub fn antigravity_provider_env_remove(
-    request: Option<&LaunchProviderRequest>,
-) -> Vec<String> {
+pub fn antigravity_provider_env_remove(request: Option<&LaunchProviderRequest>) -> Vec<String> {
     let mut names = request
         .map(|request| request.provider_env_remove.clone())
         .unwrap_or_default();

@@ -1,8 +1,5 @@
 use super::*;
-use rusqlite::Connection;
 use crate::durable_state::DurableKernelStateStore;
-use chariox_app_runtime::app_outbox::Receipt;
-use chariox_app_runtime::app_outbox::ReceiptState;
 use crate::durable_state::{
     app_automations::AppAutomationOutcome,
     app_event_maintenance::{
@@ -10,6 +7,9 @@ use crate::durable_state::{
     },
 };
 use chariox_app_runtime::app_outbox::AutomationStatus;
+use chariox_app_runtime::app_outbox::Receipt;
+use chariox_app_runtime::app_outbox::ReceiptState;
+use rusqlite::Connection;
 
 fn queued_fixture(fixture: &Fixture) -> (DurableKernelStateStore, SessionService, String, Receipt) {
     let (store, mut sessions, session, receipt) = setup(fixture);

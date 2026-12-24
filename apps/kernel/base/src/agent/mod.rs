@@ -14,9 +14,7 @@ pub use instructions::{
     checked_agent_instructions, AgentInstructions, AgentInstructionsAuthor,
     MAX_AGENT_INSTRUCTIONS_BYTES,
 };
-pub use instructions::{
-    join_steered_context, split_agent_instructions, with_agent_instructions,
-};
+pub use instructions::{join_steered_context, split_agent_instructions, with_agent_instructions};
 pub use max_context::{
     ensure_max_context_supported, ensure_spawn_max_context, parse_max_context_tokens,
 };

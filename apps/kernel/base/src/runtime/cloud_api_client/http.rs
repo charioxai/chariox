@@ -2,8 +2,7 @@
 
 use crate::error::DaemonError;
 
-pub const CLOUD_API_REQUEST_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(20);
+pub const CLOUD_API_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub fn normalize_cloud_api_url(api_url: &str) -> Result<String, DaemonError> {
     let normalized = api_url.trim().trim_end_matches('/').to_string();
@@ -24,8 +23,7 @@ pub const CLOUD_RELAY_TOKEN_REQUEST_TIMEOUT: std::time::Duration =
 
 /// A presence heartbeat may open a fresh TCP+TLS connection or recover from a
 /// NAT-blackholed keep-alive socket on mobile LTE, so it needs budget for one retry.
-pub const CLOUD_PRESENCE_REQUEST_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(12);
+pub const CLOUD_PRESENCE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// Connect budget for Cloud JSON calls (allowing 1-2 TCP SYN retransmits on LTE).
 const CLOUD_HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);

@@ -185,10 +185,7 @@ fn apply_system_message(
     }
 }
 
-pub fn begin_own_turn(
-    state: &mut ClaudeRuntimeState,
-    batch: &mut ProviderPromptSignalBatch,
-) {
+pub fn begin_own_turn(state: &mut ClaudeRuntimeState, batch: &mut ProviderPromptSignalBatch) {
     state.active_turn_id = Some(format!("turn-{}", state.next_turn_number));
     state.next_turn_number += 1;
     state.turn_watchdog.begin(std::time::Instant::now());
@@ -696,10 +693,7 @@ fn result_answers_active_prompt(state: &ClaudeRuntimeState, value: &Value) -> bo
     }
 }
 
-pub fn complete_claude_turn(
-    state: &mut ClaudeRuntimeState,
-    batch: &mut ProviderPromptSignalBatch,
-) {
+pub fn complete_claude_turn(state: &mut ClaudeRuntimeState, batch: &mut ProviderPromptSignalBatch) {
     let message_id = state
         .session_id
         .as_ref()

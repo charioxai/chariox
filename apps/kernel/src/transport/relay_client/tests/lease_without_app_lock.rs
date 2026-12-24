@@ -2,9 +2,9 @@
 //! the home at the same moment (a skill receipt, a tool call); with a lock held on each side
 //! both stood still until the first request timed out, 60 seconds later.
 //! Real local relay and worker kernel with the supplementary managed-dev-stub provider.
+use super::support::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::support::*;
 
 #[test]
 fn the_home_stays_usable_while_a_worker_does_not_answer() {

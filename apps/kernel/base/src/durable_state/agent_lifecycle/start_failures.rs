@@ -81,10 +81,7 @@ pub fn record(
     Ok(failure)
 }
 
-pub fn get(
-    tx: &Transaction<'_>,
-    sequence: u64,
-) -> Result<Option<StartFailure>, DaemonError> {
+pub fn get(tx: &Transaction<'_>, sequence: u64) -> Result<Option<StartFailure>, DaemonError> {
     tx.query_row(
         "SELECT attempts,last_error,retry_at_ms FROM agent_inbox_start_failures WHERE sequence=?1",
         [sql_integer(sequence)?],

@@ -113,9 +113,7 @@ pub fn daemon_register(
 #[cfg(any(test, feature = "test-support"))]
 // tungstenite's upgrade callback fixes the large `ErrorResponse` error type.
 #[allow(clippy::result_large_err)]
-pub async fn accept_as_relay<S>(
-    stream: S,
-) -> Result<tokio_tungstenite::WebSocketStream<S>, Error>
+pub async fn accept_as_relay<S>(stream: S) -> Result<tokio_tungstenite::WebSocketStream<S>, Error>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -135,9 +133,8 @@ where
 
 /// A stand-in relay accepts the test kernel only after reading its registration.
 #[cfg(any(test, feature = "test-support"))]
-pub async fn acknowledge_test_registration<S>(
-    socket: &mut tokio_tungstenite::WebSocketStream<S>,
-) where
+pub async fn acknowledge_test_registration<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>)
+where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use futures_util::{SinkExt, StreamExt};

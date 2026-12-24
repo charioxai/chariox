@@ -38,9 +38,7 @@ mod panel;
 mod phone_number;
 #[path = "spoken_turns.rs"]
 mod spoken_turns;
-pub use pairing::{
-    PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,
-};
+pub use pairing::{PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT};
 pub use panel::{Followed, PanelWatch};
 
 pub use crate::device_shared::thermal::hottest_celsius;
@@ -102,10 +100,7 @@ impl DeviceServices {
         self.lock.is_pin_configured()
     }
 
-    pub async fn confirm_pin(
-        &self,
-        pin: crate::local::DevicePin,
-    ) -> Result<(), DaemonError> {
+    pub async fn confirm_pin(&self, pin: crate::local::DevicePin) -> Result<(), DaemonError> {
         self.lock.confirm_pin(pin).await
     }
 
@@ -375,11 +370,7 @@ impl DeviceServices {
 
     pub async fn watch_events(&self, _signals: tokio::sync::mpsc::Sender<DeviceSignal>) {}
 
-    pub async fn watch_telephony_health(
-        &self,
-        _signals: tokio::sync::mpsc::Sender<DeviceSignal>,
-    ) {
-    }
+    pub async fn watch_telephony_health(&self, _signals: tokio::sync::mpsc::Sender<DeviceSignal>) {}
 }
 
 /// Freedesktop notification urgency level (mirror of `device::shell` on non-Linux targets).

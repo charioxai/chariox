@@ -760,10 +760,7 @@ impl RuntimeInteraction {
         self.folder_request = Some(request);
         self
     }
-    pub fn with_app_confirmation(
-        mut self,
-        frame: crate::local::AppConfirmationFrame,
-    ) -> Self {
+    pub fn with_app_confirmation(mut self, frame: crate::local::AppConfirmationFrame) -> Self {
         self.app_confirmation = Some(frame);
         self
     }
@@ -774,17 +771,11 @@ impl RuntimeInteraction {
         self.call = Some(Box::new(call));
         self
     }
-    pub fn with_app_install(
-        mut self,
-        presentation: crate::local::AppInstallPresentation,
-    ) -> Self {
+    pub fn with_app_install(mut self, presentation: crate::local::AppInstallPresentation) -> Self {
         self.app_install = Some(presentation);
         self
     }
-    pub fn with_sudo_request(
-        mut self,
-        request: crate::local::SudoRequestPresentation,
-    ) -> Self {
+    pub fn with_sudo_request(mut self, request: crate::local::SudoRequestPresentation) -> Self {
         self.sudo_request = Some(request);
         self
     }

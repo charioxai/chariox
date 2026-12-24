@@ -1,9 +1,9 @@
 //! "Send now" on a queued message for an agent on another machine, pressed while that machine
 //! is still starting the turn: the worker refuses it. The message stays queued at the home and
 //! goes out once as the next turn, also when the worker restarts right after its refusal.
+use super::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::*;
 
 const WAITING: &str = "WAITING_MESSAGE_MARKER\n";
 

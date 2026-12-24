@@ -358,10 +358,7 @@ impl DurableKernelStateStore {
     }
 
     /// The oldest pending pick of each installation, oldest first.
-    pub fn pending_app_file_picks(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<FilePick>, &'static str> {
+    pub fn pending_app_file_picks(&self, limit: usize) -> Result<Vec<FilePick>, &'static str> {
         let connection = self
             .lock_connection("durable_state.app_file_picks_pending")
             .map_err(|_| "STORAGE_UNAVAILABLE")?;

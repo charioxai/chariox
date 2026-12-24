@@ -31,10 +31,7 @@ pub fn is_usage_resume_prompt_id(prompt_id: &str) -> bool {
 
 /// True for the completion check turn's instruction, reply and tool/status
 /// records, addressed by origin or by `goal-check-{task}-{revision}-{count}`.
-pub fn is_internal_prompt_turn(
-    origin: Option<PromptOrigin>,
-    prompt_id: Option<&str>,
-) -> bool {
+pub fn is_internal_prompt_turn(origin: Option<PromptOrigin>, prompt_id: Option<&str>) -> bool {
     origin == Some(PromptOrigin::CompletionCheck)
         || prompt_id.is_some_and(
             crate::durable_state::agent_lifecycle::goals::is_completion_check_prompt_id,

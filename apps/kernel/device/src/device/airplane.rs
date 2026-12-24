@@ -105,10 +105,7 @@ impl Owners<'_> {
 }
 
 impl DeviceServices {
-    pub async fn airplane(
-        &self,
-        command: AirplaneCommand,
-    ) -> Result<DeviceResult, DaemonError> {
+    pub async fn airplane(&self, command: AirplaneCommand) -> Result<DeviceResult, DaemonError> {
         let bus = self.system(self.environment.waits.call).await?;
         let owners = Owners {
             manager: uncached(RadiosProxy::builder(&bus))

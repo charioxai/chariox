@@ -5,7 +5,6 @@ use crate::error::DaemonError;
 use crate::provider::LaunchProviderRequest;
 use crate::session::{PromptQueueItem, PromptSubmissionOutcome};
 
-
 pub fn submit_claimed_workflow_prompt(
     app: &mut DaemonApp,
     session_id: &str,

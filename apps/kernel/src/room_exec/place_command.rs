@@ -51,11 +51,7 @@ pub fn destinations(kernels: Vec<GatewayKernel>, own_kernel_id: &str) -> Vec<Str
 }
 
 /// Names `kernels` on each held launch that `requester` may place.
-pub fn offer_placement(
-    execs: &mut [ExecSummary],
-    requester: &Requester,
-    kernels: &[String],
-) {
+pub fn offer_placement(execs: &mut [ExecSummary], requester: &Requester, kernels: &[String]) {
     for exec in execs {
         let launch_agent = match &exec.owner {
             SessionProcessOwner::Agent(id) => Some(id.as_str()),

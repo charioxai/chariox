@@ -16,9 +16,7 @@ const CLAUDE_RUNTIME_TOOLS_PATTERN: &str = "mcp__chariox__*";
 /// ToolSearch loads the ones the worker's start leaves out.
 const SUB_AGENT_BUILTIN_TOOLS: &str = "Bash,Read,Edit,Write,Glob,Grep,ToolSearch";
 
-pub fn claude_launch_args(
-    request: &LaunchProviderRequest,
-) -> Result<Vec<String>, DaemonError> {
+pub fn claude_launch_args(request: &LaunchProviderRequest) -> Result<Vec<String>, DaemonError> {
     let visitors_shared_folder =
         crate::provider::visitor_place::shared_folder(&request.provider_config_overrides);
     let mut args = claude_launch_args_from_parts(

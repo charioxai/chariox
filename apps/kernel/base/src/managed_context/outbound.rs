@@ -19,12 +19,12 @@ use crate::error::DaemonError;
 use crate::managed_context::package::{
     ManagedContextPackageExportResult, ManagedContextPlanBinding,
 };
-use crate::transport::relay_ports::RelayPeerPort;
 use crate::transport::relay_peer::{
     RelayManagedContextCapability, RelayManagedContextChunk, RelayManagedContextImportReceipt,
     RelayManagedContextTransferPhase, RelayManagedContextTransferStatus, RelayPeerRequest,
     RelayPeerResponse, MINIMUM_RELAY_PEER_RUNTIME_VERSION,
 };
+use crate::transport::relay_ports::RelayPeerPort;
 
 const IMPORT_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_IMPORT_STATUS_POLLS: usize = 7_200;

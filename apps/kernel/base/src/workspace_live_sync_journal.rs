@@ -126,10 +126,7 @@ impl WorkspaceLiveSyncJournal {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn entries_for_session(
-        &self,
-        session_id: &str,
-    ) -> Vec<WorkspaceLiveSyncJournalEntry> {
+    pub fn entries_for_session(&self, session_id: &str) -> Vec<WorkspaceLiveSyncJournalEntry> {
         self.inner
             .lock()
             .expect("workspace live sync journal mutex poisoned")

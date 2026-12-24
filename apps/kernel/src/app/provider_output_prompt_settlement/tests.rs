@@ -1,9 +1,9 @@
 use super::*;
 use crate::app::DaemonApp;
-use std::time::Duration;
-use std::time::Instant;
 use crate::session::PromptQueueItem;
 use crate::session::PromptStatus;
+use std::time::Duration;
+use std::time::Instant;
 
 #[test]
 fn terminal_failure_ends_provider_run_before_settling_prompt() {
@@ -510,13 +510,12 @@ fn settlement_projection_order_local_completion_publishes_bound_idle_snapshot_af
     .expect("prompt should bind to the local provider run");
     crate::transport::flow_control::note_prompt_started(&mut app, run.id());
 
-    let initial_snapshot =
-        crate::runtime::projection::SessionSnapshotProjection::from_daemon_app(
-            &mut app,
-            session.id(),
-            0,
-        )
-        .expect("public pre-output snapshot should be available");
+    let initial_snapshot = crate::runtime::projection::SessionSnapshotProjection::from_daemon_app(
+        &mut app,
+        session.id(),
+        0,
+    )
+    .expect("public pre-output snapshot should be available");
     let initial_activity = initial_snapshot
         .agent_activity
         .get(agent.id())

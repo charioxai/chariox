@@ -14,9 +14,9 @@ use super::runtime_interaction_owned_state::{
 };
 use super::*;
 
-pub(crate) use chariox_kernel_base::boundary_types::WaitingToolCallKind;
 #[cfg(unix)]
 pub(crate) use chariox_kernel_base::boundary_types::WaitingToolCallHandover;
+pub(crate) use chariox_kernel_base::boundary_types::WaitingToolCallKind;
 
 /// Attached to a blocking card's `PendingInteraction` so a planned hot reload (`SIGUSR2`) can
 /// transfer the open MCP HTTP/1.1 connection and waiting card state to the successor kernel.

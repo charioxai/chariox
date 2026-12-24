@@ -240,10 +240,7 @@ impl Dir {
 /// every component through open directory handles (`O_NOFOLLOW | O_DIRECTORY`). Rejects `..`,
 /// symlinked Trash roots, and intermediate symlinks inside Trash before unlinking anything.
 #[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
-pub fn remove_within_trash_root(
-    trash_root: &Path,
-    trash_path: &Path,
-) -> Result<(), DaemonError> {
+pub fn remove_within_trash_root(trash_root: &Path, trash_path: &Path) -> Result<(), DaemonError> {
     let not_trash = |what: &str| {
         fail(
             "file_not_in_trash",

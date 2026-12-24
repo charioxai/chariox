@@ -590,11 +590,7 @@ impl UiSurfaces {
         Ok(surface.revision)
     }
 
-    pub fn unregister(
-        &self,
-        client: &UiClient,
-        surface_id: &str,
-    ) -> Result<(), UiSurfaceError> {
+    pub fn unregister(&self, client: &UiClient, surface_id: &str) -> Result<(), UiSurfaceError> {
         let mut registry = self.lock();
         let surface = registry
             .surface_any(surface_id)

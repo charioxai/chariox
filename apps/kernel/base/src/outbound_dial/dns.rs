@@ -37,8 +37,7 @@ pub enum Family {
     V6,
 }
 
-pub type Lookup =
-    dyn Fn(&str, u16, Family) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static;
+pub type Lookup = dyn Fn(&str, u16, Family) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static;
 
 #[derive(Default)]
 struct FamilyState {

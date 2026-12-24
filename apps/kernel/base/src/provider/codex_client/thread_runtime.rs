@@ -339,11 +339,7 @@ impl CodexClient {
         Ok(())
     }
 
-    pub fn turn_steer_params(
-        thread_id: &str,
-        expected_turn_id: &str,
-        input: Vec<Value>,
-    ) -> Value {
+    pub fn turn_steer_params(thread_id: &str, expected_turn_id: &str, input: Vec<Value>) -> Value {
         json!({
             "threadId": thread_id,
             "expectedTurnId": expected_turn_id,

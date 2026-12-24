@@ -15,8 +15,7 @@ mod wait_trace_tests;
 
 #[derive(Clone)]
 pub struct ProviderRunOperationLanes {
-    pub lanes:
-        Arc<crate::runtime::checked_lock::CheckedMutex<BTreeMap<String, Arc<Semaphore>>>>,
+    pub lanes: Arc<crate::runtime::checked_lock::CheckedMutex<BTreeMap<String, Arc<Semaphore>>>>,
     health: Arc<ProviderRunActorHealthCounters>,
     #[cfg(debug_assertions)]
     wait_trace: Arc<wait_trace::LaneWaitTrace>,

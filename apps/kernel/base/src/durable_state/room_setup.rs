@@ -55,10 +55,7 @@ impl DurableKernelStateStore {
             .map(|_| ())
     }
 
-    pub fn load_room_setups(
-        &self,
-        owner_id: &str,
-    ) -> Result<Vec<StoredRoomSetup>, DaemonError> {
+    pub fn load_room_setups(&self, owner_id: &str) -> Result<Vec<StoredRoomSetup>, DaemonError> {
         let connection = self.lock_connection("room_setup.restore")?;
         let mut statement = connection.prepare(
             "SELECT setup.session_id, setup.agent_id, setup.state_json, failure.session_id IS NOT NULL
@@ -89,10 +86,7 @@ impl DurableKernelStateStore {
     }
 }
 
-pub fn apply(
-    transaction: &Transaction<'_>,
-    write: &RoomSetupWrite,
-) -> rusqlite::Result<u64> {
+pub fn apply(transaction: &Transaction<'_>, write: &RoomSetupWrite) -> rusqlite::Result<u64> {
     if let Some((agent_id, state_json)) = &write.setup {
         transaction.execute(
             "INSERT INTO durable_room_setups (owner_id, session_id, agent_id, state_json) VALUES (?1, ?2, ?3, ?4)

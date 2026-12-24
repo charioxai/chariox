@@ -46,11 +46,7 @@ pub fn runtime_cpu_type(header: &[u8], kernel_cpu_type: u32) -> Result<u32, &'st
     word(header, 4, false).ok_or(INVALID)
 }
 
-pub fn slice_offsets(
-    header: &[u8],
-    table: &[u8],
-    cpu_type: u32,
-) -> Result<Vec<u64>, &'static str> {
+pub fn slice_offsets(header: &[u8], table: &[u8], cpu_type: u32) -> Result<Vec<u64>, &'static str> {
     let size = fat_table_size(header)?;
     if size == 0 {
         return Ok(vec![0]);

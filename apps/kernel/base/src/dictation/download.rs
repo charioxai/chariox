@@ -13,11 +13,7 @@ const CHUNK_BYTES: usize = 64 * 1024;
 
 /// Downloads into `<file>.part`, continuing from its length, and publishes the
 /// model under its final name only after the size and SHA-256 match the pin.
-pub fn download_model(
-    spec: &ModelSpec,
-    dir: &Path,
-    received: &AtomicU64,
-) -> Result<(), String> {
+pub fn download_model(spec: &ModelSpec, dir: &Path, received: &AtomicU64) -> Result<(), String> {
     download_with(spec, dir, received, 0, &|| Ok(()))
 }
 

@@ -1605,9 +1605,7 @@ pub fn local_docker_hostname(record: &SliceRecord) -> String {
     format!("{PREFIX}{slug}-{suffix}")
 }
 
-pub fn ensure_local_docker_slice_ports_available(
-    record: &SliceRecord,
-) -> Result<(), DaemonError> {
+pub fn ensure_local_docker_slice_ports_available(record: &SliceRecord) -> Result<(), DaemonError> {
     if local_docker_container_is_running(record) {
         return Ok(());
     }
@@ -1807,7 +1805,8 @@ fn linux_docker_slice_script() -> Result<PathBuf, DaemonError> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
         .parent()
-        .and_then(Path::parent).and_then(Path::parent)
+        .and_then(Path::parent)
+        .and_then(Path::parent)
         .ok_or_else(|| DaemonError::LocalTransport {
             operation: "slice.local_docker",
             message: "failed to resolve repository root for slice scripts".to_string(),

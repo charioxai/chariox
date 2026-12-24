@@ -50,10 +50,7 @@ pub fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> rusqlite:
 }
 
 impl DurableKernelStateStore {
-    pub fn record_decision_holder(
-        &self,
-        holder: &StoredDecisionHolder,
-    ) -> Result<(), DaemonError> {
+    pub fn record_decision_holder(&self, holder: &StoredDecisionHolder) -> Result<(), DaemonError> {
         let payload = serde_json::to_value(holder).map_err(|error| error_for(error.to_string()))?;
         self.append_event(CHANGED, Some(holder.interaction_id.clone()), payload)?;
         Ok(())

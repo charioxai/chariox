@@ -285,10 +285,7 @@ impl OpenCodeRuntimeState {
             })
     }
 
-    pub fn record_assistant_message_usage(
-        &mut self,
-        info: &crate::provider::OpenCodeMessageInfo,
-    ) {
+    pub fn record_assistant_message_usage(&mut self, info: &crate::provider::OpenCodeMessageInfo) {
         if info.session_id != self.session_id
             || info.role != "assistant"
             || self.preexisting_message_ids.contains(&info.id)

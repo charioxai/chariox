@@ -1357,7 +1357,8 @@ fn linux_docker_headed_browser_keeps_secure_origins_and_reopens_tabs() {
     {
         // Linux docker headed browser does not promote insecure origins.
         let script = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../slice-linux-docker/docker/slice-screen.sh"),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../slice-linux-docker/docker/slice-screen.sh"),
         )
         .expect("slice screen script should be readable");
         assert!(!script.contains("CHARIOX_SLICE_CHROME_TRUSTED_INSECURE_ORIGINS"));
@@ -1368,7 +1369,8 @@ fn linux_docker_headed_browser_keeps_secure_origins_and_reopens_tabs() {
     {
         // Linux docker headed browser reopens tabs after snapshot quiescence.
         let script = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../slice-linux-docker/docker/slice-screen.sh"),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../slice-linux-docker/docker/slice-screen.sh"),
         )
         .expect("slice screen script should be readable");
         assert!(script.contains("[[ -d \"$CHROME_PROFILE/Default\" ]]"));
@@ -1583,7 +1585,8 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
     )
     .expect("slice Dockerfile should be readable");
     let roots = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../slice-linux-docker/runtime-source-roots.txt"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../slice-linux-docker/runtime-source-roots.txt"),
     )
     .expect("slice runtime source roots should be readable");
     let roots: Vec<&str> = roots.lines().collect();

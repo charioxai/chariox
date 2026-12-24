@@ -153,9 +153,7 @@ fn configure_relay_with_cloud_profile_validates_atomically_before_mutating_state
             }),
             true,
         ))
-        .expect_err(
-            "clearing private relay while applying hosted profile must fail with dev-stub",
-        );
+        .expect_err("clearing private relay while applying hosted profile must fail with dev-stub");
     assert!(matches!(
         err,
         DaemonError::InvalidConfig {

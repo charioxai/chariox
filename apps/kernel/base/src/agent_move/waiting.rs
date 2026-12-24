@@ -65,11 +65,7 @@ impl WaitingMoves {
     }
 
     /// Err(existing_kind) when this agent already has a Move waiting or in progress.
-    pub fn begin(
-        &self,
-        key: String,
-        status_generation: u64,
-    ) -> Result<MoveWait, MoveClaimKind> {
+    pub fn begin(&self, key: String, status_generation: u64) -> Result<MoveWait, MoveClaimKind> {
         let mut waits = self.lock();
         if let Some(existing) = waits.by_key.get(&key) {
             return Err(existing.kind.claim_kind());

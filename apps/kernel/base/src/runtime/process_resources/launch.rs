@@ -268,13 +268,7 @@ impl LaunchAdmission {
             .filter(|memory| *memory > 0)
     }
 
-    pub fn would_wait(
-        &self,
-        id: &str,
-        argv: &[String],
-        cwd: &Path,
-        minimum_memory: u64,
-    ) -> bool {
+    pub fn would_wait(&self, id: &str, argv: &[String], cwd: &Path, minimum_memory: u64) -> bool {
         self.reserve_logged(id, argv, cwd, false, minimum_memory, false)
             .is_err()
     }

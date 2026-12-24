@@ -5,12 +5,12 @@ use super::*;
 use crate::app::DaemonApp;
 use crate::error::DaemonError;
 use crate::provider::ProviderNativeInteractionBridge;
+use crate::provider::RuntimeProviderRun;
 use crate::session::RuntimeInteraction;
 use crate::session::RuntimeInteractionKind;
-use crate::provider::RuntimeProviderRun;
-use std::fs;
 use chariox_kernel_base::app::provider_output_claude_native::permission::should_bridge_claude_permission;
 use chariox_kernel_base::app::provider_output_claude_native::permission::timestamp_millis;
+use std::fs;
 
 #[derive(Clone)]
 struct AnsweringBridge {

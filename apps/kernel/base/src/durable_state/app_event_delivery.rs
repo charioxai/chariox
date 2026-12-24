@@ -311,4 +311,3 @@ fn require_hot_state(
         Err(AppEventDeliveryError::Conflict)
     }
 }
-

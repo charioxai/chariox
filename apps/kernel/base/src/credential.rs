@@ -65,9 +65,7 @@ impl CharioxCredentialRegistry {
         self.upsert(Self::read_registration_file(source)?)
     }
 
-    pub fn read_registration_file(
-        source: &Path,
-    ) -> Result<UserCredentialConfig, DaemonError> {
+    pub fn read_registration_file(source: &Path) -> Result<UserCredentialConfig, DaemonError> {
         if !source.is_file() {
             return Err(DaemonError::InvalidConfig {
                 field: "credential file",
@@ -128,17 +126,11 @@ impl CharioxCredentialRegistry {
     }
 
     /// Preflight before changing either metadata or its Vault slot.
-    pub fn validate_upsert(
-        &self,
-        credential: &UserCredentialConfig,
-    ) -> Result<(), DaemonError> {
+    pub fn validate_upsert(&self, credential: &UserCredentialConfig) -> Result<(), DaemonError> {
         self.validate_write(credential, UseChange::Refused)
     }
 
-    pub fn validate_rebind(
-        &self,
-        credential: &UserCredentialConfig,
-    ) -> Result<(), DaemonError> {
+    pub fn validate_rebind(&self, credential: &UserCredentialConfig) -> Result<(), DaemonError> {
         self.validate_write(credential, UseChange::Allowed)
     }
 

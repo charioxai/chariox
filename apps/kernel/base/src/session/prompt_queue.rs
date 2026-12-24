@@ -206,8 +206,7 @@ pub struct DurablePromptPrivateState {
     )]
     pub leased_native_skills: crate::transport::relay_peer::LeasedNativeSkills,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub leased_skill_context:
-        Option<crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext>,
+    pub leased_skill_context: Option<crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext>,
     #[serde(default, skip_serializing_if = "is_false_bool")]
     pub user_skill_syntax: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -715,10 +714,7 @@ impl PromptQueueItem {
     }
 
     /// MP-08/MP-11: attribute the submitting attachment.
-    pub fn with_source_attachment(
-        self,
-        attachment: &crate::attachment::RuntimeAttachment,
-    ) -> Self {
+    pub fn with_source_attachment(self, attachment: &crate::attachment::RuntimeAttachment) -> Self {
         self.with_source_attribution(attachment.client_id(), attachment.owner_user_id())
     }
 

@@ -24,7 +24,9 @@ pub struct ReplyListeners {
 }
 
 impl ReplyListeners {
-    pub fn listeners(&self) -> MutexGuard<'_, HashMap<(String, String), broadcast::Sender<ReplyText>>> {
+    pub fn listeners(
+        &self,
+    ) -> MutexGuard<'_, HashMap<(String, String), broadcast::Sender<ReplyText>>> {
         self.listeners
             .lock()
             .unwrap_or_else(|error| error.into_inner())

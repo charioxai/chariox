@@ -227,7 +227,8 @@ pub struct DaemonApp {
     pub durable_state: DurableKernelStateStore,
     pub person_inbox_changes: Arc<crate::boundary_stores::RuntimeChangeSignal>,
     app_control: Arc<dyn upper_services::AppControlPort>,
-    pub worker_prompt_receipts: crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore,
+    pub worker_prompt_receipts:
+        crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore,
     worker_steer_receipts: crate::durable_state::worker_steer_receipts::WorkerSteerReceiptStore,
     pub agent_moves: crate::agent_move::AgentMoveStore,
     pub room_setup: crate::session::RoomSetupStore,
@@ -459,7 +460,8 @@ impl DaemonApp {
         let dictation = crate::dictation::DictationService::new(
             config.private_runtime_state_root().join("dictation"),
         );
-        let voice_replies = Arc::new(crate::device_shared::voice_replies::ReplyListeners::default());
+        let voice_replies =
+            Arc::new(crate::device_shared::voice_replies::ReplyListeners::default());
         let config_projection = DaemonConfigProjectionStore::new(config.clone());
         let upper_bundle = upper_services::build_upper_app_bundle(
             &config,
@@ -751,9 +753,7 @@ impl DaemonApp {
         self.provider_account_profiles.clone()
     }
 
-    pub fn metaagent_event_store(
-        &self,
-    ) -> crate::runtime::metaagent_event::MetaagentEventStore {
+    pub fn metaagent_event_store(&self) -> crate::runtime::metaagent_event::MetaagentEventStore {
         self.metaagent_events.clone()
     }
 
@@ -806,9 +806,7 @@ impl DaemonApp {
         self.provider_launch_failure_retries.clone()
     }
 
-    pub fn external_provider_session_index_store(
-        &self,
-    ) -> ExternalProviderSessionIndexStore {
+    pub fn external_provider_session_index_store(&self) -> ExternalProviderSessionIndexStore {
         self.external_provider_sessions.clone()
     }
 
@@ -830,9 +828,7 @@ impl DaemonApp {
         self.ui_surfaces.clone()
     }
 
-    pub fn remote_relay_inventory_projection_store(
-        &self,
-    ) -> RemoteRelayInventoryProjectionStore {
+    pub fn remote_relay_inventory_projection_store(&self) -> RemoteRelayInventoryProjectionStore {
         self.remote_relay_inventory_projection.clone()
     }
 
@@ -875,9 +871,7 @@ impl DaemonApp {
         self.prompt_workspace_claims.clone()
     }
 
-    pub fn structured_output_record_store(
-        &self,
-    ) -> provider_output::StructuredOutputRecordStore {
+    pub fn structured_output_record_store(&self) -> provider_output::StructuredOutputRecordStore {
         self.pending_structured_output_records.clone()
     }
 
@@ -1579,4 +1573,3 @@ mod tests {
         }));
     }
 }
-

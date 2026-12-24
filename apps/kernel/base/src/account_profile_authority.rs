@@ -79,9 +79,7 @@ impl ResolvedProviderAccount {
     }
 }
 
-pub fn provider_account_selection_for_run(
-    run: &crate::provider::RuntimeProviderRun,
-) -> &str {
+pub fn provider_account_selection_for_run(run: &crate::provider::RuntimeProviderRun) -> &str {
     run.resolved_provider_account
         .as_ref()
         .map(|account| account.selection())

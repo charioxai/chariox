@@ -296,10 +296,7 @@ impl TurnOutcome {
 
     /// Types a prompt admission failure (before a turn starts) into a public,
     /// bounded, redacted `TurnOutcome`.
-    pub fn from_admission_error(
-        adapter_key: &str,
-        error: &crate::error::DaemonError,
-    ) -> Self {
+    pub fn from_admission_error(adapter_key: &str, error: &crate::error::DaemonError) -> Self {
         use crate::error::{DaemonError, ProviderProfileRefusal};
         match error {
             DaemonError::ProviderProfileRefused { reason, .. } => {

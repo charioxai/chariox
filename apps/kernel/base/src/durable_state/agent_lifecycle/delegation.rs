@@ -1,10 +1,6 @@
 //! MP-08/MP-10/MP-11 F2/F4: completion follows a parent-submitted child task.
 use super::*;
-pub fn bind(
-    tx: &Transaction<'_>,
-    parent_id: &str,
-    child_id: &str,
-) -> Result<(), DaemonError> {
+pub fn bind(tx: &Transaction<'_>, parent_id: &str, child_id: &str) -> Result<(), DaemonError> {
     bind_admitted(tx, parent_id, child_id, false)
 }
 

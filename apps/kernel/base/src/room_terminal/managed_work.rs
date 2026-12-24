@@ -4,8 +4,8 @@
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use crate::error::DaemonError;
 use crate::boundary_stores::{ManagedKernelAdmissionGuard, ManagedKernelQuiescenceGate};
+use crate::error::DaemonError;
 
 struct Link {
     gate: Arc<ManagedKernelQuiescenceGate>,

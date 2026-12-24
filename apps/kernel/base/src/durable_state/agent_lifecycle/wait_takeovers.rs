@@ -84,10 +84,7 @@ pub fn end_got(
 impl DurableKernelStateStore {
     /// Where the work goes on that `earlier` waited for when a newer wait took it over; none once
     /// that work has ended.
-    pub fn agent_wait_takeover(
-        &self,
-        earlier: &str,
-    ) -> Result<Option<WaitTakeover>, DaemonError> {
+    pub fn agent_wait_takeover(&self, earlier: &str) -> Result<Option<WaitTakeover>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.wait_takeover")?;
         let mut query = db
             .prepare_cached(

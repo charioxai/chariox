@@ -11,11 +11,7 @@ pub fn artifact_attachment_segment(attachment_id: &str) -> String {
         .collect()
 }
 
-pub fn attachment_artifact_root(
-    session_id: &str,
-    attachment_id: &str,
-    category: &str,
-) -> PathBuf {
+pub fn attachment_artifact_root(session_id: &str, attachment_id: &str, category: &str) -> PathBuf {
     std::env::temp_dir()
         .join("chariox-session-artifacts")
         .join(session_id)

@@ -118,9 +118,7 @@ pub use antigravity::{
 };
 pub use antigravity_runtime::AntigravityRuntimeState;
 #[cfg(any(test, feature = "test-support"))]
-pub use antigravity_runtime::{
-    cleanup_antigravity_steer_hook_dir, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
-};
+pub use antigravity_runtime::{cleanup_antigravity_steer_hook_dir, ANTIGRAVITY_STEER_HOOK_DIR_ENV};
 #[cfg(unix)]
 pub use antigravity_runtime::{hand_over_antigravity_runtime, AntigravityHandover};
 pub use claude::{
@@ -128,9 +126,7 @@ pub use claude::{
     CLAUDE_PANE_STATUS_FILE_ENV, CLAUDE_TERMINAL_MODEL_FILE_ENV, CLAUDE_TERMINAL_MODE_FILE_ENV,
 };
 pub use claude::{claude_provider_catalog_cached, invalidate_claude_account_catalog};
-pub use claude::{
-    prepare_claude_launch_state, trusted_workspace_notice, CLAUDE_START_BUDGET,
-};
+pub use claude::{prepare_claude_launch_state, trusted_workspace_notice, CLAUDE_START_BUDGET};
 
 pub mod process_owner;
 pub use claude::{
@@ -160,9 +156,7 @@ pub use claude_runtime::{
     launched_task_id, launches_background_task, RESULT_IMAGE_FILE_BYTES,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use claude_runtime::{
-    drain_claude_events, initialize_claude_runtime, submit_claude_prompt,
-};
+pub use claude_runtime::{drain_claude_events, initialize_claude_runtime, submit_claude_prompt};
 pub use claude_runtime::{hand_over_claude_runtime, ClaudeHandover};
 pub use codex::{
     codex_catalog_endpoint, logout_codex, plan_codex_launch, resolve_codex_executable,
@@ -224,9 +218,7 @@ pub use mcp_proxy::{
     dispatch_provider_mcp_proxy_request, dispatch_provider_mcp_proxy_request_with_environment,
     shutdown_provider_mcp_proxy_session,
 };
-pub use opencode::window::{
-    ask_opencode_server, REQUEST_LIMIT as OPENCODE_WINDOW_REQUEST_LIMIT,
-};
+pub use opencode::window::{ask_opencode_server, REQUEST_LIMIT as OPENCODE_WINDOW_REQUEST_LIMIT};
 pub use opencode::OPENCODE_CATALOG_START;
 pub use opencode::{
     add_opencode_key, apply_opencode_discovery_environment, ensure_opencode_account_endpoint,
@@ -297,9 +289,7 @@ pub use termination::{
     sanitize_provider_diagnostic,
 };
 pub use termination::{ProviderRunTermination, ProviderRunTerminationCategory};
-pub use turn_outcome::{
-    is_opencode_idle_prewrite_transport_error, is_unresponsive_provider_error,
-};
+pub use turn_outcome::{is_opencode_idle_prewrite_transport_error, is_unresponsive_provider_error};
 pub use turn_outcome::{AnsweredTurnReceipt, TurnOutcome, TurnOutcomeKind};
 pub use types::provider_workspace_live_sync_mode_for_session;
 pub use types::{
@@ -383,11 +373,7 @@ pub fn model_context_window_tokens(provider: &str, model: &str) -> u64 {
 }
 
 /// Apply the account's native CLI cap to both the switch guard and its packet.
-pub fn effective_model_context_window_tokens(
-    provider: &str,
-    model: &str,
-    disable_1m: bool,
-) -> u64 {
+pub fn effective_model_context_window_tokens(provider: &str, model: &str, disable_1m: bool) -> u64 {
     let window = model_context_window_tokens(provider, model);
     if disable_1m && canonical_provider_family(provider) == Some("claude") {
         window.min(200_000)
@@ -466,9 +452,7 @@ pub fn provider_run_uses_structured_prompt_io(run: &RuntimeProviderRun) -> bool 
             ))
 }
 
-pub fn provider_run_requires_authoritative_turn_completion(
-    run: &RuntimeProviderRun,
-) -> bool {
+pub fn provider_run_requires_authoritative_turn_completion(run: &RuntimeProviderRun) -> bool {
     ProviderRegistry::new()
         .resolve(run.adapter_key())
         .is_some_and(|adapter| adapter.requires_authoritative_turn_completion())
@@ -482,9 +466,7 @@ pub fn provider_run_refreshes_selection_on_read(run: &RuntimeProviderRun) -> boo
     provider_run_supports_selection_sync(run) && run.client_interface().is_chariox()
 }
 
-pub fn provider_run_waits_for_workflow_publication_completion(
-    run: &RuntimeProviderRun,
-) -> bool {
+pub fn provider_run_waits_for_workflow_publication_completion(run: &RuntimeProviderRun) -> bool {
     provider_descriptor(run.adapter_key()).is_some_and(|descriptor| {
         descriptor
             .capabilities
@@ -499,9 +481,7 @@ pub fn provider_runtime_catalog_requires_reload(provider: &str) -> bool {
     provider != "dev-stub"
 }
 
-pub fn provider_run_reuses_run_for_mcp_continuation_reload(
-    run: &RuntimeProviderRun,
-) -> bool {
+pub fn provider_run_reuses_run_for_mcp_continuation_reload(run: &RuntimeProviderRun) -> bool {
     provider_descriptor(run.adapter_key()).is_some_and(|descriptor| {
         descriptor
             .capabilities
@@ -552,9 +532,7 @@ pub fn provider_run_supports_policy_reload(run: &RuntimeProviderRun) -> bool {
     provider_adapter_supports_policy_reload(run.adapter_key())
 }
 
-pub fn provider_run_uses_runtime_structured_utility_prompt(
-    run: &RuntimeProviderRun,
-) -> bool {
+pub fn provider_run_uses_runtime_structured_utility_prompt(run: &RuntimeProviderRun) -> bool {
     run.adapter_key() == "antigravity"
         || (run.adapter_key() == "claude" && !provider_run_uses_claude_native_bridge(run))
 }

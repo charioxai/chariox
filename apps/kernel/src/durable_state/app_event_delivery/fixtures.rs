@@ -1,10 +1,8 @@
 use super::*;
-use std::sync::Arc;
-use rusqlite::Connection;
 use crate::durable_state::DurableKernelStateStore;
-use chariox_app_runtime::app_outbox::EventCatalog;
 use crate::session::SessionService;
 use chariox_app_package::{pack, verify, Limits, Manifest, TrustedPublisher, VerificationPolicy};
+use chariox_app_runtime::app_outbox::EventCatalog;
 use chariox_app_runtime::{
     app_catalog::AppCatalog,
     installation::{
@@ -13,7 +11,9 @@ use chariox_app_runtime::{
     publisher_trust::{PublisherTrustRegistry, TrustDecision},
 };
 use ed25519_dalek::SigningKey;
+use rusqlite::Connection;
 use serde_json::json;
+use std::sync::Arc;
 use std::{collections::BTreeMap, path::PathBuf};
 
 pub struct Fixture {

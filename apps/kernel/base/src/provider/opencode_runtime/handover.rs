@@ -53,10 +53,7 @@ impl OpenCodeHandover {
         &self.credentials
     }
 
-    pub fn set_credentials(
-        &mut self,
-        credentials: crate::provider::ProviderCredentialEnvironment,
-    ) {
+    pub fn set_credentials(&mut self, credentials: crate::provider::ProviderCredentialEnvironment) {
         self.credentials = credentials;
     }
 }

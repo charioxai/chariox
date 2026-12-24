@@ -2,12 +2,12 @@
 //! through the tracked account copy path, reusing installed copies on restart/spawn and copying
 //! zero logins on offload kernels.
 
-#[allow(unused_imports)]
-use crate::app::DaemonAppUpperExt as _;
 #[cfg(unix)]
 use super::*;
 #[cfg(unix)]
 use crate::account_profile::{ProviderAccountAuthState, ProviderAccountMaterializationTargetKind};
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 #[cfg(unix)]
 use crate::config::{CredentialVaultBackend, DaemonConfig, RoomEnvironmentWorkerBinding};
 #[cfg(unix)]

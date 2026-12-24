@@ -13,9 +13,7 @@ use crate::provider::RuntimeProviderRun;
 /// server is routed through the kernel `/mcp/proxy/<name>` endpoint so stdio
 /// lifecycle, agent-scoped grants, and Vault/Project secret injection stay
 /// kernel-owned.
-pub fn antigravity_acp_mcp_servers(
-    run: &RuntimeProviderRun,
-) -> Result<Vec<Value>, DaemonError> {
+pub fn antigravity_acp_mcp_servers(run: &RuntimeProviderRun) -> Result<Vec<Value>, DaemonError> {
     let mut servers = Vec::new();
     let runtime_url = run.runtime_mcp_server_url();
     let runtime_token = run.runtime_mcp_auth_token();

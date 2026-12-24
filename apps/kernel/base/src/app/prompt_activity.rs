@@ -687,11 +687,7 @@ impl PromptActivityStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub fn output_quiet_after_response(
-        &self,
-        provider_run_id: &str,
-        quiet_for: Duration,
-    ) -> bool {
+    pub fn output_quiet_after_response(&self, provider_run_id: &str, quiet_for: Duration) -> bool {
         !self.output_being_stored().contains(provider_run_id)
             && self.read().get(provider_run_id).is_some_and(|state| {
                 state.saw_response_content

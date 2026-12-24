@@ -627,10 +627,7 @@ impl DurableKernelStateStore {
         )
     }
     /// The tasks of `room` that yielded and wait for a source, through the (room, state) index.
-    pub fn agent_waiting_tasks(
-        &self,
-        room: &str,
-    ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+    pub fn agent_waiting_tasks(&self, room: &str) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.waiting_tasks",
             "room_id=?1 AND state='waiting'",
@@ -718,11 +715,7 @@ impl DurableKernelStateStore {
         )
     }
 
-    pub fn task_card_is_dismissed(
-        &self,
-        task: &str,
-        revision: u64,
-    ) -> Result<bool, DaemonError> {
+    pub fn task_card_is_dismissed(&self, task: &str, revision: u64) -> Result<bool, DaemonError> {
         self.lock_connection("agent.lifecycle.task_card_is_dismissed")?
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE task_id=?1 AND dismissed_card_revision=?2)",
@@ -832,9 +825,7 @@ impl DurableKernelStateStore {
     }
     /// Tasks whose publication was claimed and has not reached the parent yet: the claimer's
     /// telling failed, was cut short, or the kernel stopped in it.
-    pub fn agent_undelivered_publications(
-        &self,
-    ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+    pub fn agent_undelivered_publications(&self) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.undelivered_publications",
             "rowid IN (SELECT t.rowid FROM agent_source_occurrences AS o \
@@ -1400,9 +1391,7 @@ impl DurableKernelStateStore {
         .collect()
     }
     /// Includes accepted old messages: their recipient can disappear after delivery.
-    pub fn agent_unsettled_reply_recipients(
-        &self,
-    ) -> Result<Vec<(String, String)>, DaemonError> {
+    pub fn agent_unsettled_reply_recipients(&self) -> Result<Vec<(String, String)>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.reply_recipients")?;
         // Outside recipients (room '') neither request replies nor take deliveries.
         let mut q = db.prepare("SELECT DISTINCT i.room_id,i.agent_id FROM agent_inbox i WHERE i.room_id>'' AND json_valid(i.payload) AND json_extract(i.payload,'$.reply_requested')=1 AND NOT EXISTS(SELECT 1 FROM agent_source_occurrences o WHERE o.room_id=i.room_id AND o.source_id='agent-event-' || i.agent_id || '-' || i.sequence) ORDER BY i.room_id,i.agent_id").map_err(sql)?;
@@ -1421,9 +1410,7 @@ impl DurableKernelStateStore {
         start_failures::get(&tx, sequence)
     }
     /// Pending inbox rows, rather than task existence, own periodic delivery retries.
-    pub fn agent_pending_inbox_recipients(
-        &self,
-    ) -> Result<Vec<(String, String)>, DaemonError> {
+    pub fn agent_pending_inbox_recipients(&self) -> Result<Vec<(String, String)>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.pending_recipients")?;
         let mut q = db.prepare(&format!("SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' ORDER BY room_id,agent_id")).map_err(sql)?;
         let rows = q
@@ -2034,11 +2021,7 @@ impl DurableKernelStateStore {
 
     /// Whether an open row the agent was never shown still asks something of it. A person's cancel
     /// notice does not: it waits for a next turn, which it never starts.
-    pub fn agent_has_unread_work(
-        &self,
-        room: &str,
-        agent: &str,
-    ) -> Result<bool, DaemonError> {
+    pub fn agent_has_unread_work(&self, room: &str, agent: &str) -> Result<bool, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.inbox.unread_work")?;
         let mut q = db
             .prepare_cached(&format!(
@@ -3209,10 +3192,7 @@ pub fn lacks_live_executor(
 
 /// A plain turn has no goal, obligation, wait or owed reply: the ledger only
 /// records it, and it is never corrected, held to a wait or blocked.
-pub fn is_plain(
-    tx: &Transaction<'_>,
-    task: &AgentTaskExecution,
-) -> Result<bool, DaemonError> {
+pub fn is_plain(tx: &Transaction<'_>, task: &AgentTaskExecution) -> Result<bool, DaemonError> {
     if task.goal.is_some() || !task.obligations.is_empty() || task.wait.is_some() {
         return Ok(false);
     }

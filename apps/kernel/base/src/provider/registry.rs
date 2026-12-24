@@ -71,7 +71,8 @@ impl Default for ProviderRegistry {
 impl ProviderRegistry {
     pub fn new() -> Self {
         Self {
-            dev_stub_enabled: cfg!(any(test, feature = "test-support")) || super::dev_stub_enabled(),
+            dev_stub_enabled: cfg!(any(test, feature = "test-support"))
+                || super::dev_stub_enabled(),
         }
     }
 

@@ -45,11 +45,11 @@ use crate::runtime::cloud_api_client::{cloud_error_is_retryable, post_cloud_json
 use crate::runtime::terminal_pairings::public_key_thumbprint;
 use crate::runtime::workspace_worktrees::registered_workspace_worktree;
 use crate::secret::export_transferred_vault_snapshot_filtered;
-use crate::transport::relay_ports::RelayPeerPort;
 use crate::transport::relay_peer::{
     RelayManagedContextImportReceipt, RelayManagedContextImportedRepository,
     RelayManagedDevelopmentContextImportReceipt, RelayManagedKernelContextImportReceipt,
 };
+use crate::transport::relay_ports::RelayPeerPort;
 
 const OUTBOUND_ARTIFACT_SCHEMA_VERSION: u32 = 2;
 const MAX_OUTBOUND_ARTIFACT_STATE_BYTES: u64 = 128 * 1024;

@@ -209,10 +209,7 @@ impl DurableKernelStateStore {
     /// file is sure to be free of it, so the file is written anew, once, on a machine that had
     /// texts. The running kernel does this in the background; with `give_way` a write that
     /// comes in while the copy is built ends the try and goes first.
-    pub fn finish_removing_left_words(
-        &self,
-        give_way: bool,
-    ) -> Result<LeftWords, DaemonError> {
+    pub fn finish_removing_left_words(&self, give_way: bool) -> Result<LeftWords, DaemonError> {
         let rewritten: bool = self
             .lock_connection("durable_state.messages.left_words")?
             .query_row("SELECT file_rewritten FROM sms_words_removed", [], |row| {

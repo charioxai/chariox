@@ -38,10 +38,7 @@ struct ClaudeYoloRenderedPermissionConfirmation {
     rendered_prompt: String,
 }
 
-pub fn mark_claude_yolo_rendered_permission_confirmed(
-    context_file: &str,
-    rendered_prompt: &str,
-) {
+pub fn mark_claude_yolo_rendered_permission_confirmed(context_file: &str, rendered_prompt: &str) {
     let Some(path) = claude_yolo_rendered_permission_marker_path(context_file) else {
         return;
     };
@@ -153,10 +150,7 @@ pub fn claude_headless_workspace_trust_interaction_id(context_file: &str) -> Opt
         .filter(|interaction_id| !interaction_id.is_empty())
 }
 
-pub fn write_claude_workspace_trust_selection_marker(
-    context_file: &str,
-    interaction_id: &str,
-) {
+pub fn write_claude_workspace_trust_selection_marker(context_file: &str, interaction_id: &str) {
     write_claude_native_marker(
         context_file,
         &format!(
@@ -232,10 +226,7 @@ pub fn mark_claude_workspace_trust_timed_out(context_file: &str, interaction_id:
     );
 }
 
-pub fn take_claude_workspace_trust_timed_out(
-    context_file: &str,
-    interaction_id: &str,
-) -> bool {
+pub fn take_claude_workspace_trust_timed_out(context_file: &str, interaction_id: &str) -> bool {
     let path = claude_workspace_trust_timeout_flag_path(context_file);
     let matched = std::fs::read_to_string(&path)
         .ok()
@@ -331,10 +322,7 @@ pub fn clear_claude_hook_permission_tombstone(context_file: &str) {
     }
 }
 
-pub fn take_matching_claude_hook_permission_tombstone(
-    context_file: &str,
-    rendered: &str,
-) -> bool {
+pub fn take_matching_claude_hook_permission_tombstone(context_file: &str, rendered: &str) -> bool {
     let Some(path) = claude_hook_permission_tombstone_file(context_file) else {
         return false;
     };
@@ -369,9 +357,7 @@ fn compact_claude_permission_text(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-pub fn validate_context_request_id(
-    request_id: &str,
-) -> Result<(), crate::error::DaemonError> {
+pub fn validate_context_request_id(request_id: &str) -> Result<(), crate::error::DaemonError> {
     if request_id.is_empty()
         || !request_id
             .bytes()
@@ -449,11 +435,7 @@ pub fn write_claude_permission_response(
 }
 
 /// An answered question: the allowed call carries the person's answers.
-pub fn write_claude_question_answers(
-    context_file: &str,
-    request_id: &str,
-    updated_input: Value,
-) {
+pub fn write_claude_question_answers(context_file: &str, request_id: &str, updated_input: Value) {
     write_claude_permission_payload(
         context_file,
         request_id,
@@ -467,11 +449,7 @@ pub fn write_claude_question_answers(
 
 /// The turn was stopped while the call waited: deny it and tell Claude to end
 /// the turn instead of asking for the same tool again.
-pub fn write_claude_permission_interrupt(
-    context_file: &str,
-    request_id: &str,
-    reason: &str,
-) {
+pub fn write_claude_permission_interrupt(context_file: &str, request_id: &str, reason: &str) {
     write_claude_permission_payload(
         context_file,
         request_id,
@@ -489,11 +467,7 @@ pub fn write_claude_permission_passthrough(context_file: &str, request_id: &str)
     write_claude_permission_payload(context_file, request_id, serde_json::json!({}));
 }
 
-pub fn write_claude_permission_payload(
-    context_file: &str,
-    request_id: &str,
-    payload: Value,
-) {
+pub fn write_claude_permission_payload(context_file: &str, request_id: &str, payload: Value) {
     if request_id.trim().is_empty() {
         return;
     }
@@ -532,11 +506,7 @@ fn publish_permission_file(path: &std::path::Path, contents: &[u8]) -> std::io::
     result
 }
 
-pub fn write_claude_permission_input(
-    context_file: &str,
-    interaction_id: &str,
-    input: &[u8],
-) {
+pub fn write_claude_permission_input(context_file: &str, interaction_id: &str, input: &[u8]) {
     let Some(dir) = claude_permission_input_dir(context_file) else {
         return;
     };
@@ -902,10 +872,7 @@ pub fn claude_headless_composer_visible(text: &str) -> bool {
             || claude_headless_bypass_confirmation_visible(&normalized))
 }
 
-pub fn claude_headless_prompt_waiting_in_composer(
-    text: &str,
-    expected_prompt: &str,
-) -> bool {
+pub fn claude_headless_prompt_waiting_in_composer(text: &str, expected_prompt: &str) -> bool {
     let normalized = normalize_claude_rendered_permission_text(text);
     let normalized_lower = normalized.to_ascii_lowercase();
     let compact = normalized_lower.replace(' ', "");

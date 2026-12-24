@@ -627,9 +627,7 @@ pub fn enroll_owner_in(
 }
 
 /// The call summaries whose words are still readable in the Inbox.
-pub fn readable_call_notices(
-    tx: &Transaction<'_>,
-) -> rusqlite::Result<Vec<(String, String)>> {
+pub fn readable_call_notices(tx: &Transaction<'_>) -> rusqlite::Result<Vec<(String, String)>> {
     tx.prepare(
         "SELECT card_id, body FROM person_inbox_notices WHERE card_id GLOB ?1 AND body IS NOT NULL",
     )?
@@ -800,11 +798,7 @@ impl DurableKernelStateStore {
         Ok(())
     }
 
-    pub fn remove_person_notice(
-        &self,
-        owner: &str,
-        card_id: &str,
-    ) -> Result<(), DaemonError> {
+    pub fn remove_person_notice(&self, owner: &str, card_id: &str) -> Result<(), DaemonError> {
         self.append_event(
             REMOVE_NOTICE,
             Some(card_id.to_string()),
@@ -893,10 +887,7 @@ impl DurableKernelStateStore {
         Ok(notice)
     }
 
-    pub fn record_workflow_start_refusal(
-        &self,
-        notice: StoredNotice,
-    ) -> Result<(), DaemonError> {
+    pub fn record_workflow_start_refusal(&self, notice: StoredNotice) -> Result<(), DaemonError> {
         self.append_event(
             WORKFLOW_START_REFUSED,
             Some(notice.card_id.clone()),

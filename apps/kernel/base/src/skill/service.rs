@@ -275,10 +275,7 @@ impl SkillCatalogService {
     }
     /// Reads never reserve an immutable digest directory. A missing/corrupt
     /// package can be repaired through the normal reviewed update path.
-    pub fn verified_package_root(
-        &self,
-        record: &SkillRecord,
-    ) -> Result<PathBuf, DaemonError> {
+    pub fn verified_package_root(&self, record: &SkillRecord) -> Result<PathBuf, DaemonError> {
         super::paths::existing_owned_directory(
             self.storage.home(),
             &Path::new("skills/packages")

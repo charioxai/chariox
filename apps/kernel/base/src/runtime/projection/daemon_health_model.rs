@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 
 use super::ProjectionMetadata;
 use crate::agent::{AgentInstance, AgentState};
-use crate::extension::RemoteExtensionManifestSyncState;
 use crate::boundary_types::CapabilityExecutorHealthSnapshot;
+use crate::extension::RemoteExtensionManifestSyncState;
 use crate::runtime::process_health::KernelProcessHealthSnapshot;
 use crate::runtime::workspace_coordinator::WorkspaceOperationClaimSnapshot;
 use crate::slice::{SliceOperationStatus, SliceRecord, SliceStatus};

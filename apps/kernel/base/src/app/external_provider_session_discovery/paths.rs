@@ -22,9 +22,7 @@ pub fn discover_claude_external_sessions(root: &Path) -> Vec<ExternalProviderSes
         .collect()
 }
 
-pub fn discover_opencode_external_sessions(
-    root: &Path,
-) -> Vec<ExternalProviderSessionRecord> {
+pub fn discover_opencode_external_sessions(root: &Path) -> Vec<ExternalProviderSessionRecord> {
     let mut sessions = discover_opencode_sqlite_sessions(root);
     sessions.extend(
         opencode_candidate_paths(root)
@@ -34,9 +32,7 @@ pub fn discover_opencode_external_sessions(
     sessions
 }
 
-pub fn provider_session_candidate_paths(
-    provider_filter: Option<&str>,
-) -> Vec<(String, PathBuf)> {
+pub fn provider_session_candidate_paths(provider_filter: Option<&str>) -> Vec<(String, PathBuf)> {
     let mut paths = Vec::new();
     if provider_matches(provider_filter, "codex") {
         for root in codex_roots() {

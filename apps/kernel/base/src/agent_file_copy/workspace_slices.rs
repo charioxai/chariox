@@ -36,11 +36,7 @@ pub struct WriteSlice<'a> {
 
 /// The slice of the file at `relative` that starts at `offset`; the first one carries the
 /// file's digest.
-pub fn read_slice(
-    place: &impl Place,
-    relative: &str,
-    offset: u64,
-) -> Result<SourceSlice, String> {
+pub fn read_slice(place: &impl Place, relative: &str, offset: u64) -> Result<SourceSlice, String> {
     let path = place.resolve(relative, Access::Read)?;
     let unreadable = || format!("`{relative}` could not be read");
     let file = std::fs::OpenOptions::new()

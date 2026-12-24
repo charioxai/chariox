@@ -168,9 +168,7 @@ impl ManagedContextDevelopmentSelection {
     }
 
     /// Slices and agent moves work on exactly one Project; a transfer may carry several.
-    pub fn single_source_project(
-        &self,
-    ) -> Option<(&str, &[DevelopmentSourceRepositoryBinding])> {
+    pub fn single_source_project(&self) -> Option<(&str, &[DevelopmentSourceRepositoryBinding])> {
         match self {
             Self::SourceProjects { projects } if projects.len() == 1 => {
                 Some((&projects[0].project_id, &projects[0].repositories))
@@ -3035,7 +3033,6 @@ fn package_io_error(operation: &'static str, error: io::Error) -> DaemonError {
         retryable: true,
     }
 }
-
 
 #[cfg(all(test, unix))]
 #[test]

@@ -4,8 +4,8 @@ use crate::app::DaemonApp;
 use crate::provider::ProviderResumeState;
 use crate::provider::RuntimeProviderRun;
 use chariox_kernel_base::app::provider_output_claude_native::permission::claude_native_marker;
-use std::fs;
 use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_native_marker;
+use std::fs;
 
 #[test]
 fn native_output_pump_does_not_skip_context_preparation() {

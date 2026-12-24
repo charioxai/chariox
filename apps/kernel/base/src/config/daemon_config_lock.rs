@@ -13,10 +13,7 @@ pub struct DaemonConfigLock {
 
 impl DaemonConfigLock {
     /// Waits until no other thread or process holds the lock for the config at `config_path`.
-    pub fn acquire(
-        config_path: &Path,
-        operation: &'static str,
-    ) -> Result<Self, DaemonError> {
+    pub fn acquire(config_path: &Path, operation: &'static str) -> Result<Self, DaemonError> {
         let failed = |error: std::io::Error| DaemonError::LocalTransport {
             operation,
             message: format!("lock the daemon config: {error}"),

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Native Codex copy follows the public source router and encrypted target transaction.
-#[allow(unused_imports)]
-use crate::app::DaemonAppUpperExt as _;
 use super::*;
 use crate::account_profile::{ProviderAccountAuthState, ProviderAccountProfileRegistry};
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 
 pub(super) async fn check_native_copy(
     root: &Path,

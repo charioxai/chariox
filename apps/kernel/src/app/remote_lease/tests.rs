@@ -271,9 +271,12 @@ fn leased_profile_confirmation_is_idempotent_during_an_active_prompt() {
             Some("high".into()),
         ),
     ] {
-        assert!(RemoteLeaseRuntime::new(&mut app).update_leased_agent_profile(
-            &leased_agent.id, provider, account, model, effort,
-        ).is_err(), "confirmation must never permit a changed profile during a turn");
+        assert!(
+            RemoteLeaseRuntime::new(&mut app)
+                .update_leased_agent_profile(&leased_agent.id, provider, account, model, effort,)
+                .is_err(),
+            "confirmation must never permit a changed profile during a turn"
+        );
         assert_eq!(
             serde_json::to_value(app.leased_agents.get(&leased_agent.id).unwrap()).unwrap(),
             before

@@ -1,8 +1,8 @@
 //! Home-side queue settlement for prompts sent to a leased worker agent.
 
+use super::support::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::support::*;
 use crate::session::{
     DurablePromptDeliveryPhase, PromptQueueItem, PromptStatus, PromptSubmissionOutcome,
 };

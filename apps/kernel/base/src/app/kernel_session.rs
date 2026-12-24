@@ -26,7 +26,6 @@ pub struct KernelSessionService<'a> {
 
 mod workflow_code;
 
-
 pub struct KernelSessionReadService<'a> {
     app: &'a DaemonApp,
 }
@@ -170,10 +169,7 @@ impl<'a> KernelSessionService<'a> {
         Ok((session, agent))
     }
 
-    pub fn attach(
-        &mut self,
-        request: AttachRequest,
-    ) -> Result<RuntimeAttachment, DaemonError> {
+    pub fn attach(&mut self, request: AttachRequest) -> Result<RuntimeAttachment, DaemonError> {
         let session_id = request.session_id.clone();
         let client_id = request.client_id.clone();
         let capability_level = format!("{:?}", request.capability_level);

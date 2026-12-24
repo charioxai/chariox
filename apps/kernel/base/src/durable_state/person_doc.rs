@@ -145,10 +145,7 @@ impl DurableKernelStateStore {
             .map_err(state_error)
     }
 
-    pub fn person_doc_agent_view(
-        &self,
-        agent_id: &str,
-    ) -> Result<PersonDocAgentView, DaemonError> {
+    pub fn person_doc_agent_view(&self, agent_id: &str) -> Result<PersonDocAgentView, DaemonError> {
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::PersonDoc(Box::new(

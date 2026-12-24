@@ -1,11 +1,6 @@
 //! MP-08 / MP-10 / MP-11 A02: preserve damaged bytes, project a safe owner block.
 use super::*;
-pub fn retain(
-    tx: &Transaction<'_>,
-    kind: &str,
-    id: &str,
-    bytes: &str,
-) -> Result<(), DaemonError> {
+pub fn retain(tx: &Transaction<'_>, kind: &str, id: &str, bytes: &str) -> Result<(), DaemonError> {
     tx.execute("INSERT INTO agent_lifecycle_quarantine(kind,id,payload,at_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(kind,id) DO NOTHING",params![kind,id,bytes,sql_integer(crate::session::unix_epoch_ms())?]).map_err(sql)?;
     Ok(())
 }

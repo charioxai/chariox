@@ -53,11 +53,7 @@ impl JobExecHandover {
 }
 
 impl RoomExecService {
-    pub async fn freeze_job(
-        &self,
-        room: &str,
-        exec: &str,
-    ) -> Result<FrozenJobExec, DaemonError> {
+    pub async fn freeze_job(&self, room: &str, exec: &str) -> Result<FrozenJobExec, DaemonError> {
         let record = self.record(room, exec)?;
         let transfers = record
             .transfer

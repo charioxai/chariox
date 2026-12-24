@@ -1,8 +1,8 @@
 //! MP-08 / MP-10 / MP-11: synchronous refresh failure ordering and public retry envelope.
 //! Real local relay/kernel services with the supplementary managed-dev-stub provider.
+use super::support::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::support::*;
 
 #[test]
 fn review976r2_sync_refresh_keeps_old_binding_when_marker_write_fails() {

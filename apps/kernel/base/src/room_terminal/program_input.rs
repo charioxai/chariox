@@ -73,10 +73,7 @@ pub fn prepare(
 }
 
 /// Resolve a named stdin file by the same rules for terminals and binary commands.
-pub fn resolve_stdin_file(
-    path: &str,
-    working_directory: &Path,
-) -> Result<PathBuf, DaemonError> {
+pub fn resolve_stdin_file(path: &str, working_directory: &Path) -> Result<PathBuf, DaemonError> {
     let path = working_directory.join(path);
     let resolved = path.canonicalize().map_err(|failure| {
         refused(format!(

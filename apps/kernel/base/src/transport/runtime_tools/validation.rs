@@ -39,10 +39,7 @@ pub fn validate_workflow_handoff_schema(
 /// Draft 2020-12 root object with `properties` and rejects top-level `oneOf`,
 /// `anyOf`, `allOf`, and `not`).
 #[cfg(any(test, feature = "test-support"))]
-pub fn validate_provider_tool_input_schema(
-    tool_name: &str,
-    schema: &Value,
-) -> Result<(), String> {
+pub fn validate_provider_tool_input_schema(tool_name: &str, schema: &Value) -> Result<(), String> {
     let Some(object) = schema.as_object() else {
         return Err(format!(
             "tool `{tool_name}` input_schema must be a JSON object"

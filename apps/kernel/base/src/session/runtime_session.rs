@@ -237,9 +237,7 @@ pub struct RuntimeSession {
 }
 
 impl RuntimeSession {
-    pub fn agent_tasks(
-        &self,
-    ) -> &[crate::durable_state::agent_lifecycle::AgentTaskExecution] {
+    pub fn agent_tasks(&self) -> &[crate::durable_state::agent_lifecycle::AgentTaskExecution] {
         &self.agent_work
     }
     pub fn set_agent_tasks(
@@ -325,10 +323,7 @@ impl RuntimeSession {
         states
     }
 
-    pub fn restore_durable_prompt_private_states(
-        &mut self,
-        states: &[DurablePromptPrivateState],
-    ) {
+    pub fn restore_durable_prompt_private_states(&mut self, states: &[DurablePromptPrivateState]) {
         self.prompt_runtime.restore_durable_private_states(states);
         for task in &mut self.queued_metaagent_tasks {
             if let Some(state) = states
@@ -1309,10 +1304,7 @@ impl RuntimeSession {
     }
 
     /// Insert a live operation presentation admitted by the kernel registry.
-    pub fn add_active_interaction(
-        &mut self,
-        card: crate::boundary_types::LiveRoomInteraction,
-    ) {
+    pub fn add_active_interaction(&mut self, card: crate::boundary_types::LiveRoomInteraction) {
         self.insert_interaction(card.into_presentation());
     }
 
@@ -1682,36 +1674,24 @@ impl RuntimeSession {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn submit_prompt(
-        &mut self,
-        prompt: PromptQueueItem,
-    ) -> PromptSubmissionOutcome {
+    pub fn submit_prompt(&mut self, prompt: PromptQueueItem) -> PromptSubmissionOutcome {
         self.prompt_runtime
             .submit_prompt(prompt, self.focused_agent_id.as_deref())
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn complete_active_prompt_only(
-        &mut self,
-        agent_id: &str,
-    ) -> Option<PromptQueueItem> {
+    pub fn complete_active_prompt_only(&mut self, agent_id: &str) -> Option<PromptQueueItem> {
         self.prompt_runtime
             .complete_active_prompt_only(agent_id, self.focused_agent_id.as_deref())
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn cancel_active_prompt_only(
-        &mut self,
-        agent_id: &str,
-    ) -> Option<PromptQueueItem> {
+    pub fn cancel_active_prompt_only(&mut self, agent_id: &str) -> Option<PromptQueueItem> {
         self.prompt_runtime
             .cancel_active_prompt_only(agent_id, self.focused_agent_id.as_deref())
     }
 
-    pub fn remove_queued_prompts_by_workflow_run(
-        &mut self,
-        workflow_run_id: &str,
-    ) -> usize {
+    pub fn remove_queued_prompts_by_workflow_run(&mut self, workflow_run_id: &str) -> usize {
         self.prompt_runtime.remove_queued_prompts_by_workflow_run(
             workflow_run_id,
             self.focused_agent_id.as_deref(),
@@ -1719,27 +1699,18 @@ impl RuntimeSession {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn peek_next_queued_prompt(
-        &self,
-        agent_id: &str,
-    ) -> Option<PromptQueueItem> {
+    pub fn peek_next_queued_prompt(&self, agent_id: &str) -> Option<PromptQueueItem> {
         self.prompt_runtime.peek_next_queued_prompt(agent_id)
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn pop_next_queued_prompt(
-        &mut self,
-        agent_id: &str,
-    ) -> Option<PromptQueueItem> {
+    pub fn pop_next_queued_prompt(&mut self, agent_id: &str) -> Option<PromptQueueItem> {
         self.prompt_runtime
             .pop_next_queued_prompt(agent_id, self.focused_agent_id.as_deref())
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn activate_prompt(
-        &mut self,
-        prompt: PromptQueueItem,
-    ) -> PromptQueueItem {
+    pub fn activate_prompt(&mut self, prompt: PromptQueueItem) -> PromptQueueItem {
         self.prompt_runtime
             .activate_prompt(prompt, self.focused_agent_id.as_deref())
     }

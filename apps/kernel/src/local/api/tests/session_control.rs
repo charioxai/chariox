@@ -1919,8 +1919,7 @@ fn seed_codex_catalog(harness: &LocalRouterTestHarness) {
             account_profiles: std::collections::BTreeMap::from([("codex".to_string(), profile)]),
             ..Default::default()
         };
-        let key =
-            crate::boundary_helpers::provider_catalog_cache_key(owner, &request);
+        let key = crate::boundary_helpers::provider_catalog_cache_key(owner, &request);
         let model = crate::provider::OpenCodeProviderModel {
             id: "gpt-6.1-sol".to_string(),
             name: "GPT-6.1 Sol".to_string(),

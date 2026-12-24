@@ -46,9 +46,7 @@ impl OpenCodeClient {
     }
 }
 
-pub fn opencode_agent_for_execution_mode(
-    execution_mode: AgentExecutionMode,
-) -> &'static str {
+pub fn opencode_agent_for_execution_mode(execution_mode: AgentExecutionMode) -> &'static str {
     match execution_mode {
         AgentExecutionMode::Build => "build",
         AgentExecutionMode::Plan => "plan",

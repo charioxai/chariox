@@ -1,24 +1,22 @@
 use super::*;
-use chariox_app_package::VerifiedApp as _;
-use crate::durable_state::DurableKernelStateStore;
-use chariox_app_runtime::release_store::ReleaseStore;
-use chariox_app_package::VerificationPolicy;
-use chariox_app_package::verify_app as verify;
 use crate::durable_state::app_installation_staging::AppVerifiedInstallationMutation;
 use crate::durable_state::app_publishers::AppPublisherMutation;
 use crate::durable_state::apps::{AppRegistryMutation, AppRegistryOutcome};
+use crate::durable_state::DurableKernelStateStore;
+use chariox_app_package::verify_app as verify;
+use chariox_app_package::VerificationPolicy;
+use chariox_app_package::VerifiedApp as _;
 use chariox_app_runtime::installation::{
     CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate,
 };
 use chariox_app_runtime::publisher_trust::TrustDecision;
+use chariox_app_runtime::release_store::ReleaseStore;
 use chariox_app_runtime::release_store::StageBudget;
 
 #[test]
-fn active_release_metadata_cache_verifies_once_and_invalidates_on_upgrade_trust_and_uninstall()
-{
+fn active_release_metadata_cache_verifies_once_and_invalidates_on_upgrade_trust_and_uninstall() {
     let scratch = crate::test_temp_dir::TestTempDir::new("active-release-cache");
-    let store =
-        DurableKernelStateStore::open_owned(scratch.path().join("kernel.sqlite")).unwrap();
+    let store = DurableKernelStateStore::open_owned(scratch.path().join("kernel.sqlite")).unwrap();
     crate::durable_state::app_state::fixture_staged_inbox_installation(&store, "alice");
 
     assert_eq!(store.active_release_verify_count(), 0);

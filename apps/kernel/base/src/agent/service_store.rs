@@ -883,10 +883,7 @@ impl AgentServiceStore {
         self.write().activate_agent_meta_mode(agent_id, task_id)
     }
 
-    pub fn deactivate_agent_meta_mode(
-        &self,
-        agent_id: &str,
-    ) -> Result<AgentInstance, DaemonError> {
+    pub fn deactivate_agent_meta_mode(&self, agent_id: &str) -> Result<AgentInstance, DaemonError> {
         self.write().deactivate_agent_meta_mode(agent_id)
     }
 

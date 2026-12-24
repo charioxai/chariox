@@ -62,10 +62,7 @@ pub fn read_state(root: &Path) -> Result<PersistedTransferState, DaemonError> {
     Ok(state)
 }
 
-pub fn persist_state(
-    root: &Path,
-    state: &PersistedTransferState,
-) -> Result<(), DaemonError> {
+pub fn persist_state(root: &Path, state: &PersistedTransferState) -> Result<(), DaemonError> {
     let mut predecessor = state.clone();
     let mut owners = OwnerTransfers {
         schema_version: 1,

@@ -65,10 +65,7 @@ impl AppOperationBudget {
 
     /// MP-08/MP-11: the writer takes the grant lock only at physical enqueue,
     /// so revocation can still cancel work while SQLite admission is waiting.
-    pub fn with_resource(
-        mut self,
-        resource: crate::boundary_types::AgentRunFence,
-    ) -> Self {
+    pub fn with_resource(mut self, resource: crate::boundary_types::AgentRunFence) -> Self {
         let parent = self.cancelled.clone();
         let observed = resource.clone();
         self.cancelled = Arc::new(move || parent() || observed.cancelled());
@@ -103,10 +100,7 @@ impl AppOperationBudget {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn fixture_observe_checks(
-        self,
-        observe: std::sync::Arc<dyn Fn() + Send + Sync>,
-    ) -> Self {
+    pub fn fixture_observe_checks(self, observe: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self {
         let cancelled = self.cancelled;
         Self {
             deadline: self.deadline,

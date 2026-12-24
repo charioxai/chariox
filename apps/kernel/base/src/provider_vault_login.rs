@@ -128,9 +128,7 @@ pub fn open(
 }
 
 /// Digest of the sealed item, which is all the receipt records of it.
-pub fn materialization_sha256(
-    login: &VaultLoginMaterialization,
-) -> Result<String, DaemonError> {
+pub fn materialization_sha256(login: &VaultLoginMaterialization) -> Result<String, DaemonError> {
     use sha2::{Digest, Sha256};
     let bytes =
         serde_json::to_vec(login).map_err(|_| error("the Vault login could not be encoded"))?;

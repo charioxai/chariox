@@ -121,11 +121,7 @@ pub(crate) fn validate_state(state: &Value) -> Result<()> {
 }
 
 impl DurableWriterCustomOp for RestoreRequest {
-    fn execute(
-        self: Box<Self>,
-        connection: &mut Connection,
-        health: &DurableWriterHealth,
-    ) -> bool {
+    fn execute(self: Box<Self>, connection: &mut Connection, health: &DurableWriterHealth) -> bool {
         execute(connection, *self, health)
     }
 }

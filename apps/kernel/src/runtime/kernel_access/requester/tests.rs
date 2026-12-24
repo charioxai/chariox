@@ -1,7 +1,7 @@
 use super::*;
-use std::path::Path;
 use crate::runtime::kernel_access::process::ProcessIdentity;
 use crate::runtime::state::access_popup_copy_for_tests as access_popup_copy;
+use std::path::Path;
 
 #[test]
 fn requester_path_cannot_claim_a_harness_or_reach_the_popup_copy() {

@@ -75,6 +75,7 @@ pub mod pty;
 pub mod publication_provider_accounts;
 pub mod room_exec;
 pub mod room_terminal;
+pub mod runtime;
 pub mod scheduler;
 pub mod script;
 pub mod secret;
@@ -88,6 +89,9 @@ pub mod slice_provider_auth;
 pub mod speech_rest;
 pub mod substitute_admission;
 pub mod terminal;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+pub mod test_temp_dir;
 pub mod transport;
 pub mod usage_accounting;
 pub mod vault_entry_copy;
@@ -100,10 +104,6 @@ pub mod workflow_publication_apps;
 pub mod workflow_publication_requirements;
 pub mod workspace_live_sync_ignore;
 pub mod workspace_live_sync_journal;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support;
-pub mod test_temp_dir;
-pub mod runtime;
 
 pub use app::DaemonApp;
 pub use config::DaemonConfig;

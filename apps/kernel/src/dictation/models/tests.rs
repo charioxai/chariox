@@ -4,18 +4,18 @@
 use super::super::tests::{code, scratch, serve, settle, sha256_hex, ScriptedEngine, OWNER};
 use super::super::DictationService;
 use super::*;
-use std::sync::Arc;
+use crate::dictation::catalog::ModelSpec;
+use crate::dictation::languages::LanguageChoice;
+use crate::dictation::parakeet;
 use crate::local::DictationBetterModel;
 use crate::local::DictationModelState;
-use crate::dictation::languages::LanguageChoice;
-use crate::dictation::catalog::ModelSpec;
-use std::sync::Mutex;
-use std::sync::atomic::Ordering;
+use crate::local::{DictationCommand, DictationResult, DictationStatus};
 use std::path::Path;
 use std::path::PathBuf;
-use crate::dictation::parakeet;
-use crate::local::{DictationCommand, DictationResult, DictationStatus};
 use std::process::Command;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 const SMALL: &[u8] = b"the small model";

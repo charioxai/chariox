@@ -11,17 +11,18 @@ mod typed_leased_skill;
 use super::transcript::ClaudeTranscriptCursor;
 use super::*;
 use crate::app::DaemonApp;
-use crate::error::DaemonError;
 use crate::app::KernelPromptDispatch;
-use std::path::PathBuf;
-use crate::session::PromptAttachment;
+use crate::error::DaemonError;
 use crate::provider::ProviderNativeInteractionBridge;
 use crate::provider::ProviderPromptSignalBatch;
+use crate::provider::RuntimeProviderRun;
+use crate::session::unix_epoch_ms;
+use crate::session::PromptAttachment;
 use crate::session::RuntimeInteraction;
 use crate::session::RuntimeInteractionKind;
-use crate::provider::RuntimeProviderRun;
 use crate::terminal::TerminalOutputKind;
-use serde_json::Value;
+use chariox_kernel_base::app::provider_output_claude_native::attachments::format_claude_attachment_context;
+use chariox_kernel_base::app::provider_output_claude_native::attachments::join_claude_context;
 use chariox_kernel_base::app::provider_output_claude_native::permission::claude_headless_bypass_confirmation_visible;
 use chariox_kernel_base::app::provider_output_claude_native::permission::claude_headless_bypass_selection_pending;
 use chariox_kernel_base::app::provider_output_claude_native::permission::claude_headless_composer_visible;
@@ -30,17 +31,11 @@ use chariox_kernel_base::app::provider_output_claude_native::permission::claude_
 use chariox_kernel_base::app::provider_output_claude_native::permission::claude_permission_recent_file;
 use chariox_kernel_base::app::provider_output_claude_native::permission::claude_rendered_permission_details;
 use chariox_kernel_base::app::provider_output_claude_native::permission::claude_rendered_permission_visible;
-use chariox_kernel_base::app::provider_output_claude_native::transcript::drain_claude_transcript_file;
-use chariox_kernel_base::app::provider_output_claude_native::transcript::drain_claude_transcript_file_since;
-use chariox_kernel_base::app::provider_output_claude_native::attachments::format_claude_attachment_context;
-use std::fs;
-use chariox_kernel_base::app::provider_output_claude_native::attachments::join_claude_context;
 use chariox_kernel_base::app::provider_output_claude_native::permission::read_claude_headless_submit_retry;
 use chariox_kernel_base::app::provider_output_claude_native::permission::should_bridge_claude_permission;
 use chariox_kernel_base::app::provider_output_claude_native::permission::take_claude_permission_inputs;
 use chariox_kernel_base::app::provider_output_claude_native::permission::take_matching_claude_hook_permission_tombstone;
 use chariox_kernel_base::app::provider_output_claude_native::permission::timestamp_millis;
-use crate::session::unix_epoch_ms;
 use chariox_kernel_base::app::provider_output_claude_native::permission::update_claude_permission_recent;
 use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_headless_bypass_selection_marker;
 use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_headless_startup_wait_marker;
@@ -48,6 +43,11 @@ use chariox_kernel_base::app::provider_output_claude_native::permission::write_c
 use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_hook_permission_tombstone;
 use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_native_marker;
 use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_permission_input;
+use chariox_kernel_base::app::provider_output_claude_native::transcript::drain_claude_transcript_file;
+use chariox_kernel_base::app::provider_output_claude_native::transcript::drain_claude_transcript_file_since;
+use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
 
 #[derive(Clone, Default)]
 struct RecordingPermissionBridge {
@@ -4632,8 +4632,7 @@ fn claude_native_skill_retry_recognizes_the_prepared_invocation_in_the_composer(
 
 mod skill_hook_fakes {
     use super::*;
-    pub static HOOK_RECEIPTS: std::sync::Mutex<Vec<String>> =
-        std::sync::Mutex::new(Vec::new());
+    pub static HOOK_RECEIPTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     /// A typed worker load handed to the bridge.
     #[derive(Clone, Debug, PartialEq)]
     pub struct TypedReceipt {

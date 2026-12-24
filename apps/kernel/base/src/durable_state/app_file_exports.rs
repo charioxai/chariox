@@ -139,10 +139,7 @@ impl DurableKernelStateStore {
     }
 
     /// The oldest pending offer of each installation, oldest first.
-    pub fn pending_app_file_exports(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<FileExport>, &'static str> {
+    pub fn pending_app_file_exports(&self, limit: usize) -> Result<Vec<FileExport>, &'static str> {
         let connection = self
             .lock_connection("durable_state.app_file_exports_pending")
             .map_err(|_| "STORAGE_UNAVAILABLE")?;

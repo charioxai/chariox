@@ -26,10 +26,7 @@ thread_local! {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn with_test_disk_admission_lock_path<T>(
-    path: &Path,
-    operation: impl FnOnce() -> T,
-) -> T {
+pub fn with_test_disk_admission_lock_path<T>(path: &Path, operation: impl FnOnce() -> T) -> T {
     struct Restore(Option<PathBuf>);
     impl Drop for Restore {
         fn drop(&mut self) {

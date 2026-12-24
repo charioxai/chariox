@@ -233,12 +233,7 @@ pub fn blocked(t: &mut AgentTaskExecution, reason: &str) {
 }
 
 /// One persisted intent per work turn; duplicate EOF/ACK cannot spend again.
-pub fn work_end(
-    t: &mut AgentTaskExecution,
-    has_answer: bool,
-    valid_wait: bool,
-    now: u64,
-) -> bool {
+pub fn work_end(t: &mut AgentTaskExecution, has_answer: bool, valid_wait: bool, now: u64) -> bool {
     clock(t, now);
     if !has_answer && !valid_wait {
         blocked(

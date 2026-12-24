@@ -451,10 +451,7 @@ pub fn verify_git_bundle_isolated(
     verify_git_bundle_with_environment(worktree, bundle, expected_head, true)
 }
 
-pub fn verify_git_bundle_header(
-    bundle: &Path,
-    expected_head: &str,
-) -> Result<(), DaemonError> {
+pub fn verify_git_bundle_header(bundle: &Path, expected_head: &str) -> Result<(), DaemonError> {
     let file = File::open(bundle).map_err(|error| context_io_error("open Git bundle", error))?;
     verify_git_bundle_header_reader(&mut BufReader::new(file), expected_head)
 }
@@ -590,10 +587,7 @@ fn git_text_with_environment(
         .map_err(|_| context_error(format!("git {} returned non-UTF-8 output", args.join(" "))))
 }
 
-pub fn git_optional_text(
-    worktree: &Path,
-    args: &[&str],
-) -> Result<Option<String>, DaemonError> {
+pub fn git_optional_text(worktree: &Path, args: &[&str]) -> Result<Option<String>, DaemonError> {
     let output = run_git_output_bounded(worktree, args, MAX_GIT_TEXT_BYTES, false)?;
     let output = require_allowed_git_status(output, &[0, 1, 2, 128])?;
     if !output.status.success() {

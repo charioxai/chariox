@@ -13,7 +13,10 @@ fn client_catalog_revisions_534_142_are_versioned_and_hashed() {
     assert_eq!(
         format!(
             "{:x}",
-            Sha256::digest(include_str!("../../../../../base/src/local/api/types/provider_control.rs").as_bytes())
+            Sha256::digest(
+                include_str!("../../../../../base/src/local/api/types/provider_control.rs")
+                    .as_bytes()
+            )
         ),
         "7d3b011a0fbf7ad80d86c159915f42b2de9bb74712dc7fc36aca52c9aa15d32e"
     );

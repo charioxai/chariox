@@ -158,12 +158,7 @@ pub struct Exhaustion {
 impl Exhaustion {
     /// One look at the machine. `commands` are the agent commands that can be
     /// acted on (pid, resident bytes).
-    pub fn tick(
-        &mut self,
-        now: Instant,
-        gauge: Gauge,
-        commands: &[(u32, u64)],
-    ) -> Vec<Action> {
+    pub fn tick(&mut self, now: Instant, gauge: Gauge, commands: &[(u32, u64)]) -> Vec<Action> {
         self.record(now, commands);
         // Over when the pressure is below the clear line, or the pool no longer
         // nearly full (the trigger's other half), for the clear time. A ladder

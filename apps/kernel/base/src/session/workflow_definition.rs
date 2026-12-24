@@ -343,10 +343,7 @@ impl WorkflowDefinition {
         };
     }
 
-    pub fn set_gate(
-        &mut self,
-        gate: Option<chariox_app_runtime::workflow_gate::Definition>,
-    ) {
+    pub fn set_gate(&mut self, gate: Option<chariox_app_runtime::workflow_gate::Definition>) {
         self.gate = gate;
         self.bump_revision();
     }

@@ -147,9 +147,7 @@ pub fn empty_managed_context_workspace_path(
     managed_user_empty_context_workspace_path(context_id)
 }
 
-pub fn managed_user_empty_context_workspace_path(
-    context_id: &str,
-) -> Result<PathBuf, DaemonError> {
+pub fn managed_user_empty_context_workspace_path(context_id: &str) -> Result<PathBuf, DaemonError> {
     Ok(managed_user_workspace_root()?.join(format!(
         ".chariox-empty-context-{:x}",
         Sha256::digest(context_id.as_bytes())

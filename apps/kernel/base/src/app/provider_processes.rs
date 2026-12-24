@@ -144,10 +144,7 @@ impl<'a> ProviderProcessTracker<'a> {
         Self { app }
     }
 
-    pub fn register_managed_run(
-        &mut self,
-        run: &RuntimeProviderRun,
-    ) -> Result<(), DaemonError> {
+    pub fn register_managed_run(&mut self, run: &RuntimeProviderRun) -> Result<(), DaemonError> {
         let process_key = self.app.pty.process_key(run.id())?;
         let pid = self.app.pty.process_id(run.id())?;
         let process_id = format!("managed:{}:{}", run.provider(), process_key);

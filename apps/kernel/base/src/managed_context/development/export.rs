@@ -423,9 +423,7 @@ pub struct RepositorySourceState {
     pub info_exclude: Option<String>,
 }
 
-pub fn repository_source_state(
-    worktree: &Path,
-) -> Result<RepositorySourceState, DaemonError> {
+pub fn repository_source_state(worktree: &Path) -> Result<RepositorySourceState, DaemonError> {
     Ok(RepositorySourceState {
         head_sha: git_text(worktree, &["rev-parse", "--verify", "HEAD"])?,
         branch: git_optional_text(worktree, &["symbolic-ref", "--short", "-q", "HEAD"])?,

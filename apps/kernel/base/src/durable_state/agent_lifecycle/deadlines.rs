@@ -39,12 +39,7 @@ impl DeadlineClockState {
         self.last_beat_ms.load(Ordering::Acquire)
     }
 
-    pub fn sync_after_commit(
-        &self,
-        db: &Connection,
-        update_presence: bool,
-        update_beat: bool,
-    ) {
+    pub fn sync_after_commit(&self, db: &Connection, update_presence: bool, update_beat: bool) {
         if update_presence {
             if let Ok(has_deadlines) =
                 db.query_row("SELECT EXISTS(SELECT 1 FROM agent_deadlines)", [], |row| {
@@ -83,11 +78,7 @@ pub fn armed(db: &Connection) -> Result<Vec<AgentDeadline>, DaemonError> {
     rows.map(|row| decode(&row.map_err(sql)?)).collect()
 }
 
-pub fn get(
-    db: &Connection,
-    room: &str,
-    agent: &str,
-) -> Result<Option<AgentDeadline>, DaemonError> {
+pub fn get(db: &Connection, room: &str, agent: &str) -> Result<Option<AgentDeadline>, DaemonError> {
     let value: Option<String> = db
         .query_row(
             "SELECT payload FROM agent_deadlines WHERE room_id=?1 AND agent_id=?2",
@@ -99,11 +90,7 @@ pub fn get(
     value.map(|value| decode(&value)).transpose()
 }
 
-pub fn ensure_before_deadline(
-    db: &Connection,
-    room: &str,
-    agent: &str,
-) -> Result<(), DaemonError> {
+pub fn ensure_before_deadline(db: &Connection, room: &str, agent: &str) -> Result<(), DaemonError> {
     if let Some(deadline) = get(db, room, agent)?.filter(|deadline| {
         deadline.state == AgentDeadlineState::Reached
             || deadline.deadline_ms <= crate::session::unix_epoch_ms()
@@ -217,11 +204,7 @@ pub fn reached(
 }
 
 impl DurableKernelStateStore {
-    pub fn ensure_agent_before_deadline(
-        &self,
-        room: &str,
-        agent: &str,
-    ) -> Result<(), DaemonError> {
+    pub fn ensure_agent_before_deadline(&self, room: &str, agent: &str) -> Result<(), DaemonError> {
         let db = self.lock_connection("agent.deadline")?;
         ensure_before_deadline(&db, room, agent)
     }
@@ -250,9 +233,7 @@ impl DurableKernelStateStore {
         })
         .map(|_| ())
     }
-    pub fn agent_deadlines_awaiting_rearm(
-        &self,
-    ) -> Result<Vec<WorkerHeldDeadline>, DaemonError> {
+    pub fn agent_deadlines_awaiting_rearm(&self) -> Result<Vec<WorkerHeldDeadline>, DaemonError> {
         let db = self.lock_connection("agent.deadline")?;
         deadline_clock::awaiting_rearm(&db)
     }

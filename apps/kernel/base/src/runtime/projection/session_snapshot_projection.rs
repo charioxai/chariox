@@ -134,12 +134,11 @@ impl SessionSnapshotProjection {
         self.session = self
             .session
             .redacted_for_user_with_workflow_history(user_id, history)?;
-        self.agent_activity =
-            crate::boundary_helpers::redact_agent_activity_for_session(
-                self.agent_activity,
-                &self.session,
-                user_id,
-            );
+        self.agent_activity = crate::boundary_helpers::redact_agent_activity_for_session(
+            self.agent_activity,
+            &self.session,
+            user_id,
+        );
         if self
             .provider_run
             .as_ref()

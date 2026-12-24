@@ -93,10 +93,7 @@ impl RoomEnvironmentRegistry {
         Ok(environment.snapshot())
     }
 
-    pub fn stop(
-        &mut self,
-        session_id: &str,
-    ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
+    pub fn stop(&mut self, session_id: &str) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
         self.begin_stop(session_id)?;
         self.complete_stop(session_id)
     }
@@ -145,10 +142,7 @@ impl RoomEnvironmentRegistry {
         Ok(environment.snapshot())
     }
 
-    pub fn retry(
-        &mut self,
-        session_id: &str,
-    ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
+    pub fn retry(&mut self, session_id: &str) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
         let environment = self
             .environments_by_session
             .get_mut(session_id)
@@ -541,10 +535,7 @@ impl RoomEnvironmentRegistry {
         Ok((outcome, environment.snapshot()))
     }
 
-    pub fn snapshot(
-        &self,
-        session_id: &str,
-    ) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
+    pub fn snapshot(&self, session_id: &str) -> Result<RoomEnvironmentSnapshot, EnvironmentError> {
         self.environments_by_session
             .get(session_id)
             .map(RoomEnvironment::snapshot)

@@ -32,9 +32,7 @@ mod catalog_stream_tests;
 mod handover;
 #[cfg(unix)]
 pub use handover::write_adopted_tool_call_response;
-pub use handover::{
-    current_mcp_call, ConnectionFdGuard, McpCallContext, McpConnectionHandover,
-};
+pub use handover::{current_mcp_call, ConnectionFdGuard, McpCallContext, McpConnectionHandover};
 mod lean_tools;
 
 #[cfg(test)]
@@ -90,9 +88,7 @@ fn with_on_demand_room_listing(
     })
 }
 
-pub async fn bind_mcp_http_server(
-    router: &CommandRouter,
-) -> Result<TcpListener, DaemonError> {
+pub async fn bind_mcp_http_server(router: &CommandRouter) -> Result<TcpListener, DaemonError> {
     let (bind_host, bind_port) = router.runtime_mcp_bind_address();
     let failed = |error: std::io::Error| DaemonError::LocalTransport {
         operation: "bind runtime mcp",

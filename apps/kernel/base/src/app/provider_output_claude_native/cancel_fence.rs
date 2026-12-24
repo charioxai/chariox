@@ -70,10 +70,7 @@ pub enum StoppedTurn {
 
 /// The stopped turn as the prompt now active sees it. Once that prompt owns
 /// the transcript the fence is lifted.
-pub fn claude_stopped_turn(
-    context_file: &str,
-    active_prompt_id: Option<&str>,
-) -> StoppedTurn {
+pub fn claude_stopped_turn(context_file: &str, active_prompt_id: Option<&str>) -> StoppedTurn {
     let Some(fence) = read_fence(context_file) else {
         return StoppedTurn::None;
     };

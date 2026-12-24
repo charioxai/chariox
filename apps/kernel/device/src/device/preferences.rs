@@ -91,9 +91,7 @@ impl DeviceServices {
     /// What the shell task keeps across kernel restarts about the notifications the shell shows
     /// (card ids and shell ids, never a card's words): `None` when nothing was kept (a first
     /// start), `Some(Err(why))` when what was kept is not a `T`.
-    pub async fn shell_notification_ids<T: DeserializeOwned>(
-        &self,
-    ) -> Option<Result<T, String>> {
+    pub async fn shell_notification_ids<T: DeserializeOwned>(&self) -> Option<Result<T, String>> {
         match fs::read(self.environment.settings_dir.join(SHELL_NOTIFICATION_IDS)).await {
             Ok(data) => Some(serde_json::from_slice(&data).map_err(|error| error.to_string())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,

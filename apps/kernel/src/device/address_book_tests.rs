@@ -6,11 +6,11 @@
 use super::test_bus::PrivateBus;
 use super::*;
 use crate::error::DaemonError;
+use crate::test_support::TestTempDir;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use zbus::zvariant::OwnedObjectPath;
-use std::path::PathBuf;
-use crate::test_support::TestTempDir;
-use std::sync::{Arc, Mutex, MutexGuard};
 
 const BOOK_PATH: &str = "/org/gnome/evolution/dataserver/Subprocess/Backend/AddressBook/4242/2";
 const BOOK_SERVICE: &str = "org.gnome.evolution.dataserver.Subprocess.Backend.AddressBookx4242x2";

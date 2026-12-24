@@ -1,18 +1,15 @@
-use serde_json::json;
 use super::*;
-use crate::provider::AgentPermissionLevel;
-use std::sync::Arc;
-use std::collections::BTreeMap;
 use crate::error::DaemonError;
+use crate::provider::AgentPermissionLevel;
 use crate::provider::ProviderNativeInteractionBridge;
 use crate::provider::ProviderPromptSignalBatch;
 use crate::provider::RuntimeProviderRun;
+use serde_json::json;
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
-fn test_run(
-    permission_level: AgentPermissionLevel,
-    with_runtime_mcp: bool,
-) -> RuntimeProviderRun {
+fn test_run(permission_level: AgentPermissionLevel, with_runtime_mcp: bool) -> RuntimeProviderRun {
     let mut request = crate::provider::LaunchProviderRequest::new(
         "session-1",
         "antigravity",
@@ -284,8 +281,7 @@ fn emit_tool_update_normalizes_lazy_chariox_call_mcp_tool_only() {
         }),
         &mut foreign_batch,
     );
-    let foreign_payload: Value =
-        serde_json::from_slice(&foreign_batch.chunks[0].bytes).unwrap();
+    let foreign_payload: Value = serde_json::from_slice(&foreign_batch.chunks[0].bytes).unwrap();
     assert_eq!(foreign_payload["tool"], "call_mcp_tool");
 }
 
@@ -341,8 +337,7 @@ fn antigravity_native_question_registers_in_yolo_and_resolves_choice_or_custom_r
             &self,
             _session_id: &str,
             interaction: crate::session::RuntimeInteraction,
-        ) -> Result<crate::provider::ProviderNativeInteractionResolution, DaemonError>
-        {
+        ) -> Result<crate::provider::ProviderNativeInteractionResolution, DaemonError> {
             crate::runtime::state::InteractionSurface::native(&interaction)?;
             self.seen.lock().unwrap().push(interaction);
             Ok(self.resolution.clone())
@@ -389,24 +384,19 @@ fn antigravity_native_question_registers_in_yolo_and_resolves_choice_or_custom_r
     });
 
     // 1. Preset choice (including optionId == "other" renamed to avoid colliding with custom_choice).
-    let preset_bridge: Arc<dyn ProviderNativeInteractionBridge> =
-        Arc::new(StubQuestionBridge {
-            seen: std::sync::Mutex::new(Vec::new()),
-            resolution: crate::provider::ProviderNativeInteractionResolution {
-                status: "answered".to_string(),
-                choice_id: Some("option-1".to_string()),
-                reply: Some("option-1".to_string()),
-                withdrawn: false,
-            },
-        });
-    let preset = resolve_permission_request_with_origin(
-        &run,
-        None,
-        &question_params,
-        Some(&preset_bridge),
-    )
-    .expect("question card should pass card_registry admission and resolve preset choice")
-    .response;
+    let preset_bridge: Arc<dyn ProviderNativeInteractionBridge> = Arc::new(StubQuestionBridge {
+        seen: std::sync::Mutex::new(Vec::new()),
+        resolution: crate::provider::ProviderNativeInteractionResolution {
+            status: "answered".to_string(),
+            choice_id: Some("option-1".to_string()),
+            reply: Some("option-1".to_string()),
+            withdrawn: false,
+        },
+    });
+    let preset =
+        resolve_permission_request_with_origin(&run, None, &question_params, Some(&preset_bridge))
+            .expect("question card should pass card_registry admission and resolve preset choice")
+            .response;
     assert_eq!(preset["outcome"]["outcome"], "selected");
     assert_eq!(preset["outcome"]["optionId"], "other");
 

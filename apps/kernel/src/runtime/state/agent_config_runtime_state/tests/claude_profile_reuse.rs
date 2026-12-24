@@ -1,10 +1,10 @@
-#[allow(unused_imports)]
-use crate::app::DaemonAppUpperExt as _;
 use super::*;
 use crate::account_profile::{
     ProviderAccountMaterializationState, ProviderAccountMaterializationStatus,
     ProviderAccountMaterializationTargetKind,
 };
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use crate::transport::relay_peer::{
     RelayPeerRequest, RelayPeerResponse, REMOTE_PROVIDER_ACCOUNT_MISSING_CODE,
 };

@@ -4,11 +4,7 @@
 //! and subscriptions keep delivering after pairing.
 use super::*;
 
-pub fn enroll_owner_in(
-    tx: &Transaction<'_>,
-    old: &str,
-    new: &str,
-) -> Result<(), DaemonError> {
+pub fn enroll_owner_in(tx: &Transaction<'_>, old: &str, new: &str) -> Result<(), DaemonError> {
     if old.is_empty() || new.is_empty() || old == new {
         return Ok(());
     }

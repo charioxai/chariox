@@ -96,9 +96,7 @@ pub fn modem_was_silent(error: &DaemonError) -> bool {
 }
 
 pub use event_kinds::{BatteryQuestion, DeviceCondition, DeviceEvent, DeviceSignal};
-pub use pairing::{
-    PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,
-};
+pub use pairing::{PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT};
 pub use panel::{Followed, PanelWatch};
 use panel::{Panels, Tell};
 pub use shell::{Shell, ShellAlert};
@@ -735,11 +733,7 @@ impl DeviceServices {
         result
     }
 
-    pub async fn wait_camera_change(
-        &self,
-        since_revision: u64,
-        timeout: Duration,
-    ) -> (bool, u64) {
+    pub async fn wait_camera_change(&self, since_revision: u64, timeout: Duration) -> (bool, u64) {
         self.camera.wait_for_change(since_revision, timeout).await
     }
 
@@ -858,10 +852,7 @@ impl DeviceServices {
     }
 
     /// Checks the PIN of the person at this device for something other than the lock itself.
-    pub async fn confirm_pin(
-        &self,
-        pin: crate::local::DevicePin,
-    ) -> Result<(), DaemonError> {
+    pub async fn confirm_pin(&self, pin: crate::local::DevicePin) -> Result<(), DaemonError> {
         self.lock.confirm_pin(pin).await
     }
 

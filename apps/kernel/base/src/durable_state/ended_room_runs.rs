@@ -65,11 +65,7 @@ pub fn settle_all_in(transaction: &Transaction<'_>, owner: &str) -> rusqlite::Re
 }
 
 /// Does nothing for a Room that has not ended.
-pub fn settle_in(
-    transaction: &Transaction<'_>,
-    owner: &str,
-    room: &str,
-) -> rusqlite::Result<()> {
+pub fn settle_in(transaction: &Transaction<'_>, owner: &str, room: &str) -> rusqlite::Result<()> {
     let Some(ended) = transaction
         .prepare_cached("SELECT payload FROM retired_sessions WHERE owner_id=?1 AND session_id=?2")?
         .query_row(params![owner, room], |row| row.get::<_, String>(0))

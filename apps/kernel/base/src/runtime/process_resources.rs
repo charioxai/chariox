@@ -253,9 +253,7 @@ pub struct DelegatedParentTestGuard {
 }
 
 #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
-pub fn override_delegated_parent_for_test(
-    parent: std::path::PathBuf,
-) -> DelegatedParentTestGuard {
+pub fn override_delegated_parent_for_test(parent: std::path::PathBuf) -> DelegatedParentTestGuard {
     DelegatedParentTestGuard {
         _guard: cgroup::override_delegated_parent(parent),
     }
@@ -518,11 +516,7 @@ impl Run {
     /// job whose leader exited during a hot reload), listed under `owner`
     /// of `session_id`. The previous program started it, before any end of
     /// an owner this one records.
-    pub fn finish_end_later(
-        &self,
-        session_id: &str,
-        owner: SessionProcessOwner,
-    ) -> EndHandover {
+    pub fn finish_end_later(&self, session_id: &str, owner: SessionProcessOwner) -> EndHandover {
         EndHandover {
             run: LeftRun::Run(self.clone()),
             listing: Some(projection::Listing {

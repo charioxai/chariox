@@ -249,11 +249,7 @@ impl DaemonApp {
         self.finish_provider_launch_success(&started.run, started.focus_generation)
     }
 
-    pub fn fail_provider_launch(
-        &mut self,
-        started: &StartedProviderLaunch,
-        error: &DaemonError,
-    ) {
+    pub fn fail_provider_launch(&mut self, started: &StartedProviderLaunch, error: &DaemonError) {
         let pty_tail = self.pty.early_exit_diagnostic(started.run.id());
         let diagnostic = crate::provider::provider_launch_failure_diagnostic(
             started.run.id(),

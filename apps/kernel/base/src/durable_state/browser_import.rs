@@ -38,10 +38,7 @@ impl std::fmt::Debug for ImportStateWrite {
 impl DurableKernelStateStore {
     /// Check the durable Room binding, even before its Environment is restored.
     /// A recovered row remains quarantined until its journal cleanup is durable.
-    pub fn browser_import_pending_for_room(
-        &self,
-        room_id: &str,
-    ) -> Result<bool, DaemonError> {
+    pub fn browser_import_pending_for_room(&self, room_id: &str) -> Result<bool, DaemonError> {
         let connection = self
             .connection
             .lock()
@@ -195,10 +192,7 @@ impl DurableKernelStateStore {
     }
 }
 
-pub fn apply(
-    transaction: &Transaction<'_>,
-    write: &ImportStateWrite,
-) -> rusqlite::Result<u64> {
+pub fn apply(transaction: &Transaction<'_>, write: &ImportStateWrite) -> rusqlite::Result<u64> {
     let changed = match write {
         ImportStateWrite::Begin {
             environment_id,

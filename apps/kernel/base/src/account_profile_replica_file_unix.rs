@@ -11,10 +11,7 @@ pub struct ReplicaFile {
 }
 
 impl ReplicaFile {
-    pub fn open(
-        root: &Path,
-        relative: &Path,
-    ) -> Result<Self, DaemonError> {
+    pub fn open(root: &Path, relative: &Path) -> Result<Self, DaemonError> {
         let mut parent = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -63,10 +60,7 @@ impl ReplicaFile {
         ))
     }
 
-    pub fn read(
-        &self,
-        maximum: usize,
-    ) -> Result<Option<Vec<u8>>, DaemonError> {
+    pub fn read(&self, maximum: usize) -> Result<Option<Vec<u8>>, DaemonError> {
         let file = match open_at(
             &self.parent,
             &self.name,
@@ -98,10 +92,7 @@ impl ReplicaFile {
         Ok(Some(contents))
     }
 
-    pub fn replace(
-        &self,
-        contents: Option<&[u8]>,
-    ) -> Result<(), DaemonError> {
+    pub fn replace(&self, contents: Option<&[u8]>) -> Result<(), DaemonError> {
         if let Some(contents) = contents {
             let suffix: String = rand::thread_rng()
                 .sample_iter(&Alphanumeric)

@@ -196,11 +196,7 @@ fn words(text: &str) -> impl Iterator<Item = (&str, usize)> {
         .map(move |word| (word, word.as_ptr() as usize - text.as_ptr() as usize))
 }
 
-pub fn code(
-    seed: &str,
-    config: &TotpConfig,
-    unix_seconds: u64,
-) -> Result<String, DaemonError> {
+pub fn code(seed: &str, config: &TotpConfig, unix_seconds: u64) -> Result<String, DaemonError> {
     config.validate()?;
     let key = decode_seed(seed)?;
     let counter = (unix_seconds / u64::from(config.period_s)).to_be_bytes();

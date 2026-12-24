@@ -74,10 +74,7 @@ fn read_pending(context_file: &str) -> Option<PendingDelivery> {
 }
 
 /// Settlement may trail a receipt for another turn; clear only its own binding.
-pub fn clear_claude_context_delivery_for_settled_prompt(
-    run: &RuntimeProviderRun,
-    prompt_id: &str,
-) {
+pub fn clear_claude_context_delivery_for_settled_prompt(run: &RuntimeProviderRun, prompt_id: &str) {
     let Some(context_file) = run.pty_env().get("CHARIOX_CLAUDE_NATIVE_CONTEXT") else {
         return;
     };

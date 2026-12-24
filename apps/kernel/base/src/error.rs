@@ -62,10 +62,7 @@ pub fn external_request_failure_message(code: &str) -> &'static str {
     }
 }
 
-pub fn format_duplicate_provider_account_message(
-    provider: &str,
-    existing_label: &str,
-) -> String {
+pub fn format_duplicate_provider_account_message(provider: &str, existing_label: &str) -> String {
     if provider == "antigravity" {
         return format!(
             "This Google account is already signed in as {existing_label}. Use a different Google account."

@@ -477,4 +477,3 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
         _ => serde_json::to_value(request).unwrap_or(Value::Null),
     }
 }
-

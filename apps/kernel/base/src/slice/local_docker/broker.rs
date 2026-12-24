@@ -793,11 +793,7 @@ pub fn remove_home_archive(scope: &str, id: &str) -> io::Result<bool> {
     unreachable!()
 }
 
-pub fn remove_home_archive_path(
-    scope: &str,
-    id: &str,
-    path: &std::path::Path,
-) -> io::Result<bool> {
+pub fn remove_home_archive_path(scope: &str, id: &str, path: &std::path::Path) -> io::Result<bool> {
     if !broker_is_configured() {
         return Ok(false);
     }
@@ -873,10 +869,7 @@ impl DockerCommand {
 
     /// The broker owns its operation lifetime; direct bulk work uses the
     /// caller's deadline and the same pipe-owner cancellation as utilities.
-    pub fn output_with_deadline(
-        &mut self,
-        timeout: std::time::Duration,
-    ) -> io::Result<Output> {
+    pub fn output_with_deadline(&mut self, timeout: std::time::Duration) -> io::Result<Output> {
         if broker_is_configured() {
             return self.bounded_output();
         }

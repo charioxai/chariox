@@ -437,10 +437,7 @@ impl ProviderRunActorMailbox {
         drain_finished_submits(&self.finished_submits)
     }
 
-    pub fn schedule_finished_submit_retry(
-        &self,
-        mut finished: FinishedProviderPromptSubmitJob,
-    ) {
+    pub fn schedule_finished_submit_retry(&self, mut finished: FinishedProviderPromptSubmitJob) {
         finished.settlement_retry_attempt = finished.settlement_retry_attempt.saturating_add(1);
         let delay = std::time::Duration::from_millis(
             crate::durable_state::durable_settlement_retry_delay_ms(
@@ -468,9 +465,7 @@ impl ProviderRunActorMailbox {
         drain_finished_aborts(&self.finished_aborts)
     }
 
-    pub fn drain_finished_selection_syncs(
-        &self,
-    ) -> Vec<FinishedProviderRunSelectionSyncJob> {
+    pub fn drain_finished_selection_syncs(&self) -> Vec<FinishedProviderRunSelectionSyncJob> {
         drain_finished_selection_syncs(&self.finished_selection_syncs)
     }
 
@@ -495,10 +490,7 @@ impl ProviderRunActorMailbox {
         self.completion_signal.record_completion(&provider_run_id);
     }
 
-    pub fn schedule_finished_output_poll_retry(
-        &self,
-        mut finished: FinishedProviderOutputPollJob,
-    ) {
+    pub fn schedule_finished_output_poll_retry(&self, mut finished: FinishedProviderOutputPollJob) {
         finished.settlement_retry_attempt = finished.settlement_retry_attempt.saturating_add(1);
         let delay = std::time::Duration::from_millis(
             crate::durable_state::durable_settlement_retry_delay_ms(
@@ -516,10 +508,7 @@ impl ProviderRunActorMailbox {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn push_finished_output_poll_for_test(
-        &self,
-        finished: FinishedProviderOutputPollJob,
-    ) {
+    pub fn push_finished_output_poll_for_test(&self, finished: FinishedProviderOutputPollJob) {
         let provider_run_id = finished.provider_run_id.clone();
         if self.manual_output_polls.load(Ordering::Relaxed) {
             self.clear_structured_output_poll_in_flight(&provider_run_id);

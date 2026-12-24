@@ -3682,7 +3682,8 @@ fn all_feed_resources_and_local_read_commands_never_signal_resource_changes() {
 
     // 3. Exhaustive audit of every LocalDaemonRequest mapping in local_request_metadata.rs:
     // no read-verb variant and no read-suffixed command name may match may_change_resources().
-    const METADATA_SOURCE: &str = include_str!("../../base/src/runtime/command/local_request_metadata.rs");
+    const METADATA_SOURCE: &str =
+        include_str!("../../base/src/runtime/command/local_request_metadata.rs");
     let pairs = extract_local_request_metadata_pairs(METADATA_SOURCE);
     assert!(
         pairs.len() >= 200,

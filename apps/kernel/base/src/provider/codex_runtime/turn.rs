@@ -59,10 +59,7 @@ impl CodexTurnTracker {
         self.provider_active_turn_id = provider_active_turn_id;
     }
 
-    pub fn observe_provider_turn(
-        &mut self,
-        notification: &crate::provider::CodexNotification,
-    ) {
+    pub fn observe_provider_turn(&mut self, notification: &crate::provider::CodexNotification) {
         use crate::provider::CodexNotification;
         match notification {
             CodexNotification::TurnStarted { turn_id } if !turn_id.is_empty() => {
@@ -241,10 +238,7 @@ pub fn note_tool_item_completed(turn_tracker: &mut CodexTurnTracker, item: &Valu
     }
 }
 
-pub fn note_assistant_item_completed(
-    turn_tracker: &mut CodexTurnTracker,
-    item: &Value,
-) -> bool {
+pub fn note_assistant_item_completed(turn_tracker: &mut CodexTurnTracker, item: &Value) -> bool {
     let item_type = item
         .get("type")
         .and_then(Value::as_str)

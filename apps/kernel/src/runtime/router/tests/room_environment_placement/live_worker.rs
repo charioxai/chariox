@@ -1,8 +1,8 @@
-#[allow(unused_imports)]
-use crate::app::DaemonAppUpperExt as _;
+use super::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppLifecycleExt as _;
-use super::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use chariox_relay::{
     RelayAction, RelayAuthVerifier, RelayConfig, RelayServer, RelaySubjectKind, RelayTokenClaims,
     ScopedTokenVerifier,

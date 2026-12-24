@@ -88,10 +88,7 @@ impl LocalRouterTestHarness {
     }
 
     /// Keep real fixture directories alive for the full router fixture lifetime.
-    pub fn fixture_session_request(
-        &self,
-        label: &str,
-    ) -> crate::session::CreateSessionRequest {
+    pub fn fixture_session_request(&self, label: &str) -> crate::session::CreateSessionRequest {
         let mut worktrees = self
             .session_worktrees
             .lock()
@@ -280,9 +277,7 @@ impl LocalRouterTestHarness {
         (stop, task)
     }
 
-    pub fn warmed_default_catalog(
-        &self,
-    ) -> Option<crate::provider::OpenCodeProviderCatalog> {
+    pub fn warmed_default_catalog(&self) -> Option<crate::provider::OpenCodeProviderCatalog> {
         self.router.warmed_default_catalog()
     }
 
@@ -447,12 +442,7 @@ impl LocalRouterTestHarness {
     /// Block until the provider has received the agent's active prompt. A
     /// cancel that lands earlier finds nothing delivered to interrupt and
     /// settles the prompt at once, so tests that expect an interrupt wait here.
-    pub fn wait_for_prompt_delivery(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        prompt_id: &str,
-    ) {
+    pub fn wait_for_prompt_delivery(&self, session_id: &str, agent_id: &str, prompt_id: &str) {
         self.runtime.block_on(async {
             for _ in 0..1000 {
                 let delivered = {
@@ -634,11 +624,7 @@ impl LocalRouterTestHarness {
         }
     }
 
-    pub fn get_workflow_test_run(
-        &self,
-        session_id: &str,
-        workflow_run_id: &str,
-    ) -> WorkflowRun {
+    pub fn get_workflow_test_run(&self, session_id: &str, workflow_run_id: &str) -> WorkflowRun {
         match self
             .dispatch(LocalDaemonRequest::GetWorkflowRun(GetWorkflowRunRequest {
                 session_id: session_id.to_string(),

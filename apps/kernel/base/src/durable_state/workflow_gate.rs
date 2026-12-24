@@ -558,11 +558,7 @@ pub fn execute(
 /// enrolled endpoint owners and the gate rows they admit move together. Rows move
 /// first: the workflow write cancels every entry whose owner no longer matches its
 /// endpoint.
-pub fn enroll_room_in(
-    tx: &Transaction<'_>,
-    old: &str,
-    session: &RuntimeSession,
-) -> Result<()> {
+pub fn enroll_room_in(tx: &Transaction<'_>, old: &str, session: &RuntimeSession) -> Result<()> {
     enrollment::enroll_owner_in(tx, session.id(), old, session.owner_user_id())?;
     let encoded = super::workflow_runtime::encode_workflow_session(session)?;
     let now = crate::session::unix_epoch_ms();
@@ -592,10 +588,7 @@ pub fn enroll_room_in(
     Ok(())
 }
 
-pub fn require_queue_pass_in(
-    tx: &Transaction<'_>,
-    queued: &WorkflowQueuedPrompt,
-) -> Result<()> {
+pub fn require_queue_pass_in(tx: &Transaction<'_>, queued: &WorkflowQueuedPrompt) -> Result<()> {
     let Some(id) = queued.gate_entry_id() else {
         return Ok(());
     };
@@ -618,11 +611,7 @@ pub fn require_queue_pass_in(
 
 /// Revision activation and cancellation commit together with the ordinary
 /// workflow edit. An already running old worker loses its claim at this fence.
-pub fn cancel_stale_in(
-    tx: &Transaction<'_>,
-    kernel: &str,
-    session: &str,
-) -> rusqlite::Result<()> {
+pub fn cancel_stale_in(tx: &Transaction<'_>, kernel: &str, session: &str) -> rusqlite::Result<()> {
     let result = (|| -> Result<()> {
         let entries=ids(tx,"SELECT entry_id FROM workflow_gate_entries WHERE session_id=?1 AND json_extract(nullif(body_json,''),'$.admission.kernel_id')=?2 AND disposition NOT IN ('queued','dropped','failed','expired','cancelled')",params![session,kernel])?;
         for id in entries {

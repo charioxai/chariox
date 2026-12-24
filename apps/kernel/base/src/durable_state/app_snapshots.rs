@@ -7,11 +7,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 impl DurableKernelStateStore {
-    pub fn export_app_state(
-        &self,
-        owner: &str,
-        installation: &str,
-    ) -> Result<Value, &'static str> {
+    pub fn export_app_state(&self, owner: &str, installation: &str) -> Result<Value, &'static str> {
         let storage = |_| "STORAGE_UNAVAILABLE";
         let connection = self
             .lock_connection("durable_state.export_app_state")

@@ -77,12 +77,7 @@ pub fn insert_run_for_request(
     app.providers_mut().insert_run_for_test(run);
 }
 
-pub async fn rpc(
-    router: &Arc<CommandRouter>,
-    token: &str,
-    method: &str,
-    params: Value,
-) -> Value {
+pub async fn rpc(router: &Arc<CommandRouter>, token: &str, method: &str, params: Value) -> Value {
     let response = handle_json_rpc_value(
         router.clone(),
         token,

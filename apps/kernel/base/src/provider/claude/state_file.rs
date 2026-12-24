@@ -38,10 +38,7 @@ fn not_regular(state_path: &Path) -> DaemonError {
 
 /// Merges `update` into the state file. Every other field stays as Claude
 /// wrote it, and nothing is written when the file already holds the update.
-pub fn update(
-    state_path: &Path,
-    update: &ClaudeStateUpdate,
-) -> Result<StateChange, DaemonError> {
+pub fn update(state_path: &Path, update: &ClaudeStateUpdate) -> Result<StateChange, DaemonError> {
     let parent = state_path
         .parent()
         .ok_or_else(|| error("Claude config directory is unavailable"))?;

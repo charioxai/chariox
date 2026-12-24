@@ -317,10 +317,7 @@ impl TabRegistry {
         changed
     }
 
-    pub fn tab_id_for_controller_target(
-        &self,
-        controller_target_id: &str,
-    ) -> Option<String> {
+    pub fn tab_id_for_controller_target(&self, controller_target_id: &str) -> Option<String> {
         self.tab_id_by_controller_target
             .get(controller_target_id)
             .or_else(|| {

@@ -134,9 +134,7 @@ fn text_from_string_array(value: Option<&Value>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-pub fn text_from_content_value(
-    value: Option<&Value>,
-) -> Option<String> {
+pub fn text_from_content_value(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::String(text) => (!text.is_empty()).then(|| text.clone()),
         Value::Array(items) => {

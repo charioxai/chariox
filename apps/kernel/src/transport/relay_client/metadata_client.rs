@@ -79,7 +79,8 @@ impl crate::transport::relay_ports::RelayMetadataPort for MainConnection {
         relay_url: &'a str,
         request: RelayEnvelope,
         wait: Duration,
-    ) -> crate::transport::relay_ports::RelayFuture<'a, Result<Option<RelayEnvelope>, DaemonError>> {
+    ) -> crate::transport::relay_ports::RelayFuture<'a, Result<Option<RelayEnvelope>, DaemonError>>
+    {
         Box::pin(MainConnection::query(self, relay_url, request, wait))
     }
 }

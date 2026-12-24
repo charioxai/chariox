@@ -131,10 +131,7 @@ pub fn provider_retry_status(provider: &str, detail: Option<&str>) -> String {
     format!("{provider} connection interrupted — retrying{detail}.")
 }
 
-pub fn classify_provider_terminal_failure_text(
-    adapter_key: &str,
-    text: &str,
-) -> Option<String> {
+pub fn classify_provider_terminal_failure_text(adapter_key: &str, text: &str) -> Option<String> {
     super::provider_descriptor(adapter_key)?;
     if super::renewal_failure::renewal_failed(adapter_key, text) {
         let code = if super::renewal_failure::oauth_renewal_evidence(text) {

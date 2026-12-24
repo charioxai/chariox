@@ -65,11 +65,7 @@ impl TerminalStreamStore {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn hold_session_shard_for_test(
-        &self,
-        session_id: &str,
-        release: &std::sync::Barrier,
-    ) {
+    pub fn hold_session_shard_for_test(&self, session_id: &str, release: &std::sync::Barrier) {
         let _guard = self
             .shard(session_id)
             .lock()

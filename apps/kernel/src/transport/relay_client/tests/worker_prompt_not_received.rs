@@ -1,7 +1,7 @@
 //! Row 787: a home prompt the worker never received settles, and its late submit is refused.
+use super::support::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::support::*;
 
 /// A home and a worker kernel joined by a real relay, with one leased agent placed on the worker.
 struct NotReceivedWorld {

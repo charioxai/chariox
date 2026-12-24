@@ -292,11 +292,7 @@ impl DurableKernelStateStore {
     /// Whether use may start this App now. It mirrors the start claim: the
     /// installation must be active with current publisher trust, and the
     /// current generation must be neither user-stopped nor held by its restart policy.
-    pub fn app_worker_start_gate(
-        &self,
-        owner: &str,
-        installation: &str,
-    ) -> Result<StartGate> {
+    pub fn app_worker_start_gate(&self, owner: &str, installation: &str) -> Result<StartGate> {
         let mut connection = self
             .lock_connection("durable_state.app_worker_start_gate")
             .map_err(|_| LifecycleStoreError::Storage)?;

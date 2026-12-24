@@ -76,10 +76,7 @@ impl SkillCatalogStorage {
     }
     /// A running turn keeps the revision it admitted, including when that same
     /// turn installs an update. History lives in the existing durable journal.
-    pub fn snapshot_at_revision(
-        &self,
-        revision: u64,
-    ) -> Result<SkillCatalogSet, DaemonError> {
+    pub fn snapshot_at_revision(&self, revision: u64) -> Result<SkillCatalogSet, DaemonError> {
         let current = self.snapshot()?;
         if current.revision == revision {
             return Ok(current);

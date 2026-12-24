@@ -8,11 +8,11 @@ use crate::agent::{AgentInstance, CreateAgentRequest, RemoteAgentBinding};
 use crate::app::DaemonApp;
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
-use crate::transport::relay_ports::RelayPeerPort;
 use crate::transport::relay_discovery;
 use crate::transport::relay_peer::{
     RelayPeerRequest, RelayPeerResponse, MINIMUM_RELAY_PEER_RUNTIME_VERSION,
 };
+use crate::transport::relay_ports::RelayPeerPort;
 
 use super::remote_kernel_selection::{
     ensure_kernel_can_host_provider, kernel_presence_matches_ref,
@@ -174,9 +174,7 @@ impl DaemonApp {
         execute_remote_agent_binding_refresh(plan).await
     }
 
-    pub async fn cleanup_remote_agent_binding_refresh(
-        refresh: &RemoteAgentBindingRefreshResult,
-    ) {
+    pub async fn cleanup_remote_agent_binding_refresh(refresh: &RemoteAgentBindingRefreshResult) {
         refresh.established.release().await;
     }
 
@@ -296,9 +294,7 @@ impl DaemonApp {
                     .app_extension_tools_for_agent(agent, &occupied)?,
             );
             let off = self.app_control_port().turned_off_for(agent);
-            tools.extend(
-                crate::boundary_helpers::remote_app_view_tools(agent, &off),
-            );
+            tools.extend(crate::boundary_helpers::remote_app_view_tools(agent, &off));
         }
         Ok(crate::extension::RemoteExtensionManifest {
             tools,
@@ -1697,7 +1693,6 @@ mod tests {
         assert!(relay_config.cloud_relay.is_none());
     }
 }
-
 
 #[cfg(test)]
 mod cleanup_tests {

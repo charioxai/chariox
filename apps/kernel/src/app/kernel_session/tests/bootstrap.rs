@@ -1,6 +1,6 @@
+use super::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::*;
 use crate::error::DaemonError;
 use crate::session::{PromptQueueItem, PromptStatus, PromptSubmissionOutcome};
 use crate::test_support::TestTempDir;

@@ -286,4 +286,3 @@ fn check_operation_capacity(parent: &Path, name: &str) -> Result<(), DaemonError
     }
     Ok(())
 }
-

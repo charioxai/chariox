@@ -4,10 +4,7 @@ use super::*;
 
 const MAX_SWEEP_REMOVALS: usize = 128;
 
-pub fn sweep(
-    service: &SkillCatalogService,
-    now_ms: u64,
-) -> Result<(), crate::error::DaemonError> {
+pub fn sweep(service: &SkillCatalogService, now_ms: u64) -> Result<(), crate::error::DaemonError> {
     // Serialize sweeps with publication and other sweepers, without holding a
     // coordinator/App lock during filesystem work.
     let _lock = service.storage.lock()?;

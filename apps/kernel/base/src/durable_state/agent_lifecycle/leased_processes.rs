@@ -168,10 +168,7 @@ impl DurableKernelStateStore {
     }
 }
 
-pub fn retain_launch_task(
-    tx: &Transaction<'_>,
-    wake: &AgentWake,
-) -> Result<(), DaemonError> {
+pub fn retain_launch_task(tx: &Transaction<'_>, wake: &AgentWake) -> Result<(), DaemonError> {
     tx.execute(
         "UPDATE agent_leased_wake_bindings SET payload=json_set(payload,'$.launch_task_id',?2)
          WHERE id=?1 AND json_extract(payload,'$.launch_task_id') IS NULL",

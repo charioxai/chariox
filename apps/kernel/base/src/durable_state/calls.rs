@@ -166,11 +166,7 @@ impl DurableKernelStateStore {
     }
 
     /// Deletes a call for good. A summary its agent writes later does not bring it back.
-    pub fn delete_call(
-        &self,
-        call_id: &str,
-        notice_ids: Vec<String>,
-    ) -> Result<(), DaemonError> {
+    pub fn delete_call(&self, call_id: &str, notice_ids: Vec<String>) -> Result<(), DaemonError> {
         self.writer
             .execute(DurableWriteOperation::Call(CallWrite::Delete {
                 call_id: call_id.to_string(),

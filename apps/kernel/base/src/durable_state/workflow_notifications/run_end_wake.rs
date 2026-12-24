@@ -146,10 +146,7 @@ pub fn claim_for_notification(
 
 /// The router admitted no prompt for `receipt_id` this time: its claim no longer holds the
 /// wake, so a trigger switched off leaves the start's receipt to wake the agent.
-pub fn release_for_notification(
-    tx: &Transaction<'_>,
-    receipt_id: &str,
-) -> rusqlite::Result<()> {
+pub fn release_for_notification(tx: &Transaction<'_>, receipt_id: &str) -> rusqlite::Result<()> {
     let Some(end) = notified_run_end(tx, receipt_id)? else {
         return Ok(());
     };

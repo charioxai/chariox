@@ -1,8 +1,7 @@
-
 use super::*;
+use crate::app::remote_lease::RemoteLeaseRuntime;
 use crate::execution_lease::LeasedAgent;
 use crate::transport::relay_peer::RemoteGitTurnContext;
-use crate::app::remote_lease::RemoteLeaseRuntime;
 
 fn run_test_git(cwd: &std::path::Path, args: &[&str]) {
     let output = crate::process_spawn::command("git")
@@ -207,9 +206,7 @@ async fn a_git_that_hangs_after_a_leased_turn_does_not_hold_the_app_lock() {
     .runtime_state();
     let id = leased_agent.id.clone();
     let observing =
-        tokio::spawn(
-            async move { state.observe_relay_leased_git_after(&id, &run, false).await },
-        );
+        tokio::spawn(async move { state.observe_relay_leased_git_after(&id, &run, false).await });
     let wait = std::time::Duration::from_secs(20);
     tokio::time::timeout(wait, async {
         while !asked.exists() {

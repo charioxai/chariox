@@ -175,10 +175,7 @@ impl SetupRuns {
         Ok(run)
     }
 
-    pub fn get(
-        &self,
-        operation_id: &str,
-    ) -> Result<Option<EnvironmentOperationView>, DaemonError> {
+    pub fn get(&self, operation_id: &str) -> Result<Option<EnvironmentOperationView>, DaemonError> {
         let _publication = lock(&self.publication);
         self.published(operation_id)
     }
@@ -504,10 +501,7 @@ impl SetupRuns {
     }
 
     /// Ends the run's process tree by its exact PID; the run then settles as cancelled.
-    pub fn cancel(
-        &self,
-        operation_id: &str,
-    ) -> Result<EnvironmentOperationView, DaemonError> {
+    pub fn cancel(&self, operation_id: &str) -> Result<EnvironmentOperationView, DaemonError> {
         let live = lock(&self.live).get(operation_id).cloned();
         if let Some(live) = live {
             live.cancelled

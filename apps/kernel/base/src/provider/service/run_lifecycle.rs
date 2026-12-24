@@ -11,8 +11,7 @@ use super::{
 #[cfg(any(test, feature = "test-support"))]
 type LaunchHook = Box<dyn FnOnce() + Send>;
 #[cfg(any(test, feature = "test-support"))]
-pub static LAUNCH_TEST_HOOK: std::sync::Mutex<Option<LaunchHook>> =
-    std::sync::Mutex::new(None);
+pub static LAUNCH_TEST_HOOK: std::sync::Mutex<Option<LaunchHook>> = std::sync::Mutex::new(None);
 
 impl ProviderProcessService {
     pub fn enroll_local_run_owner(
@@ -365,10 +364,7 @@ impl ProviderProcessService {
         Ok(())
     }
 
-    pub fn mark_run_running(
-        &mut self,
-        run_id: &str,
-    ) -> Result<RuntimeProviderRun, DaemonError> {
+    pub fn mark_run_running(&mut self, run_id: &str) -> Result<RuntimeProviderRun, DaemonError> {
         let run = self.get_run_mut(run_id)?;
         if run.state() != ProviderRunState::Starting {
             return Err(DaemonError::InvalidProviderRunState {
@@ -626,10 +622,7 @@ impl ProviderProcessService {
         Ok(ProviderRunEndedOutcome { run })
     }
 
-    pub fn get_run_mut(
-        &mut self,
-        run_id: &str,
-    ) -> Result<&mut RuntimeProviderRun, DaemonError> {
+    pub fn get_run_mut(&mut self, run_id: &str) -> Result<&mut RuntimeProviderRun, DaemonError> {
         self.runs
             .get_mut(run_id)
             .ok_or_else(|| DaemonError::ProviderRunNotFound {
@@ -683,10 +676,7 @@ impl ProviderProcessService {
         Ok(run.clone())
     }
 
-    pub fn clear_pty_target(
-        &mut self,
-        run_id: &str,
-    ) -> Result<RuntimeProviderRun, DaemonError> {
+    pub fn clear_pty_target(&mut self, run_id: &str) -> Result<RuntimeProviderRun, DaemonError> {
         let run = self.get_run_mut(run_id)?;
         run.clear_pty_target();
         Ok(run.clone())

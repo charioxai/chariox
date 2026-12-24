@@ -51,10 +51,7 @@ pub fn tracked(ownership: &Ownership) -> bool {
 }
 
 /// The newest release of the install's channel, or why it could not be read.
-pub fn latest_release(
-    registries: &Registries,
-    ownership: &Ownership,
-) -> Result<String, String> {
+pub fn latest_release(registries: &Registries, ownership: &Ownership) -> Result<String, String> {
     match ownership {
         // `latest` is what the npm installer installs, and the default channel of Claude's
         // native updater.

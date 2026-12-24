@@ -359,10 +359,7 @@ impl VaultUseBinding {
     }
 
     /// Returns `(updated_binding, added)` — idempotent when `target` is already declared.
-    pub fn with_added_target(
-        &self,
-        target: VaultUseTarget,
-    ) -> Result<(Self, bool), DaemonError> {
+    pub fn with_added_target(&self, target: VaultUseTarget) -> Result<(Self, bool), DaemonError> {
         self.validate()?;
         if target.is_single_use_only() {
             return Err(DaemonError::LocalTransport {

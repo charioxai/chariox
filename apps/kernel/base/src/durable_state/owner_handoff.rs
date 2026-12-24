@@ -46,10 +46,7 @@ impl DurableKernelStateStore {
             .transpose()
     }
 
-    pub fn pending_owner_handoffs(
-        &self,
-        now: u64,
-    ) -> Result<Vec<OpenOwnerHandoff>, DaemonError> {
+    pub fn pending_owner_handoffs(&self, now: u64) -> Result<Vec<OpenOwnerHandoff>, DaemonError> {
         let sql_error = |error: rusqlite::Error| DaemonError::LocalTransport {
             operation: "durable_state.pending_owner_handoffs",
             message: error.to_string(),

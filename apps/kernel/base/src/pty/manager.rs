@@ -456,8 +456,7 @@ impl PtyProcessState {
     }
 }
 
-pub const PTY_TARGET_RETIRING: &str =
-    "provider target is retiring; ownership retained for retry";
+pub const PTY_TARGET_RETIRING: &str = "provider target is retiring; ownership retained for retry";
 
 /// A removal (or a spawn onto a retiring target) that kept every owner for a later retry.
 pub fn cleanup_retained_for_retry(error: &DaemonError) -> bool {
@@ -1270,10 +1269,7 @@ impl PtyManager {
         self.input_writer(provider_run_id)?.write_input(input)
     }
 
-    pub fn input_writer(
-        &self,
-        provider_run_id: &str,
-    ) -> Result<PtyInputWriter, DaemonError> {
+    pub fn input_writer(&self, provider_run_id: &str) -> Result<PtyInputWriter, DaemonError> {
         let process_key = self.resolve_process_key(provider_run_id)?;
         let process =
             self.processes
@@ -1777,10 +1773,7 @@ impl PtyManager {
 
     /// Tools can create their own sessions, outside the provider's PTY group:
     /// the run holds them all.
-    pub fn terminate_owned_processes(
-        &mut self,
-        provider_run_id: &str,
-    ) -> Result<(), DaemonError> {
+    pub fn terminate_owned_processes(&mut self, provider_run_id: &str) -> Result<(), DaemonError> {
         if self.process_is_shared(provider_run_id) {
             return Ok(());
         }
@@ -1996,10 +1989,7 @@ impl PtyManager {
 
     /// Removal never blocks on a reap; synchronous test teardown retries it, bounded.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn remove_process_retrying(
-        &mut self,
-        provider_run_id: &str,
-    ) -> Result<bool, DaemonError> {
+    pub fn remove_process_retrying(&mut self, provider_run_id: &str) -> Result<bool, DaemonError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match self.remove_process(provider_run_id) {

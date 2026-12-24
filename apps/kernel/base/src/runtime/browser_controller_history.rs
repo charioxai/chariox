@@ -28,11 +28,7 @@ pub struct BrowserControllerHistoryResult {
 }
 
 impl BrowserControllerHistoryResult {
-    pub fn validate(
-        &self,
-        target_id: &str,
-        action: BrowserHistoryAction,
-    ) -> Result<(), String> {
+    pub fn validate(&self, target_id: &str, action: BrowserHistoryAction) -> Result<(), String> {
         if self.browser_generation == 0 {
             return Err("browser history operation returned a zero generation".to_string());
         }

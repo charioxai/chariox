@@ -290,8 +290,7 @@ impl RemoteRequester {
 /// window running. The origin renews every `REMOTE_REQUESTER_RENEW_EVERY`, so a lease only
 /// lapses after several renewals were lost.
 pub const REMOTE_REQUESTER_LEASE: std::time::Duration = std::time::Duration::from_secs(45);
-pub const REMOTE_REQUESTER_RENEW_EVERY: std::time::Duration =
-    std::time::Duration::from_secs(10);
+pub const REMOTE_REQUESTER_RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 const ENDED_PROCESSES: usize = 256;
 

@@ -571,10 +571,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
     }
 
     /// Makes the folder `resolve_fresh_leased_agent_folder` named; it must still not exist.
-    pub fn create_fresh_leased_agent_folder(
-        &self,
-        folder: &Path,
-    ) -> Result<(), DaemonError> {
+    pub fn create_fresh_leased_agent_folder(&self, folder: &Path) -> Result<(), DaemonError> {
         let refused = |error: std::io::Error| DaemonError::LocalTransport {
             operation: "resolve leased agent working directory",
             message: format!(
@@ -590,11 +587,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
 
     /// The fresh folder belongs to the agent: the home keeps it in the binding and names it when it
     /// renews the lease, so the agent works on there after this worker restarted.
-    pub fn record_created_folder(
-        &mut self,
-        mut agent: LeasedAgent,
-        folder: &Path,
-    ) -> LeasedAgent {
+    pub fn record_created_folder(&mut self, mut agent: LeasedAgent, folder: &Path) -> LeasedAgent {
         let folder = folder.display().to_string();
         if let Some(stored) = self.app.leased_agents.get_mut(&agent.id) {
             stored.created_worktree_id = Some(folder.clone());
@@ -605,11 +598,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
 
     /// A refused leased spawn removes the fresh folder it made, unless a backing agent was already
     /// registered in it. A folder that stays is named in the refusal.
-    pub fn remove_unused_fresh_folder(
-        &self,
-        folder: &Path,
-        error: DaemonError,
-    ) -> DaemonError {
+    pub fn remove_unused_fresh_folder(&self, folder: &Path, error: DaemonError) -> DaemonError {
         let used = self
             .app
             .agents
@@ -1087,10 +1076,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .map(|_| leased.backing_agent_id))
     }
 
-    pub fn destroy_leased_agent(
-        &mut self,
-        leased_agent_id: &str,
-    ) -> Result<(), DaemonError> {
+    pub fn destroy_leased_agent(&mut self, leased_agent_id: &str) -> Result<(), DaemonError> {
         self.destroy_leased_agent_inner(leased_agent_id, false)
     }
 
@@ -1700,10 +1686,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn leased_agent_snapshot_for_test(
-        &self,
-        leased_agent_id: &str,
-    ) -> Option<LeasedAgent> {
+    pub fn leased_agent_snapshot_for_test(&self, leased_agent_id: &str) -> Option<LeasedAgent> {
         self.app.leased_agents.get(leased_agent_id).cloned()
     }
 
@@ -1733,10 +1716,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn leased_workflow_turn_binding_count_for_test(
-        &self,
-        home_prompt_id: &str,
-    ) -> usize {
+    pub fn leased_workflow_turn_binding_count_for_test(&self, home_prompt_id: &str) -> usize {
         self.app
             .leased_workflow_turns
             .values()
@@ -1780,11 +1760,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn set_leased_agent_provider_for_test(
-        &mut self,
-        leased_agent_id: &str,
-        provider: &str,
-    ) {
+    pub fn set_leased_agent_provider_for_test(&mut self, leased_agent_id: &str, provider: &str) {
         if let Some(agent) = self.app.leased_agents.get_mut(leased_agent_id) {
             agent.provider = provider.to_string();
         }
@@ -1801,4 +1777,3 @@ impl<'a> RemoteLeaseRuntime<'a> {
         }
     }
 }
-

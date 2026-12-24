@@ -50,10 +50,7 @@ pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
     .map_err(sql)
 }
 
-pub fn apply(
-    tx: &Transaction<'_>,
-    mutation: WorkerStopMutation,
-) -> Result<Outcome, DaemonError> {
+pub fn apply(tx: &Transaction<'_>, mutation: WorkerStopMutation) -> Result<Outcome, DaemonError> {
     match mutation {
         WorkerStopMutation::Open(run) => {
             tx.execute(

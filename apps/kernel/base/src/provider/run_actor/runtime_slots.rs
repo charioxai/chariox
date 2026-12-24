@@ -23,8 +23,7 @@ pub struct RetiringClaudeRuntime {
 #[derive(Clone, Default)]
 pub struct ProviderRunRuntimeRegistry {
     antigravity_runs: Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
-    pub finished_output_polls:
-        Arc<Mutex<Vec<super::finished_jobs::FinishedProviderOutputPollJob>>>,
+    pub finished_output_polls: Arc<Mutex<Vec<super::finished_jobs::FinishedProviderOutputPollJob>>>,
     pub output_publications: super::finished_jobs::OutputPublications,
     claude_runs: Arc<Mutex<BTreeMap<String, ClaudeRuntimeSlot>>>,
     pub claude_processes:
@@ -108,11 +107,7 @@ impl ProviderRunRuntimeRegistry {
             .insert(run_id, Arc::new(Mutex::new(Some(state))));
     }
 
-    pub fn insert_antigravity_runtime(
-        &self,
-        run_id: String,
-        state: AntigravityRuntimeState,
-    ) {
+    pub fn insert_antigravity_runtime(&self, run_id: String, state: AntigravityRuntimeState) {
         self.clear_tombstone(&run_id);
         self.antigravity_runs
             .lock()
@@ -481,10 +476,7 @@ impl ProviderRunRuntimeRegistry {
 
     /// Stops an idle Claude CLI child while retaining its runtime state for
     /// seamless `--resume` on the next prompt. Returns `false` if leased or busy.
-    pub fn park_idle_claude_process(
-        &self,
-        run: &crate::provider::RuntimeProviderRun,
-    ) -> bool {
+    pub fn park_idle_claude_process(&self, run: &crate::provider::RuntimeProviderRun) -> bool {
         let slot = self
             .claude_runs
             .lock()
@@ -1119,4 +1111,3 @@ mod tests {
         );
     }
 }
-

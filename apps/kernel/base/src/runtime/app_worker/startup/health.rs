@@ -32,9 +32,7 @@ impl RegisteredAppWorker {
     /// broker effect remain denied. Private Node I/O is bounded by containment.
     /// An absent handler is a successful trusted-SDK round trip; declaring a
     /// handler allows the App to fail this check before activation commits.
-    pub fn check_local_health_blocking(
-        mut self,
-    ) -> Result<HealthyAppWorker, AppWorkerError> {
+    pub fn check_local_health_blocking(mut self) -> Result<HealthyAppWorker, AppWorkerError> {
         let budget = self.take_activation_budget()?;
         budget.check().map_err(|_| AppWorkerError::Deadline)?;
         self.owner

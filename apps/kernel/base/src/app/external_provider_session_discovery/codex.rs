@@ -148,9 +148,7 @@ pub fn incremental_codex_observed_turns(
     )))
 }
 
-pub fn codex_observed_turn_from_value(
-    value: &Value,
-) -> Option<ObservedExternalProviderTurn> {
+pub fn codex_observed_turn_from_value(value: &Value) -> Option<ObservedExternalProviderTurn> {
     let observed_at_ms = string_field(value, &["timestamp"])
         .and_then(|timestamp| parse_timestamp_millis(&timestamp));
     match value.get("type").and_then(Value::as_str) {

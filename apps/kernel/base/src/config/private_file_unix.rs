@@ -21,11 +21,7 @@ fn write_before_publish(
     publish_with_sync(path, parent, contents, before_publish, File::sync_all)?.require_durable()
 }
 
-pub fn publish(
-    path: &Path,
-    parent: &Path,
-    contents: &[u8],
-) -> io::Result<PrivateFilePublication> {
+pub fn publish(path: &Path, parent: &Path, contents: &[u8]) -> io::Result<PrivateFilePublication> {
     publish_with_sync(path, parent, contents, || Ok(()), File::sync_all)
 }
 

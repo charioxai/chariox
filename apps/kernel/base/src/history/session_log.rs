@@ -348,10 +348,7 @@ pub fn external_provider_observed_merge_key_with_prefix_is_state_signal(
 }
 
 impl SessionHistoryEntry {
-    pub fn validate_for_history_append(
-        &self,
-        operation: &'static str,
-    ) -> Result<(), DaemonError> {
+    pub fn validate_for_history_append(&self, operation: &'static str) -> Result<(), DaemonError> {
         if self.is_external_provider_observed() {
             self.validate_external_provider_observed_for_history_append(operation)?;
         }

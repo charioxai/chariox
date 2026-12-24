@@ -189,10 +189,7 @@ pub fn create_helper(
     Ok(())
 }
 
-pub fn recover(
-    record: &SliceRecord,
-    options: &LocalDockerSliceOptions,
-) -> Result<(), DaemonError> {
+pub fn recover(record: &SliceRecord, options: &LocalDockerSliceOptions) -> Result<(), DaemonError> {
     if record.backend != SliceBackendKind::LocalDocker || record.os != "linux" {
         return Ok(());
     }

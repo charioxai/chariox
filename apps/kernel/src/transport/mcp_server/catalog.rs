@@ -160,9 +160,9 @@ fn reload_view<'a>(
     listing: &'a Listing,
     provider: &'a str,
 ) -> impl Iterator<Item = &'a (String, String, Value)> {
-    listing
-        .iter()
-        .filter(move |tool| chariox_kernel_base::boundary_helpers::arms_catalog_reload(&tool.0, provider))
+    listing.iter().filter(move |tool| {
+        chariox_kernel_base::boundary_helpers::arms_catalog_reload(&tool.0, provider)
+    })
 }
 
 fn changes() -> &'static broadcast::Sender<()> {

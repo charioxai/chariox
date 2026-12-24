@@ -283,7 +283,11 @@ impl ConnectivityGuard {
             })
     }
 
-    #[cfg(all(any(test, feature = "test-support"), target_os = "linux", not(chariox_device_unsupported)))]
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        target_os = "linux",
+        not(chariox_device_unsupported)
+    ))]
     pub async fn snapshot(&self) -> Option<PendingConnectivityRevert> {
         self.inner.lock().await.pending.clone()
     }

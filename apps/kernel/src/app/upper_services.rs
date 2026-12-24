@@ -8,7 +8,6 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::agent::AgentInstance;
-use chariox_kernel_base::app::upper_services::{AppControlPort, UpperAppBundle};
 use crate::app::DaemonApp;
 use crate::config::DaemonConfig;
 use crate::durable_state::DurableKernelStateStore;
@@ -21,6 +20,7 @@ use crate::runtime::state::PendingAgentContextHandoffStore;
 use crate::transport::relay_client::{
     ConnectedRelays, RelayClientState, SlicePrivateRelayConnectors,
 };
+use chariox_kernel_base::app::upper_services::{AppControlPort, UpperAppBundle};
 
 impl AppControlPort for AppControlService {
     fn enroll_owner(&self, old: &str, new: &str) -> Result<(), DaemonError> {
@@ -92,7 +92,9 @@ pub(crate) fn upper_app_bootstrap(
                 calls_for_flags
                     .active_agent_call_of(session_id, agent_id)
                     .is_some(),
-                calls_for_flags.agent_call_of(session_id, agent_id).is_some(),
+                calls_for_flags
+                    .agent_call_of(session_id, agent_id)
+                    .is_some(),
             )
         });
     let kernel_browser_host = {
@@ -121,11 +123,9 @@ pub(crate) fn upper_app_bootstrap(
         .lifecycle()
         .attach_event_config(config_projection.clone());
 
-    let relay_client_state = Arc::new(RwLock::new(
-        RelayClientState::with_pinned_peer_public_keys(
-            DaemonConfig::relay_peer_public_key_entries(),
-        ),
-    ));
+    let relay_client_state = Arc::new(RwLock::new(RelayClientState::with_pinned_peer_public_keys(
+        DaemonConfig::relay_peer_public_key_entries(),
+    )));
     let slice_private_relay_connectors: SlicePrivateRelayConnectors = Arc::default();
     let connected_relays = Arc::new(ConnectedRelays {
         primary: Arc::clone(&relay_client_state),
@@ -134,13 +134,16 @@ pub(crate) fn upper_app_bootstrap(
 
     let restore_state = Arc::clone(&relay_client_state);
     let restore_workflow_publication_tunnels = Box::new(
-        move |sessions: &crate::session::SessionService, now_ms: u64| -> Result<usize, DaemonError> {
-            let mut relay_state = restore_state.try_write().map_err(|error| {
-                DaemonError::LocalTransport {
-                    operation: "restore workflow publication tunnels",
-                    message: error.to_string(),
-                }
-            })?;
+        move |sessions: &crate::session::SessionService,
+              now_ms: u64|
+              -> Result<usize, DaemonError> {
+            let mut relay_state =
+                restore_state
+                    .try_write()
+                    .map_err(|error| DaemonError::LocalTransport {
+                        operation: "restore workflow publication tunnels",
+                        message: error.to_string(),
+                    })?;
             Ok(
                 crate::runtime::state::workflow_publication_endpoint_runtime::restore_durable_workflow_publication_tunnels(
                     &mut relay_state,

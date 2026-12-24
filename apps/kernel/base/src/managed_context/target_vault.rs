@@ -97,9 +97,7 @@ pub fn seed_vault_deletable_on_rollback(config: &DaemonConfig, context_id: &str)
     crate::secret::seed_vault_rollback_deletable(&vault_path, &marker, context_id)
 }
 
-pub fn seed_vault_marker_path_for_config(
-    config: &DaemonConfig,
-) -> Option<std::path::PathBuf> {
+pub fn seed_vault_marker_path_for_config(config: &DaemonConfig) -> Option<std::path::PathBuf> {
     let vault = &config.user_config.credential_vault;
     if vault.backend != CredentialVaultBackend::CharioxEncrypted {
         return None;

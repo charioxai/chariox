@@ -15,12 +15,7 @@ struct ReplayRecord {
 }
 
 impl ReplayFailure {
-    pub fn at_event(
-        kind: String,
-        event_id: String,
-        sequence: u64,
-        error: DaemonError,
-    ) -> Self {
+    pub fn at_event(kind: String, event_id: String, sequence: u64, error: DaemonError) -> Self {
         Self {
             record: Some(ReplayRecord {
                 kind,

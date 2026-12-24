@@ -24,10 +24,7 @@ pub fn between_reads(app: &mut DaemonApp) {
 }
 
 impl RemoteLeaseRuntime<'_> {
-    pub fn hold_leased_runtime_projection_for_test(
-        &mut self,
-        leased_agent_id: &str,
-    ) -> Arc<()> {
+    pub fn hold_leased_runtime_projection_for_test(&mut self, leased_agent_id: &str) -> Arc<()> {
         assert!(self.app.leased_agents.contains_key(leased_agent_id));
         let hold = Arc::new(());
         self.app

@@ -259,9 +259,7 @@ pub fn package_single_skill_md(
     }];
     package_collected_files(skill_dir, files)
 }
-pub fn package_skill_directory(
-    skill_dir: &Path,
-) -> Result<CharioxSkillPackage, DaemonError> {
+pub fn package_skill_directory(skill_dir: &Path) -> Result<CharioxSkillPackage, DaemonError> {
     let root = fs::canonicalize(skill_dir).map_err(|_| failure("cannot resolve skill source"))?;
     #[cfg(unix)]
     let files = source_unix::collect(&source_unix::open_directory(&root)?)?;
@@ -276,9 +274,7 @@ pub fn package_skill_directory(
 }
 /// Read the exact canonical path the catalog recorded without retargeting it
 /// through a symlink introduced after installation.
-pub fn package_recorded_skill_directory(
-    root: &Path,
-) -> Result<CharioxSkillPackage, DaemonError> {
+pub fn package_recorded_skill_directory(root: &Path) -> Result<CharioxSkillPackage, DaemonError> {
     #[cfg(unix)]
     {
         let directory = source_unix::open_directory(root)?;

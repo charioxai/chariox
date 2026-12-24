@@ -222,16 +222,11 @@ impl ProviderRunActorMailbox {
         self.completion_signal.clone()
     }
 
-    pub fn set_native_interaction_bridge(
-        &self,
-        bridge: Arc<dyn ProviderNativeInteractionBridge>,
-    ) {
+    pub fn set_native_interaction_bridge(&self, bridge: Arc<dyn ProviderNativeInteractionBridge>) {
         self.native_interaction_bridge.set(bridge);
     }
 
-    pub fn native_interaction_bridge(
-        &self,
-    ) -> Option<Arc<dyn ProviderNativeInteractionBridge>> {
+    pub fn native_interaction_bridge(&self) -> Option<Arc<dyn ProviderNativeInteractionBridge>> {
         self.native_interaction_bridge.read()
     }
 

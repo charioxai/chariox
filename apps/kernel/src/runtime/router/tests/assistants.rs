@@ -443,7 +443,8 @@ async fn an_assistants_run_gets_the_assistants_instructions() {
 /// machine): every request written there is one this machine takes.
 #[test]
 fn the_requests_in_an_assistants_instructions_are_real_requests() {
-    let instructions = include_str!("../../../../base/src/provider/assistant_runtime_instructions.md");
+    let instructions =
+        include_str!("../../../../base/src/provider/assistant_runtime_instructions.md");
     let requests: Vec<&str> = instructions
         .split('`')
         .skip(1)
@@ -480,7 +481,8 @@ async fn wait_for_early_start(app: &Arc<Mutex<DaemonApp>>, assistant: &Assistant
 /// and those tools must exist and be discoverable in a fresh assistant's MCP catalog.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
-    let instructions = include_str!("../../../../base/src/provider/assistant_runtime_instructions.md");
+    let instructions =
+        include_str!("../../../../base/src/provider/assistant_runtime_instructions.md");
     for required in [
         "ToolSearch",
         "chariox.tools.find",

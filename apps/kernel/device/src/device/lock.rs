@@ -394,7 +394,11 @@ impl LockController {
         self.lock_runtime().screen_use != ScreenUse::NoKiosk
     }
 
-    #[cfg(all(any(test, feature = "test-support"), target_os = "linux", not(chariox_device_unsupported)))]
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        target_os = "linux",
+        not(chariox_device_unsupported)
+    ))]
     pub fn set_own_screen_for_test(&self) {
         self.set_screen_use(ScreenUse::Idle { uses: 1 });
     }
@@ -961,8 +965,7 @@ pub mod linux {
     use zbus::zvariant::OwnedObjectPath;
     use zbus::Connection;
 
-    pub const SCREENSAVER: (&str, &str) =
-        ("org.gnome.ScreenSaver", "ScreenSaver");
+    pub const SCREENSAVER: (&str, &str) = ("org.gnome.ScreenSaver", "ScreenSaver");
 
     pub static LOGIND_WATCHED: [signals::Watched; 1] = [signals::Watched {
         service: (LOGIND, "logind"),
@@ -1192,8 +1195,7 @@ pub mod linux {
 
     const EV_KEY: u16 = 1;
     const KEY_POWER: u16 = 116;
-    pub const POWER_SHORT_PRESS_MAX: std::time::Duration =
-        std::time::Duration::from_millis(1500);
+    pub const POWER_SHORT_PRESS_MAX: std::time::Duration = std::time::Duration::from_millis(1500);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PowerKeyEvent {

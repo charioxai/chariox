@@ -459,4 +459,3 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
         self.active_turns.clear(provider_run_id);
     }
 }
-

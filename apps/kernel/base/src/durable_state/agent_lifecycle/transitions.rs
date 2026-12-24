@@ -13,8 +13,7 @@ fn only_unacknowledged_outcomes(task: &AgentTaskExecution) -> bool {
 }
 
 /// Why a task is Blocked when its turn ended twice without finishing its obligations or yielding on them.
-pub const INVALID_TURN_END_REASON: &str =
-    "Repeated invalid turn end; owner must resume or cancel";
+pub const INVALID_TURN_END_REASON: &str = "Repeated invalid turn end; owner must resume or cancel";
 
 /// The kernel blocked `t` only because its corrected turn ended with work still open.
 pub fn blocked_by_its_turn_end(t: &AgentTaskExecution) -> bool {

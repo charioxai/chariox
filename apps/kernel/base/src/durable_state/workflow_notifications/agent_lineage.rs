@@ -16,10 +16,7 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
 }
 
 /// The durable operation of the prompt that delivers one occurrence to one trigger.
-pub fn operation_id(
-    trigger_id: &str,
-    payload: &serde_json::Value,
-) -> Result<String, DaemonError> {
+pub fn operation_id(trigger_id: &str, payload: &serde_json::Value) -> Result<String, DaemonError> {
     use sha2::{Digest, Sha256};
     let occurrence = payload
         .get("occurrence_id")

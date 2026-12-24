@@ -531,10 +531,7 @@ pub fn claude_tool_result_text(item: &Value) -> Option<String> {
 }
 
 /// One Claude compaction has one ID, read from its transcript record or its stream message.
-pub fn claude_compaction_turn_id(
-    value: &Value,
-    observed_at_ms: Option<u64>,
-) -> Option<String> {
+pub fn claude_compaction_turn_id(value: &Value, observed_at_ms: Option<u64>) -> Option<String> {
     claude_record_turn_id(value, "compact_boundary", observed_at_ms)
 }
 

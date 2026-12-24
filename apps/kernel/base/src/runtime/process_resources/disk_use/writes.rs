@@ -35,11 +35,7 @@ impl WriteGrowth {
     /// Existing bytes are a baseline, never evidence that this command added
     /// them. Closed descriptors leave the cache on the next sample.
     #[cfg(target_os = "linux")]
-    pub fn sample(
-        &mut self,
-        pids: &[u32],
-        at: u64,
-    ) -> Vec<VolumeWrites> {
+    pub fn sample(&mut self, pids: &[u32], at: u64) -> Vec<VolumeWrites> {
         use std::os::unix::fs::MetadataExt;
         let mut snapshots = BTreeMap::<(u64, u64), FileSnapshot>::new();
         // Partial attribution cannot justify a stop; bound each monitor tick.
@@ -215,11 +211,7 @@ impl WriteGrowth {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn sample(
-        &mut self,
-        _pids: &[u32],
-        _at: u64,
-    ) -> Vec<VolumeWrites> {
+    pub fn sample(&mut self, _pids: &[u32], _at: u64) -> Vec<VolumeWrites> {
         Vec::new()
     }
 }

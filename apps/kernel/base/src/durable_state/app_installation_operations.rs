@@ -9,9 +9,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod transitions;
-pub use deployment_consent::{
-    ConsentStatus, ConsentedApp, DeploymentConsent, CONSENT_TTL_MS,
-};
+pub use deployment_consent::{ConsentStatus, ConsentedApp, DeploymentConsent, CONSENT_TTL_MS};
 pub use public_ops::{InstallApprovalChallenge, InstallReviewDisposition};
 
 use super::{

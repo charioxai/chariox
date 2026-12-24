@@ -28,8 +28,8 @@ use super::gemini_live::{
 use super::held_reply::{Admit, DroppedReply, HeldReply};
 use super::{providers_matching_capabilities, voice_provider_descriptor, VoiceCapability};
 use crate::config::UserCredentialVaultConfig;
-use crate::error::DaemonError;
 use crate::device_shared::voice_spoken::{prepare_spoken_text, DEFAULT_MAX_SPOKEN_CHARS};
+use crate::error::DaemonError;
 
 /// Maximum concurrent active duplex sessions permitted per owner.
 pub const MAX_SESSIONS_PER_OWNER: usize = 2;

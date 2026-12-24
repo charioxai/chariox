@@ -207,9 +207,7 @@ impl TestRelayPeerPort {
 #[cfg(any(test, feature = "test-support"))]
 impl RelayPeerPort for TestRelayPeerPort {
     fn is_connected(&self) -> RelayFuture<'_, bool> {
-        let connected = self
-            .connected
-            .load(std::sync::atomic::Ordering::Acquire);
+        let connected = self.connected.load(std::sync::atomic::Ordering::Acquire);
         Box::pin(async move { connected })
     }
 
@@ -239,9 +237,8 @@ impl RelayPeerPort for TestRelayPeerPort {
         timeout: Duration,
         authorize: &'a (dyn Fn() -> Result<(), DaemonError> + Send + Sync),
     ) -> RelayFuture<'a, Result<RelayPeerResponse, DaemonError>> {
-        NoopRelayPeerPort.send_via_connected_relay_authorized(
-            config, target, request, timeout, authorize,
-        )
+        NoopRelayPeerPort
+            .send_via_connected_relay_authorized(config, target, request, timeout, authorize)
     }
 
     fn send_via_temporary_connection_authorized<'a>(
@@ -252,9 +249,8 @@ impl RelayPeerPort for TestRelayPeerPort {
         timeout: Duration,
         authorize: &'a (dyn Fn() -> Result<(), DaemonError> + Send + Sync),
     ) -> RelayFuture<'a, Result<RelayPeerResponse, DaemonError>> {
-        NoopRelayPeerPort.send_via_temporary_connection_authorized(
-            config, target, request, timeout, authorize,
-        )
+        NoopRelayPeerPort
+            .send_via_temporary_connection_authorized(config, target, request, timeout, authorize)
     }
 
     fn send_via_temporary_connection<'a>(
@@ -274,9 +270,8 @@ impl RelayPeerPort for TestRelayPeerPort {
         timeout: Duration,
         authorize: &'a (dyn Fn() -> Result<(), DaemonError> + Send + Sync),
     ) -> RelayFuture<'a, Result<RelayPeerResponse, DaemonError>> {
-        NoopRelayPeerPort.send_leased_worker_request_authorized(
-            config, target, request, timeout, authorize,
-        )
+        NoopRelayPeerPort
+            .send_leased_worker_request_authorized(config, target, request, timeout, authorize)
     }
 
     fn direct_worker<'a>(

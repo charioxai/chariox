@@ -733,11 +733,7 @@ impl AgentInstance {
         })
     }
 
-    pub fn matches_usage_limit_profile(
-        &self,
-        provider: &str,
-        account_profile: &str,
-    ) -> bool {
+    pub fn matches_usage_limit_profile(&self, provider: &str, account_profile: &str) -> bool {
         let selected = self.provider_account_profile();
         // The default selector can resolve to a named account when the provider starts.
         self.provider() == provider && (selected == "default" || selected == account_profile)

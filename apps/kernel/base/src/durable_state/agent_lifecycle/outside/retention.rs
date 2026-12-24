@@ -14,11 +14,7 @@ struct Dropped {
     count: u64,
 }
 
-pub fn bound(
-    tx: &Transaction<'_>,
-    part: &mut Part,
-    limit: usize,
-) -> Result<(), DaemonError> {
+pub fn bound(tx: &Transaction<'_>, part: &mut Part, limit: usize) -> Result<(), DaemonError> {
     // Only appends after the last count add rows, and each takes a higher inbox sequence.
     if part.counted.is_some_and(|counted| {
         counted.rows + part.latest.saturating_sub(counted.at) <= limit as u64
@@ -218,10 +214,7 @@ pub fn expire_notifications(tx: &Transaction<'_>, now_ms: u64) -> Result<(), Dae
 
 /// Deletes the parts that ended more than a day ago, with their unread rows. A home part
 /// whose remote cleanup is still owed stays until its pump has finished it.
-pub fn prune_ended(
-    tx: &Transaction<'_>,
-    now_ms: u64,
-) -> Result<(), DaemonError> {
+pub fn prune_ended(tx: &Transaction<'_>, now_ms: u64) -> Result<(), DaemonError> {
     for part in parts(tx)? {
         let expired = part
             .ended_at_ms

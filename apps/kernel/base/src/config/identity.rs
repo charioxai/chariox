@@ -287,11 +287,7 @@ fn existing_home_identity(
         .map(|(_, record)| record.clone())
 }
 
-pub fn read_registered_kernel_id(
-    home: &Path,
-    host: &str,
-    port: u16,
-) -> Result<String, String> {
+pub fn read_registered_kernel_id(home: &Path, host: &str, port: u16) -> Result<String, String> {
     let path = home.join("kernels").join("registry.json");
     let payload = super::read_user_config(&path)
         .map_err(|error| format!("cannot read kernel registry {} ({error})", path.display()))?;

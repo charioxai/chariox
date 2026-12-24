@@ -242,12 +242,7 @@ impl LeanListing {
     }
 
     /// Loads the tools `arguments` ask for out of `catalog` and says what happened.
-    pub fn find(
-        &self,
-        token: &str,
-        arguments: &Value,
-        catalog: &[RuntimeToolSpec],
-    ) -> Value {
+    pub fn find(&self, token: &str, arguments: &Value, catalog: &[RuntimeToolSpec]) -> Value {
         let mut wanted: Vec<&RuntimeToolSpec> = Vec::new();
         for name in arguments["names"]
             .as_array()

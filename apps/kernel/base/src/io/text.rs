@@ -152,10 +152,7 @@ impl TextDocumentDomain {
         clippy::result_large_err,
         reason = "Preserve the existing apply_plan typed error contract"
     )]
-    pub fn apply_plan(
-        current: &str,
-        plan: &TextEditPlan,
-    ) -> Result<String, ArtifactEditError> {
+    pub fn apply_plan(current: &str, plan: &TextEditPlan) -> Result<String, ArtifactEditError> {
         Self::validate_boundary(current, plan.range.start)?;
         Self::validate_boundary(current, plan.range.end)?;
         if plan.range.start > plan.range.end || plan.range.end > current.len() {

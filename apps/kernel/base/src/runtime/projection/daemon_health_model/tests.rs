@@ -9,11 +9,11 @@ use super::{
     WorkspaceLiveSyncManagedModeHealthSnapshot, WorktreeClaimSnapshot,
 };
 use crate::agent::{AgentInstance, AgentState, GridPosition, RemoteAgentBinding};
+use crate::boundary_types::CapabilityExecutorHealthSnapshot;
 use crate::extension::{
     ExtensionGrant, ExtensionKind, RemoteExtensionManifestSyncState,
     RemoteExtensionManifestSyncStatus,
 };
-use crate::boundary_types::CapabilityExecutorHealthSnapshot;
 use crate::runtime::process_health::KernelProcessHealthSnapshot;
 use crate::runtime::projection::TransportHealthSnapshot;
 use crate::slice::SliceRecord;

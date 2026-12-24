@@ -29,10 +29,7 @@ impl std::fmt::Debug for ShownContacts {
 }
 
 impl ShownContacts {
-    pub fn new<'a>(
-        records: impl IntoIterator<Item = &'a ContactRecord>,
-        sequence: u64,
-    ) -> Self {
+    pub fn new<'a>(records: impl IntoIterator<Item = &'a ContactRecord>, sequence: u64) -> Self {
         let People {
             mut people,
             maybe_one,
@@ -170,9 +167,10 @@ impl ShownContacts {
                     || holds(&details.name)
                     || details.organization.as_deref().is_some_and(holds)
                     || (!other.is_empty()
-                        && details.note.as_deref().is_some_and(|note| {
-                            other_names_in(note).any(|name| name == other)
-                        }))
+                        && details
+                            .note
+                            .as_deref()
+                            .is_some_and(|note| other_names_in(note).any(|name| name == other)))
                     || details.items.iter().any(|item| match item {
                         Item::Phone(phone) => {
                             is_number
@@ -183,8 +181,7 @@ impl ShownContacts {
                         Item::Alias(alias) => {
                             holds(alias)
                                 || (!other.is_empty()
-                                    && other_names_in(alias)
-                                        .any(|name| name == other))
+                                    && other_names_in(alias).any(|name| name == other))
                         }
                         Item::Handle(handle) => holds(&handle.value),
                         Item::CardLine(_) | Item::NotSameAs(_) | Item::JoinedId(_) => false,

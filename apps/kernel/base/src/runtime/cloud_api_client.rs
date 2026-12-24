@@ -443,9 +443,7 @@ fn cloud_slice_recovery_token_options(
     }
 }
 
-pub fn cloud_profile_from_persisted(
-    profile: &PersistedCloudRelayProfile,
-) -> CloudRelayProfile {
+pub fn cloud_profile_from_persisted(profile: &PersistedCloudRelayProfile) -> CloudRelayProfile {
     CloudRelayProfile {
         api_url: profile.api_url.clone(),
         email: profile.email.clone(),

@@ -258,10 +258,7 @@ pub fn workspace_display_label(workspace_path: &str) -> Option<String> {
         .and_then(repo_label_from_remote_url)
 }
 
-pub fn canonical_workspace_path(
-    workspace_path: &str,
-    worktree_path: &str,
-) -> Option<String> {
+pub fn canonical_workspace_path(workspace_path: &str, worktree_path: &str) -> Option<String> {
     [workspace_path, worktree_path]
         .into_iter()
         .filter(|path| !path.trim().is_empty() && Path::new(path).is_dir())

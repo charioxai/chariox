@@ -1,14 +1,14 @@
 //! Real SQLite writer/reopen checks. No provider processes are started.
 use super::*;
-use std::sync::Arc;
-use rusqlite::Connection;
-use crate::durable_state::DurableKernelStateStore;
-use chariox_app_runtime::app_outbox::Receipt;
-use chariox_app_runtime::app_outbox::ReceiptState;
 use crate::durable_prompt_state::{
     DurablePromptStateEventPayload, DURABLE_PROMPT_STATE_EVENT_KIND,
 };
+use crate::durable_state::DurableKernelStateStore;
 use crate::session::{PreparedWorkflowQueueRun, PromptQueueItem, PromptStatus};
+use chariox_app_runtime::app_outbox::Receipt;
+use chariox_app_runtime::app_outbox::ReceiptState;
+use rusqlite::Connection;
+use std::sync::Arc;
 
 fn ready_fixture(
     fixture: &Fixture,

@@ -293,9 +293,7 @@ impl RemoteRelayInventoryProjectionStore {
     }
 
     /// Where this projection reports the lists it publishes.
-    pub fn kernel_presence_feed(
-        &self,
-    ) -> crate::runtime::kernel_presence::KernelPresenceFeed {
+    pub fn kernel_presence_feed(&self) -> crate::runtime::kernel_presence::KernelPresenceFeed {
         self.presence_feed.clone()
     }
 

@@ -200,10 +200,7 @@ impl RemoteWorkerRoute {
                 || self.hosted_shared_slice_uses_connected_relay(kernel_or_machine_ref))
     }
 
-    pub fn slice_relay_config_for_kernel_ref(
-        &self,
-        kernel_ref: &str,
-    ) -> Option<DaemonConfig> {
+    pub fn slice_relay_config_for_kernel_ref(&self, kernel_ref: &str) -> Option<DaemonConfig> {
         let slice = self.resolve_slice_by_connected_worker_ref(kernel_ref)?;
         self.config.slice_relay_override(&slice)
     }

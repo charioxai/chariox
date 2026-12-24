@@ -15,12 +15,7 @@ pub struct ToolProjectionState {
 }
 
 impl ToolProjectionState {
-    pub fn record(
-        &mut self,
-        snapshot_key: String,
-        bytes: &[u8],
-        stable_identity: bool,
-    ) -> bool {
+    pub fn record(&mut self, snapshot_key: String, bytes: &[u8], stable_identity: bool) -> bool {
         let payload = serde_json::from_slice::<serde_json::Value>(bytes).ok();
         // The producer keeps a separate counter for each output field. A
         // delta payload with multiple fields does not identify which counter

@@ -132,10 +132,7 @@ impl DurableKernelStateStore {
         }
     }
 
-    pub fn app_wakes(
-        &self,
-        operation: AppWakeOperation,
-    ) -> Result<AppWakeOutcome, StateError> {
+    pub fn app_wakes(&self, operation: AppWakeOperation) -> Result<AppWakeOutcome, StateError> {
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::AppWake(Box::new(AppWakeRequest {

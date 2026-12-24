@@ -283,9 +283,7 @@ pub fn claude_native_pending_prompt_cancel_input(
     }
 }
 
-pub fn claude_native_recent_terminal_failure(
-    provider_run: &RuntimeProviderRun,
-) -> Option<String> {
+pub fn claude_native_recent_terminal_failure(provider_run: &RuntimeProviderRun) -> Option<String> {
     let context_file = provider_run
         .pty_env()
         .get("CHARIOX_CLAUDE_NATIVE_CONTEXT")?;

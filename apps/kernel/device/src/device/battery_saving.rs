@@ -125,11 +125,7 @@ impl DeviceServices {
         self.setting::<Saved>(SETTING).await.unwrap_or_default().on
     }
 
-    pub async fn set_battery_saving(
-        &self,
-        on: bool,
-        percent: u8,
-    ) -> Result<(), DaemonError> {
+    pub async fn set_battery_saving(&self, on: bool, percent: u8) -> Result<(), DaemonError> {
         self.change_battery_saving(|saved| saved.set(on, percent))
             .await
     }

@@ -106,10 +106,7 @@ impl StdioMcpSupervisor {
         Ok(entry.process.clone())
     }
 
-    pub fn release_run(
-        &mut self,
-        provider_run_id: &str,
-    ) -> Vec<Arc<Mutex<StdioMcpProcess>>> {
+    pub fn release_run(&mut self, provider_run_id: &str) -> Vec<Arc<Mutex<StdioMcpProcess>>> {
         self.closed_provider_run_ids
             .insert(provider_run_id.to_string());
         let mut released_keys = Vec::new();

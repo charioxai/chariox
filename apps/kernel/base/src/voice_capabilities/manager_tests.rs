@@ -24,9 +24,9 @@ use super::manager::{
 };
 use super::{providers_matching_capabilities, VoiceCapability};
 use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
+use crate::device_shared::voice_types::{vault_key, VoiceProvider};
 use crate::error::DaemonError;
 use crate::test_temp_dir::TestTempDir;
-use crate::device_shared::voice_types::{vault_key, VoiceProvider};
 
 const OWNER_A: &str = "user-a";
 const OWNER_B: &str = "user-b";

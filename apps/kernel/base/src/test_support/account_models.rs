@@ -65,20 +65,13 @@ pub fn seed_account_models(
         ..Default::default()
     };
     projection.update_scoped(
-        &crate::boundary_helpers::provider_catalog_cache_key(
-            owner_user_id,
-            &request,
-        ),
+        &crate::boundary_helpers::provider_catalog_cache_key(owner_user_id, &request),
         catalog,
     );
 }
 
 /// The same for the local owner's default account of `provider_name`.
-pub fn seed_default_account_models(
-    app: &crate::DaemonApp,
-    provider_name: &str,
-    models: &[&str],
-) {
+pub fn seed_default_account_models(app: &crate::DaemonApp, provider_name: &str, models: &[&str]) {
     let owner = crate::session::DEFAULT_LOCAL_USER_ID;
     let profile = app
         .provider_account_profile_registry()

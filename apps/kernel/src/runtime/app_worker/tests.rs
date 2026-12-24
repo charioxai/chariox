@@ -1,17 +1,17 @@
 use super::*;
-use std::sync::Arc;
-use chariox_app_runtime::app_outbox::EventCatalog;
-use std::sync::Mutex;
 use crate::durable_state::{
     app_state::{fixture_event_catalog, fixture_event_package},
     DurableKernelStateStore,
 };
 use chariox_app_package::{verify, VerificationPolicy};
+use chariox_app_runtime::app_outbox::EventCatalog;
 use chariox_app_runtime::{
     worker_peer::{Broker, BrokerFuture, BrokerRequest, ControlEvent, PeerLimits},
     worker_process::test_fixture::{Fixture as NativeFixture, Mode},
 };
 use serde_json::Value;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::{
     path::PathBuf,
     sync::{

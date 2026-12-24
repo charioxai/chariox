@@ -268,12 +268,7 @@ pub struct ObjectsWorld {
 }
 
 impl ObjectsWorld {
-    pub fn set(
-        &self,
-        path: &'static str,
-        interface: &str,
-        properties: Vec<(&str, OwnedValue)>,
-    ) {
+    pub fn set(&self, path: &'static str, interface: &str, properties: Vec<(&str, OwnedValue)>) {
         self.objects
             .lock()
             .unwrap()
@@ -297,12 +292,7 @@ impl ObjectsWorld {
             .retain(|known, _| known.as_str() != path);
     }
 
-    pub async fn serve(
-        &self,
-        bus: &PrivateBus,
-        name: &str,
-        manager: &'static str,
-    ) -> Connection {
+    pub async fn serve(&self, bus: &PrivateBus, name: &str, manager: &'static str) -> Connection {
         let service = bus.connect().await;
         service
             .object_server()

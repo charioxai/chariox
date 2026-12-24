@@ -51,13 +51,7 @@ fn write(context_file: &str, blocks: Vec<Taken>) {
 }
 
 /// The block under `key` has these rows so far; `done` when it was handed over.
-pub fn note_block(
-    context_file: &str,
-    key: &str,
-    prompt_id: &str,
-    rows: &[String],
-    done: bool,
-) {
+pub fn note_block(context_file: &str, key: &str, prompt_id: &str, rows: &[String], done: bool) {
     let mut blocks = recall(context_file);
     let taken = Taken {
         key: key.to_string(),

@@ -211,9 +211,7 @@ pub struct DevelopmentContextPublicationReceipt {
 
 pub const MAX_DEVELOPMENT_PROJECT_NAME_CHARS: usize = 120;
 
-pub fn validate_optional_project_name(
-    name: Option<&str>,
-) -> Result<Option<String>, DaemonError> {
+pub fn validate_optional_project_name(name: Option<&str>) -> Result<Option<String>, DaemonError> {
     let Some(name) = name else {
         return Ok(None);
     };

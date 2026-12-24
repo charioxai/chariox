@@ -357,9 +357,7 @@ impl OperationalHistoryStore {
         Ok(())
     }
 
-    pub fn pending_leased_accounting_agents(
-        &self,
-    ) -> Result<Vec<(String, String)>, DaemonError> {
+    pub fn pending_leased_accounting_agents(&self) -> Result<Vec<(String, String)>, DaemonError> {
         self.ensure_leased_projection_schema()?;
         let connection = self.lock_read_connection(None)?;
         let mut statement = connection

@@ -417,7 +417,6 @@ pub fn codex_turn_id_from_start_response(response: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-
 #[cfg(test)]
 mod refusal_tests;
 #[cfg(test)]

@@ -22,9 +22,7 @@ pub enum DefaultHolderError {
     Unconfirmed,
 }
 
-pub fn default_holder(
-    peer: &ProcessIdentity,
-) -> Result<ProcessIdentity, DefaultHolderError> {
+pub fn default_holder(peer: &ProcessIdentity) -> Result<ProcessIdentity, DefaultHolderError> {
     let chain = super::process::ancestry(peer).map_err(|_| DefaultHolderError::Unconfirmed)?;
     let nested = |process: &ProcessIdentity| {
         super::process::in_nested_pid_namespace(process.pid).unwrap_or(true)
@@ -230,7 +228,6 @@ pub fn harness_name(harness: Option<&str>) -> Option<&'static str> {
     }
     crate::provider::provider_descriptor(id).map(|descriptor| descriptor.display_name)
 }
-
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod launcher_tests {

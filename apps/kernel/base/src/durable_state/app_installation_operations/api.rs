@@ -126,11 +126,7 @@ impl DurableKernelStateStore {
         Ok(())
     }
     /// The latest attempt of an owner's install requests named `<prefix><attempt>`.
-    pub fn latest_app_install_attempt(
-        &self,
-        owner: &str,
-        prefix: &str,
-    ) -> Result<Option<u32>> {
+    pub fn latest_app_install_attempt(&self, owner: &str, prefix: &str) -> Result<Option<u32>> {
         let connection = self
             .lock_connection("durable_state.latest_app_install_attempt")
             .map_err(|_| InstallOperationError::Storage)?;

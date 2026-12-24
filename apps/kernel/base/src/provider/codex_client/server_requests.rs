@@ -377,10 +377,7 @@ impl CodexClient {
         Ok(self.native_permission_result(prefix, &resolution))
     }
 
-    pub fn resume_workspace_approval(
-        &self,
-        socket: &mut CodexSocket,
-    ) -> Result<(), DaemonError> {
+    pub fn resume_workspace_approval(&self, socket: &mut CodexSocket) -> Result<(), DaemonError> {
         if let Some(sandbox) = &self.unavailable_workspace_sandbox {
             if let Some(approval) = sandbox.take_adopted_approval() {
                 let request_id = approval.request_id.clone();

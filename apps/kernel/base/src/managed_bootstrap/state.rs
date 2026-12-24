@@ -17,8 +17,7 @@ pub const DEFAULT_MANAGED_REPOSITORY_ROOT: &str = "/home/chariox";
 pub const TRUSTED_BUILDER_PUBLIC_KEY_ENV: &str = "CHARIOX_TRUSTED_BUILDER_PUBLIC_KEY";
 pub const MANAGED_BOOTSTRAP_PATH: &str = "/var/lib/chariox/managed-bootstrap.json";
 pub const PROTECTED_BOOTSTRAP_DIRECTORY: &str = "/etc/chariox/bootstrap";
-pub const PROTECTED_MANAGED_BOOTSTRAP_PATH: &str =
-    "/etc/chariox/bootstrap/managed-bootstrap.json";
+pub const PROTECTED_MANAGED_BOOTSTRAP_PATH: &str = "/etc/chariox/bootstrap/managed-bootstrap.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapConfig {
@@ -224,10 +223,7 @@ pub fn default_managed_bootstrap_receipt_path() -> PathBuf {
     PathBuf::from("/var/lib/chariox/managed/bootstrap-receipt.json")
 }
 
-pub fn validate_managed_state_path(
-    path: &Path,
-    variable_name: &str,
-) -> Result<(), DaemonError> {
+pub fn validate_managed_state_path(path: &Path, variable_name: &str) -> Result<(), DaemonError> {
     if !path.is_absolute()
         || path == Path::new("/")
         || path
@@ -377,10 +373,7 @@ impl ManagedBootstrapGrantBinding {
 
     /// The exchange happened on the envelope's provisioned release; the receipt
     /// binding covers identity only, so an in-place update keeps the binding.
-    pub fn for_receipt(
-        envelope: &ManagedBootstrapEnvelope,
-        receipt: &BootstrapReceipt,
-    ) -> Self {
+    pub fn for_receipt(envelope: &ManagedBootstrapEnvelope, receipt: &BootstrapReceipt) -> Self {
         Self {
             schema_version: RECEIPT_BINDING_SCHEMA,
             envelope_schema_version: envelope.schema_version,
@@ -437,9 +430,7 @@ impl ManagedBootstrapGrantBinding {
     }
 }
 
-pub fn managed_bootstrap_grant_binding_path(
-    receipt_path: &Path,
-) -> Result<PathBuf, DaemonError> {
+pub fn managed_bootstrap_grant_binding_path(receipt_path: &Path) -> Result<PathBuf, DaemonError> {
     receipt_path
         .parent()
         .map(|parent| parent.join("bootstrap-grant-binding.json"))
@@ -684,10 +675,7 @@ pub fn remove_envelope(path: &Path) -> Result<(), DaemonError> {
     fs::remove_file(path).map_err(|error| state_error(&error.to_string()))
 }
 
-pub fn read_bounded_json<T: DeserializeOwned>(
-    path: &Path,
-    label: &str,
-) -> Result<T, DaemonError> {
+pub fn read_bounded_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T, DaemonError> {
     let metadata =
         fs::symlink_metadata(path).map_err(|error| state_error(&format!("{label}: {error}")))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > MAX_STATE_BYTES

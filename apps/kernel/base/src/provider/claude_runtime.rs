@@ -409,10 +409,7 @@ pub fn end_claude_runtime(
 /// Stops an idle Claude CLI process to reclaim its RAM, CPU, and resource
 /// watcher thread while preserving conversation state for seamless `--resume`
 /// on the next turn. Returns `true` only when a live idle process was parked.
-pub fn park_idle_claude_process(
-    run: &RuntimeProviderRun,
-    state: &mut ClaudeRuntimeState,
-) -> bool {
+pub fn park_idle_claude_process(run: &RuntimeProviderRun, state: &mut ClaudeRuntimeState) -> bool {
     if state.process_parked
         || state.active_turn_id.is_some()
         || state.adopted_turn.is_some()

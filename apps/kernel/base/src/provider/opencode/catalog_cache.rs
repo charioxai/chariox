@@ -543,10 +543,7 @@ pub fn store_cached_opencode_skills(
     );
 }
 
-pub fn invalidate_opencode_catalog_and_skills_cache(
-    owner_user_id: &str,
-    account_profile: &str,
-) {
+pub fn invalidate_opencode_catalog_and_skills_cache(owner_user_id: &str, account_profile: &str) {
     let profile_key = (owner_user_id.to_string(), account_profile.to_string());
     let now_ms = crate::session::unix_epoch_ms();
     let paths_to_remove: Vec<PathBuf> = {

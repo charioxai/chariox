@@ -1,10 +1,10 @@
 use super::*;
-use crate::app::DaemonApp;
 use crate::app::provider_output_fanout::ProviderOutputFanout;
+use crate::app::DaemonApp;
+use crate::provider::ContextCompaction;
 use crate::terminal::TerminalOutputKind;
 use serde_json::Value;
 use std::fs;
-use crate::provider::ContextCompaction;
 
 #[test]
 fn native_stop_failure_settles_only_its_compaction_row() {

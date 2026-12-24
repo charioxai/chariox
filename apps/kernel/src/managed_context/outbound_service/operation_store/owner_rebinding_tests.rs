@@ -1,15 +1,15 @@
 //! MP-08/MP-10/MP-11: a refused peer cannot poison the next fresh Copy.
 use super::*;
-use std::sync::Arc;
 use crate::config::DaemonConfig;
+use crate::managed_context::owner_managed::*;
+use crate::runtime::terminal_pairings::public_key_thumbprint;
+use chariox_kernel_base::managed_context::outbound_service::create_private_directory;
 use chariox_kernel_base::managed_context::outbound_service::ManagedContextOutboundOperationPhase;
 use chariox_kernel_base::managed_context::outbound_service::ManagedContextOutboundOperationStore;
 use chariox_kernel_base::managed_context::outbound_service::ManagedContextTransferTarget;
-use std::path::PathBuf;
-use chariox_kernel_base::managed_context::outbound_service::create_private_directory;
 use std::fs;
-use crate::runtime::terminal_pairings::public_key_thumbprint;
-use crate::managed_context::owner_managed::*;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 #[tokio::test(flavor = "current_thread")]
 async fn mp08_mp10_mp11_terminal_owner_attempt_allows_fresh_peer_binding() {

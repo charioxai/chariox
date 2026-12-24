@@ -393,10 +393,7 @@ impl<'a> ExternalProviderObservationPolicy<'a> {
                 && self.status_is_passive_telemetry(&turn.text))
     }
 
-    pub fn latest_effective_turn_settles(
-        self,
-        turns: &[ObservedExternalProviderTurn],
-    ) -> bool {
+    pub fn latest_effective_turn_settles(self, turns: &[ObservedExternalProviderTurn]) -> bool {
         let Some(latest) = turns
             .iter()
             .rev()

@@ -177,9 +177,7 @@ pub fn remove(copies: &[OwnedSkillCopy]) -> io::Result<()> {
 
 /// Capture names before deletion, then keep them in the same durable cleanup
 /// checkpoint. Missing SKILL.md after a partial deletion never loses the plan.
-pub fn retired_names(
-    copies: &[OwnedSkillCopy],
-) -> io::Result<std::collections::BTreeSet<String>> {
+pub fn retired_names(copies: &[OwnedSkillCopy]) -> io::Result<std::collections::BTreeSet<String>> {
     use std::io::Read;
     let mut names = std::collections::BTreeSet::new();
     for copy in copies {

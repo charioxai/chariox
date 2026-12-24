@@ -204,10 +204,7 @@ impl OpenCodeClient {
         ))
     }
 
-    pub fn v2_create_session(
-        &self,
-        permission: Option<&Value>,
-    ) -> Result<String, DaemonError> {
+    pub fn v2_create_session(&self, permission: Option<&Value>) -> Result<String, DaemonError> {
         let mut body = json!({});
         if let Some(rules) = permission {
             body["permissions"] = permission_rules(rules);

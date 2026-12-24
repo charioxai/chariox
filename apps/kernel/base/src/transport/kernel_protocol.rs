@@ -1544,7 +1544,6 @@ pub fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
     }
 }
 
-
 fn saving_stopped_error(code: &str, words: &str, error: &DaemonError) -> KernelTransportError {
     KernelTransportError {
         code: code.to_string(),

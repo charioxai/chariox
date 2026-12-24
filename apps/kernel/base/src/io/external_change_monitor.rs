@@ -127,11 +127,7 @@ impl ArtifactExternalChangeMonitor {
         self.wake.notify_one();
     }
 
-    pub fn record_external_change(
-        &self,
-        workspace_identity: &WorkspaceIdentity,
-        path: &Path,
-    ) {
+    pub fn record_external_change(&self, workspace_identity: &WorkspaceIdentity, path: &Path) {
         let key = artifact_key(workspace_identity, path);
         let mut state = self
             .state

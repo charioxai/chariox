@@ -248,12 +248,7 @@ impl StructuredOutputRecordStore {
             .min()
     }
 
-    pub fn note_active_usage_prompt(
-        &self,
-        provider_run_id: &str,
-        agent_id: &str,
-        prompt_id: &str,
-    ) {
+    pub fn note_active_usage_prompt(&self, provider_run_id: &str, agent_id: &str, prompt_id: &str) {
         self.last_usage_prompt
             .lock()
             .expect("structured output last usage prompt poisoned")
@@ -313,11 +308,7 @@ impl StructuredOutputRecordStore {
         }
     }
 
-    pub fn schedule_after_empty_poll(
-        &self,
-        provider_run_id: impl Into<String>,
-        now_ms: u64,
-    ) {
+    pub fn schedule_after_empty_poll(&self, provider_run_id: impl Into<String>, now_ms: u64) {
         self.schedule_next_poll(
             provider_run_id.into(),
             now_ms.saturating_add(STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS),
@@ -361,11 +352,7 @@ impl StructuredOutputRecordStore {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn schedule_after_poll_failure(
-        &self,
-        provider_run_id: &str,
-        now_ms: u64,
-    ) -> Option<u8> {
+    pub fn schedule_after_poll_failure(&self, provider_run_id: &str, now_ms: u64) -> Option<u8> {
         self.schedule_after_poll_failure_for_prompt(provider_run_id, None, now_ms)
     }
 
@@ -412,9 +399,7 @@ impl StructuredOutputRecordStore {
     }
 }
 
-pub fn structured_output_batch_should_poll_immediately(
-    batch: &ProviderPromptSignalBatch,
-) -> bool {
+pub fn structured_output_batch_should_poll_immediately(batch: &ProviderPromptSignalBatch) -> bool {
     !batch.chunks.is_empty()
         || !batch.completions.is_empty()
         || batch.prompt_completed

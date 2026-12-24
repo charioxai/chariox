@@ -210,9 +210,7 @@ pub fn validate_destination_binding(
     }
 }
 
-pub fn validate_credential_free_plan(
-    plan: &ManagedContextPlanBinding,
-) -> Result<(), DaemonError> {
+pub fn validate_credential_free_plan(plan: &ManagedContextPlanBinding) -> Result<(), DaemonError> {
     if !matches!(
         plan.kernel_context,
         ManagedContextKernelSelection::Empty

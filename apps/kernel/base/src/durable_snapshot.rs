@@ -40,8 +40,7 @@ pub struct DurableKernelSnapshotPayload {
     #[serde(default)]
     pub pending_slice_backup_restores: Vec<SliceBackupRestoreTransactionRecord>,
     #[serde(default)]
-    pub pending_slice_backup_restore_acknowledgements:
-        Vec<SliceBackupRestoreAcknowledgementRecord>,
+    pub pending_slice_backup_restore_acknowledgements: Vec<SliceBackupRestoreAcknowledgementRecord>,
     #[serde(default)]
     pub metaagent_event_records: Vec<MetaagentEventRecord>,
     #[serde(default)]

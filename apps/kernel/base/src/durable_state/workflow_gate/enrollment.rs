@@ -3,12 +3,7 @@
 //! owner and the owner-derived identities move to the enrolled user.
 use super::*;
 
-pub fn enroll_owner_in(
-    tx: &Transaction<'_>,
-    session: &str,
-    old: &str,
-    new: &str,
-) -> Result<()> {
+pub fn enroll_owner_in(tx: &Transaction<'_>, session: &str, old: &str, new: &str) -> Result<()> {
     // Modules are owner-wide content-addressed storage: identical digests merge.
     tx.execute("INSERT OR IGNORE INTO workflow_gate_modules SELECT ?2,digest,component,created_at_ms FROM workflow_gate_modules WHERE owner_id=?1",params![old,new]).map_err(sql)?;
     tx.execute("DELETE FROM workflow_gate_modules WHERE owner_id=?1", [old])

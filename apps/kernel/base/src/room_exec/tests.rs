@@ -14,10 +14,7 @@ pub fn open(service: &RoomExecService, script: &str) -> String {
         .unwrap()
 }
 
-pub async fn collect(
-    service: &RoomExecService,
-    id: &str,
-) -> (Vec<u8>, Vec<u8>, ExecOutcome) {
+pub async fn collect(service: &RoomExecService, id: &str) -> (Vec<u8>, Vec<u8>, ExecOutcome) {
     let mut cursor = 0;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();

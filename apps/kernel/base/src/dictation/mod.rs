@@ -149,11 +149,7 @@ impl DictationService {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn with_parts(
-        dir: PathBuf,
-        spec: ModelSpec,
-        engine: Arc<dyn SpeechEngine>,
-    ) -> Arc<Self> {
+    pub fn with_parts(dir: PathBuf, spec: ModelSpec, engine: Arc<dyn SpeechEngine>) -> Arc<Self> {
         Self::with_models(dir, spec, engine, None)
     }
 
@@ -614,11 +610,7 @@ impl DictationService {
     }
 
     /// Hands over a finished recording for something other than transcription; it is not kept here.
-    pub fn take_recording(
-        &self,
-        owner: &str,
-        upload_id: &str,
-    ) -> Result<Vec<u8>, DaemonError> {
+    pub fn take_recording(&self, owner: &str, upload_id: &str) -> Result<Vec<u8>, DaemonError> {
         let mut inner = self.lock();
         inner.partials.clear(owner, upload_id);
         inner.uploads.take(owner, upload_id).map_err(audio_refusal)

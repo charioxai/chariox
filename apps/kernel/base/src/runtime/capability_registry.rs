@@ -46,7 +46,10 @@ pub fn ensure_credential_exists(name: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
-pub fn ensure_environment_exists(workspace_id: Option<&str>, name: &str) -> Result<(), DaemonError> {
+pub fn ensure_environment_exists(
+    workspace_id: Option<&str>,
+    name: &str,
+) -> Result<(), DaemonError> {
     let registry =
         crate::script::CharioxEnvironmentRegistry::new(environment_registry_roots(workspace_id)?);
     if registry.get(name)?.is_none() {

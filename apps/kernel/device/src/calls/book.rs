@@ -189,7 +189,10 @@ impl CallService {
 
     /// Whether a call rings or is on. A modem that went away has none: its calls are ended only when it is back.
     /// Only the device-event task asks, which runs off Linux only in tests.
-    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), any(test, feature = "test-support")))]
+    #[cfg(any(
+        all(target_os = "linux", not(chariox_device_unsupported)),
+        any(test, feature = "test-support")
+    ))]
     pub fn call_open(&self) -> bool {
         let state = self.lock();
         state.modem.is_some()
@@ -523,10 +526,7 @@ impl CallService {
 
     /// The modem's calls, each read on its own, except those ModemManager already reported ended. ModemManager keeps
     /// every ended call until it is deleted: reading them all again made each incoming call ring later than the last.
-    pub async fn read_modem_calls(
-        &self,
-        modem_id: &str,
-    ) -> Result<Vec<ModemCall>, DaemonError> {
+    pub async fn read_modem_calls(&self, modem_id: &str) -> Result<Vec<ModemCall>, DaemonError> {
         let listed = self.backend.list_call_ids(modem_id).await?;
         let skip: BTreeSet<String> = {
             let mut state = self.lock();
@@ -1357,12 +1357,7 @@ impl CallService {
     ///   so the already-persisted Recents row receives its terminal state and end timestamp.
     /// - When hangup failed (`terminated == false`): clears `acting` so subsequent `reconcile` keeps
     ///   tracking and ends that same `call_id` when the modem terminates it.
-    pub fn abort_outgoing_tracked(
-        &self,
-        call_id: &str,
-        adopted_existing: bool,
-        terminated: bool,
-    ) {
+    pub fn abort_outgoing_tracked(&self, call_id: &str, adopted_existing: bool, terminated: bool) {
         if !terminated {
             self.finish_outgoing_tracked(call_id);
             return;

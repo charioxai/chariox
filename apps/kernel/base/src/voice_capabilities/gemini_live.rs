@@ -297,10 +297,7 @@ pub struct GeminiTurnTracker {
 }
 
 impl GeminiTurnTracker {
-    pub fn track(
-        &mut self,
-        events: Vec<DuplexEvent>,
-    ) -> impl Iterator<Item = DuplexEvent> + '_ {
+    pub fn track(&mut self, events: Vec<DuplexEvent>) -> impl Iterator<Item = DuplexEvent> + '_ {
         events.into_iter().filter(move |event| match event {
             DuplexEvent::ResponseStarted => !std::mem::replace(&mut self.response_open, true),
             DuplexEvent::ResponseFinished(_) | DuplexEvent::BargeIn => {

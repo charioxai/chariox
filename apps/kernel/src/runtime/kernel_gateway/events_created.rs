@@ -113,5 +113,3 @@ impl KernelGateway {
         Ok(())
     }
 }
-
-

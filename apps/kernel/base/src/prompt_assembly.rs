@@ -317,10 +317,7 @@ impl PromptTemplateRegistry {
             .collect()
     }
 
-    pub fn read_setting(
-        &self,
-        template_id: &str,
-    ) -> Result<PromptSettingRecord, DaemonError> {
+    pub fn read_setting(&self, template_id: &str) -> Result<PromptSettingRecord, DaemonError> {
         self.materialize_bundled_defaults()?;
         self.read_setting_materialized(template_id)
     }

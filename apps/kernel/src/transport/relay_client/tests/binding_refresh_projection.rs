@@ -1,9 +1,9 @@
 //! Renewing a remote child's binding republishes its Room. The Room keeps listing its agents, so
 //! a prompt to the child right after the renewal reaches it (seen after a worker's hot reload).
 //! Real local relay, home and worker kernels with the supplementary managed-dev-stub provider.
+use super::support::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::support::*;
 
 #[test]
 fn a_prompt_to_a_remote_child_right_after_its_binding_is_renewed_reaches_it() {

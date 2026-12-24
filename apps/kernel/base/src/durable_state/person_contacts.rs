@@ -253,10 +253,7 @@ impl DurableKernelStateStore {
     }
 
     /// How far `kernel`'s contacts were read; `None` before the first time.
-    pub fn person_contacts_read_from(
-        &self,
-        kernel: &str,
-    ) -> Result<Option<ReadUpTo>, DaemonError> {
+    pub fn person_contacts_read_from(&self, kernel: &str) -> Result<Option<ReadUpTo>, DaemonError> {
         self.lock_connection("person_contacts.read_from")?
             .query_row(
                 "SELECT store, sequence FROM person_contacts_read WHERE kernel = ?1",

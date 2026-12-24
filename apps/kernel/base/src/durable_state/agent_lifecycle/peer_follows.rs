@@ -27,10 +27,7 @@ pub fn outlives(
 
 /// The task a follow names by its task or prompt id; `None` when it follows an agent. A task id
 /// names one task in every room, so a follow from another room finds it too.
-pub fn followed_task(
-    tx: &Transaction<'_>,
-    source: &str,
-) -> Result<Option<String>, DaemonError> {
+pub fn followed_task(tx: &Transaction<'_>, source: &str) -> Result<Option<String>, DaemonError> {
     tx.query_row(
         "SELECT task_id FROM agent_tasks WHERE task_id=?1 OR prompt_id=?1 ORDER BY task_id=?1 DESC LIMIT 1",
         params![source],
@@ -41,11 +38,7 @@ pub fn followed_task(
 }
 
 /// The live follows an agent made in any of its tasks: a follow outlives the turn that made it.
-pub fn held_by(
-    db: &Connection,
-    room: &str,
-    agent: &str,
-) -> Result<Vec<Registration>, DaemonError> {
+pub fn held_by(db: &Connection, room: &str, agent: &str) -> Result<Vec<Registration>, DaemonError> {
     let mut q = db
         .prepare("SELECT r.payload FROM agent_registrations r JOIN agent_tasks t ON t.task_id=r.task_id WHERE t.room_id=?1 AND t.agent_id=?2 AND json_valid(r.payload) AND COALESCE(json_extract(r.payload,'$.peer'),0)=1 AND COALESCE(json_extract(r.payload,'$.live'),0)=1 ORDER BY r.rowid")
         .map_err(sql)?;

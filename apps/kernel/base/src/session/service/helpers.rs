@@ -311,9 +311,7 @@ pub fn classify_workflow_failure_kind(
     WorkflowFailureKind::OutputValidationFailed
 }
 
-pub fn normalize_session_alias(
-    alias: Option<String>,
-) -> Result<Option<String>, DaemonError> {
+pub fn normalize_session_alias(alias: Option<String>) -> Result<Option<String>, DaemonError> {
     let Some(alias) = alias else {
         return Ok(None);
     };
@@ -347,9 +345,7 @@ pub fn normalize_session_alias(
     Ok(Some(normalized))
 }
 
-pub fn normalize_workflow_alias(
-    alias: Option<String>,
-) -> Result<Option<String>, DaemonError> {
+pub fn normalize_workflow_alias(alias: Option<String>) -> Result<Option<String>, DaemonError> {
     let Some(alias) = alias else {
         return Ok(None);
     };

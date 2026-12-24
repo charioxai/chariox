@@ -112,9 +112,7 @@ pub fn merge_claude_account_usage(
     }
 }
 
-pub fn claude_status_line_usage_snapshot(
-    value: &Value,
-) -> Option<ProviderAccountUsageSnapshot> {
+pub fn claude_status_line_usage_snapshot(value: &Value) -> Option<ProviderAccountUsageSnapshot> {
     let rate_limits = value
         .get("rate_limits")
         .or_else(|| value.get("rateLimits"))?;

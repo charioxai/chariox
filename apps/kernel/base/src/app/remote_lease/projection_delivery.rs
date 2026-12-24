@@ -65,10 +65,7 @@ pub struct DrainedLeasedProjection {
 }
 
 impl RemoteLeaseRuntime<'_> {
-    pub fn projection_delivery(
-        &mut self,
-        leased_agent_id: &str,
-    ) -> &mut LeasedProjectionDelivery {
+    pub fn projection_delivery(&mut self, leased_agent_id: &str) -> &mut LeasedProjectionDelivery {
         self.app
             .leased_projection_deliveries
             .entry(leased_agent_id.to_string())

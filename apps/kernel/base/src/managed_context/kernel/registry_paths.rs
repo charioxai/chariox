@@ -150,11 +150,7 @@ impl RegistryDirectory {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    pub fn detach(
-        &self,
-        name: &std::ffi::CStr,
-        destination: &Path,
-    ) -> Result<(), DaemonError> {
+    pub fn detach(&self, name: &std::ffi::CStr, destination: &Path) -> Result<(), DaemonError> {
         let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())
             .map_err(|_| import_error("rollback path contains NUL"))?;
         #[cfg(target_os = "linux")]

@@ -7,8 +7,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-pub const REGISTRY_JSON: &str =
-    include_str!("../../../../../fixtures/appearance/registry.json");
+pub const REGISTRY_JSON: &str = include_str!("../../../../../fixtures/appearance/registry.json");
 
 #[derive(Debug, Deserialize)]
 pub struct Registry {

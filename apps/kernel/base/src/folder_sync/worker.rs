@@ -37,8 +37,7 @@ const PULL_LINK_WINDOW: Duration = Duration::from_secs(15);
 #[cfg(any(test, feature = "test-support"))]
 const PULL_LINK_WINDOW: Duration = Duration::from_secs(2);
 
-pub type PeerFuture =
-    Pin<Box<dyn Future<Output = Result<RelayPeerResponse, String>> + Send>>;
+pub type PeerFuture = Pin<Box<dyn Future<Output = Result<RelayPeerResponse, String>> + Send>>;
 
 /// Connects the generic `FolderSyncService` to the kernel's machine identity, `StateGuard`,
 /// and encrypted same-owner `relay_peer` transport (or an in-memory harness in unit tests).
@@ -78,11 +77,7 @@ impl FolderSyncService {
 
     /// Attaches the state directory and peer bridge, restoring every persisted synced folder and
     /// starting its background watcher/reconciler.
-    pub fn attach(
-        self: &Arc<Self>,
-        state_dir: PathBuf,
-        bridge: Arc<dyn FolderSyncPeerBridge>,
-    ) {
+    pub fn attach(self: &Arc<Self>, state_dir: PathBuf, bridge: Arc<dyn FolderSyncPeerBridge>) {
         let _ = self.state_dir.set(state_dir.clone());
         if let Ok(mut guard) = self.bridge.lock() {
             if guard.is_none() {
@@ -233,11 +228,7 @@ impl FolderSyncService {
         Ok(summary)
     }
 
-    pub fn set_paused(
-        &self,
-        sync_id: &str,
-        paused: bool,
-    ) -> Result<FolderSyncSummary, String> {
+    pub fn set_paused(&self, sync_id: &str, paused: bool) -> Result<FolderSyncSummary, String> {
         let slot = self.get_slot(sync_id)?;
         let summary = {
             let mut rec = slot.record.lock().expect("sync record");

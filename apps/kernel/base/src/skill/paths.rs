@@ -11,10 +11,7 @@ pub fn owned_directory(home: &Path, relative: &Path) -> Result<PathBuf, DaemonEr
 
 /// MP-08 / MP-10 / MP-11: cache probes must not publish an empty immutable
 /// digest directory. A miss is read-only and remains eligible for retransmit.
-pub fn existing_owned_directory(
-    home: &Path,
-    relative: &Path,
-) -> Result<PathBuf, DaemonError> {
+pub fn existing_owned_directory(home: &Path, relative: &Path) -> Result<PathBuf, DaemonError> {
     contained_directory(home, relative, false)
 }
 

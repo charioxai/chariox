@@ -49,10 +49,7 @@ pub fn claude_native_trust_dialog_update(
 }
 
 /// The keys for the person's choice, read from the latest frame of the selector.
-pub fn claude_native_trust_keys(
-    run: &RuntimeProviderRun,
-    trust: bool,
-) -> Option<ClaudeTrustKeys> {
+pub fn claude_native_trust_keys(run: &RuntimeProviderRun, trust: bool) -> Option<ClaudeTrustKeys> {
     let context_file = run.pty_env().get("CHARIOX_CLAUDE_NATIVE_CONTEXT")?;
     if !trust {
         return Some(ClaudeTrustKeys {

@@ -24,10 +24,7 @@ impl DaemonConfig {
     pub fn kernel_cloud_state_exists(&self) -> bool {
         self.kernel_cloud_state_path().exists()
     }
-    pub fn try_load_kernel_cloud_state(
-        &mut self,
-        relay_override: bool,
-    ) -> Result<(), DaemonError> {
+    pub fn try_load_kernel_cloud_state(&mut self, relay_override: bool) -> Result<(), DaemonError> {
         self.read_kernel_cloud_state(relay_override)
             .map_err(|message| DaemonError::LocalTransport {
                 operation: "load kernel-private Cloud state",

@@ -133,21 +133,12 @@ impl LimitGrant {
         machines && spend
     }
 
-    pub fn covers_change(
-        &self,
-        scope: LimitScope,
-        raise: &RequestedRaise,
-        currency: &str,
-    ) -> bool {
+    pub fn covers_change(&self, scope: LimitScope, raise: &RequestedRaise, currency: &str) -> bool {
         self.scope == scope && self.covers(raise, currency)
     }
 
     /// The typed owner step for this exact request; nothing representable is rounded or widened.
-    pub fn prompt_for(
-        scope: LimitScope,
-        raise: &RequestedRaise,
-        currency: &str,
-    ) -> Option<String> {
+    pub fn prompt_for(scope: LimitScope, raise: &RequestedRaise, currency: &str) -> Option<String> {
         let mut clauses = Vec::new();
         if let Some(count) = raise.machines_at_once {
             clauses.push(format!("{count} machines"));
@@ -287,13 +278,17 @@ impl JobHandover {
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.exec.as_ref().and_then(crate::room_exec::JobExecHandover::pid)
+        self.exec
+            .as_ref()
+            .and_then(crate::room_exec::JobExecHandover::pid)
     }
 
     pub fn fds(&self) -> impl Iterator<Item = i32> + '_ {
-        [self.state_fd, self.log_fd]
-            .into_iter()
-            .chain(self.exec.iter().flat_map(crate::room_exec::JobExecHandover::fds))
+        [self.state_fd, self.log_fd].into_iter().chain(
+            self.exec
+                .iter()
+                .flat_map(crate::room_exec::JobExecHandover::fds),
+        )
     }
 
     pub fn discard(self) {
@@ -499,9 +494,7 @@ pub struct WatchedProcessTransfer {
 // KernelBrowserCapability, LoadedHandover, AgentRunFence
 // ---------------------------------------------------------------------------
 
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum KernelBrowserCapability {
     Browser,
     Computer,

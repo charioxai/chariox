@@ -483,4 +483,3 @@ impl<'a> KernelAgentService<'a> {
         Ok((session, next))
     }
 }
-

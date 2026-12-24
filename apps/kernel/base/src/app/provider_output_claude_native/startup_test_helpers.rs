@@ -28,10 +28,7 @@ impl StartupTrustBridge {
         self.wait_for_interaction_with_pump(|| {})
     }
 
-    pub fn wait_for_interaction_with_pump(
-        &self,
-        mut pump: impl FnMut(),
-    ) -> RuntimeInteraction {
+    pub fn wait_for_interaction_with_pump(&self, mut pump: impl FnMut()) -> RuntimeInteraction {
         for _ in 0..500 {
             pump();
             if let Some(interaction) = self

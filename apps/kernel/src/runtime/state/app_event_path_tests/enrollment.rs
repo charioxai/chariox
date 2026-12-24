@@ -1,8 +1,8 @@
 //! Cloud enrollment re-owns the App records of the local owner, so an App
 //! automation set up before enrollment still starts its workflow afterwards.
+use super::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::*;
 
 const ENROLLED: &str = "enrolled-person";
 

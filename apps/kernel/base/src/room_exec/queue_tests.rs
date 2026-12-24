@@ -43,12 +43,7 @@ pub async fn queued(service: &RoomExecService, id: &str) {
     .unwrap();
 }
 
-pub fn timed_held(
-    service: &RoomExecService,
-    cwd: &Path,
-    script: &str,
-    timeout_ms: u64,
-) -> String {
+pub fn timed_held(service: &RoomExecService, cwd: &Path, script: &str, timeout_ms: u64) -> String {
     let command = vec!["/bin/sh".into(), "-c".into(), script.into()];
     service
         .open_launch(

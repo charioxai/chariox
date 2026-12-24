@@ -76,11 +76,7 @@ impl CallerTurn {
     }
 
     /// Whether the caller has finished, given the last frame that carried their voice. True once for each turn.
-    pub fn finished(
-        &mut self,
-        last_voiced: Option<Instant>,
-        now: Instant,
-    ) -> Option<FinishedTurn> {
+    pub fn finished(&mut self, last_voiced: Option<Instant>, now: Instant) -> Option<FinishedTurn> {
         let stopped_at = self.stopped_at?;
         let words_stand =
             self.written >= self.parts && self.lines.last().is_some_and(|line| !unfinished(line));

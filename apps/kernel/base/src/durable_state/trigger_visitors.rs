@@ -132,10 +132,7 @@ pub enum TriggerVisitorWrite {
     },
 }
 
-pub fn apply(
-    transaction: &Transaction<'_>,
-    write: &TriggerVisitorWrite,
-) -> rusqlite::Result<u64> {
+pub fn apply(transaction: &Transaction<'_>, write: &TriggerVisitorWrite) -> rusqlite::Result<u64> {
     let changed = match write {
         TriggerVisitorWrite::Key {
             session_id,
@@ -417,11 +414,7 @@ impl DurableKernelStateStore {
         })
     }
 
-    pub fn visitor_agent_used(
-        &self,
-        agent_id: &str,
-        used_at_ms: u64,
-    ) -> Result<(), DaemonError> {
+    pub fn visitor_agent_used(&self, agent_id: &str, used_at_ms: u64) -> Result<(), DaemonError> {
         self.write_trigger_visitor(TriggerVisitorWrite::AgentUsed {
             agent_id: agent_id.into(),
             used_at_ms,
@@ -473,9 +466,7 @@ impl DurableKernelStateStore {
     }
 
     /// Every trigger whose visitors have had agents of their own, with its Room.
-    pub fn triggers_with_visitor_agents(
-        &self,
-    ) -> Result<Vec<(String, String)>, DaemonError> {
+    pub fn triggers_with_visitor_agents(&self) -> Result<Vec<(String, String)>, DaemonError> {
         self.visitor_agent_rows(
             "SELECT DISTINCT session_id, trigger_id FROM durable_visitor_agents",
             [],

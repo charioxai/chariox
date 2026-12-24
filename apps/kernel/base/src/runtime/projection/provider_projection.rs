@@ -58,10 +58,7 @@ impl ProviderRunProjectionStore {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn install_leased_provider_run_probe(
-        &self,
-        probe: impl Fn(&str) + Send + Sync + 'static,
-    ) {
+    pub fn install_leased_provider_run_probe(&self, probe: impl Fn(&str) + Send + Sync + 'static) {
         *self
             .leased_provider_run_probe
             .lock()
@@ -99,11 +96,7 @@ impl ProviderRunProjectionStore {
             .collect()
     }
 
-    pub fn get_for_agent(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-    ) -> Option<RuntimeProviderRun> {
+    pub fn get_for_agent(&self, session_id: &str, agent_id: &str) -> Option<RuntimeProviderRun> {
         self.runs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -235,10 +228,7 @@ impl ProviderRunProjectionStore {
         run
     }
 
-    pub fn health_snapshot(
-        &self,
-        sessions: Vec<RuntimeSession>,
-    ) -> ProviderRunHealthSnapshot {
+    pub fn health_snapshot(&self, sessions: Vec<RuntimeSession>) -> ProviderRunHealthSnapshot {
         provider_run_health_snapshot(self.list(), sessions)
     }
 }
@@ -563,11 +553,7 @@ impl ProviderCatalogProjectionStore {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn get_scoped(
-        &self,
-        cache_key: &str,
-        ttl: Duration,
-    ) -> Option<OpenCodeProviderCatalog> {
+    pub fn get_scoped(&self, cache_key: &str, ttl: Duration) -> Option<OpenCodeProviderCatalog> {
         self.get_scoped_inner(cache_key, ttl, None)
     }
 

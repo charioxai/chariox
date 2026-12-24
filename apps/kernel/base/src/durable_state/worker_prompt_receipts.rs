@@ -114,11 +114,7 @@ impl WorkerPromptReceiptStore {
     }
 
     /// The provider run the worker accepted its own prompt `backing_prompt_id` for.
-    pub fn accepted_run(
-        &self,
-        leased_agent_id: &str,
-        backing_prompt_id: &str,
-    ) -> Option<&str> {
+    pub fn accepted_run(&self, leased_agent_id: &str, backing_prompt_id: &str) -> Option<&str> {
         self.records
             .values()
             .find(|record| {
@@ -140,10 +136,7 @@ impl WorkerPromptReceiptStore {
             .map(|record| record.receipt.execution_lease_id.as_str())
     }
 
-    pub fn caller_for_leased_agent(
-        &self,
-        leased_agent_id: &str,
-    ) -> Option<LeaseCallerBinding> {
+    pub fn caller_for_leased_agent(&self, leased_agent_id: &str) -> Option<LeaseCallerBinding> {
         let mut caller: Option<LeaseCallerBinding> = None;
         for record in self
             .records

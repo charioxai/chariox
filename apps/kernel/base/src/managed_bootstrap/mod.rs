@@ -961,4 +961,3 @@ pub fn jittered(delay: Duration) -> Duration {
     let maximum = millis.saturating_mul(6) / 5;
     Duration::from_millis(rand::thread_rng().gen_range(minimum..=maximum.max(minimum)))
 }
-

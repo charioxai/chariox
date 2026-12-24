@@ -11,10 +11,16 @@ const QUIET: Duration = Duration::from_secs(10);
 /// How often the machine is looked at while a model stays. Without a loaded model it is not looked at.
 const LOOK: Duration = Duration::from_secs(5);
 /// Somebody who locks the phone only to unlock it again does not need the models.
-#[cfg(any(any(test, feature = "test-support"), all(target_os = "linux", not(chariox_device_unsupported))))]
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 const SETTLED: Duration = Duration::from_secs(5);
 /// How often a phone that is too warm to load is looked at.
-#[cfg(any(any(test, feature = "test-support"), all(target_os = "linux", not(chariox_device_unsupported))))]
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
 /// Hotter than this, nothing stays loaded for later.
 const HOT_CELSIUS: f64 = 75.0;
@@ -35,7 +41,10 @@ pub enum Rest {
 /// Loads what a question to the locked phone needs, one after the other in the order it is needed: the words, whose
 /// voice it is, and the voice that answers. Nothing more loads once it is not wanted any more, as after the unlock; then
 /// the answer is `false`.
-#[cfg(any(any(test, feature = "test-support"), all(target_os = "linux", not(chariox_device_unsupported))))]
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 pub fn load_in_order(
     wanted: impl Fn() -> bool,
     recogniser: impl FnOnce(),
@@ -142,7 +151,10 @@ impl ModelRest {
 /// Loads the models once the phone was locked for a moment: with a person's programs at work as well, the phone gets
 /// too hot. An unlock ends every load. Once for each lock, so that a phone short of memory does not load and drop them
 /// again and again; only a load that a call cut short goes on after the call. `load` says whether it was whole.
-#[cfg(any(any(test, feature = "test-support"), all(target_os = "linux", not(chariox_device_unsupported))))]
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 pub async fn load_while_locked<Loading: std::future::Future<Output = bool>>(
     mut locked: tokio::sync::watch::Receiver<bool>,
     rest: impl Fn() -> Rest,

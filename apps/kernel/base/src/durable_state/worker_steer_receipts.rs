@@ -59,19 +59,12 @@ impl WorkerSteerReceiptStore {
         })
     }
 
-    pub fn get(
-        &self,
-        leased_agent_id: &str,
-        steer_id: &str,
-    ) -> Option<&WorkerSteerReceiptRecord> {
+    pub fn get(&self, leased_agent_id: &str, steer_id: &str) -> Option<&WorkerSteerReceiptRecord> {
         self.records
             .get(&(leased_agent_id.to_string(), steer_id.to_string()))
     }
 
-    pub fn caller_for_leased_agent(
-        &self,
-        leased_agent_id: &str,
-    ) -> Option<LeaseCallerBinding> {
+    pub fn caller_for_leased_agent(&self, leased_agent_id: &str) -> Option<LeaseCallerBinding> {
         let mut caller: Option<LeaseCallerBinding> = None;
         for record in self
             .records

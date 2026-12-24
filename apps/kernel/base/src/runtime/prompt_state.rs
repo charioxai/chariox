@@ -339,8 +339,7 @@ pub enum TurnTake {
 
 /// What a submission that refuses to queue says when the agent already has a turn: the caller
 /// keeps its work and starts it at the next possible point. Nobody shows it to a sender.
-pub const TARGET_BUSY_MESSAGE: &str =
-    "target agent is busy; retry when its provider is ready";
+pub const TARGET_BUSY_MESSAGE: &str = "target agent is busy; retry when its provider is ready";
 
 #[derive(Debug, Clone, Default)]
 #[doc(hidden)]
@@ -856,11 +855,7 @@ impl PromptStateOwner {
 
     /// What the agent's turn authority holds, for a log line that explains a refused tool call:
     /// the active prompt, how many wait behind it, and the provider's own turn.
-    pub fn turn_authority_snapshot(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-    ) -> serde_json::Value {
+    pub fn turn_authority_snapshot(&self, session_id: &str, agent_id: &str) -> serde_json::Value {
         let owner = crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(state) = owner.states.get(&PromptStateKey::new(session_id, agent_id)) else {
@@ -1510,13 +1505,7 @@ impl PromptStateOwner {
     }
 
     /// Hold `agent` for one sudo window's work; `prompt` is its first turn.
-    pub fn hold_sudo_work(
-        &self,
-        session: &RuntimeSession,
-        agent: &str,
-        entry: &str,
-        prompt: &str,
-    ) {
+    pub fn hold_sudo_work(&self, session: &RuntimeSession, agent: &str, entry: &str, prompt: &str) {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);

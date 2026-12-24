@@ -60,10 +60,7 @@ impl TerminalStore {
             .unwrap()
     }
 
-    pub fn enqueue_save(
-        &self,
-        record: &TerminalRecord,
-    ) -> Result<PendingWrite, DaemonError> {
+    pub fn enqueue_save(&self, record: &TerminalRecord) -> Result<PendingWrite, DaemonError> {
         let body = serde_json::to_vec(record).map_err(|error| DaemonError::LocalTransport {
             operation: "save room terminal",
             message: error.to_string(),

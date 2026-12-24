@@ -14,9 +14,7 @@ pub fn with_metadata_token(config: &DaemonConfig, token: String) -> DaemonConfig
     discovery
 }
 
-pub async fn metadata_discovery_config(
-    config: &DaemonConfig,
-) -> Result<DaemonConfig, DaemonError> {
+pub async fn metadata_discovery_config(config: &DaemonConfig) -> Result<DaemonConfig, DaemonError> {
     crate::runtime::cloud_api_client::relay_metadata_discovery_config(config).await
 }
 

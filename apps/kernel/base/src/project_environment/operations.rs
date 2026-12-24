@@ -117,10 +117,7 @@ impl EnvironmentOperations {
         }
     }
 
-    pub fn get(
-        &self,
-        operation_id: &str,
-    ) -> Result<Option<EnvironmentOperationView>, DaemonError> {
+    pub fn get(&self, operation_id: &str) -> Result<Option<EnvironmentOperationView>, DaemonError> {
         self.get_locked(&lock(&self.live), operation_id)
     }
 
@@ -147,10 +144,7 @@ impl EnvironmentOperations {
         Ok(Some(view))
     }
 
-    pub fn begin(
-        self: &Arc<Self>,
-        view: EnvironmentOperationView,
-    ) -> Result<Begun, DaemonError> {
+    pub fn begin(self: &Arc<Self>, view: EnvironmentOperationView) -> Result<Begun, DaemonError> {
         let _admission = self.managed.admission()?;
         let mut registry = lock(&self.live);
         if let Some(existing) = self.get_locked(&registry, &view.operation_id)? {

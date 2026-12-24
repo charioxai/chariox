@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
+use super::support::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::support::*;
 
 #[test]
 fn drain_leased_runtime_projection_protocol_shape_is_stable() {

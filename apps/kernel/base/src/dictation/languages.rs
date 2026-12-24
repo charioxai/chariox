@@ -71,10 +71,7 @@ fn language_of_locale(locale: &str) -> Option<String> {
 
 /// Checks a choice once at the boundary: known two-letter codes, no repeats, 1 to [`MAX_LANGUAGES`] (none only with
 /// automatic detection). Codes are kept lowercase, in the person's order.
-pub fn checked_choice(
-    languages: Vec<String>,
-    auto_detect: bool,
-) -> Result<LanguageChoice, String> {
+pub fn checked_choice(languages: Vec<String>, auto_detect: bool) -> Result<LanguageChoice, String> {
     let mut checked = Vec::with_capacity(languages.len());
     for code in languages {
         let code = code.trim().to_ascii_lowercase();

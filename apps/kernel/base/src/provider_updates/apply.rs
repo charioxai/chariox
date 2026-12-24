@@ -50,12 +50,7 @@ pub enum Run {
 }
 
 /// Installs `version` with `installer`, as the user whose `home` the kernel runs in.
-pub fn run(
-    component: ComponentId,
-    installer: &Installer,
-    version: &str,
-    home: &Path,
-) -> Run {
+pub fn run(component: ComponentId, installer: &Installer, version: &str, home: &Path) -> Run {
     let mut command = command(installer, version);
     command.env_clear().env("HOME", home).current_dir(home);
     for name in PASSED_ENVIRONMENT {

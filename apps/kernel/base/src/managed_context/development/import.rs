@@ -1754,10 +1754,7 @@ pub fn test_recover_pending_materialization_after_rename(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn test_roll_back_unit_root(
-    staging_root: &Path,
-    unit_root: &Path,
-) -> Result<(), DaemonError> {
+pub fn test_roll_back_unit_root(staging_root: &Path, unit_root: &Path) -> Result<(), DaemonError> {
     let transaction = MaterializationTransaction {
         materialization_root: unit_root.to_path_buf(),
         target_directories: Vec::new(),

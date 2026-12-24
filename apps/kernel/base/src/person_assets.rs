@@ -223,10 +223,7 @@ impl PersonAssetStore {
     }
 
     /// Atomically checks the 2 GiB cap for `batch` (`(sha256, bytes)`) and publishes every new blob.
-    pub fn store_validated_batch(
-        &self,
-        batch: &[(String, Vec<u8>)],
-    ) -> Result<(), DaemonError> {
+    pub fn store_validated_batch(&self, batch: &[(String, Vec<u8>)]) -> Result<(), DaemonError> {
         let _uploads = self.uploads.lock().expect("person asset uploads");
         let sizes: Vec<(String, u64)> = batch
             .iter()

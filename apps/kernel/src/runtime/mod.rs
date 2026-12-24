@@ -68,9 +68,15 @@ mod app_validation_broker;
 pub(crate) mod app_view_authority;
 pub(crate) mod app_views;
 pub(crate) mod app_wake_pump;
-#[cfg(all(not(test), any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(all(
+    not(test),
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
+))]
 pub(crate) use chariox_kernel_base::runtime::app_worker;
-#[cfg(all(test, any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(all(
+    test,
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
+))]
 pub mod app_worker {
     pub use chariox_kernel_base::runtime::app_worker::*;
     mod tests;

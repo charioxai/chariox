@@ -332,8 +332,7 @@ pub const REMOTE_PROVIDER_ACCOUNT_UNUSABLE_CODE: &str = "provider_account_unusab
 /// for example after the worker's state was restored. Nothing was admitted, and
 /// handing the account over again repairs it.
 pub const REMOTE_PROVIDER_ACCOUNT_MISSING_CODE: &str = "provider_account_missing";
-pub const REMOTE_PROVIDER_ACCOUNT_MISSING_OPERATION: &str =
-    "leased provider account missing";
+pub const REMOTE_PROVIDER_ACCOUNT_MISSING_OPERATION: &str = "leased provider account missing";
 pub const ADMIT_LEASED_PROMPT_ACCOUNT_OPERATION: &str = "admit leased prompt account";
 /// The worker still finishes the leased agent's last turn, and the next prompt
 /// needs another provider run. Nothing was admitted: the home sends the same
@@ -783,9 +782,7 @@ pub fn seal_peer_plaintext<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_jso
 }
 
 /// The value inside a peer request or response plaintext.
-pub fn open_peer_plaintext<T: serde::de::DeserializeOwned>(
-    plaintext: &[u8],
-) -> Result<T, String> {
+pub fn open_peer_plaintext<T: serde::de::DeserializeOwned>(plaintext: &[u8]) -> Result<T, String> {
     let (json, _) = crate::transport::framed_plaintext::open(plaintext).map_err(str::to_owned)?;
     serde_json::from_slice(&json).map_err(|error| error.to_string())
 }

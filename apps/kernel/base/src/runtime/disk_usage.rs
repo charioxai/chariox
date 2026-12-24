@@ -107,10 +107,7 @@ impl DiskUsageStore {
     }
 }
 
-pub fn sample(
-    directories: Vec<Directory>,
-    processes: &[SessionProcess],
-) -> Vec<DiskUsageEntry> {
+pub fn sample(directories: Vec<Directory>, processes: &[SessionProcess]) -> Vec<DiskUsageEntry> {
     let mut entries = Vec::new();
     let mut measured = BTreeMap::new();
     for directory in directories {

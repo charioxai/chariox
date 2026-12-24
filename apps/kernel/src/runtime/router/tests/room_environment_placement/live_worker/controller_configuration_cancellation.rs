@@ -1,6 +1,6 @@
+use super::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::*;
 use futures_util::FutureExt;
 
 pub(super) async fn check(fixture: &LiveWorker, token: &str, agent: &str, tab: &str) {

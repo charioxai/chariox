@@ -1163,10 +1163,7 @@ impl LaunchProviderRequest {
         self
     }
 
-    pub fn with_provider_account_env(
-        mut self,
-        environment: BTreeMap<String, String>,
-    ) -> Self {
+    pub fn with_provider_account_env(mut self, environment: BTreeMap<String, String>) -> Self {
         self.provider_account_env = environment;
         self
     }

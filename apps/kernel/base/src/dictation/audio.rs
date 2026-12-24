@@ -171,12 +171,7 @@ impl AudioUploads {
         self.meta_at(owner, upload_id, Instant::now())
     }
 
-    pub fn meta_at(
-        &mut self,
-        owner: &str,
-        upload_id: &str,
-        now: Instant,
-    ) -> Option<(u64, usize)> {
+    pub fn meta_at(&mut self, owner: &str, upload_id: &str, now: Instant) -> Option<(u64, usize)> {
         self.uploads
             .retain(|_, upload| now.duration_since(upload.touched) < UPLOAD_TTL);
         let upload = self

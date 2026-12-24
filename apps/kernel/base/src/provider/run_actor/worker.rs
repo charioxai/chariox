@@ -106,10 +106,7 @@ pub struct ProviderRunWorkerDeps {
 }
 
 impl ProviderRunWorkerDeps {
-    pub fn spawn(
-        self,
-        provider_run_id: String,
-    ) -> tokio_mpsc::Sender<ProviderRunActorCommand> {
+    pub fn spawn(self, provider_run_id: String) -> tokio_mpsc::Sender<ProviderRunActorCommand> {
         let (tx, mut rx) = tokio_mpsc::channel(PROVIDER_RUN_COMMAND_QUEUE_LIMIT);
         provider_actor_runtime().spawn(async move {
             while let Some(command) = rx.recv().await {

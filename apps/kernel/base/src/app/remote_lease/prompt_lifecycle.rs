@@ -912,10 +912,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
     /// The worker refuses a leased prompt whose account cannot start work here
     /// definitively, before any launch or receipt fence, so the home fails the
     /// prompt with the reason instead of reconciling an uncertain delivery.
-    pub fn require_leased_prompt_account(
-        &self,
-        leased_agent_id: &str,
-    ) -> Result<(), DaemonError> {
+    pub fn require_leased_prompt_account(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
         let leased_agent = self.app.leased_agents.get(leased_agent_id).ok_or_else(|| {
             DaemonError::LeasedAgentNotFound {
                 leased_agent_id: leased_agent_id.to_string(),

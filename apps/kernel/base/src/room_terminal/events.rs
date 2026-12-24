@@ -173,11 +173,7 @@ impl WatchSet {
 
     /// `ended_command` is the number of the program that just returned to the
     /// prompt.
-    pub fn on_foreground(
-        &mut self,
-        program_running: bool,
-        ended_command: Option<u64>,
-    ) -> Fired {
+    pub fn on_foreground(&mut self, program_running: bool, ended_command: Option<u64>) -> Fired {
         for armed in &mut self.armed {
             armed.seen_busy |= program_running;
         }
@@ -198,11 +194,7 @@ impl WatchSet {
     }
 
     /// The shell reported a command line finished.
-    pub fn on_command_finished(
-        &mut self,
-        exit_code: Option<u32>,
-        command: Option<u64>,
-    ) -> Fired {
+    pub fn on_command_finished(&mut self, exit_code: Option<u32>, command: Option<u64>) -> Fired {
         self.fire(|armed| match armed.watch {
             RoomTerminalWatch::Finished if armed.counts_command(command) => {
                 Some(RoomTerminalEventKind::Finished {
@@ -263,11 +255,7 @@ impl WatchSet {
         self.fire(|_| Some(RoomTerminalEventKind::MemoryLimit { limit_bytes }))
     }
 
-    pub fn on_shell_exit(
-        &mut self,
-        exit_code: Option<u32>,
-        signal: Option<String>,
-    ) -> Fired {
+    pub fn on_shell_exit(&mut self, exit_code: Option<u32>, signal: Option<String>) -> Fired {
         self.fire(|armed| match armed.watch {
             RoomTerminalWatch::Finished => Some(RoomTerminalEventKind::Finished {
                 exit_code,

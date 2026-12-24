@@ -119,10 +119,7 @@ fn folder_failure(folder: &Path, error: &std::io::Error) -> DaemonError {
 }
 
 /// A machine destination is checked before any parent is created and again at its resolved path.
-pub fn prepare_write_target(
-    path: &Path,
-    guard: &StateGuard,
-) -> Result<PathBuf, DaemonError> {
+pub fn prepare_write_target(path: &Path, guard: &StateGuard) -> Result<PathBuf, DaemonError> {
     let name = path.file_name().ok_or_else(|| {
         fail(
             "file_path_invalid",

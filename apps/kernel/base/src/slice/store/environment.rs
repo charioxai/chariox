@@ -336,10 +336,7 @@ impl SliceStore {
 /// A slice records no owner of its own; it belongs to the owners of the Rooms it is reserved for
 /// or has been attached to. One slice used by a Room of another owner is not the caller's. A slice
 /// no Room has used yet belongs to nobody in particular.
-pub fn is_owned_through_rooms(
-    slice: &SliceRecord,
-    owns_room: &dyn Fn(&str) -> bool,
-) -> bool {
+pub fn is_owned_through_rooms(slice: &SliceRecord, owns_room: &dyn Fn(&str) -> bool) -> bool {
     slice
         .environment_session_id
         .iter()

@@ -881,10 +881,7 @@ impl RuntimeProviderRun {
 
     /// Only the isolated Claude assessment clone receives this private input file.
     /// It is kept so a model-retry rebuild of the fresh command still carries it.
-    pub fn append_claude_utility_system_prompt_file(
-        &mut self,
-        path: &std::path::Path,
-    ) {
+    pub fn append_claude_utility_system_prompt_file(&mut self, path: &std::path::Path) {
         debug_assert!(self.metadata_only_discovery && self.adapter_key() == "claude");
         self.utility_system_prompt_file = Some(path.to_path_buf());
         self.pty_args = self.metadata_only_claude_args();
@@ -1334,9 +1331,7 @@ impl LaunchedProcess {
         *self.lock() = identity;
     }
 
-    pub fn identity(
-        &self,
-    ) -> Option<crate::runtime::kernel_access::process::ProcessIdentity> {
+    pub fn identity(&self) -> Option<crate::runtime::kernel_access::process::ProcessIdentity> {
         self.lock().clone()
     }
 

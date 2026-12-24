@@ -334,11 +334,7 @@ impl ServingKernel {
 
     /// Reads the newest release of each install no kernel of this machine checked within
     /// `min_age_ms`. A failed read keeps the last answer and its time.
-    pub fn check(
-        &self,
-        registries: &Registries,
-        min_age_ms: u64,
-    ) -> Result<Outcome, DaemonError> {
+    pub fn check(&self, registries: &Registries, min_age_ms: u64) -> Result<Outcome, DaemonError> {
         let installs = self.installs();
         let known = self.records.read();
         let now_ms = crate::session::unix_epoch_ms();

@@ -1183,10 +1183,7 @@ impl RuntimeSecretService {
             .ok_or(DaemonError::ProviderLoginVaultEntryUnavailable)
     }
 
-    pub fn credential_vault_key(
-        &self,
-        credential_id: &str,
-    ) -> Result<Option<&str>, DaemonError> {
+    pub fn credential_vault_key(&self, credential_id: &str) -> Result<Option<&str>, DaemonError> {
         Ok(match &self.credential(credential_id)?.source {
             UserCredentialSourceConfig::Vault { key } => Some(key.as_str()),
             _ => None,
@@ -2105,7 +2102,6 @@ fn vault_secret_process_cache() -> &'static Mutex<BTreeMap<VaultSecretCacheKey, 
 pub fn secret_error(operation: &'static str, message: String) -> DaemonError {
     DaemonError::LocalTransport { operation, message }
 }
-
 
 /// MP-08: Kernel-only scoped Project resolution; no client receives the store or values.
 pub fn project_environment_vault(

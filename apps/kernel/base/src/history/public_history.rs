@@ -280,10 +280,7 @@ impl OperationalHistoryStore {
 
     // Caller holds the public projection lock through the observation mutation.
     // This also fences in-flight appends before changing secret provenance.
-    pub fn invalidate_public_history_locked(
-        &self,
-        room: Option<&str>,
-    ) -> Result<(), DaemonError> {
+    pub fn invalidate_public_history_locked(&self, room: Option<&str>) -> Result<(), DaemonError> {
         self.flush_public_history_appends_locked()?;
         let mut connection = self.connection.lock().map_err(|_| invalid_search())?;
         let tx = connection.transaction().map_err(public_error)?;
@@ -520,10 +517,7 @@ impl OperationalHistoryStore {
         tx.commit().map_err(public_error)
     }
 
-    pub fn advance_public_history_rebuild_locked(
-        &self,
-        limit: usize,
-    ) -> Result<(), DaemonError> {
+    pub fn advance_public_history_rebuild_locked(&self, limit: usize) -> Result<(), DaemonError> {
         let mut connection = self.connection.lock().map_err(|_| invalid_search())?;
         let tx = connection.transaction().map_err(public_error)?;
         let (cursor, complete): (u64, bool) = tx

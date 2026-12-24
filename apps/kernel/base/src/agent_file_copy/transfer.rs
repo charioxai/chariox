@@ -409,11 +409,7 @@ async fn land<P: Place>(
 }
 
 /// Repeats `request` while the link is down, for at most the resume window.
-pub async fn patiently<T, F, Fut>(
-    peer: &str,
-    control: &Control,
-    request: F,
-) -> Result<T, String>
+pub async fn patiently<T, F, Fut>(peer: &str, control: &Control, request: F) -> Result<T, String>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T, LinkError>>,

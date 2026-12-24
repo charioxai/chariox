@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::*;
-use crate::runtime::cloud_api_client::CloudRuntimeTokenRequestOptions;
 use crate::config::PersistedCloudRelayProfile;
+use crate::runtime::cloud_api_client::CloudRuntimeTokenRequestOptions;
 
 fn token_server() -> (String, thread::JoinHandle<Option<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -58,8 +58,7 @@ fn token_server() -> (String, thread::JoinHandle<Option<Value>>) {
             assert!(request.len() <= 16 * 1024);
         }
         let body = serde_json::from_slice(&request[headers_end..headers_end + length]).unwrap();
-        let response =
-            r#"{"token":"synthetic-client-token","expiresAt":"2030-01-01T00:00:00Z"}"#;
+        let response = r#"{"token":"synthetic-client-token","expiresAt":"2030-01-01T00:00:00Z"}"#;
         write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", response.len(), response).unwrap();
         Some(body)
     });
@@ -190,15 +189,13 @@ async fn hosted_slice_target_lookup_carries_the_exact_worker_grant() {
     let (api_url, server) = token_server();
     let mut cloud = profile(api_url);
     cloud.relay_url = "wss://relay.example.test".into();
-    let mut config =
-        crate::config::DaemonConfig::new("owner-kernel", "machine-fixture", "test");
+    let mut config = crate::config::DaemonConfig::new("owner-kernel", "machine-fixture", "test");
     config.relay_url = Some(cloud.relay_url.clone());
     config.relay_token = Some("synthetic-kernel-registration-token".into());
     config.cloud_relay = Some(cloud);
-    let discovery =
-        super::super::relay_metadata_discovery_config_for(&config, "slice:worker-hash")
-            .await
-            .unwrap();
+    let discovery = super::super::relay_metadata_discovery_config_for(&config, "slice:worker-hash")
+        .await
+        .unwrap();
     let body = server.join().unwrap().unwrap();
     assert_eq!(
         body["subject"],
@@ -231,8 +228,7 @@ async fn registry_metadata_case(hosted: bool) {
 
     let (api_url, server) = token_server();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut config =
-        crate::config::DaemonConfig::new("owner-kernel", "machine-fixture", "test");
+    let mut config = crate::config::DaemonConfig::new("owner-kernel", "machine-fixture", "test");
     config.cloud_relay = Some(profile(api_url));
     config.relay_url = Some(format!("ws://{}", listener.local_addr().unwrap()));
     if hosted {

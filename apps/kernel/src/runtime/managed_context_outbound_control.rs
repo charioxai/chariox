@@ -31,9 +31,8 @@ impl crate::managed_context::ManagedContextRuntimePort
         development: &'a crate::managed_context::package::ManagedContextDevelopmentSelection,
         context_id: &'a str,
         target_machine_id: &'a str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), DaemonError>> + Send + 'a>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DaemonError>> + Send + 'a>>
+    {
         Box::pin(
             crate::runtime::state::KernelRuntimeState::review_credential_free_owner_context(
                 self,
@@ -50,9 +49,8 @@ impl crate::managed_context::ManagedContextRuntimePort
         launch_id: Option<&'a str>,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<
-                    Output = Result<Box<dyn std::any::Any + Send>, DaemonError>,
-                > + Send
+            dyn std::future::Future<Output = Result<Box<dyn std::any::Any + Send>, DaemonError>>
+                + Send
                 + 'a,
         >,
     > {

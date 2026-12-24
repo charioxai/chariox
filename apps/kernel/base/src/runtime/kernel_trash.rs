@@ -140,10 +140,7 @@ pub struct EmptiedTrash {
 
 /// Permanently removes items from the machine's Trash (all home-Trash items when `paths` is `None`,
 /// or only the named trashed paths when given). Paths outside Trash are always refused.
-pub fn empty(
-    paths: Option<&[String]>,
-    guard: &StateGuard,
-) -> Result<EmptiedTrash, DaemonError> {
+pub fn empty(paths: Option<&[String]>, guard: &StateGuard) -> Result<EmptiedTrash, DaemonError> {
     empty_with(&platform::Trash::from_env()?, paths, guard)
 }
 

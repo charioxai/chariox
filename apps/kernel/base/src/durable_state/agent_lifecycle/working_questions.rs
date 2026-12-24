@@ -99,10 +99,7 @@ pub fn record_block(
 }
 
 /// Whether `t`'s current block is a question the agent asked.
-pub fn is_asked_block(
-    tx: &Transaction<'_>,
-    t: &AgentTaskExecution,
-) -> Result<bool, DaemonError> {
+pub fn is_asked_block(tx: &Transaction<'_>, t: &AgentTaskExecution) -> Result<bool, DaemonError> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_question_blocks WHERE task_id=?1 AND blocked_revision=?2)",
         params![t.task_id, sql_integer(t.blocked_revision)?],

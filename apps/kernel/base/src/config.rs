@@ -69,9 +69,7 @@ pub use kernel_access::read_standing_holders;
 pub use kernel_access::{StandingHolder, UserKernelAccessConfig};
 #[cfg(any(test, feature = "test-support"))]
 use persisted_daemon::PersistedDaemonConfig;
-pub use persisted_daemon::{
-    load_managed_cloud_relay_profile, persist_managed_cloud_relay_profile,
-};
+pub use persisted_daemon::{load_managed_cloud_relay_profile, persist_managed_cloud_relay_profile};
 #[cfg(any(test, feature = "test-support"))]
 use persisted_daemon::{upsert_client_pairing, upsert_machine_registration};
 pub use persisted_daemon::{
@@ -274,11 +272,7 @@ impl DaemonConfig {
         self.cloud_store_url = None;
     }
 
-    pub fn apply_missing_remote_relay_override(
-        &mut self,
-        relay_url: String,
-        relay_token: String,
-    ) {
+    pub fn apply_missing_remote_relay_override(&mut self, relay_url: String, relay_token: String) {
         if self.relay_url.is_some() && self.relay_token.is_some() {
             return;
         }
@@ -603,9 +597,7 @@ pub fn no_ask_setting_path(path: &str) -> Option<&'static str> {
     }
 }
 
-pub fn finish_no_ask_publication(
-    publication: PrivateFilePublication,
-) -> Result<(), DaemonError> {
+pub fn finish_no_ask_publication(publication: PrivateFilePublication) -> Result<(), DaemonError> {
     match publication {
         PrivateFilePublication::Durable => Ok(()),
         PrivateFilePublication::PublishedDurabilityUnconfirmed { source } => {

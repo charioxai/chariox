@@ -65,9 +65,7 @@ impl std::fmt::Debug for ClaudeMcpConfigFile {
     }
 }
 
-pub fn request_has_claude_mcp_config(
-    request: &LaunchProviderRequest,
-) -> Result<bool, DaemonError> {
+pub fn request_has_claude_mcp_config(request: &LaunchProviderRequest) -> Result<bool, DaemonError> {
     if let Some(binding) = request.runtime_mcp_binding.as_ref() {
         for server in &request.mcp_servers {
             claude_provider_facing_mcp_proxy_url(server, &binding.server_url)?;

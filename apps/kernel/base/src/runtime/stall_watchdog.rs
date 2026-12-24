@@ -129,11 +129,7 @@ pub fn watch_at(
 /// Like `watch`, for an operation that ends itself at its own deadline `limit`: it is reported
 /// as stalled after the usual threshold, but only past `limit` can it wedge the kernel.
 #[track_caller]
-pub fn watch_within(
-    component: &'static str,
-    operation: &'static str,
-    limit: Duration,
-) -> Watch {
+pub fn watch_within(component: &'static str, operation: &'static str, limit: Duration) -> Watch {
     register(
         component,
         operation,

@@ -534,12 +534,7 @@ impl ProviderProcessService {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn bind_opencode_runtime_for_test(
-        &self,
-        run_id: &str,
-        endpoint: &str,
-        session_id: &str,
-    ) {
+    pub fn bind_opencode_runtime_for_test(&self, run_id: &str, endpoint: &str, session_id: &str) {
         let state = crate::provider::opencode_runtime::OpenCodeRuntimeState::new(
             endpoint.to_string(),
             session_id.to_string(),
@@ -563,10 +558,7 @@ impl ProviderProcessService {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn submit_probe_for_run(
-        &self,
-        run_id: &str,
-    ) -> crate::provider::ProviderSubmitProbe {
+    pub fn submit_probe_for_run(&self, run_id: &str) -> crate::provider::ProviderSubmitProbe {
         self.run_actor_mailbox.submit_probe_for_run(run_id)
     }
 

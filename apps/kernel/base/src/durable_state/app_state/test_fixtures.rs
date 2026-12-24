@@ -309,7 +309,10 @@ pub(super) fn package_with_tools(with_tools: bool) -> (Vec<u8>, TrustedPublisher
 pub fn http_package() -> (Vec<u8>, TrustedPublisher) {
     package_with_options(false, true)
 }
-pub(super) fn package_with_options(with_tools: bool, with_network: bool) -> (Vec<u8>, TrustedPublisher) {
+pub(super) fn package_with_options(
+    with_tools: bool,
+    with_network: bool,
+) -> (Vec<u8>, TrustedPublisher) {
     package_variant(with_tools, with_network, "1.0.0", 0)
 }
 /// Another release of the same App; `schema` > 0 declares data migrations.
@@ -531,4 +534,3 @@ pub(super) fn read() -> AppStateOperation {
         key: "count".into(),
     }
 }
-

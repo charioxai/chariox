@@ -42,9 +42,7 @@ pub struct CloudRuntimeTokenSubject {
     pub machine_id: Option<String>,
 }
 
-pub fn cloud_relay_profile_has_runtime_credentials(
-    profile: &PersistedCloudRelayProfile,
-) -> bool {
+pub fn cloud_relay_profile_has_runtime_credentials(profile: &PersistedCloudRelayProfile) -> bool {
     profile.kernel_credential.is_some() || profile.machine_credential.is_some()
 }
 

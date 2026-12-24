@@ -20,10 +20,7 @@ pub fn workflow_node_ran_on(
     Some((&run).into())
 }
 
-pub fn provider_run_terminal_diagnostic(
-    app: &DaemonApp,
-    provider_run_id: &str,
-) -> Option<String> {
+pub fn provider_run_terminal_diagnostic(app: &DaemonApp, provider_run_id: &str) -> Option<String> {
     app.providers()
         .get_run(provider_run_id)
         .ok()

@@ -198,10 +198,7 @@ impl Pool {
 
     /// The machine's pressure is the test's to set.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn with_machine_pressure(
-        mut self,
-        pressure: Box<dyn Fn() -> bool + Send + Sync>,
-    ) -> Self {
+    pub fn with_machine_pressure(mut self, pressure: Box<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.machine_pressure = pressure;
         self
     }
@@ -335,9 +332,7 @@ impl Pool {
         }
     }
 
-    pub fn protection(
-        &self,
-    ) -> std::sync::RwLockReadGuard<'_, crate::config::ResourceProtection> {
+    pub fn protection(&self) -> std::sync::RwLockReadGuard<'_, crate::config::ResourceProtection> {
         self.protection.read().unwrap_or_else(|e| e.into_inner())
     }
 

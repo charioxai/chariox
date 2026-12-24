@@ -312,11 +312,7 @@ impl CameraController {
         self.revision.load(Ordering::SeqCst)
     }
 
-    pub async fn wait_for_change(
-        &self,
-        since_revision: u64,
-        timeout: Duration,
-    ) -> (bool, u64) {
+    pub async fn wait_for_change(&self, since_revision: u64, timeout: Duration) -> (bool, u64) {
         let current = self.current_revision();
         if current > since_revision {
             return (true, current);

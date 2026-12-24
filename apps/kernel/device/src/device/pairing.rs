@@ -6,8 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 /// How long the person has to answer one pairing question.
-pub const PAIRING_ANSWER_WAIT: std::time::Duration =
-    crate::local::BLUETOOTH_PAIR_ANSWER_WAIT;
+pub const PAIRING_ANSWER_WAIT: std::time::Duration = crate::local::BLUETOOTH_PAIR_ANSWER_WAIT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingAsk {

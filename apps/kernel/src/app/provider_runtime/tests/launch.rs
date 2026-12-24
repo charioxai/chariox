@@ -1,6 +1,6 @@
-use crate::app::{DaemonApp, DaemonAppUpperExt as _};
 use super::super::*;
 use crate::agent::CreateAgentRequest;
+use crate::app::{DaemonApp, DaemonAppUpperExt as _};
 use crate::attachment::{AttachRequest, ClientCapabilityLevel};
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;

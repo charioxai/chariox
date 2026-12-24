@@ -90,275 +90,271 @@ async fn run_inner(
     stop: Option<impl std::future::Future<Output = ()>>,
     started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
 ) -> Result<(), DaemonError> {
-        // Before anything outside can see this kernel: a stop signal without a handler ends the
-        // process on the spot, and a relay it had already joined would never hear why it left.
-        #[cfg(unix)]
-        let stop_signals = stop.is_none().then(StopSignals::register);
-        // Row 497: once per kernel process, off every controller's start path.
-        #[cfg(all(feature = "native-display", target_os = "linux"))]
-        crate::runtime::browser_controller_process::native_codec::start_native_codec_probe();
-        let startup_probe = app
-            .managed_kernel_registration()
-            .map(|registration| (app.config().clone(), registration));
-        let empty_context_completion =
-            crate::managed_context::empty::EmptyManagedContextCompletion::prepare(
+    // Before anything outside can see this kernel: a stop signal without a handler ends the
+    // process on the spot, and a relay it had already joined would never hear why it left.
+    #[cfg(unix)]
+    let stop_signals = stop.is_none().then(StopSignals::register);
+    // Row 497: once per kernel process, off every controller's start path.
+    #[cfg(all(feature = "native-display", target_os = "linux"))]
+    crate::runtime::browser_controller_process::native_codec::start_native_codec_probe();
+    let startup_probe = app
+        .managed_kernel_registration()
+        .map(|registration| (app.config().clone(), registration));
+    let empty_context_completion =
+        crate::managed_context::empty::EmptyManagedContextCompletion::prepare(
+            app.config(),
+            app.managed_kernel_registration().as_ref(),
+        )?;
+    let managed_activity_reporter =
+        crate::runtime::managed_kernel_activity::ManagedKernelActivityReporter::from_runtime(
+            app.config(),
+            app.managed_kernel_registration().as_ref(),
+        )?;
+    let legacy_workflow_history = app.legacy_workflow_history_store();
+    let history_migration_store = app.durable_state_store();
+    let history_migration_owner = app.config().daemon_id.clone();
+    let reap_remote_execution_leases =
+        app.config().kernel_runtime_role == crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+    #[cfg(unix)]
+    adopt_handed_over_clients(&app);
+    #[cfg(unix)]
+    {
+        let mailbox = app.providers.read().run_actor_mailbox();
+        crate::hot_reload::watch_busy_turns(move || mailbox.busy_runs());
+    }
+    #[cfg(unix)]
+    let hot_reload = crate::hot_reload::requested(
+        app.room_terminals(),
+        app.config()
+            .private_runtime_state_root()
+            .join("handover.json"),
+    );
+    let app = Arc::new(tokio::sync::Mutex::new(app));
+    let router = std::sync::Arc::new(
+        crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            Arc::clone(&app),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ),
+    );
+    started(&router);
+    let runtime_state = router.runtime_state();
+    #[cfg(unix)]
+    runtime_state.start_work_held_for_reload_on_reopen();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let managed_activity_task = managed_activity_reporter
+        .map(|reporter| tokio::spawn(reporter.run(runtime_state.clone(), shutdown_rx.clone())));
+    let history_migration_task = (!legacy_workflow_history.is_empty()).then(|| {
+        tokio::spawn(run_legacy_workflow_history_migration(
+            history_migration_store,
+            history_migration_owner,
+            legacy_workflow_history,
+            shutdown_rx.clone(),
+        ))
+    });
+    let remote_execution_lease_reaper_task = reap_remote_execution_leases.then(|| {
+        tokio::spawn(run_remote_execution_lease_reaper(
+            Arc::clone(&app),
+            shutdown_rx.clone(),
+        ))
+    });
+    let relay_state = {
+        let app = app.lock().await;
+        app.relay_client_state()
+    };
+    let relay_task = tokio::spawn(
+        crate::transport::relay_client::run_daemon_relay_connector_with_router(
+            Arc::clone(&router),
+            relay_state.clone(),
+            shutdown_rx.clone(),
+        ),
+    );
+    let empty_context_completion_task = empty_context_completion.map(|completion| {
+        tokio::spawn(completion.run(
+            crate::transport::relay_client::relay_peer_port_for_state(relay_state.clone()),
+            shutdown_rx.clone(),
+        ))
+    });
+    let startup_probe_task = startup_probe.map(|(config, registration)| {
+        tokio::spawn(crate::managed_context::startup_health::verify_and_report(
+            config,
+            registration,
+            relay_state.clone(),
+            shutdown_rx.clone(),
+        ))
+    });
+    let event_delivery_config = {
+        let app = app.lock().await;
+        let config_projection = app.config_projection_store();
+        crate::transport::event_delivery_client::EventDeliveryClientConfig {
+            url: app.config().event_delivery_url.clone(),
+            identity: crate::transport::gateway_identity::GatewayIdentity::from_config(
                 app.config(),
-                app.managed_kernel_registration().as_ref(),
-            )?;
-        let managed_activity_reporter =
-            crate::runtime::managed_kernel_activity::ManagedKernelActivityReporter::from_runtime(
-                app.config(),
-                app.managed_kernel_registration().as_ref(),
-            )?;
-        let legacy_workflow_history = app.legacy_workflow_history_store();
-        let history_migration_store = app.durable_state_store();
-        let history_migration_owner = app.config().daemon_id.clone();
-        let reap_remote_execution_leases =
-            app.config().kernel_runtime_role == crate::config::KernelRuntimeRole::RemoteLeaseWorker;
-        #[cfg(unix)]
-        adopt_handed_over_clients(&app);
-        #[cfg(unix)]
-        {
-            let mailbox = app.providers.read().run_actor_mailbox();
-            crate::hot_reload::watch_busy_turns(move || mailbox.busy_runs());
+            ),
+            environment_id: app.config().event_delivery_environment_id.clone(),
+            generator_management_targets: app.config().event_generator_management_targets.clone(),
+            config_projection,
         }
-        #[cfg(unix)]
-        let hot_reload = crate::hot_reload::requested(
-            app.room_terminals(),
-            app.config()
-                .private_runtime_state_root()
-                .join("handover.json"),
-        );
-        let app = Arc::new(tokio::sync::Mutex::new(app));
-        let router = std::sync::Arc::new(
-            crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
-                Arc::clone(&app),
-                crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
-            ),
-        );
-        started(&router);
-        let runtime_state = router.runtime_state();
-        #[cfg(unix)]
-        runtime_state.start_work_held_for_reload_on_reopen();
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let managed_activity_task = managed_activity_reporter
-            .map(|reporter| tokio::spawn(reporter.run(runtime_state.clone(), shutdown_rx.clone())));
-        let history_migration_task = (!legacy_workflow_history.is_empty()).then(|| {
-            tokio::spawn(run_legacy_workflow_history_migration(
-                history_migration_store,
-                history_migration_owner,
-                legacy_workflow_history,
-                shutdown_rx.clone(),
-            ))
-        });
-        let remote_execution_lease_reaper_task = reap_remote_execution_leases.then(|| {
-            tokio::spawn(run_remote_execution_lease_reaper(
-                Arc::clone(&app),
-                shutdown_rx.clone(),
-            ))
-        });
-        let relay_state = {
-            let app = app.lock().await;
-            app.relay_client_state()
-        };
-        let relay_task = tokio::spawn(
-            crate::transport::relay_client::run_daemon_relay_connector_with_router(
-                Arc::clone(&router),
-                relay_state.clone(),
-                shutdown_rx.clone(),
-            ),
-        );
-        let empty_context_completion_task = empty_context_completion.map(|completion| {
-            tokio::spawn(completion.run(
-                crate::transport::relay_client::relay_peer_port_for_state(relay_state.clone()),
-                shutdown_rx.clone(),
-            ))
-        });
-        let startup_probe_task = startup_probe.map(|(config, registration)| {
-            tokio::spawn(crate::managed_context::startup_health::verify_and_report(
-                config,
-                registration,
-                relay_state.clone(),
-                shutdown_rx.clone(),
-            ))
-        });
-        let event_delivery_config = {
-            let app = app.lock().await;
-            let config_projection = app.config_projection_store();
-            crate::transport::event_delivery_client::EventDeliveryClientConfig {
-                url: app.config().event_delivery_url.clone(),
-                identity: crate::transport::gateway_identity::GatewayIdentity::from_config(
-                    app.config(),
-                ),
-                environment_id: app.config().event_delivery_environment_id.clone(),
-                generator_management_targets: app
-                    .config()
-                    .event_generator_management_targets
-                    .clone(),
-                config_projection,
-            }
-        };
-        let event_delivery_task = tokio::spawn(
-            crate::transport::event_delivery_client::run_event_delivery_connector(
-                runtime_state.clone(),
-                event_delivery_config,
-                shutdown_rx.clone(),
-            ),
-        );
-        let external_provider_session_discovery_task = tokio::spawn(
+    };
+    let event_delivery_task = tokio::spawn(
+        crate::transport::event_delivery_client::run_event_delivery_connector(
+            runtime_state.clone(),
+            event_delivery_config,
+            shutdown_rx.clone(),
+        ),
+    );
+    let external_provider_session_discovery_task = tokio::spawn(
             crate::runtime::external_provider_session_control::run_external_provider_session_discovery_poller(
                 Arc::clone(&app),
                 runtime_state.clone(),
                 shutdown_rx.clone(),
             ),
         );
-        let provider_usage_refresh_task = tokio::spawn(
-            Arc::clone(runtime_state.provider_usage_refresher()).run(shutdown_rx.clone()),
-        );
-        let person_asset_sweeper_task = tokio::spawn(
-            runtime_state
-                .clone()
-                .run_person_asset_sweeper(shutdown_rx.clone()),
-        );
-        let address_book_task = tokio::spawn(
-            runtime_state
-                .clone()
-                .run_address_book_exchange(shutdown_rx.clone()),
-        );
-        let contact_sync_task =
-            tokio::spawn(runtime_state.clone().run_contact_sync(shutdown_rx.clone()));
-        let provider_discovery_router = Arc::clone(&router);
-        let provider_discovery_shutdown = shutdown_rx.clone();
-        let provider_discovery_task = tokio::spawn(async move {
-            provider_discovery_router
-                .run_provider_discovery(provider_discovery_shutdown)
-                .await;
-        });
-        let provider_update_router = Arc::clone(&router);
-        let provider_update_shutdown = shutdown_rx.clone();
-        let provider_update_task = tokio::spawn(async move {
-            provider_update_router
-                .run_provider_update_checks(provider_update_shutdown)
-                .await;
-        });
-        let ready_event_connection_refresh_router = Arc::clone(&router);
-        let ready_refresh_shutdown = shutdown_rx.clone();
-        let ready_event_connection_refresh_task = tokio::spawn(async move {
-            ready_event_connection_refresh_router
-                .run_ready_event_connection_refresher(ready_refresh_shutdown)
-                .await;
-        });
-        let event_connection_reconciliation_router = Arc::clone(&router);
-        let event_connection_reconciliation_task = tokio::spawn(async move {
-            event_connection_reconciliation_router
-                .run_event_connection_authorization_reconciler(shutdown_rx.clone())
-                .await;
-        });
-        // Attached external provider transcript observation intentionally does not run.
-        // Discovery may list/import external sessions, but provider transcript history
-        // must not mutate kernel-owned active prompt state.
+    let provider_usage_refresh_task =
+        tokio::spawn(Arc::clone(runtime_state.provider_usage_refresher()).run(shutdown_rx.clone()));
+    let person_asset_sweeper_task = tokio::spawn(
+        runtime_state
+            .clone()
+            .run_person_asset_sweeper(shutdown_rx.clone()),
+    );
+    let address_book_task = tokio::spawn(
+        runtime_state
+            .clone()
+            .run_address_book_exchange(shutdown_rx.clone()),
+    );
+    let contact_sync_task =
+        tokio::spawn(runtime_state.clone().run_contact_sync(shutdown_rx.clone()));
+    let provider_discovery_router = Arc::clone(&router);
+    let provider_discovery_shutdown = shutdown_rx.clone();
+    let provider_discovery_task = tokio::spawn(async move {
+        provider_discovery_router
+            .run_provider_discovery(provider_discovery_shutdown)
+            .await;
+    });
+    let provider_update_router = Arc::clone(&router);
+    let provider_update_shutdown = shutdown_rx.clone();
+    let provider_update_task = tokio::spawn(async move {
+        provider_update_router
+            .run_provider_update_checks(provider_update_shutdown)
+            .await;
+    });
+    let ready_event_connection_refresh_router = Arc::clone(&router);
+    let ready_refresh_shutdown = shutdown_rx.clone();
+    let ready_event_connection_refresh_task = tokio::spawn(async move {
+        ready_event_connection_refresh_router
+            .run_ready_event_connection_refresher(ready_refresh_shutdown)
+            .await;
+    });
+    let event_connection_reconciliation_router = Arc::clone(&router);
+    let event_connection_reconciliation_task = tokio::spawn(async move {
+        event_connection_reconciliation_router
+            .run_event_connection_authorization_reconciler(shutdown_rx.clone())
+            .await;
+    });
+    // Attached external provider transcript observation intentionally does not run.
+    // Discovery may list/import external sessions, but provider transcript history
+    // must not mutate kernel-owned active prompt state.
 
-        let shutdown = async {
-            // A hot reload stops like a planned restart, except that running
-            // terminals are handed over; main then replaces the program.
-            #[cfg(unix)]
-            match stop {
-                Some(stop) => {
-                    tokio::select! {
-                        () = stop => {}
-                        () = hot_reload => {}
-                    }
-                    if crate::hot_reload::handing_over() {
-                        crate::shutdown::begin_hot_reload();
-                    }
+    let shutdown = async {
+        // A hot reload stops like a planned restart, except that running
+        // terminals are handed over; main then replaces the program.
+        #[cfg(unix)]
+        match stop {
+            Some(stop) => {
+                tokio::select! {
+                    () = stop => {}
+                    () = hot_reload => {}
                 }
-                None => {
-                    let stop_signals = stop_signals.unwrap_or_else(StopSignals::register);
-                    stop_or_hand_over(stop_signals, hot_reload).await;
+                if crate::hot_reload::handing_over() {
+                    crate::shutdown::begin_hot_reload();
                 }
-            }
-            #[cfg(not(unix))]
-            match stop {
-                Some(stop) => stop.await,
-                None => wait_for_shutdown_signal().await,
-            }
-            crate::shutdown::begin();
-            runtime_state.mark_shutting_down();
-            runtime_state.begin_shutdown().await;
-            let _ = shutdown_tx.send(true);
-        };
-        let result = match boot_listener {
-            Some(boot_listener) => {
-                crate::runtime_transport::run_kernel_websocket_server_with_router_on_boot_listener(
-                    router,
-                    boot_listener,
-                    unix_listener,
-                    shutdown,
-                )
-                .await
             }
             None => {
-                drop(unix_listener);
-                crate::runtime_transport::run_kernel_websocket_server_with_router(router, shutdown)
-                    .await
+                let stop_signals = stop_signals.unwrap_or_else(StopSignals::register);
+                stop_or_hand_over(stop_signals, hot_reload).await;
             }
-        };
-
+        }
+        #[cfg(not(unix))]
+        match stop {
+            Some(stop) => stop.await,
+            None => wait_for_shutdown_signal().await,
+        }
+        crate::shutdown::begin();
+        runtime_state.mark_shutting_down();
+        runtime_state.begin_shutdown().await;
         let _ = shutdown_tx.send(true);
-        crate::shutdown::stage("relay connector");
-        let _ = relay_task.await;
-        crate::shutdown::stage("managed context completion");
-        if let Some(task) = empty_context_completion_task {
-            let _ = task.await;
+    };
+    let result = match boot_listener {
+        Some(boot_listener) => {
+            crate::runtime_transport::run_kernel_websocket_server_with_router_on_boot_listener(
+                router,
+                boot_listener,
+                unix_listener,
+                shutdown,
+            )
+            .await
         }
-        if let Some(task) = startup_probe_task {
-            let _ = task.await;
+        None => {
+            drop(unix_listener);
+            crate::runtime_transport::run_kernel_websocket_server_with_router(router, shutdown)
+                .await
         }
-        crate::shutdown::stage("event delivery");
-        let _ = event_delivery_task.await;
-        crate::shutdown::stage("external provider discovery");
-        let _ = external_provider_session_discovery_task.await;
-        crate::shutdown::stage("provider usage refresh");
-        let _ = provider_usage_refresh_task.await;
-        crate::shutdown::stage("person asset sweep");
-        let _ = person_asset_sweeper_task.await;
-        let _ = address_book_task.await;
-        let _ = contact_sync_task.await;
-        crate::shutdown::stage("provider account discovery");
-        let _ = provider_discovery_task.await;
-        crate::shutdown::stage("provider update checks");
-        let _ = provider_update_task.await;
-        crate::shutdown::stage("event connection reconciliation");
-        let _ = event_connection_reconciliation_task.await;
-        crate::shutdown::stage("event connection refresh");
-        let _ = ready_event_connection_refresh_task.await;
-        crate::shutdown::stage("managed activity reporting");
-        if let Some(task) = managed_activity_task {
-            match task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => crate::logging::error_with_fields(
-                    "managed_kernel.activity",
-                    "managed kernel activity reporter stopped",
-                    serde_json::json!({ "error": error.to_string() }),
-                ),
-                Err(error) => crate::logging::error_with_fields(
-                    "managed_kernel.activity",
-                    "managed kernel activity reporter task failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                ),
-            }
+    };
+
+    let _ = shutdown_tx.send(true);
+    crate::shutdown::stage("relay connector");
+    let _ = relay_task.await;
+    crate::shutdown::stage("managed context completion");
+    if let Some(task) = empty_context_completion_task {
+        let _ = task.await;
+    }
+    if let Some(task) = startup_probe_task {
+        let _ = task.await;
+    }
+    crate::shutdown::stage("event delivery");
+    let _ = event_delivery_task.await;
+    crate::shutdown::stage("external provider discovery");
+    let _ = external_provider_session_discovery_task.await;
+    crate::shutdown::stage("provider usage refresh");
+    let _ = provider_usage_refresh_task.await;
+    crate::shutdown::stage("person asset sweep");
+    let _ = person_asset_sweeper_task.await;
+    let _ = address_book_task.await;
+    let _ = contact_sync_task.await;
+    crate::shutdown::stage("provider account discovery");
+    let _ = provider_discovery_task.await;
+    crate::shutdown::stage("provider update checks");
+    let _ = provider_update_task.await;
+    crate::shutdown::stage("event connection reconciliation");
+    let _ = event_connection_reconciliation_task.await;
+    crate::shutdown::stage("event connection refresh");
+    let _ = ready_event_connection_refresh_task.await;
+    crate::shutdown::stage("managed activity reporting");
+    if let Some(task) = managed_activity_task {
+        match task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => crate::logging::error_with_fields(
+                "managed_kernel.activity",
+                "managed kernel activity reporter stopped",
+                serde_json::json!({ "error": error.to_string() }),
+            ),
+            Err(error) => crate::logging::error_with_fields(
+                "managed_kernel.activity",
+                "managed kernel activity reporter task failed",
+                serde_json::json!({ "error": error.to_string() }),
+            ),
         }
-        crate::shutdown::stage("history migration");
-        if let Some(task) = history_migration_task {
-            let _ = task.await;
-        }
-        crate::shutdown::stage("remote execution lease reaper");
-        if let Some(task) = remote_execution_lease_reaper_task {
-            let _ = task.await;
-        }
-        #[cfg(unix)]
-        crate::hot_reload::keep_until_exec(Box::new(app));
-        result
+    }
+    crate::shutdown::stage("history migration");
+    if let Some(task) = history_migration_task {
+        let _ = task.await;
+    }
+    crate::shutdown::stage("remote execution lease reaper");
+    if let Some(task) = remote_execution_lease_reaper_task {
+        let _ = task.await;
+    }
+    #[cfg(unix)]
+    crate::hot_reload::keep_until_exec(Box::new(app));
+    result
 }
 
 async fn run_remote_execution_lease_reaper(

@@ -442,10 +442,7 @@ impl AgentService {
         }
     }
 
-    pub fn remove_workflow_runtime_agent(
-        &mut self,
-        agent_id: &str,
-    ) -> Option<AgentInstance> {
+    pub fn remove_workflow_runtime_agent(&mut self, agent_id: &str) -> Option<AgentInstance> {
         let agent = self.store.get(agent_id)?;
         if agent.visible_in_freeform() || agent.is_processing() {
             return None;

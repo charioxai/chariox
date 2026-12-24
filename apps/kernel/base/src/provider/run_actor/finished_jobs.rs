@@ -23,9 +23,7 @@ pub enum ProviderPromptSubmitReceipt {
 }
 
 impl ProviderPromptSubmitReceipt {
-    pub fn from_result(
-        result: &Result<ProviderPromptSubmitAcknowledgement, DaemonError>,
-    ) -> Self {
+    pub fn from_result(result: &Result<ProviderPromptSubmitAcknowledgement, DaemonError>) -> Self {
         match result {
             Ok(_) => Self::Accepted,
             Err(DaemonError::ProviderPromptSteerRejected { source }) => match **source {

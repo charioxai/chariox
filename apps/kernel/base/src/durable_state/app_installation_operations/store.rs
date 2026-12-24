@@ -99,11 +99,7 @@ pub fn initialize(connection: &Connection) -> rusqlite::Result<()> {
 }
 
 /// The highest attempt among an owner's requests named `<prefix><attempt>`.
-pub fn latest_attempt(
-    connection: &Connection,
-    owner: &str,
-    prefix: &str,
-) -> Result<Option<u32>> {
+pub fn latest_attempt(connection: &Connection, owner: &str, prefix: &str) -> Result<Option<u32>> {
     identity(owner)?;
     identity(prefix)?;
     let latest: Option<i64> = sql(connection.query_row(

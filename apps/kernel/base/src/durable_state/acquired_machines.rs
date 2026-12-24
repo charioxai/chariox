@@ -318,10 +318,7 @@ impl DurableKernelStateStore {
     }
 
     /// Applies `write` when the row is in the state it expects; false when it is not.
-    pub fn write_acquired_machine(
-        &self,
-        write: AcquiredMachineWrite,
-    ) -> Result<bool, DaemonError> {
+    pub fn write_acquired_machine(&self, write: AcquiredMachineWrite) -> Result<bool, DaemonError> {
         self.writer
             .execute(DurableWriteOperation::AcquiredMachine(write))
             .map(|changed| changed > 0)
@@ -348,10 +345,7 @@ fn resolve(
     }
 }
 
-pub fn apply(
-    transaction: &Transaction<'_>,
-    write: &AcquiredMachineWrite,
-) -> rusqlite::Result<u64> {
+pub fn apply(transaction: &Transaction<'_>, write: &AcquiredMachineWrite) -> rusqlite::Result<u64> {
     let changed = match write {
         AcquiredMachineWrite::Attempt(attempt) => return register(transaction, attempt),
         AcquiredMachineWrite::Accept {

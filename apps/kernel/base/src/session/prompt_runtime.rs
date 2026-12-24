@@ -27,10 +27,7 @@ impl Default for PromptRuntimeState {
 }
 
 impl PromptRuntimeState {
-    pub fn durable_private_states(
-        &self,
-        session_id: &str,
-    ) -> Vec<DurablePromptPrivateState> {
+    pub fn durable_private_states(&self, session_id: &str) -> Vec<DurablePromptPrivateState> {
         self.prompt_states
             .values()
             .flat_map(|state| {
@@ -43,10 +40,7 @@ impl PromptRuntimeState {
             .collect()
     }
 
-    pub fn restore_durable_private_states(
-        &mut self,
-        states: &[DurablePromptPrivateState],
-    ) {
+    pub fn restore_durable_private_states(&mut self, states: &[DurablePromptPrivateState]) {
         let states = states
             .iter()
             .map(|state| (state.prompt_id.as_str(), state))
@@ -78,19 +72,13 @@ impl PromptRuntimeState {
         &self.queued_prompts
     }
 
-    pub fn active_prompt_for_agent(
-        &self,
-        agent_id: &str,
-    ) -> Option<&PromptQueueItem> {
+    pub fn active_prompt_for_agent(&self, agent_id: &str) -> Option<&PromptQueueItem> {
         self.prompt_states
             .get(agent_id)
             .and_then(AgentPromptState::active_prompt)
     }
 
-    pub fn queued_prompts_for_agent(
-        &self,
-        agent_id: &str,
-    ) -> Option<&VecDeque<PromptQueueItem>> {
+    pub fn queued_prompts_for_agent(&self, agent_id: &str) -> Option<&VecDeque<PromptQueueItem>> {
         self.prompt_states
             .get(agent_id)
             .map(AgentPromptState::queued_prompts)
@@ -261,10 +249,7 @@ impl PromptRuntimeState {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn peek_next_queued_prompt(
-        &self,
-        agent_id: &str,
-    ) -> Option<PromptQueueItem> {
+    pub fn peek_next_queued_prompt(&self, agent_id: &str) -> Option<PromptQueueItem> {
         self.prompt_states
             .get(agent_id)
             .and_then(|state| state.queued_prompts.front().cloned())
@@ -355,10 +340,7 @@ impl PromptRuntimeState {
         interrupted
     }
 
-    pub fn refresh_after_focus_change(
-        &mut self,
-        focused_agent_id: Option<&str>,
-    ) {
+    pub fn refresh_after_focus_change(&mut self, focused_agent_id: Option<&str>) {
         self.refresh_prompt_projection(focused_agent_id);
     }
 

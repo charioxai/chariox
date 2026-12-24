@@ -13,9 +13,7 @@ pub use worker_context::{
     slice_worker_id_for_config,
 };
 
-pub use worker_identity::{
-    machine_scoped_slice_worker_ref, require_hosted_slice_worker_ref,
-};
+pub use worker_identity::{machine_scoped_slice_worker_ref, require_hosted_slice_worker_ref};
 
 #[cfg(unix)]
 pub use local_docker::hand_over_managed_docker_broker;

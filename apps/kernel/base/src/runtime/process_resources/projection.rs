@@ -28,21 +28,14 @@ pub struct SessionProcess {
 impl SessionProcess {
     /// Whether this process belongs to a freeform (non-archived) Room agent or sub-agent in
     /// `session` that `viewer` may see in the tree.
-    pub fn visible_to_user(
-        &self,
-        session: &crate::session::RuntimeSession,
-        viewer: &str,
-    ) -> bool {
+    pub fn visible_to_user(&self, session: &crate::session::RuntimeSession, viewer: &str) -> bool {
         matches!(&self.owner, SessionProcessOwner::Agent(agent_id)
             if session.can_view_agent_work(viewer, agent_id))
     }
 
     /// Whether this process belongs to an unarchived freeform Room agent or sub-agent in
     /// `session` (before per-viewer redaction).
-    pub fn belongs_to_session_agent(
-        &self,
-        session: &crate::session::RuntimeSession,
-    ) -> bool {
+    pub fn belongs_to_session_agent(&self, session: &crate::session::RuntimeSession) -> bool {
         matches!(&self.owner, SessionProcessOwner::Agent(agent_id)
         if session.agents().iter().any(|agent| {
             agent.id() == agent_id && agent.visible_in_freeform()
@@ -343,9 +336,7 @@ pub fn released_keys_for_session(session_id: &str) -> Vec<(SessionProcessOwner, 
 }
 
 /// Processes an ended workload left running (`setsid nohup job &`).
-pub fn released_keys(
-    select: impl Fn(&Listing) -> bool,
-) -> Vec<(SessionProcessOwner, String)> {
+pub fn released_keys(select: impl Fn(&Listing) -> bool) -> Vec<(SessionProcessOwner, String)> {
     listed_keys(select, true)
 }
 

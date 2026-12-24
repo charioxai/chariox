@@ -319,11 +319,7 @@ pub struct Bluetooth<'a> {
 }
 
 impl<'a> Bluetooth<'a> {
-    pub fn new(
-        bus: &'a Connection,
-        scan: &'a Scan,
-        environment: &'a DeviceEnvironment,
-    ) -> Self {
+    pub fn new(bus: &'a Connection, scan: &'a Scan, environment: &'a DeviceEnvironment) -> Self {
         Self {
             bus,
             scan,

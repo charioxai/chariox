@@ -45,10 +45,7 @@ fn parent_chain<'a>(
 }
 
 /// The agents below `agent_id`, at any depth, in their original order.
-pub fn descendants<'a>(
-    agent_id: &str,
-    agents: &'a [AgentInstance],
-) -> Vec<&'a AgentInstance> {
+pub fn descendants<'a>(agent_id: &str, agents: &'a [AgentInstance]) -> Vec<&'a AgentInstance> {
     let mut children = HashMap::<&str, Vec<&str>>::new();
     for agent in agents {
         if let Some(parent) = agent.parent_agent_id() {

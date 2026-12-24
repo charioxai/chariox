@@ -9,10 +9,7 @@ use crate::durable_state::{
 };
 use crate::error::DaemonError;
 use crate::history::OperationalHistoryStore;
-use crate::local::{
-    PersonInboxPriority, SetUsageAlertRequest, UsageAlertTarget,
-    UsageAlertUnit,
-};
+use crate::local::{PersonInboxPriority, SetUsageAlertRequest, UsageAlertTarget, UsageAlertUnit};
 use crate::provider::ProviderProcessServiceStore;
 use crate::runtime::projection::ProviderRunProjectionStore;
 use crate::session::{unix_epoch_ms, SessionStateStore};

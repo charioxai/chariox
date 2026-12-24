@@ -90,10 +90,7 @@ pub fn quote_and_comment(attachment: &PromptAttachment) -> Option<(String, Strin
 /// Rejects malformed or oversized notes at admission, so the user sees the error instead of
 /// losing context, and returns the prompt to admit: a notes-only message gets a fixed request
 /// line, anything else is unchanged.
-pub fn admit(
-    prompt: String,
-    attachments: &[PromptAttachment],
-) -> Result<String, DaemonError> {
+pub fn admit(prompt: String, attachments: &[PromptAttachment]) -> Result<String, DaemonError> {
     let refuse = |message: String| DaemonError::LocalTransport {
         operation: "validate prompt note",
         message,

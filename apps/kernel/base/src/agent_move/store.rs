@@ -429,11 +429,7 @@ impl AgentMoveStore {
     /// Looks up the Move target for a Return-to-local source preflight/capture, allowing a
     /// validated committed backing whose execution lease expired (`ready && active && lease_expired`)
     /// so retained native checkpoints stay reachable for Return without re-enabling execution admission.
-    pub fn target_for_return_source(
-        &self,
-        session: &str,
-        agent: &str,
-    ) -> Option<MoveTarget> {
+    pub fn target_for_return_source(&self, session: &str, agent: &str) -> Option<MoveTarget> {
         self.lock()
             .targets
             .values()

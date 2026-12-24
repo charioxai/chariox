@@ -48,9 +48,9 @@ pub mod device {
 }
 
 // Device service v1: the device packs a machine declares and the socket clients that reach them.
-pub use chariox_kernel_device::device_interface;
 #[cfg(not(test))]
 pub use chariox_kernel_base::dictation;
+pub use chariox_kernel_device::device_interface;
 #[cfg(test)]
 pub mod dictation {
     pub use chariox_kernel_base::dictation::*;
@@ -181,7 +181,6 @@ pub use chariox_kernel_base::terminal;
 pub mod transport;
 pub use chariox_kernel_base::usage_accounting;
 pub use chariox_kernel_base::vault_entry_copy;
-pub use chariox_kernel_device::voice;
 pub use chariox_kernel_base::voice_capabilities;
 pub(crate) use chariox_kernel_base::watcher;
 pub use chariox_kernel_base::web_bot_auth;
@@ -191,6 +190,7 @@ pub(crate) use chariox_kernel_base::workflow_publication_apps;
 pub(crate) use chariox_kernel_base::workflow_publication_requirements;
 pub(crate) use chariox_kernel_base::workspace_live_sync_ignore;
 pub(crate) use chariox_kernel_base::workspace_live_sync_journal;
+pub use chariox_kernel_device::voice;
 
 pub use app::{DaemonApp, DaemonAppLifecycleExt};
 pub use config::DaemonConfig;

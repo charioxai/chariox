@@ -87,10 +87,7 @@ pub fn record_prompt_state_in(
 }
 /// A fast provider may finish between durable queue admission and receipt association.
 /// Use committed prompt history so that race cannot strand a queued receipt.
-pub fn reconcile_prompt_in(
-    tx: &Transaction<'_>,
-    receipt: &str,
-) -> rusqlite::Result<()> {
+pub fn reconcile_prompt_in(tx: &Transaction<'_>, receipt: &str) -> rusqlite::Result<()> {
     let (session, agent, prompt): (String,String,String) = tx.query_row(
         "SELECT queued_session_id,queued_agent_id,queued_prompt_id FROM app_outbox WHERE receipt_id=?1 AND state='queued'",
         [receipt], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),

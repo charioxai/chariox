@@ -123,10 +123,7 @@ impl DurableKernelStateStore {
         reply
     }
 
-    pub fn pending_app_host_actions(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<HostOffer>, &'static str> {
+    pub fn pending_app_host_actions(&self, limit: usize) -> Result<Vec<HostOffer>, &'static str> {
         let connection = self
             .lock_connection("durable_state.app_host_actions_pending")
             .map_err(|_| "STORAGE_UNAVAILABLE")?;

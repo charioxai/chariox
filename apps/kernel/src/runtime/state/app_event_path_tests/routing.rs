@@ -3,9 +3,9 @@
 //! generator through `connections`; the seam's own declaration is passed as the
 //! scope the broker builds from the signed manifest). The generator, event
 //! delivery service and kernel are the real ones of the other event-path drills.
+use super::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::*;
 use crate::runtime::state::{Acting, RouteSpec, RoutingError, RoutingScope};
 use chariox_app_package::EventRouting;
 

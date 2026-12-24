@@ -7,8 +7,7 @@ use std::time::Duration;
 use super::{ExecOutput, LaunchIntent};
 use crate::error::DaemonError;
 
-pub type PlacementFuture<'a, T> =
-    Pin<Box<dyn Future<Output = Result<T, DaemonError>> + Send + 'a>>;
+pub type PlacementFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DaemonError>> + Send + 'a>>;
 
 /// The binary exec operations of one other kernel, reached with the holding
 /// agent's own gateway grant. Implementations forward the existing exec

@@ -1,7 +1,7 @@
 //! MP-08 / MP-10 / MP-11: exercise the actual off-lock profile sender budget.
+use super::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_profile_account_sync_waits_off_lock_past_the_ordinary_deadline() {

@@ -1,10 +1,10 @@
 use super::*;
-use std::sync::Arc;
-use std::collections::BTreeMap;
-use std::sync::Mutex;
 use crate::provider::{
     AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
 };
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 #[test]
 fn abort_actor_preserves_a_tool_result_already_queued_by_the_real_reader() {
@@ -642,9 +642,8 @@ fn an_agent_deleted_while_a_reload_is_prepared_ends_its_claude_turn() {
         .expect("test tokio runtime should build");
     rt.block_on(async {
         let worktree = crate::test_support::TestWorktree::new("claude-delete-during-reload");
-        let mut app =
-            crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
-                .expect("daemon should boot");
+        let mut app = crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+            .expect("daemon should boot");
         let (session, agent) = crate::app::KernelSessionService::new(&mut app)
             .create_session(worktree.session_request())
             .expect("session should be created");

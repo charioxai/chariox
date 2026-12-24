@@ -2,10 +2,7 @@
 use super::*;
 use crate::local::{EventRefs, EventSessionState, OutsideEventValue};
 impl AgentService {
-    pub fn bind_outside_events(
-        &mut self,
-        store: crate::durable_state::DurableKernelStateStore,
-    ) {
+    pub fn bind_outside_events(&mut self, store: crate::durable_state::DurableKernelStateStore) {
         self.outside_events = Some(store);
     }
     pub fn publish_outside_membership(

@@ -283,9 +283,7 @@ pub fn failure_with_message(
 /// Why the Vault gave no stored login: a locked Vault is the owner's to unlock.
 /// Anything else (a missing record, an unreadable file) is a different problem
 /// and must not be reported as a lock.
-pub fn credential_read_failure(
-    error: &crate::error::DaemonError,
-) -> crate::error::DaemonError {
+pub fn credential_read_failure(error: &crate::error::DaemonError) -> crate::error::DaemonError {
     if crate::secret::is_chariox_vault_locked_error(error) {
         failure("provider_account_copy_vault_locked")
     } else {

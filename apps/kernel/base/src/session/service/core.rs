@@ -1995,10 +1995,7 @@ pub fn project_name_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
-pub fn unique_project_name_from_keys(
-    desired_name: &str,
-    occupied: &BTreeSet<String>,
-) -> String {
+pub fn unique_project_name_from_keys(desired_name: &str, occupied: &BTreeSet<String>) -> String {
     let base = truncate_project_name(desired_name.trim(), MAX_PROJECT_NAME_CHARS);
     let base = if base.is_empty() {
         "Project".to_string()

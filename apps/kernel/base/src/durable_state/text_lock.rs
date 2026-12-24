@@ -70,11 +70,7 @@ pub struct Opener {
 }
 
 impl Opener {
-    pub fn open(
-        &mut self,
-        sealed: &SealedText,
-        about: &str,
-    ) -> Result<String, CallTextLock> {
+    pub fn open(&mut self, sealed: &SealedText, about: &str) -> Result<String, CallTextLock> {
         let Some(keys) = &self.keys else {
             return Err(CallTextLock::Vault);
         };
@@ -227,11 +223,7 @@ impl SealedCall {
 }
 
 /// The body of a call's notice as the Inbox keeps it.
-pub fn seal_notice(
-    public_key: &str,
-    card_id: &str,
-    body: &str,
-) -> Result<String, DaemonError> {
+pub fn seal_notice(public_key: &str, card_id: &str, body: &str) -> Result<String, DaemonError> {
     encode(&SealedText::seal(
         public_key,
         &format!("notice:{card_id}"),

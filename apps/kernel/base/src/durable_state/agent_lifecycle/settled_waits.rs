@@ -3,10 +3,7 @@ use super::*;
 
 /// Whether `task` waits on nothing more: every source it waited on ended and every outcome was
 /// handled.
-pub fn is_settled(
-    tx: &Transaction<'_>,
-    task: &AgentTaskExecution,
-) -> Result<bool, DaemonError> {
+pub fn is_settled(tx: &Transaction<'_>, task: &AgentTaskExecution) -> Result<bool, DaemonError> {
     if task.state != ExecutionState::Waiting
         || task.goal.is_some()
         || task.pending_prompt_id.is_some()

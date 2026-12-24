@@ -1509,7 +1509,9 @@ impl KernelRuntimeState {
                         existing
                             .as_any()
                             .downcast_ref::<PrivateAssessmentDispatch>()
-                            .expect("app private assessment dispatch must be PrivateAssessmentDispatch")
+                            .expect(
+                                "app private assessment dispatch must be PrivateAssessmentDispatch",
+                            )
                             .clone()
                     } else {
                         let created = PrivateAssessmentDispatch::new(

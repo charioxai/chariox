@@ -1119,10 +1119,7 @@ impl Ledger {
 
     /// The commands of `current` marked as filling the disk; each is reported
     /// once.
-    pub fn take_fillers(
-        &mut self,
-        current: &Arc<Mutex<Observation>>,
-    ) -> Vec<(u32, Filling)> {
+    pub fn take_fillers(&mut self, current: &Arc<Mutex<Observation>>) -> Vec<(u32, Filling)> {
         let mut observation = current.lock().unwrap_or_else(|e| e.into_inner());
         observation
             .admission
@@ -1439,11 +1436,7 @@ pub fn command_text(observation: &Observation, pid: u32) -> String {
 }
 
 /// Pauses the command for exhaustion; whether there was one to pause.
-pub fn exhaustion_pause(
-    member: &Arc<Mutex<Observation>>,
-    pid: u32,
-    note: ExhaustionNote,
-) -> bool {
+pub fn exhaustion_pause(member: &Arc<Mutex<Observation>>, pid: u32, note: ExhaustionNote) -> bool {
     let mut observation = member.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = observation.admission.get_mut(&pid) else {
         return false;

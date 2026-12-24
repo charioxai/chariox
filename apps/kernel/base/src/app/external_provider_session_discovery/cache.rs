@@ -10,10 +10,7 @@ pub fn provider_transcript_discovery_path_index(
     PROVIDER_TRANSCRIPT_DISCOVERY_PATH_INDEX.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-pub fn provider_transcript_path_index_key(
-    provider: &str,
-    provider_session_id: &str,
-) -> String {
+pub fn provider_transcript_path_index_key(provider: &str, provider_session_id: &str) -> String {
     format!("{provider}:{provider_session_id}")
 }
 
@@ -39,11 +36,7 @@ pub fn cached_provider_transcript_path_in_root(
     path.starts_with(root).then_some(path)
 }
 
-pub fn remember_provider_transcript_path(
-    provider: &str,
-    provider_session_id: &str,
-    path: &Path,
-) {
+pub fn remember_provider_transcript_path(provider: &str, provider_session_id: &str, path: &Path) {
     let Some(fingerprint) = provider_transcript_file_fingerprint(path) else {
         return;
     };

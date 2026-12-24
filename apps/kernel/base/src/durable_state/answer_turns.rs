@@ -87,10 +87,7 @@ impl DurableKernelStateStore {
         Ok(())
     }
 
-    pub fn answer_turn(
-        &self,
-        task_id: &str,
-    ) -> Result<Option<AnswerTurnRecord>, DaemonError> {
+    pub fn answer_turn(&self, task_id: &str) -> Result<Option<AnswerTurnRecord>, DaemonError> {
         self.load_subject_events_by_kind(task_id, ANSWER_TURN_EVENT, 1)?
             .pop()
             .map(|event| {

@@ -67,9 +67,7 @@ pub type OpenCodeSignInIds = BTreeSet<(String, String)>;
 
 /// Every sign-in OpenCode holds for the account now, also several of one service. `None` when it
 /// could not be asked: that says nothing about what it holds.
-pub fn opencode_sign_in_ids(
-    environment: &BTreeMap<String, String>,
-) -> Option<OpenCodeSignInIds> {
+pub fn opencode_sign_in_ids(environment: &BTreeMap<String, String>) -> Option<OpenCodeSignInIds> {
     refresh_opencode_sign_ins(environment).ok()?;
     let contents = std::fs::read(data_home(environment).ok()?.join(SIGN_INS_FILE)).ok()?;
     let id = |entry: &Value, name: &str| entry[name].as_str().map(str::to_string);

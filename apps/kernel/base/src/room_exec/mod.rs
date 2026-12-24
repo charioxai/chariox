@@ -34,11 +34,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch, Notify};
 
+use crate::boundary_stores::ManagedKernelQuiescenceGate;
 use crate::error::DaemonError;
 use crate::room_terminal::managed_work::ManagedWork;
 use crate::runtime::kernel_access::process::ProcessIdentity;
 use crate::runtime::process_resources::{LaunchAdmission, LaunchWait};
-use crate::boundary_stores::ManagedKernelQuiescenceGate;
 #[cfg(unix)]
 pub use buffer::JobExecBuffer;
 pub use buffer::OUTPUT_LOSS_NOTICE;

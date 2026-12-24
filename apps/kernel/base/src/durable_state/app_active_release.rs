@@ -430,4 +430,3 @@ impl DurableKernelStateStore {
         Ok(metadata.capabilities.clone())
     }
 }
-

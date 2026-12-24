@@ -107,12 +107,7 @@ impl TransportHealthStore {
         relay_health.last_connected_url = Some(relay_url.to_string());
     }
 
-    pub fn record_relay_reconnect_attempt(
-        &self,
-        relay_url: &str,
-        reason: &str,
-        delay: Duration,
-    ) {
+    pub fn record_relay_reconnect_attempt(&self, relay_url: &str, reason: &str, delay: Duration) {
         self.state
             .relay_reconnect_attempts
             .fetch_add(1, Ordering::Relaxed);

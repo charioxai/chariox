@@ -4,9 +4,9 @@
 //! Real local relay, home and worker kernels with the supplementary managed-dev-stub provider;
 //! the worker's program is replaced in process: its kernel stops under a prepared hot reload and
 //! the next kernel starts from the handover it left.
+use super::support::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::support::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 

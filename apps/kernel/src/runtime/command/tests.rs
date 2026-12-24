@@ -110,8 +110,7 @@ fn a_steer_receipt_ignores_only_the_reconnected_attachment() {
         first.durable_request_fingerprint(),
         retry.durable_request_fingerprint()
     );
-    let changed =
-        KernelCommand::from_local_request("id", None, None, &request("after", "changed"));
+    let changed = KernelCommand::from_local_request("id", None, None, &request("after", "changed"));
     assert_ne!(
         first.durable_request_fingerprint(),
         changed.durable_request_fingerprint()
@@ -385,12 +384,10 @@ fn redacts_typed_sim_pins() {
 #[test]
 fn redacts_typed_sim_puks_and_new_pins() {
     let request = LocalDaemonRequest::Device(crate::local::DeviceRequest {
-        command: crate::local::DeviceCommand::Mobile(
-            crate::local::MobileCommand::UnlockSimPuk {
-                puk: crate::local::SimPuk::new("87654321"),
-                new_pin: crate::local::SimPin::new("2468"),
-            },
-        ),
+        command: crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::UnlockSimPuk {
+            puk: crate::local::SimPuk::new("87654321"),
+            new_pin: crate::local::SimPin::new("2468"),
+        }),
     });
     let command = KernelCommand::from_local_request("sim-puk-1", None, None, &request);
 
@@ -499,20 +496,19 @@ fn redacts_contact_data() {
 
 #[test]
 fn redacts_contacts_in_the_debug_text_of_a_reply() {
-    let response: crate::local::LocalDaemonResponse =
-        serde_json::from_value(serde_json::json!({
-            "PersonContacts": {"contacts": {"kind": "contact", "contact": {"id": "one", "details": {
-                "name": "Ana García",
-                "phones": [{"number": "+34 612 345 678", "label": "mobile"}],
-                "emails": [{"address": "ana@example.org"}],
-                "note": "met at the harbour",
-                "organization": "Harbour Ltd",
-                "favorite": true,
-                "is_me": true,
-                "photo": "SECRETPHOTO"
-            }}}}
-        }))
-        .unwrap();
+    let response: crate::local::LocalDaemonResponse = serde_json::from_value(serde_json::json!({
+        "PersonContacts": {"contacts": {"kind": "contact", "contact": {"id": "one", "details": {
+            "name": "Ana García",
+            "phones": [{"number": "+34 612 345 678", "label": "mobile"}],
+            "emails": [{"address": "ana@example.org"}],
+            "note": "met at the harbour",
+            "organization": "Harbour Ltd",
+            "favorite": true,
+            "is_me": true,
+            "photo": "SECRETPHOTO"
+        }}}}
+    }))
+    .unwrap();
 
     let debug = format!("{response:?}");
 
@@ -528,41 +524,39 @@ fn redacts_contacts_in_the_debug_text_of_a_reply() {
         assert!(!debug.contains(word), "{word} in {debug}");
     }
 
-    let exported: crate::local::LocalDaemonResponse =
-        serde_json::from_value(serde_json::json!({
-            "PersonContacts": {"contacts": {
-                "kind": "exported",
-                "vcard_text": "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+1 555 0101\r\nEND:VCARD",
-                "count": 1
-            }}
-        }))
-        .unwrap();
+    let exported: crate::local::LocalDaemonResponse = serde_json::from_value(serde_json::json!({
+        "PersonContacts": {"contacts": {
+            "kind": "exported",
+            "vcard_text": "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+1 555 0101\r\nEND:VCARD",
+            "count": 1
+        }}
+    }))
+    .unwrap();
     let exported_debug = format!("{exported:?}");
     for word in ["Ana", "García", "555", "BEGIN:VCARD"] {
         assert!(!exported_debug.contains(word), "{word} in {exported_debug}");
     }
 
-    let preview: crate::local::LocalDaemonResponse =
-        serde_json::from_value(serde_json::json!({
-            "PersonContacts": {"contacts": {
-                "kind": "import_preview",
-                "total_in_file": 1,
-                "new_count": 0,
-                "merge_count": 1,
-                "unchanged_count": 0,
-                "skipped_count": 0,
-                "items": [{
-                    "action": "merge",
-                    "name": "Ana García",
-                    "existing_id": "pas-id-1",
-                    "existing_name": "Ana Existing",
-                    "phones": [{"number": "+1 555 0101"}],
-                    "emails": [{"address": "ana@example.org"}],
-                    "has_photo": true
-                }]
-            }}
-        }))
-        .unwrap();
+    let preview: crate::local::LocalDaemonResponse = serde_json::from_value(serde_json::json!({
+        "PersonContacts": {"contacts": {
+            "kind": "import_preview",
+            "total_in_file": 1,
+            "new_count": 0,
+            "merge_count": 1,
+            "unchanged_count": 0,
+            "skipped_count": 0,
+            "items": [{
+                "action": "merge",
+                "name": "Ana García",
+                "existing_id": "pas-id-1",
+                "existing_name": "Ana Existing",
+                "phones": [{"number": "+1 555 0101"}],
+                "emails": [{"address": "ana@example.org"}],
+                "has_photo": true
+            }]
+        }}
+    }))
+    .unwrap();
     let preview_debug = format!("{preview:?}");
     for word in ["Ana", "García", "555", "ana@example.org", "Existing"] {
         assert!(!preview_debug.contains(word), "{word} in {preview_debug}");
@@ -572,15 +566,14 @@ fn redacts_contacts_in_the_debug_text_of_a_reply() {
 #[test]
 fn redacts_credential_enrollment_interaction_secrets() {
     let callback = "https://localhost/callback?code=callback-secret";
-    let response_request =
-        LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
-            session_id: "session-1".to_string(),
-            interaction_id: "interaction-1".to_string(),
-            choice_id: "submit_callback".to_string(),
-            custom_reply: Some(callback.to_string()),
-            passkey: Some(crate::local::ApprovalPasskey::new("passkey-secret")),
-            passkey_remember_minutes: Some(5),
-        });
+    let response_request = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+        session_id: "session-1".to_string(),
+        interaction_id: "interaction-1".to_string(),
+        choice_id: "submit_callback".to_string(),
+        custom_reply: Some(callback.to_string()),
+        passkey: Some(crate::local::ApprovalPasskey::new("passkey-secret")),
+        passkey_remember_minutes: Some(5),
+    });
     let response_command =
         KernelCommand::from_local_request("credential-response", None, None, &response_request);
     let authorization_url = "https://claude.com/oauth/authorize?state=provider-secret";

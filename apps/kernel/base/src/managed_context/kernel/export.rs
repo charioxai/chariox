@@ -579,9 +579,7 @@ fn normalize_lexical_path(path: &Path) -> Option<PathBuf> {
     Some(normalized)
 }
 
-pub fn validate_python_requirements_lock(
-    files: &[KernelPackageFile],
-) -> Result<(), DaemonError> {
+pub fn validate_python_requirements_lock(files: &[KernelPackageFile]) -> Result<(), DaemonError> {
     let bytes = decoded_package_file(files, "requirements.lock")?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| kernel_context_error("Python requirements lock is not UTF-8"))?;

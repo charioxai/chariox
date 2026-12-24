@@ -1,7 +1,7 @@
 //! Regression for accepted work held through a native crash-loop quarantine.
+use super::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::*;
 use crate::{
     durable_state::{
         app_state::{fixture_inbox_installation, AppStateOperation},

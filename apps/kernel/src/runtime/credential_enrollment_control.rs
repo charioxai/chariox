@@ -29,8 +29,8 @@ const MAX_CALLBACK_CHARS: usize = 16 * 1_024;
 const CALLBACK_CHOICE_ID: &str = "submit_callback";
 const CANCEL_CHOICE_ID: &str = "cancel";
 
-use chariox_kernel_base::boundary_stores::{enrollment_error, CredentialEnrollmentBinding};
 pub(crate) use chariox_kernel_base::boundary_stores::CredentialEnrollmentControl;
+use chariox_kernel_base::boundary_stores::{enrollment_error, CredentialEnrollmentBinding};
 
 pub(crate) async fn execute_arm_credential_enrollment(
     control: &CredentialEnrollmentControl,

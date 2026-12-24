@@ -2,10 +2,7 @@
 use super::*;
 
 impl ProviderOutputClaudeNativeBridge<'_> {
-    pub fn refresh_session_start(
-        &mut self,
-        provider_run_id: &str,
-    ) -> Result<(), DaemonError> {
+    pub fn refresh_session_start(&mut self, provider_run_id: &str) -> Result<(), DaemonError> {
         let run = self.app.providers.get_run(provider_run_id)?;
         let Some(events) = run.pty_env().get("CHARIOX_CLAUDE_NATIVE_EVENTS") else {
             return Ok(());

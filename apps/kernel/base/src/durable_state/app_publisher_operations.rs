@@ -65,9 +65,7 @@ impl std::fmt::Debug for PublisherOperationRequest {
             .finish_non_exhaustive()
     }
 }
-pub fn initialize(
-    connection: &Connection,
-) -> std::result::Result<(), crate::error::DaemonError> {
+pub fn initialize(connection: &Connection) -> std::result::Result<(), crate::error::DaemonError> {
     store::initialize(connection).map_err(|_| crate::error::DaemonError::LocalTransport {
         operation: "durable_state.publisher_enrollment_operations",
         message: "Publisher enrollment operation schema could not be initialized".into(),

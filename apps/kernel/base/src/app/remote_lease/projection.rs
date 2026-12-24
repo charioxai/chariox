@@ -1174,11 +1174,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         Ok(true)
     }
 
-    pub fn successor_provider_run_id(
-        &self,
-        leased_agent: &LeasedAgent,
-        requested: &str,
-    ) -> String {
+    pub fn successor_provider_run_id(&self, leased_agent: &LeasedAgent, requested: &str) -> String {
         if leased_agent.active_home_prompt_id.is_none() {
             let settled_successor = leased_agent.replayable_completion.as_ref().filter(|replay| {
                 let Some(home_prompt_id) = replay.home_prompt_id.as_deref() else {

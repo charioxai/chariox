@@ -5,10 +5,7 @@ use crate::error::DaemonError;
 
 impl OpenCodeClient {
     /// Validate against this run's native account server, never a merged home catalog.
-    pub fn validated_model(
-        &self,
-        requested: Option<&str>,
-    ) -> Result<Option<String>, DaemonError> {
+    pub fn validated_model(&self, requested: Option<&str>) -> Result<Option<String>, DaemonError> {
         let Some(requested) = requested
             .map(str::trim)
             .filter(|value| !value.is_empty() && *value != "default")

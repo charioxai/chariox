@@ -27,10 +27,7 @@ pub struct PreparedAppEvent {
 impl PreparedAppEvent {
     /// Holds the caller's SessionService write guard through the subsequent
     /// writer acknowledgement. The ID allocator advances; the queue does not.
-    pub fn prepare(
-        sessions: &mut SessionService,
-        candidate: AppEventCandidate,
-    ) -> Result<Self> {
+    pub fn prepare(sessions: &mut SessionService, candidate: AppEventCandidate) -> Result<Self> {
         let configuration = &candidate.configuration;
         let receipt = &candidate.receipt;
         if configuration.status == AutomationStatus::Paused {

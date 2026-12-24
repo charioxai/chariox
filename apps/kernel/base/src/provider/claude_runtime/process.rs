@@ -21,10 +21,7 @@ pub struct ClaudeOwnedChild {
 }
 
 impl ClaudeOwnedChild {
-    pub fn new(
-        child: ClaudeChild,
-        run: Option<crate::runtime::process_resources::Run>,
-    ) -> Self {
+    pub fn new(child: ClaudeChild, run: Option<crate::runtime::process_resources::Run>) -> Self {
         Self { child, run }
     }
 

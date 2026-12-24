@@ -145,4 +145,3 @@ fn rusage_maxrss_to_bytes(max_rss: u64) -> u64 {
 fn rusage_maxrss_to_bytes(max_rss: u64) -> u64 {
     max_rss.saturating_mul(1024)
 }
-

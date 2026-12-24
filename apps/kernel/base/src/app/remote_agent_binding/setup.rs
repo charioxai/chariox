@@ -64,11 +64,7 @@ pub struct EstablishedRemoteBinding {
 
 impl EstablishedRemoteBinding {
     #[cfg(any(test, feature = "test-support"))]
-    pub fn for_tests(
-        app: &DaemonApp,
-        agent: &AgentInstance,
-        binding: RemoteAgentBinding,
-    ) -> Self {
+    pub fn for_tests(app: &DaemonApp, agent: &AgentInstance, binding: RemoteAgentBinding) -> Self {
         Self {
             link: WorkerLink {
                 relay_config: app.config().clone(),

@@ -454,9 +454,7 @@ fn update_claude_state(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn ensure_claude_headless_onboarding_state_at(
-    state_path: &Path,
-) -> Result<(), DaemonError> {
+pub fn ensure_claude_headless_onboarding_state_at(state_path: &Path) -> Result<(), DaemonError> {
     state_file::update(state_path, &ClaudeStateUpdate::onboarding_only()).map(|_| ())
 }
 

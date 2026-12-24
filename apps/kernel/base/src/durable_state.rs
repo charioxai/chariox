@@ -76,7 +76,10 @@ pub mod usage_alerts;
 pub use decision_holders::StoredDecisionHolder;
 pub use messages::StoredSmsRecord;
 // Only the Linux device services raise device notices.
-#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), any(test, feature = "test-support")))]
+#[cfg(any(
+    all(target_os = "linux", not(chariox_device_unsupported)),
+    any(test, feature = "test-support")
+))]
 pub use person_inbox::DEVICE_NOTICE_PREFIX;
 pub use person_inbox::{
     sms_card_id, PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, APP_NOTIFY_NOTICE_PREFIX,
@@ -350,11 +353,7 @@ pub struct DurableWriteRequest {
 
 pub trait DurableWriterCustomOp: Send + std::fmt::Debug {
     /// Execute on the serialized writer connection. Return `true` to stop the writer loop.
-    fn execute(
-        self: Box<Self>,
-        connection: &mut Connection,
-        health: &DurableWriterHealth,
-    ) -> bool;
+    fn execute(self: Box<Self>, connection: &mut Connection, health: &DurableWriterHealth) -> bool;
 }
 
 #[derive(Debug)]
@@ -601,9 +600,7 @@ pub struct DurableCheckpointEntity {
 }
 
 impl DurableKernelStateStore {
-    pub fn open_kernel_owned(
-        config: &crate::config::DaemonConfig,
-    ) -> Result<Self, DaemonError> {
+    pub fn open_kernel_owned(config: &crate::config::DaemonConfig) -> Result<Self, DaemonError> {
         let mut store = Self::open_owned(config.durable_state_path())?;
         let mut connection =
             Connection::open(store.path()).map_err(|_| DaemonError::LocalTransport {
@@ -1039,9 +1036,7 @@ impl DurableKernelStateStore {
     }
 
     /// Every event appended through `append_event` from now on, for live subscribers.
-    pub fn subscribe_appended_events(
-        &self,
-    ) -> tokio::sync::broadcast::Receiver<DurableStateEvent> {
+    pub fn subscribe_appended_events(&self) -> tokio::sync::broadcast::Receiver<DurableStateEvent> {
         self.appended_events.subscribe()
     }
 

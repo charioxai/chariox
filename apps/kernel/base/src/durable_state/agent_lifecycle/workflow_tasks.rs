@@ -38,10 +38,7 @@ pub fn bind(
 }
 
 impl DurableKernelStateStore {
-    pub fn agent_task_workflow(
-        &self,
-        task: &str,
-    ) -> Result<Option<(String, String)>, DaemonError> {
+    pub fn agent_task_workflow(&self, task: &str) -> Result<Option<(String, String)>, DaemonError> {
         self.lock_connection("agent.lifecycle.workflow")?
             .query_row(
                 "SELECT run_id,node_run_id FROM agent_task_workflows WHERE task_id=?1",

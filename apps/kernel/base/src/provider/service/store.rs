@@ -238,28 +238,19 @@ impl ProviderProcessServiceStore {
         self.read().run_operation_lanes()
     }
 
-    pub fn set_native_interaction_bridge(
-        &self,
-        bridge: Arc<dyn ProviderNativeInteractionBridge>,
-    ) {
+    pub fn set_native_interaction_bridge(&self, bridge: Arc<dyn ProviderNativeInteractionBridge>) {
         self.read().set_native_interaction_bridge(bridge);
     }
 
-    pub fn native_interaction_bridge(
-        &self,
-    ) -> Option<Arc<dyn ProviderNativeInteractionBridge>> {
+    pub fn native_interaction_bridge(&self) -> Option<Arc<dyn ProviderNativeInteractionBridge>> {
         self.read().native_interaction_bridge()
     }
 
-    pub fn output_ready_signal(
-        &self,
-    ) -> crate::provider::output_ready::ProviderOutputReadySignal {
+    pub fn output_ready_signal(&self) -> crate::provider::output_ready::ProviderOutputReadySignal {
         self.read().output_ready_signal()
     }
 
-    pub fn run_actor_completion_signal(
-        &self,
-    ) -> crate::provider::ProviderRunActorCompletionSignal {
+    pub fn run_actor_completion_signal(&self) -> crate::provider::ProviderRunActorCompletionSignal {
         self.read().run_actor_completion_signal()
     }
 
@@ -767,10 +758,7 @@ impl ProviderProcessServiceStore {
             .adapter_resumes_conversation_in_new_process(adapter_key)
     }
 
-    pub fn mark_run_settings_stale(
-        &self,
-        run_id: &str,
-    ) -> Result<RuntimeProviderRun, DaemonError> {
+    pub fn mark_run_settings_stale(&self, run_id: &str) -> Result<RuntimeProviderRun, DaemonError> {
         self.write().mark_run_settings_stale(run_id)
     }
 
@@ -833,10 +821,7 @@ impl ProviderProcessServiceStore {
         )
     }
 
-    pub fn enable_workflow_tools(
-        &self,
-        run_id: &str,
-    ) -> Result<RuntimeProviderRun, DaemonError> {
+    pub fn enable_workflow_tools(&self, run_id: &str) -> Result<RuntimeProviderRun, DaemonError> {
         self.write().enable_workflow_tools(run_id)
     }
 
@@ -1281,12 +1266,7 @@ impl ProviderProcessServiceStore {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn bind_opencode_runtime_for_test(
-        &self,
-        run_id: &str,
-        endpoint: &str,
-        session_id: &str,
-    ) {
+    pub fn bind_opencode_runtime_for_test(&self, run_id: &str, endpoint: &str, session_id: &str) {
         self.write()
             .bind_opencode_runtime_for_test(run_id, endpoint, session_id);
     }
@@ -1423,9 +1403,7 @@ impl ProviderProcessServiceStore {
             .set_output_poll_delay_for_tests(provider_run_id, delay);
     }
 
-    pub fn drain_finished_structured_output_poll_jobs(
-        &self,
-    ) -> Vec<FinishedProviderOutputPollJob> {
+    pub fn drain_finished_structured_output_poll_jobs(&self) -> Vec<FinishedProviderOutputPollJob> {
         self.write().drain_finished_structured_output_poll_jobs()
     }
 

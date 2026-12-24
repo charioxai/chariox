@@ -462,7 +462,12 @@ pub fn agent_cli_authenticator(run: &RuntimeProviderRun) -> Option<Hmac<Sha256>>
     let agent = run.agent_instance_id()?;
     let key = run.runtime_mcp_auth_token()?;
     let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).ok()?;
-    for component in [AGENT_CLI_LABEL, run.id().as_bytes(), b"\0", agent.as_bytes()] {
+    for component in [
+        AGENT_CLI_LABEL,
+        run.id().as_bytes(),
+        b"\0",
+        agent.as_bytes(),
+    ] {
         mac.update(component);
     }
     Some(mac)
@@ -531,7 +536,10 @@ pub fn app_view_specs() -> Vec<RuntimeToolSpec> {
 pub fn app_view_specs_naming(off: &[String]) -> Vec<RuntimeToolSpec> {
     let mut specs = app_view_specs();
     if !off.is_empty() {
-        for spec in specs.iter_mut().filter(|spec| spec.name == APP_VIEW_CATALOG_TOOL) {
+        for spec in specs
+            .iter_mut()
+            .filter(|spec| spec.name == APP_VIEW_CATALOG_TOOL)
+        {
             spec.description
                 .push_str(&format!(" Turned off by the person: {}.", off.join("; ")));
         }
@@ -736,7 +744,9 @@ pub fn room_keeps_with_call_flags<'a>(
         {
             kept_of_a_call(kind, bytes)
         }
-        _ => Some(row_without_call_words(kind, bytes).map_or(bytes.into(), std::borrow::Cow::Owned)),
+        _ => {
+            Some(row_without_call_words(kind, bytes).map_or(bytes.into(), std::borrow::Cow::Owned))
+        }
     }
 }
 

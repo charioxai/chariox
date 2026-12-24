@@ -78,11 +78,7 @@ impl AntigravityTurnSegments {
         }
     }
 
-    pub fn next_reasoning_merge_key(
-        &mut self,
-        provider_run_id: &str,
-        turn_key: u64,
-    ) -> String {
+    pub fn next_reasoning_merge_key(&mut self, provider_run_id: &str, turn_key: u64) -> String {
         if self.emitted_reasoning && self.last_stream != Some(AntigravityTurnChunkStream::Reasoning)
         {
             self.reasoning_segment += 1;

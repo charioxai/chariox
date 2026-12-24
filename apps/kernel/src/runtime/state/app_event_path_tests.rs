@@ -1,9 +1,9 @@
 //! MP-08/MP-10/MP-11: local vertical path on the ordinary kernel.
 //! The fixed native ABI App exercises real IPC/broker calls, not retired native JavaScript engine
 //! or production sandbox admission. No provider is dispatched by this harness.
+use super::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::*;
 use crate::{
     durable_state::{
         app_inbox::{AppInboxOperation, AppInboxOutcome},

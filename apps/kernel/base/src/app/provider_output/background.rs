@@ -4,10 +4,7 @@ use super::{ProviderOutputPump, ProviderOutputPumpRequest};
 use crate::app::DaemonApp;
 use crate::provider::{ProviderRunState, RuntimeProviderRun};
 
-pub fn pump_session_active_prompt_outputs(
-    app: &mut DaemonApp,
-    session_id: &str,
-) -> Vec<String> {
+pub fn pump_session_active_prompt_outputs(app: &mut DaemonApp, session_id: &str) -> Vec<String> {
     let Ok(session) = app.sessions.get_session(session_id) else {
         return Vec::new();
     };

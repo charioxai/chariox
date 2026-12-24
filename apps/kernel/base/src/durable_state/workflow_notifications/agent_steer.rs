@@ -103,10 +103,7 @@ fn unbind_in(
 
 /// The Steer association made before an App receipt settles. The App outbox clears the
 /// invocation when it marks the receipt queued; the caller restores the association.
-pub fn association_in(
-    tx: &Transaction<'_>,
-    receipt_id: &str,
-) -> rusqlite::Result<Option<String>> {
+pub fn association_in(tx: &Transaction<'_>, receipt_id: &str) -> rusqlite::Result<Option<String>> {
     tx.query_row(
         "SELECT json_extract(invocation_json,'$.steered_into_prompt_id') FROM app_outbox WHERE receipt_id=?1",
         [receipt_id],

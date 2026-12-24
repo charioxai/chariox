@@ -235,11 +235,7 @@ impl ProviderCliEnvironment {
     }
 
     /// Resolves an explicit `CHARIOX_<PROVIDER>_BIN` override against `base_dir` if still relative.
-    pub fn binary_override_path(
-        &self,
-        env_var: &str,
-        base_dir: Option<&Path>,
-    ) -> Option<PathBuf> {
+    pub fn binary_override_path(&self, env_var: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
         self.binary_override(env_var).map(|raw| {
             crate::project_environment::resolve_project_relative_path(PathBuf::from(raw), base_dir)
         })
@@ -247,10 +243,7 @@ impl ProviderCliEnvironment {
 
     /// Directories configured before and after `$PATH` / `${PATH}` in the Project Environment,
     /// with any relative entries anchored to `base_dir`.
-    pub fn path_search_dirs_for(
-        &self,
-        base_dir: Option<&Path>,
-    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    pub fn path_search_dirs_for(&self, base_dir: Option<&Path>) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let Some(configured) = self.configured_path.as_deref() else {
             return (Vec::new(), Vec::new());
         };

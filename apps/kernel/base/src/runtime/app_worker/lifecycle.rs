@@ -50,10 +50,7 @@ impl AppWorkerOwner {
                 .lock()
                 .map_or(true, |phase| *phase == Phase::Stopped)
     }
-    pub fn startup_blocking(
-        &self,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<(), AppWorkerError> {
+    pub fn startup_blocking(&self, cancelled: impl Fn() -> bool) -> Result<(), AppWorkerError> {
         if self
             .registration
             .as_ref()

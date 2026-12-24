@@ -252,10 +252,7 @@ pub fn execute(connection: &mut Connection, request: AppLogRequest) {
     let _ = request.response.send(result);
 }
 
-pub fn execute_kernel_entries(
-    connection: &mut Connection,
-    request: AppKernelEntriesRequest,
-) {
+pub fn execute_kernel_entries(connection: &mut Connection, request: AppKernelEntriesRequest) {
     let result = (|| -> rusqlite::Result<()> {
         let transaction = connection.transaction()?;
         let now = crate::session::unix_epoch_ms();

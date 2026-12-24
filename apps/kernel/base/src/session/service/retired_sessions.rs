@@ -22,10 +22,7 @@ impl SessionService {
         Ok(())
     }
 
-    pub fn retired_session(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<RuntimeSession>, DaemonError> {
+    pub fn retired_session(&self, session_id: &str) -> Result<Option<RuntimeSession>, DaemonError> {
         self.durable_state
             .as_ref()
             .map(|state| state.retired_session(&self.host_daemon_id, session_id))

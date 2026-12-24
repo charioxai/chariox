@@ -350,10 +350,7 @@ impl DeviceRegistry {
 }
 
 /// The error a kernel answers for a device part this machine does not have.
-pub fn unsupported(
-    service: Service,
-    message: impl Into<String>,
-) -> crate::error::DaemonError {
+pub fn unsupported(service: Service, message: impl Into<String>) -> crate::error::DaemonError {
     crate::error::DaemonError::RelayTransport {
         operation: "device",
         code: format!("device_{}_unsupported", service.as_str()),

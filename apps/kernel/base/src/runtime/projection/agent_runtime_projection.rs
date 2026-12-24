@@ -54,11 +54,7 @@ impl AgentRuntimeProjectionStore {
             .collect()
     }
 
-    pub fn next_queued_prompt(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-    ) -> Option<PromptQueueItem> {
+    pub fn next_queued_prompt(&self, session_id: &str, agent_id: &str) -> Option<PromptQueueItem> {
         self.get(agent_id)
             .filter(|projection| projection.session_id == session_id)
             .and_then(|projection| projection.next_queued_prompt)

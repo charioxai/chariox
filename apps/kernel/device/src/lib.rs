@@ -31,6 +31,7 @@ pub(crate) use chariox_kernel_base::config;
 pub(crate) use chariox_kernel_base::connector;
 pub(crate) use chariox_kernel_base::credential;
 pub(crate) use chariox_kernel_base::debug_trace;
+pub(crate) use chariox_kernel_base::device_shared;
 pub(crate) use chariox_kernel_base::dictation;
 pub(crate) use chariox_kernel_base::disk_scan;
 pub(crate) use chariox_kernel_base::durable_prompt_state;
@@ -83,6 +84,7 @@ pub(crate) use chariox_kernel_base::pty;
 pub(crate) use chariox_kernel_base::publication_provider_accounts;
 pub(crate) use chariox_kernel_base::room_exec;
 pub(crate) use chariox_kernel_base::room_terminal;
+pub(crate) use chariox_kernel_base::runtime;
 pub(crate) use chariox_kernel_base::scheduler;
 pub(crate) use chariox_kernel_base::script;
 pub(crate) use chariox_kernel_base::secret;
@@ -96,6 +98,9 @@ pub(crate) use chariox_kernel_base::slice_provider_auth;
 pub(crate) use chariox_kernel_base::speech_rest;
 pub(crate) use chariox_kernel_base::substitute_admission;
 pub(crate) use chariox_kernel_base::terminal;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use chariox_kernel_base::test_support;
+pub(crate) use chariox_kernel_base::test_temp_dir;
 pub(crate) use chariox_kernel_base::transport;
 pub(crate) use chariox_kernel_base::usage_accounting;
 pub(crate) use chariox_kernel_base::vault_entry_copy;
@@ -108,11 +113,6 @@ pub(crate) use chariox_kernel_base::workflow_publication_apps;
 pub(crate) use chariox_kernel_base::workflow_publication_requirements;
 pub(crate) use chariox_kernel_base::workspace_live_sync_ignore;
 pub(crate) use chariox_kernel_base::workspace_live_sync_journal;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use chariox_kernel_base::test_support;
-pub(crate) use chariox_kernel_base::test_temp_dir;
-pub(crate) use chariox_kernel_base::runtime;
-pub(crate) use chariox_kernel_base::device_shared;
 
 pub(crate) use chariox_kernel_base::{release_version, DaemonConfig, DaemonError};
 
@@ -133,7 +133,8 @@ pub fn build_device_services(
     #[cfg(any(test, feature = "test-support"))]
     let _ = &dictation;
     #[cfg(any(test, feature = "test-support"))]
-    let calls = calls::CallService::with_test_modem(config.private_runtime_state_root().join("calls"));
+    let calls =
+        calls::CallService::with_test_modem(config.private_runtime_state_root().join("calls"));
     #[cfg(not(any(test, feature = "test-support")))]
     let calls = calls::CallService::for_machine(
         config.private_runtime_state_root().join("calls"),

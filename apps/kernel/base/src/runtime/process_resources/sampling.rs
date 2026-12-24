@@ -164,7 +164,10 @@ const NOTHING_LEFT_GRACE: std::time::Duration = std::time::Duration::from_secs(1
 const MARKER_NAME: &str = "CHARIOX_RESOURCE_DOMAIN";
 
 // Linux tells a workload's processes by its cgroup; only the watchdog tests mark them there.
-#[cfg(all(unix, any(any(test, feature = "test-support"), not(target_os = "linux"))))]
+#[cfg(all(
+    unix,
+    any(any(test, feature = "test-support"), not(target_os = "linux"))
+))]
 pub fn new_marker() -> String {
     format!("{:032x}", rand::random::<u128>())
 }

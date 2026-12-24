@@ -32,11 +32,7 @@ pub fn initialize(connection: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS app_publisher_operations_owner_phase ON app_publisher_operations(owner_id,phase);
         CREATE INDEX IF NOT EXISTS app_publisher_operations_interaction ON app_publisher_operations(owner_id,interaction_id);")
 }
-pub fn load(
-    connection: &Connection,
-    owner: &str,
-    request: &str,
-) -> Result<PublisherOperation> {
+pub fn load(connection: &Connection, owner: &str, request: &str) -> Result<PublisherOperation> {
     model::text(owner)?;
     model::text(request)?;
     type Row = (
@@ -149,11 +145,7 @@ pub fn now() -> Result<i64> {
         .ok_or(PublisherOperationError::Storage)
 }
 
-pub fn used_decision(
-    connection: &Connection,
-    owner: &str,
-    interaction: &str,
-) -> Result<bool> {
+pub fn used_decision(connection: &Connection, owner: &str, interaction: &str) -> Result<bool> {
     sql(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM app_publisher_decisions WHERE owner_id=?1 AND decision_id=?2)",
         params![owner, interaction],

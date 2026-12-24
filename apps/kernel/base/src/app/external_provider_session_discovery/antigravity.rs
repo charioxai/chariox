@@ -28,9 +28,7 @@ pub fn antigravity_candidate_paths(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
-pub fn discover_antigravity_external_sessions(
-    root: &Path,
-) -> Vec<ExternalProviderSessionRecord> {
+pub fn discover_antigravity_external_sessions(root: &Path) -> Vec<ExternalProviderSessionRecord> {
     let mut sessions = Vec::new();
     for db_path in antigravity_sqlite_db_paths(root) {
         if !db_path.is_file() {

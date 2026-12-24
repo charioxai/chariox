@@ -1,10 +1,10 @@
 use super::*;
+use crate::runtime::kernel_wedge_watchdog::{judge, Verdict};
+use crate::runtime::stall_watchdog::{open_operations, OpenOperation, STALL_THRESHOLD};
+use std::io;
 use std::process::Command;
 use std::time::Duration;
 use std::time::Instant;
-use std::io;
-use crate::runtime::kernel_wedge_watchdog::{judge, Verdict};
-use crate::runtime::stall_watchdog::{open_operations, OpenOperation, STALL_THRESHOLD};
 
 /// A deadline bounds a command's execution only. While a timed-out command is stopped and
 /// reaped it is judged by the cleanup's stall threshold: an ordinary timeout being reaped is

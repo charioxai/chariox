@@ -467,12 +467,7 @@ impl DurableKernelStateStore {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn fixture_tag_app_installation(
-        &self,
-        owner: &str,
-        installation: &str,
-        deployment: &str,
-    ) {
+    pub fn fixture_tag_app_installation(&self, owner: &str, installation: &str, deployment: &str) {
         rusqlite::Connection::open(self.path()).unwrap()
             .execute(
                 "INSERT INTO app_installation_deployments(installation_id,owner_id,deployment_id) VALUES(?1,?2,?3)",

@@ -135,11 +135,7 @@ pub fn decode_http_response(
     })
 }
 
-pub fn http_error(
-    error: ureq::Error,
-    maximum: u64,
-    boundary: &HttpSecretBoundary,
-) -> DaemonError {
+pub fn http_error(error: ureq::Error, maximum: u64, boundary: &HttpSecretBoundary) -> DaemonError {
     match error {
         ureq::Error::Status(code, response) => {
             match decode_http_response(response, maximum, boundary) {

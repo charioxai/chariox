@@ -427,9 +427,7 @@ pub fn read_http_headers(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), Strin
     }
 }
 
-pub fn read_http_response(
-    stream: &mut TcpStream,
-) -> Result<(u16, Vec<u8>), HttpResponseReadError> {
+pub fn read_http_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), HttpResponseReadError> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 1024];
     let header_end;

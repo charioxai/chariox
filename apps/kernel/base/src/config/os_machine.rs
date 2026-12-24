@@ -127,7 +127,10 @@ fn read_os_machine_name() -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-#[cfg(all(not(any(test, feature = "test-support")), not(any(target_os = "macos", target_os = "windows"))))]
+#[cfg(all(
+    not(any(test, feature = "test-support")),
+    not(any(target_os = "macos", target_os = "windows"))
+))]
 fn read_os_machine_name() -> Option<String> {
     fs::read_to_string("/etc/machine-info")
         .ok()
@@ -141,7 +144,10 @@ fn read_os_machine_name() -> Option<String> {
         .or_else(|| command_output("hostname", &[]))
 }
 
-#[cfg(any(not(any(target_os = "macos", target_os = "windows")), any(test, feature = "test-support")))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "windows")),
+    any(test, feature = "test-support")
+))]
 fn parse_pretty_hostname(machine_info: &str) -> Option<String> {
     machine_info.lines().find_map(|line| {
         let value = line.trim().strip_prefix("PRETTY_HOSTNAME=")?;
@@ -150,7 +156,11 @@ fn parse_pretty_hostname(machine_info: &str) -> Option<String> {
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", not(any(test, feature = "test-support"))))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    not(any(test, feature = "test-support"))
+))]
 fn command_output(command: &str, args: &[&str]) -> Option<String> {
     use crate::runtime::bounded_process::BoundedCommandExt as _;
     let output = crate::process_spawn::command(command)

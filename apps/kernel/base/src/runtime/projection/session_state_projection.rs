@@ -173,11 +173,7 @@ impl SessionStateProjectionStore {
         })
     }
 
-    pub fn clear_parked_provider_run(
-        &self,
-        session_id: &str,
-        provider_run_id: &str,
-    ) -> bool {
+    pub fn clear_parked_provider_run(&self, session_id: &str, provider_run_id: &str) -> bool {
         self.patch_session(session_id, |current| {
             if current.active_provider_run_id() != Some(provider_run_id) {
                 return None;

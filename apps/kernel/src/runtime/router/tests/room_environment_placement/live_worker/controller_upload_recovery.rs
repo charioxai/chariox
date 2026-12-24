@@ -1,6 +1,6 @@
+use super::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::*;
 
 pub(super) async fn check_response_loss(
     fixture: &LiveWorker,

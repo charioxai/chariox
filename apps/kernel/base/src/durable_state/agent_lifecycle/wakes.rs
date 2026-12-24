@@ -132,11 +132,7 @@ impl DurableKernelStateStore {
 
     /// Whether this agent owns any live wake (`scheduled`, `starting`, `running`, or
     /// `cancelling`), including timers, watched processes, or jobs retained by completed tasks.
-    pub fn agent_has_live_wakes(
-        &self,
-        room: &str,
-        agent: &str,
-    ) -> Result<bool, DaemonError> {
+    pub fn agent_has_live_wakes(&self, room: &str, agent: &str) -> Result<bool, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.agent_has_live_wakes")?;
         let mut q = db
             .prepare_cached(

@@ -194,9 +194,7 @@ impl Drop for ProviderInitializationHold {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn wait_out_provider_initialization_hold_for_test(
-    run: &crate::provider::RuntimeProviderRun,
-) {
+pub fn wait_out_provider_initialization_hold_for_test(run: &crate::provider::RuntimeProviderRun) {
     let Some(state) = run.agent_instance_id().and_then(|agent_id| {
         provider_initialization_holds()
             .lock()

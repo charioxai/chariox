@@ -1,8 +1,8 @@
 //! `agent spawn --room --machine <m>`: a machine of the owner names the kernel it runs, through
 //! the relay's own discovery.
+use super::support::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
-use super::support::*;
 
 #[test]
 fn a_machine_name_resolves_to_the_kernel_it_runs_and_an_unknown_name_is_unreachable() {

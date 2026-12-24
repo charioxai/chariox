@@ -200,10 +200,7 @@ fn workspace_fence_hash(request: &LaunchProviderRequest, canonical_roots: &[Path
 }
 
 #[cfg(any(any(test, feature = "test-support"), target_os = "macos"))]
-pub fn macos_seatbelt_profile(
-    canonical_roots: &[PathBuf],
-    exception_roots: &[PathBuf],
-) -> String {
+pub fn macos_seatbelt_profile(canonical_roots: &[PathBuf], exception_roots: &[PathBuf]) -> String {
     let mut profile = "(version 1)\n".to_string();
     for root in canonical_roots {
         profile.push_str(&format!(

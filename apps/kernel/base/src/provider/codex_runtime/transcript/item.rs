@@ -1,8 +1,6 @@
 use serde_json::Value;
 
-pub fn normalize_codex_item_type(
-    raw_type: &str,
-) -> Option<&str> {
+pub fn normalize_codex_item_type(raw_type: &str) -> Option<&str> {
     match raw_type {
         "" => None,
         "UserMessage" => Some("userMessage"),
