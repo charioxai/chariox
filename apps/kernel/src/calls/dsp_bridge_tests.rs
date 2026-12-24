@@ -10,7 +10,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::dsp_bridge::{
-    CALLER_CAPTURE_PCM, CALL_PLAYBACK_PCM, MIC_MUX, PERSON_EARPIECE, PERSON_SPEAKER, PLAYBACK_MIXER,
+    CALLER_CAPTURE_PCM, CALL_PLAYBACK_PCM, MIC_MUX, PERSON_EARPIECE, PERSON_SPEAKER,
+    PLAYBACK_MIXER, VOICE_EARPIECE, VOICE_SPEAKER, VOICE_SPEAKER_AMP, VOICE_SPEAKER_LEVELS,
 };
 use super::mixer::{parse_amixer_contents, MixerValues};
 use super::*;
@@ -58,6 +59,8 @@ cset)
 				for i in "${!it[@]}"; do [ "${it[$i]}" = "$want" ] && idx=$i; done
 				[ -n "$idx" ] || { echo "amixer: Invalid value '$want'" >&2; exit 1; }
 				value=$idx
+			elif [ "$type" = INTEGER ]; then
+				value=$want
 			else
 				case $want in on | off) value=$want ;; *) echo "amixer: Invalid value '$want'" >&2; exit 1 ;; esac
 			fi
@@ -118,6 +121,10 @@ set -u
 dir=$(dirname "$0")
 echo "$*" >> "$dir/pactl.log"
 profile=$(cat "$dir/card.profile")
+# The chip leaves the close of a stream unanswered: until the driver gives up, the sound server answers nobody.
+if [ -f "$dir/chip-busy-until" ]; then
+	while [ "$(date +%s%N)" -lt "$(cat "$dir/chip-busy-until")" ]; do sleep 0.05; done
+fi
 state=SUSPENDED
 [ -f "$dir/sink.open" ] && state=RUNNING
 case "${1:-} ${2:-}" in
@@ -180,6 +187,10 @@ case "${1:-} ${2:-}" in
 		exit 0
 	fi
 	printf '%s\n' "$want" > "$dir/card.profile"
+	if [ -f "$dir/chip-leaves-a-close" ]; then
+		rm "$dir/chip-leaves-a-close"
+		echo $(($(date +%s%N) + 5400000000)) > "$dir/chip-busy-until"
+	fi
 	# A Voice Call UCM profile switch can re-apply SectionVerb and reopen the codec mic mux.
 	if [ -f "$dir/reset-mic" ]; then
 		"$dir/amixer" -c 0 -q cset "name=CDC_IF TX7 MUX" DEC7
@@ -933,6 +944,260 @@ async fn hangup_goes_through_while_a_route_change_waits_on_the_voice_stream() {
     assert!(matches!(ended.state, crate::local::CallState::Ended { .. }));
     assert!(routing.await.unwrap().is_err());
     served.join().unwrap();
+}
+
+/// The phone's card in a call on the earpiece, with the call's own output switches. The table holds switches; the
+/// loudspeaker's two levels are written and read the same way.
+fn card_with_voice_outputs() -> Vec<(&'static str, &'static str)> {
+    let mut controls = PATCHED_CARD.to_vec();
+    controls.extend([
+        (VOICE_EARPIECE, "on"),
+        (VOICE_SPEAKER, "off"),
+        (VOICE_SPEAKER_AMP, "off"),
+    ]);
+    controls
+}
+
+fn phone_that_moves_calls_itself(name: &str) -> Phone {
+    let phone = Phone::new(name, &card_with_voice_outputs(), "b true\n");
+    let mut table = std::fs::read_to_string(phone.dir.path().join("controls.tsv")).unwrap();
+    for (level, value) in VOICE_SPEAKER_LEVELS.iter().zip(["5", "56"]) {
+        table.push_str(&format!("{level}\tINTEGER\t{value}\t\n"));
+    }
+    std::fs::write(phone.dir.path().join("controls.tsv"), table).unwrap();
+    phone
+}
+
+fn changes_since(phone: &Phone, seen: &mut usize) -> Vec<String> {
+    let log = phone.log("cset.log");
+    let new = log[*seen..].to_vec();
+    *seen = log.len();
+    new
+}
+
+#[tokio::test]
+async fn row_2238_the_loudspeaker_comes_on_and_goes_off_without_the_sound_server() {
+    let mut phone = phone_that_moves_calls_itself("q6-voice");
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let before = phone.mixer();
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    let served = VoiceOwner::serve(
+        listener,
+        phone.dir.path().join("controls.tsv"),
+        vec![Some(b"1"); 40],
+    );
+    // The sound server answers nobody for the rest of the call.
+    std::fs::write(
+        phone.dir.path().join("chip-busy-until"),
+        "9000000000000000000",
+    )
+    .unwrap();
+    let asked = phone.log("pactl.log").len();
+    let mut seen = phone.log("cset.log").len();
+    for _ in 0..20 {
+        let started = std::time::Instant::now();
+        let on = service.set_audio_route(&id, false, true).await.unwrap();
+        assert!(on.audio.speaker && !on.audio.muted);
+        assert_eq!(
+            changes_since(&phone, &mut seen),
+            [
+                format!("{MIC_MUX}=ZERO"),
+                "Speaker Volume=0".into(),
+                "Digital Volume=0".into(),
+                format!("{VOICE_EARPIECE}=off"),
+                format!("{VOICE_SPEAKER}=on"),
+                format!("{VOICE_SPEAKER_AMP}=on"),
+                format!("{MIC_MUX}=DEC7"),
+            ]
+        );
+        assert_eq!(phone.mixer()[MIC_MUX], "DEC7");
+        let off = service.set_audio_route(&id, false, false).await.unwrap();
+        assert!(!off.audio.speaker && !off.audio.muted);
+        assert_eq!(
+            changes_since(&phone, &mut seen),
+            [
+                format!("{MIC_MUX}=ZERO"),
+                format!("{VOICE_SPEAKER}=off"),
+                format!("{VOICE_SPEAKER_AMP}=off"),
+                format!("{VOICE_EARPIECE}=on"),
+                "Speaker Volume=5".into(),
+                "Digital Volume=56".into(),
+                format!("{MIC_MUX}=DEC7"),
+            ]
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    }
+    assert_eq!(phone.log("pactl.log").len(), asked);
+    // Each time the voice stream opened with the new output already set.
+    for (index, table) in served.join().unwrap().iter().enumerate() {
+        let on = if index % 2 == 0 {
+            VOICE_SPEAKER
+        } else {
+            VOICE_EARPIECE
+        };
+        assert!(table.contains(&format!("{on}\tBOOLEAN\ton")), "{table}");
+        assert!(
+            table.contains(&format!("{MIC_MUX}\tENUMERATED\t0")),
+            "{table}"
+        );
+    }
+    assert!(
+        !phone
+            .log("busctl.log")
+            .iter()
+            .any(|line| line.contains("EnableSpeaker")),
+        "callaudiod could close a stream for it"
+    );
+    std::fs::remove_file(phone.dir.path().join("chip-busy-until")).unwrap();
+    service.hangup(&id, person()).await.unwrap();
+    assert_eq!(phone.mixer(), before);
+}
+
+#[tokio::test]
+async fn row_2238_a_call_that_ends_on_the_loudspeaker_gives_the_outputs_back() {
+    let phone = phone_that_moves_calls_itself("q6-voice-end");
+    let before = phone.mixer();
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    service.set_audio_route(&id, false, true).await.unwrap();
+    service.hangup(&id, person()).await.unwrap();
+    assert_eq!(phone.mixer(), before);
+}
+
+#[tokio::test]
+async fn row_2238_a_refused_loudspeaker_leaves_the_microphone_as_it_was() {
+    for fault in [
+        format!("{VOICE_SPEAKER}=on"),
+        format!("{VOICE_SPEAKER_AMP}=on"),
+        "Speaker Volume=0".to_string(),
+    ] {
+        let phone = phone_that_moves_calls_itself("q6-voice-refused");
+        let (service, backend) = phone.service();
+        let id = answer_person(&service, &backend).await;
+        std::fs::write(phone.dir.path().join("fail-cset"), format!("{fault}\n")).unwrap();
+        for muted in [false, true] {
+            service.set_audio_route(&id, muted, false).await.unwrap();
+            let error = service.set_audio_route(&id, muted, true).await.unwrap_err();
+            assert_eq!(error_code(&error), "call_audio_route_refused", "{fault}");
+            let audio = service.open_call(&id).unwrap().audio;
+            assert_eq!((audio.muted, audio.speaker), (muted, false), "{fault}");
+            let mixer = phone.mixer();
+            assert_eq!(mixer[MIC_MUX], if muted { "ZERO" } else { "DEC7" });
+            assert_eq!(mixer[VOICE_EARPIECE], "on");
+            assert_eq!(mixer[VOICE_SPEAKER], "off");
+        }
+        service.hangup(&id, person()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn row_2238_the_microphone_comes_back_when_the_voice_stream_does_not_answer() {
+    let mut phone = phone_that_moves_calls_itself("q6-voice-lost");
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    let served = VoiceOwner::serve(
+        listener,
+        phone.dir.path().join("card.profile"),
+        vec![Some(b"0"), Some(b"0")],
+    );
+    let error = service.set_audio_route(&id, false, true).await.unwrap_err();
+    // Neither output was confirmed: the person is told, and is still heard.
+    assert_eq!(error_code(&error), "calls_audio_not_restored");
+    assert_eq!(phone.mixer()[MIC_MUX], "DEC7");
+    let audio = service.open_call(&id).unwrap().audio;
+    assert!(!audio.muted && !audio.speaker);
+    served.join().unwrap();
+    service.hangup(&id, person()).await.unwrap();
+}
+
+#[tokio::test]
+async fn row_2238_a_microphone_that_stays_off_is_said() {
+    let phone = phone_that_moves_calls_itself("q6-voice-mic");
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    std::fs::write(
+        phone.dir.path().join("fail-cset"),
+        format!("{VOICE_SPEAKER}=on\n{MIC_MUX}=DEC7\n"),
+    )
+    .unwrap();
+    let error = service.set_audio_route(&id, false, true).await.unwrap_err();
+    assert_eq!(error_code(&error), "calls_audio_not_restored");
+    let audio = service.open_call(&id).unwrap().audio;
+    assert!(audio.muted, "the screen shows the microphone as it is");
+    std::fs::remove_file(phone.dir.path().join("fail-cset")).unwrap();
+    let audio = service
+        .set_audio_route(&id, false, false)
+        .await
+        .unwrap()
+        .audio;
+    assert!(!audio.muted);
+    assert_eq!(phone.mixer()[MIC_MUX], "DEC7");
+    service.hangup(&id, person()).await.unwrap();
+}
+
+#[test]
+fn row_2238_the_agents_voice_follows_a_call_the_chip_moved() {
+    let mut phone = phone_that_moves_calls_itself("q6-voice-agent");
+    let mut table = std::fs::read_to_string(phone.dir.path().join("controls.tsv")).unwrap();
+    table.push_str(&format!(
+        "{PERSON_EARPIECE}\tBOOLEAN\ton\t\n{PERSON_SPEAKER}\tBOOLEAN\toff\t\n"
+    ));
+    std::fs::write(phone.dir.path().join("controls.tsv"), table).unwrap();
+    let before = phone.mixer();
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let served = VoiceOwner::serve(
+        listener,
+        phone.dir.path().join("card.profile"),
+        vec![Some(b"1"); 2],
+    );
+    let bridge = agent_bridge(&phone);
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    let person = bridge.open_person_output(&handle).expect("the ear");
+    person.write_16khz_pcm(&[1; 640]).unwrap();
+    wait_until("the ear plays", || heard(&phone, EAR_SINK).len() == 640);
+
+    bridge.set_audio_route("7", false, true).unwrap();
+    let mixer = phone.mixer();
+    assert_eq!(
+        (&*mixer[VOICE_SPEAKER], &*mixer[PERSON_SPEAKER]),
+        ("on", "on")
+    );
+    assert_eq!(mixer[PERSON_EARPIECE], "off");
+    assert_eq!(mixer[MIC_MUX], "ZERO");
+    person.write_16khz_pcm(&[2; 640]).unwrap();
+    wait_until("the loudspeaker plays", || {
+        heard(&phone, EAR_SINK).len() == 1280
+    });
+
+    bridge.set_audio_route("7", false, false).unwrap();
+    let mixer = phone.mixer();
+    assert_eq!(
+        (&*mixer[VOICE_EARPIECE], &*mixer[PERSON_EARPIECE]),
+        ("on", "on")
+    );
+    assert_eq!(mixer[MIC_MUX], "ZERO");
+    assert_eq!(served.join().unwrap(), [EAR_PROFILE, EAR_PROFILE]);
+    bridge.stop_bridge("7").unwrap();
+    assert_eq!(phone.mixer(), before);
+    assert_eq!(phone.log("chip.log"), [""; 0]);
+}
+
+#[tokio::test]
+async fn row_2238_a_card_without_the_switches_waits_for_a_close_the_chip_leaves_unanswered() {
+    let phone = Phone::new("q6-voice-profile", PATCHED_CARD, "b true\n");
+    let (service, backend) = phone.service();
+    let id = answer_person(&service, &backend).await;
+    std::fs::write(phone.dir.path().join("chip-leaves-a-close"), "").unwrap();
+    let on = service.set_audio_route(&id, false, true).await.unwrap();
+    assert!(on.audio.speaker && !on.audio.muted);
+    assert_eq!(phone.card_profile(), SPEAKER_PROFILE);
+    assert_eq!(phone.mixer()[MIC_MUX], "DEC7");
+    service.hangup(&id, person()).await.unwrap();
 }
 
 #[test]

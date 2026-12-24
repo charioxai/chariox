@@ -71,6 +71,13 @@ pub const PLAYBACK_MIXER: &str = "VOICE_PLAYBACK_TX Audio Mixer MultiMedia4";
 pub const PERSON_EARPIECE: &str = "SLIMBUS_0_RX Audio Mixer MultiMedia1";
 pub const PERSON_SPEAKER: &str = "QUAT_MI2S_RX Audio Mixer MultiMedia1";
 
+/// The two outputs of the call itself, and what the phone's sound profile sets besides to make the loudspeaker sound: at
+/// its quietest, until the phone's volume program gives it the call's level.
+pub const VOICE_EARPIECE: &str = "SLIMBUS_0_RX Voice Mixer VoiceMMode1";
+pub const VOICE_SPEAKER: &str = "QUAT_MI2S_RX Voice Mixer VoiceMMode1";
+pub const VOICE_SPEAKER_LEVELS: [&str; 2] = ["Speaker Volume", "Digital Volume"];
+pub const VOICE_SPEAKER_AMP: &str = "Amp DSP Switch";
+
 /// The codec channel of the bottom microphone, the one the UCM "Voice Call" verb sends to the modem.
 pub const MIC_MUX: &str = "CDC_IF TX7 MUX";
 pub const MIC_CUT: &str = "ZERO";
@@ -90,6 +97,8 @@ struct ActiveCallAudio {
     daemon_muted: bool,
     /// PipeWire/PulseAudio default source mute state before the call switched into Voice Call mode.
     pre_call_source_muted: Option<bool>,
+    /// The call's own outputs as they were before the loudspeaker first came on.
+    voice_outputs: Option<MixerValues>,
     /// The agent's voice on the phone's own output, while an agent talks.
     person: Option<PersonOutput>,
 }
@@ -102,12 +111,15 @@ struct PersonOutput {
     saved: MixerValues,
 }
 
+/// How often the microphone is given back to the person after a refused change.
+const MICROPHONE_ATTEMPTS: usize = 3;
+
 /// What a refused route change had already applied when it stopped.
 struct RouteAttempt {
     muted: bool,
     speaker: bool,
-    /// The card profile was switched; only then is there a profile to put back.
-    profile_applied: bool,
+    /// The call's output was changed; only then is there one to put back.
+    output_touched: bool,
     daemon_muted: bool,
 }
 
@@ -126,8 +138,30 @@ pub struct DspProfile {
     pub mic_cut: String,
     /// The voice stream owner's reopen socket; `null` when the device has none.
     pub voice_stream_socket: Option<std::path::PathBuf>,
+    /// The call's own outputs; `null` when only the sound server's card profile can move the call between them.
+    pub voice_outputs: Option<DspVoiceOutputs>,
     /// Where the person hears the agent; `null` when the device cannot play it beside the call.
     pub person_output: Option<DspPersonOutput>,
+}
+
+/// The switches that send the call itself to the earpiece or the loudspeaker. The chip moves the call between them while
+/// the sound server keeps its streams: a stream it closes during a call can hold the chip for 5 s (row 2238).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DspVoiceOutputs {
+    pub earpiece: String,
+    pub speaker: String,
+    /// Set to 0 before the loudspeaker comes on.
+    pub speaker_levels: Vec<String>,
+    pub speaker_amp: String,
+}
+
+impl DspVoiceOutputs {
+    fn controls(&self) -> impl Iterator<Item = &String> {
+        [&self.speaker, &self.speaker_amp, &self.earpiece]
+            .into_iter()
+            .chain(&self.speaker_levels)
+    }
 }
 
 /// The switches that send the sound server's call sound to each of the phone's outputs. q6routing gives a front end one
@@ -163,6 +197,12 @@ impl Default for DspProfile {
             mic_mux: MIC_MUX.into(),
             mic_cut: MIC_CUT.into(),
             voice_stream_socket: Some(VOICE_STREAM_SOCKET.into()),
+            voice_outputs: Some(DspVoiceOutputs {
+                earpiece: VOICE_EARPIECE.into(),
+                speaker: VOICE_SPEAKER.into(),
+                speaker_levels: VOICE_SPEAKER_LEVELS.map(String::from).into(),
+                speaker_amp: VOICE_SPEAKER_AMP.into(),
+            }),
             person_output: Some(DspPersonOutput {
                 earpiece: PERSON_EARPIECE.into(),
                 speaker: PERSON_SPEAKER.into(),
@@ -399,6 +439,127 @@ impl DspCallBridge {
         Ok(())
     }
 
+    /// The call's own output switches as they are now; `None` when this card has not all of them.
+    fn voice_output_switches(&self) -> Option<MixerValues> {
+        let names = self.profile.voice_outputs.as_ref()?;
+        let now = self.mixer.read().ok()?;
+        names
+            .controls()
+            .map(|control| Some((control.clone(), now.get(control)?.clone())))
+            .collect()
+    }
+
+    /// Sends the call to the loudspeaker or the earpiece, with the microphone cut, and marks `touched` once anything of
+    /// it changed; it sounds there once the voice stream is opened again. The chip does it while the sound server keeps
+    /// its streams. A card without the switches moves with the sound server's card profile.
+    fn place_call(
+        &self,
+        current: &mut ActiveCallAudio,
+        speaker: bool,
+        touched: &mut bool,
+    ) -> Result<(), DaemonError> {
+        if current.voice_outputs.is_none() {
+            current.voice_outputs = self.voice_output_switches();
+        }
+        match (&self.profile.voice_outputs, &current.voice_outputs) {
+            (Some(names), Some(before)) => {
+                *touched = true;
+                self.set_voice_output(names, before, speaker)
+            }
+            _ => {
+                // The daemon can reselect Earpiece while updating its volume route.
+                // Let it finish first, then make the UCM profile the final writer.
+                if let Err(error) = self.call_audio.enable_speaker(speaker) {
+                    crate::logging::info_with_fields(
+                        "calls.audio",
+                        "callaudiod refused EnableSpeaker, selecting the card profile directly",
+                        serde_json::json!({
+                            "modem_call_id": current.call_id,
+                            "speaker": speaker,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+                let route = self.speaker_profile.set_speaker(speaker)?;
+                *touched = true;
+                // UCM can reopen the codec when replacing the endpoints.
+                self.mixer
+                    .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())?;
+                self.speaker_profile.verify_speaker(&route, speaker)
+            }
+        }
+    }
+
+    fn set_voice_output(
+        &self,
+        names: &DspVoiceOutputs,
+        before: &MixerValues,
+        speaker: bool,
+    ) -> Result<(), DaemonError> {
+        let unconfirmed = || {
+            super::refuse(
+                "calls_audio_speaker_unverified",
+                format!(
+                    "The phone could not confirm {}. Try again.",
+                    if speaker {
+                        "the loudspeaker"
+                    } else {
+                        "the earpiece"
+                    }
+                ),
+                true,
+            )
+        };
+        let set = |wanted: &[(&String, &str)]| {
+            // Every switch is tried: a way back that stops half-way helps nobody.
+            let failed = wanted
+                .iter()
+                .filter_map(|(control, value)| self.mixer.set(control, value).err())
+                .next();
+            failed.map_or(Ok(()), Err)
+        };
+        let holds = |wanted: &[(&String, &str)]| {
+            let now = self.mixer.read()?;
+            let whole = wanted
+                .iter()
+                .all(|(control, value)| now.get(*control).map(String::as_str) == Some(*value));
+            whole.then_some(()).ok_or_else(unconfirmed)
+        };
+        if speaker {
+            // At its quietest, and read back, before anything sounds: between calls the amplifier stands at the level
+            // of media, far above any call. The phone's volume program raises it once the call is there.
+            let quiet: Vec<_> = names
+                .speaker_levels
+                .iter()
+                .map(|level| (level, "0"))
+                .collect();
+            set(&quiet)?;
+            holds(&quiet)?;
+            let moved = [
+                (&names.earpiece, OFF),
+                (&names.speaker, ON),
+                (&names.speaker_amp, ON),
+            ];
+            set(&moved)?;
+            holds(&moved)
+        } else {
+            // Silent before its level goes back up.
+            let moved = [
+                (&names.speaker, OFF),
+                (&names.speaker_amp, OFF),
+                (&names.earpiece, ON),
+            ];
+            let set_moved = set(&moved);
+            holds(&moved)?;
+            let levels: Vec<_> = names
+                .speaker_levels
+                .iter()
+                .map(|level| (level, before[level].as_str()))
+                .collect();
+            set_moved.and(set(&levels))
+        }
+    }
+
     // VoiceMMode1 reads the mixer ports when its second PCM opens. A new
     // PipeWire profile alone leaves the active DSP on the old ports.
     fn reopen_voice(&self) -> Result<(), DaemonError> {
@@ -423,9 +584,9 @@ impl DspCallBridge {
     }
 
     /// After a refused route change: cut the microphone first, put the voice path back on a
-    /// route that works (never the loudspeaker on a failed return to the earpiece), reopen the
-    /// microphone only when the person was talking and that path is confirmed, and record the
-    /// route the phone is really in so every client sees it.
+    /// route that works (never the loudspeaker on a failed return to the earpiece), give the
+    /// microphone back to a person who was talking, and record the route the phone is really in
+    /// so every client sees it. What could not be put back is said.
     fn settle_failed_route(
         &self,
         current: &mut ActiveCallAudio,
@@ -439,27 +600,13 @@ impl DspCallBridge {
             .is_ok();
         let mut speaker_now = previous.speaker;
         let mut path_ok = true;
-        if attempt.profile_applied {
-            let target = if attempt.speaker {
-                previous.speaker
-            } else {
-                false
-            };
-            let _ = self.call_audio.enable_speaker(target);
-            let profile_ok = self
-                .speaker_profile
-                .set_speaker(target)
-                .and_then(|route| self.speaker_profile.verify_speaker(&route, target))
-                .is_ok();
-            path_ok = profile_ok
-                && self
-                    .mixer
-                    .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())
-                    .is_ok()
-                && self.reopen_voice().is_ok();
-            // Report the profile the card really holds; an unconfirmed one stays shown as the
+        if attempt.output_touched {
+            let target = attempt.speaker && previous.speaker;
+            let placed = self.place_call(current, target, &mut false).is_ok();
+            path_ok = placed && self.reopen_voice().is_ok();
+            // Report the output the card really holds; an unconfirmed one stays shown as the
             // loudspeaker so the person can turn it off again.
-            speaker_now = if profile_ok {
+            speaker_now = if placed {
                 target
             } else {
                 attempt.speaker || previous.speaker
@@ -471,9 +618,11 @@ impl DspCallBridge {
                 .mixer
                 .set(PLAYBACK_MIXER, if previous.muted { OFF } else { ON });
         }
-        if !kernel_voice && !previous.muted && !attempt.muted && path_ok && cut {
-            let _ = self.set_microphone(current, false);
-        }
+        // A refused loudspeaker never costs the person their voice (row 2238).
+        let microphone_back = kernel_voice
+            || previous.muted
+            || attempt.muted
+            || (0..MICROPHONE_ATTEMPTS).any(|_| self.set_microphone(current, false).is_ok());
         // Mute is what the codec reads back on a person call, never what was intended: a cut that
         // did not take shows the microphone as open. On a kernel-voice call the handset mic stays
         // cut regardless, so keep the recorded mute flag.
@@ -500,7 +649,7 @@ impl DspCallBridge {
             speaker: speaker_now,
         };
         current.daemon_muted = daemon_muted;
-        if !cut || !path_ok {
+        if !cut || !path_ok || !microphone_back {
             return super::refuse(
                 "calls_audio_not_restored",
                 "The phone could not restore the previous audio settings. Check the speaker and microphone, then try again.",
@@ -680,6 +829,7 @@ impl CallAudioBridge for DspCallBridge {
             route: CallAudioRoute::default(),
             daemon_muted: false,
             pre_call_source_muted,
+            voice_outputs: None,
             person: None,
         });
         Ok(BridgeHandle {
@@ -700,7 +850,20 @@ impl CallAudioBridge for DspCallBridge {
             return Ok(());
         };
         self.close_person_output(&mut current);
-        let speaker = if current.route.speaker {
+        if let (Some(names), Some(before), true) = (
+            &self.profile.voice_outputs,
+            &current.voice_outputs,
+            current.route.speaker,
+        ) {
+            if let Err(error) = self.set_voice_output(names, before, false) {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the loudspeaker's switches were not put back after the call",
+                    serde_json::json!({ "modem_call_id": call_id, "error": error.to_string() }),
+                );
+            }
+        }
+        let speaker = if current.route.speaker && current.voice_outputs.is_none() {
             self.call_audio.enable_speaker(false)
         } else {
             Ok(())
@@ -899,7 +1062,7 @@ impl CallAudioBridge for DspCallBridge {
         let switching = speaker != previous.speaker;
         let kernel_voice = current.audio_use == CallAudioUse::KernelVoice;
         let mut daemon_muted = current.daemon_muted;
-        let mut profile_applied = false;
+        let mut output_touched = false;
         // The card's outputs change under it: the agent's voice on the phone pauses and comes back on the new one.
         if let Some(person) = current.person.as_ref().filter(|_| switching) {
             person.sink.hold();
@@ -923,26 +1086,8 @@ impl CallAudioBridge for DspCallBridge {
                     ),
                 }
             }
-            // The daemon can reselect Earpiece while updating its volume route.
-            // Let it finish first, then make the UCM profile the final writer.
             if switching {
-                if let Err(error) = self.call_audio.enable_speaker(speaker) {
-                    crate::logging::info_with_fields(
-                        "calls.audio",
-                        "callaudiod refused EnableSpeaker, selecting the card profile directly",
-                        serde_json::json!({
-                            "modem_call_id": call_id,
-                            "speaker": speaker,
-                            "error": error.to_string(),
-                        }),
-                    );
-                }
-                let route = self.speaker_profile.set_speaker(speaker)?;
-                profile_applied = true;
-                // UCM can reopen the codec when replacing the endpoints.
-                self.mixer
-                    .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())?;
-                self.speaker_profile.verify_speaker(&route, speaker)?;
+                self.place_call(current, speaker, &mut output_touched)?;
                 self.reopen_voice()?;
             }
             if kernel_voice {
@@ -958,7 +1103,10 @@ impl CallAudioBridge for DspCallBridge {
                     self.call_audio.mute_mic(false)?;
                     daemon_muted = false;
                 }
-                if !muted && self.speaker_profile.default_source_muted().ok() == Some(true) {
+                // A live microphone whose call the kernel moved itself does not wait for the sound server.
+                let live = switching && !previous.muted && current.voice_outputs.is_some();
+                if !muted && !live && self.speaker_profile.default_source_muted().ok() == Some(true)
+                {
                     if self.call_audio.mute_mic(false).is_ok() {
                         daemon_muted = false;
                     }
@@ -985,7 +1133,7 @@ impl CallAudioBridge for DspCallBridge {
                 RouteAttempt {
                     muted,
                     speaker,
-                    profile_applied,
+                    output_touched,
                     daemon_muted,
                 },
                 error,
