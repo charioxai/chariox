@@ -1,7 +1,7 @@
 //! Row 1281: versioned read-only Chariox default system prompt for the call agent,
 //! plus person-editable per-agent additions composed at call start.
 
-use super::agent_call::{CALL_MANNER, CALL_RULES};
+use super::agent_call::{CALL_ANSWERS, CALL_MANNER, CALL_RULES};
 
 /// Version identifier of the read-only Chariox default call-agent system prompt.
 /// Recorded in `CallAudit.system_prompt_version` for every agent-handled call.
@@ -50,7 +50,7 @@ pub fn validate_and_normalize_prompt_additions(
 /// followed by optional person-editable additions.
 pub fn compose_call_agent_system_prompt(additions: Option<&str>) -> String {
     let base = format!(
-        "Chariox call agent default prompt ({CALL_AGENT_DEFAULT_PROMPT_VERSION}):\n{CALL_AGENT_DEFAULT_PROMPT}\n\n{CALL_RULES}\n\n{CALL_MANNER}"
+        "Chariox call agent default prompt ({CALL_AGENT_DEFAULT_PROMPT_VERSION}):\n{CALL_AGENT_DEFAULT_PROMPT}\n\n{CALL_RULES}\n\n{CALL_ANSWERS}\n\n{CALL_MANNER}"
     );
     match additions.map(str::trim).filter(|text| !text.is_empty()) {
         Some(extra) => format!(

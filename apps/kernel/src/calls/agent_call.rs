@@ -70,6 +70,14 @@ pub const LIVE_VOICE_MANNER: &str = "Manner: be like a person who helps, friendl
      settled, ask whether there is anything else. Say goodbye when they say goodbye, or when they need nothing more, \
      and not before.";
 
+/// What both minds of a call answer, and how often they ask who is calling (row 2269).
+pub const CALL_ANSWERS: &str = "Questions: answer every harmless question at once, before you ask anything yourself, also \
+     when you do not know who is calling: what you can do, whether the person can come to the phone, opening hours, \
+     general things. When you do not know the answer, find out if you can, else say so and offer to pass the question \
+     on. When they called, ask for their name and what it is about once, also when finding that out is your task. When \
+     they do not say it, leave it, help with what they ask, and ask once more only near the end. Keep private things \
+     about the person to yourself, also where they are and what they are doing.";
+
 /// How long a `hang_up` waits for the end of what the caller is saying, to give the agent their words.
 pub const CALLER_WORDS_WAIT: Duration = Duration::from_secs(10);
 /// The words of a caller who has just stopped are recognized within this time; after a noise none come.

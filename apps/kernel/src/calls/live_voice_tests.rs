@@ -1370,6 +1370,32 @@ async fn row_2269_the_persons_word_ends_the_call_at_once() {
     assert!(told.elapsed() < Duration::from_millis(500));
 }
 
+/// A caller asked eight harmless questions and got nine requests for their name instead of an answer.
+#[test]
+fn row_2269_both_minds_answer_harmless_questions_before_they_ask_who_is_calling() {
+    let context = super::context::CallContext::default();
+    let voice = super::live_voice::live_voice_instructions(&super::live_voice::LiveVoiceBrief {
+        greeting: DISCLOSURE_INCOMING,
+        incoming: true,
+        instruction: "Screen the call.",
+        context: &context,
+        system_prompt_additions: None,
+    });
+    let agent = super::compose_call_agent_system_prompt(None);
+    for prompt in [&voice, &agent] {
+        for rule in [
+            "answer every harmless question at once, before you ask anything yourself",
+            "also when you do not know who is calling",
+            "whether the person can come to the phone",
+            "ask for their name and what it is about once, also when finding that out is your task",
+            "ask once more only near the end",
+            "Keep private things about the person to yourself",
+        ] {
+            assert!(prompt.contains(rule), "missing {rule:?} in {prompt}");
+        }
+    }
+}
+
 /// Both minds of a call know that it is not over when they know who is calling.
 #[test]
 fn row_2269_both_minds_stay_as_long_as_the_caller_needs_them() {
