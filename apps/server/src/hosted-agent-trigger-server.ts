@@ -1,6 +1,6 @@
 import Fastify, {type FastifyRequest, type FastifyReply} from "fastify"
 import {AgentTriggerIngressClient, type AgentTriggerRelayBootstrap} from "@chariox/kernel-client/agent-trigger-ingress-client"
-import {agentTriggerPage} from "@chariox/agent-trigger-gateway/page"
+import {agentTriggerErrorPage, agentTriggerPage} from "@chariox/agent-trigger-gateway/page"
 import {servePageAssets} from "@chariox/agent-trigger-gateway/page-assets"
 import {visitorTicket} from "./hosted-visitor-ticket.js"
 import {TokenBuckets, visitorNetwork} from "./token-buckets.js"
@@ -72,7 +72,7 @@ export function buildHostedAgentTriggerServer(options: Options) {
       headers.cookie = [...jar.values()].join("; ")
       if (saved) saved.setCookies = nextCookies
     }
-    if (response.status < 200 || response.status > 299) throw Object.assign(Error("admission refused"), {statusCode: [400, 401, 403, 404, 429, 503].includes(response.status) ? response.status : 503})
+    if (response.status < 200 || response.status > 299) throw Object.assign(Error("admission refused"), {statusCode: [400, 401, 403, 404, 429, 503].includes(response.status) ? response.status : 503, ...(response.status === 403 && response.reason ? {reason: response.reason} : {})})
     const value = response.value
     if (!value?.deployment || value.deployment.id !== id || ![value.deployment.kernelId, value.deployment.sessionId, value.deployment.triggerId].every(item => typeof item === "string" && item.length > 0 && item.length < 256)) throw Error("admission returned an invalid agent binding")
     if (saved && JSON.stringify(saved.row) !== JSON.stringify(value.deployment)) throw Error("Agent deployment changed; reopen its address")
@@ -116,6 +116,13 @@ export function buildHostedAgentTriggerServer(options: Options) {
     const rawStatus = (error as {statusCode?: unknown}).statusCode
     const status = isValidHttpErrorStatus(rawStatus) ? rawStatus : 503
     if (status === 401 && options.signInPath && request.method === "GET" && String(request.headers.accept).includes("text/html")) return reply.redirect(`${options.signInPath}?returnTo=${encodeURIComponent(request.url.split("?")[0]!)}`)
+    // A caller who may read this address but not use it this way reads why, and what to do instead.
+    const {reason} = error as {reason?: unknown}
+    if (status === 403 && typeof reason === "string") {
+      reply.code(status).header("Cache-Control", "no-store")
+      if (!String(request.headers.accept).includes("text/html")) return reply.send({error: reason})
+      return reply.type("text/html; charset=utf-8").send(agentTriggerErrorPage("Not possible here", `/agent-triggers/${encodeURIComponent((request.params as {id: string}).id)}/`, reason, "Open the page"))
+    }
     return reply.code(status).header("Cache-Control", "no-store").header("Retry-After", "5").send({error: status === 401 ? "Sign in to open this agent" : status === 403 ? "agent access denied" : status === 404 ? "trigger not found" : status === 413 ? "payload too large" : "agent offline"})
   })
   return app

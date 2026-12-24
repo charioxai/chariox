@@ -9,10 +9,10 @@ import type {AgentHttpOptions, TriggerReply} from "@chariox/agent-trigger-gatewa
 // MP-08 / MP-09 / MP-10 / MP-11: runtime bytes never enter the control-plane request.
 async function fixture(options: AgentHttpOptions = {route: "/", methods: ["GET", "POST"], parser: {kind: "json"}, mode: "async"}) {
   const control = Fastify(), metadata: Array<{url: string; body: unknown; cookie: string | undefined}> = [], requests: unknown[] = [], reads: unknown[] = [], replies: TriggerReply[] = []
-  let denied = 0, closed = 0, caller: unknown, visitorsRefused = false, relayToken = "test-grant", daemonId = "kernel"
+  let denied = 0, closed = 0, caller: unknown, visitorsRefused = false, relayToken = "test-grant", daemonId = "kernel", refusal: object = {error: "refused"}
   control.post("/admission-service/deployments/:id/admission", async (request, reply) => {
     metadata.push({url: request.url, body: request.body, cookie: request.headers.cookie})
-    if (denied) return reply.code(denied).send({error: "refused"})
+    if (denied) return reply.code(denied).send(refusal)
     reply.header("content-security-policy", "default-src 'self'; frame-ancestors 'none'")
     reply.header("x-content-type-options", "nosniff")
     reply.header("x-internal-admission", "not-public")
@@ -31,7 +31,7 @@ async function fixture(options: AgentHttpOptions = {route: "/", methods: ["GET",
       return {AgentTriggerInvoked: {invocation: {status: "accepted", prompt_id: `prompt-${requests.length}`, outcome: "queued", visitor: `visitor-${requests.length}`}}}
     }, close: async () => {closed++}}
   }) as never})
-  return {app, metadata, requests, reads, replies, closed: () => closed, deny: (status: number) => {denied = status}, admitAs: (value: unknown) => {caller = value}, refuseVisitors: () => {visitorsRefused = true}, ticketIs: (token: string, daemon = "kernel") => {relayToken = token;daemonId = daemon}, close: async () => {await app.close();await control.close()}}
+  return {app, metadata, requests, reads, replies, closed: () => closed, deny: (status: number, message?: unknown) => {denied = status;refusal = {error: message === undefined ? "refused" : {code: "authorization_denied", message}}}, admitAs: (value: unknown) => {caller = value}, refuseVisitors: () => {visitorsRefused = true}, ticketIs: (token: string, daemon = "kernel") => {relayToken = token;daemonId = daemon}, close: async () => {await app.close();await control.close()}}
 }
 
 test("hosted runtime ingress preserves JSON, form, text and large bodies without sending them to Cloud", async () => {
@@ -254,4 +254,18 @@ test("row 2091: a self-hosted ingress gives no ticket, also not to who shows its
     const refused = await app.inject({...askTicket(), headers: {"content-type": "application/json", authorization: `Bearer ${accessToken}`}})
     assert.equal(refused.statusCode, 403);assert(!refused.body.includes("operator"))
   } finally {await app.close()}
+})
+
+test("row 2091: a caller who cannot use an address this way reads why and what to do, as a person and as a program", async () => {
+  const f = await fixture(), why = "Programs cannot use this address yet: open it in a browser <now>."
+  try {
+    f.deny(403, why)
+    const program = await f.app.inject(post())
+    assert.deepEqual([program.statusCode, program.json()], [403, {error: why}])
+    const person = await f.app.inject({url: "/agent-triggers/deployment/?prompt=hello", headers: {accept: "text/html"}})
+    assert.equal(person.statusCode, 403);assert.match(person.body, /open it in a browser &lt;now&gt;\./);assert.match(person.body, /<a href="\/agent-triggers\/deployment\/">Open the page<\/a>/)
+    for (const message of [undefined, "", "x".repeat(301), 7]) {f.deny(403, message);assert.deepEqual((await f.app.inject(post())).json(), {error: "agent access denied"})}
+    f.deny(503, "10.0.0.7 refused the connection");assert.deepEqual((await f.app.inject(post())).json(), {error: "agent offline"}, "a fault's own words stay inside")
+    assert.deepEqual(f.requests, [])
+  } finally {await f.close()}
 })
