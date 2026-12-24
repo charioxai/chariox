@@ -700,18 +700,16 @@ async fn flash_mode_saved_by_the_app_lights_the_led_for_a_photo_taken_from_the_o
                 .await
                 .unwrap_or_else(|error| panic!("{mode}: {request}: {error}"));
         }
-        // Without a flash the picture may come straight from the viewfinder.
         assert!(
-            if during == "0" {
-                !events().contains("180")
-            } else {
-                events().contains(&format!("photo {during} {during}\n"))
-            },
+            events().contains(&format!("photo {during} {during}\n")),
             "flash {mode}: {}",
             events()
         );
         assert_eq!(std::fs::read_to_string(&led).unwrap().trim(), "0");
     }
+    // The last photo opened the viewfinder again; nothing of it may outlive the test.
+    let stop = serde_json::from_value(serde_json::json!({"action": "stop_viewfinder"})).unwrap();
+    controller.run(stop, "ui", &panels).await.unwrap();
 }
 
 #[test]
