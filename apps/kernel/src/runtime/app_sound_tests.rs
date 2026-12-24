@@ -523,6 +523,52 @@ fn a_screen_closed_for_good_is_not_asked_for_again() {
 }
 
 #[test]
+fn a_screen_that_only_opens_takes_no_sound_from_where_it_is() {
+    let sounds = AppSounds::default();
+    let laptop = sounds.listens(on("laptop"));
+    let tablet = sounds.listens(on("tablet"));
+    sounds.used(on("laptop"));
+    sounds.leaves(laptop);
+    sounds.gone(laptop);
+    let songs = list(vec![song("a"), song("b"), song("c")]);
+    let run = sounds.play(ME, APP, sounds.place(ME), songs).unwrap();
+    playing(&sounds, run);
+    assert_eq!(sounds.hears(tablet).as_deref(), Some(ME));
+
+    // The phone only opens, then the agent says Next, Pause and Play.
+    let phone = sounds.listens(on("phone"));
+    assert_eq!(sounds.place(ME), on("tablet"), "nobody used the phone");
+    let run = sounds
+        .step(ME, APP, sounds.place(ME), Direction::Next)
+        .unwrap()
+        .unwrap();
+    playing(&sounds, run);
+    assert_eq!(sounds.hears(tablet).as_deref(), Some(ME));
+    assert_eq!(sounds.hears(phone), None);
+    assert_eq!(sounds.resume(ME, APP, sounds.place(ME)), Some(None));
+    sounds.pause(ME, APP);
+    assert_eq!(sounds.place(ME), on("tablet"), "a pause moves nothing");
+
+    // The tablet loads again: it keeps its place, and only when it stays away the phone is asked.
+    let run = sounds.resume(ME, APP, sounds.place(ME)).unwrap().unwrap();
+    playing(&sounds, run);
+    sounds.leaves(tablet);
+    assert_eq!(sounds.place(ME), on("tablet"), "it only loads again");
+    sounds.gone(tablet);
+    assert_eq!(sounds.place(ME), on("phone"));
+
+    // On this machine's own speaker it stays, too, until the person uses another screen.
+    sounds.leaves(phone);
+    sounds.gone(phone);
+    let run = sounds.resume(ME, APP, sounds.place(ME)).unwrap().unwrap();
+    playing(&sounds, run);
+    sounds.listens(on("phone"));
+    assert_eq!(sounds.place(ME), here(), "nobody used the phone");
+    sounds.used(on("phone"));
+    assert_eq!(sounds.place(ME), on("phone"));
+}
+
+#[test]
 fn a_locked_screen_shows_what_plays_there_and_a_pause_for_a_while() {
     let sounds = AppSounds::default();
     let later = |wait: Duration| {

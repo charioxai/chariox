@@ -420,8 +420,8 @@ impl AppSounds {
         }
     }
 
-    /// Where the person was last. Once that screen is closed for good, the newest of theirs that can play now, or this
-    /// machine's own speaker.
+    /// Where the person was last. Once that screen is closed for good, where their sound is now; with none, the newest
+    /// of theirs that can play now, or this machine's own speaker.
     pub(crate) fn place(&self, person: &str) -> Place {
         let inner = self.lock();
         let at = |screen| Place {
@@ -431,6 +431,15 @@ impl AppSounds {
         let last = at(inner.used.get(person).cloned().flatten());
         if inner.is_open(&last) {
             return last;
+        }
+        // Another screen that opens or connects again takes nothing away: only the person moves a sound.
+        let stays = inner.sessions.values().find(|session| {
+            session.place.person == person
+                && (session.state.runs() || session.state == SoundState::Paused)
+                && inner.is_open(&session.place)
+        });
+        if let Some(session) = stays {
+            return session.place.clone();
         }
         inner
             .listeners
