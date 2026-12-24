@@ -1476,7 +1476,22 @@ fn a_stop_after_a_relaunch_takes_the_ending_its_worker_kept() {
 #[test]
 fn a_home_that_restarts_after_stop_ends_the_turn_soon_when_its_worker_is_away() {
     crate::test_support::isolated_env_test!();
-    run_async_with_large_test_stack("stop-restart-worker-away", || async {
+    a_restarted_home_ends_the_turn_of_an_away_worker("stop-restart-worker-away", Duration::ZERO);
+}
+
+/// A computer with many processes needs seconds to end those of the old program. A turn on another
+/// machine has none here, and does not wait for that.
+#[test]
+fn a_home_that_restarts_after_stop_ends_the_turn_while_it_ends_its_old_processes() {
+    crate::test_support::isolated_env_test!();
+    a_restarted_home_ends_the_turn_of_an_away_worker(
+        "stop-restart-old-processes",
+        Duration::from_secs(600),
+    );
+}
+
+fn a_restarted_home_ends_the_turn_of_an_away_worker(name: &'static str, leftovers: Duration) {
+    run_async_with_large_test_stack(name, move || async move {
         let _relay_test_guard = relay_client_test_guard().await;
         let _test_home = RelayTestHome::new();
         let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
@@ -1497,7 +1512,11 @@ fn a_home_that_restarts_after_stop_ends_the_turn_soon_when_its_worker_is_away() 
         world
             .home
             .run(async {
-                tokio::spawn(async move { state.recover_durable_runtime_after_restart().await });
+                tokio::spawn(async move {
+                    state
+                        .run_durable_restart_recovery_beside_for_test(sleep(leftovers))
+                        .await
+                });
             })
             .await;
         while world.active().await.as_ref() == Some(&first) {
