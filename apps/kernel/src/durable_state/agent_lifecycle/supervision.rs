@@ -421,7 +421,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     t.reason.clear();
                 }
                 if changed {
-                    let e = super::transitions::source_end(
+                    let mut e = super::transitions::source_end(
                         &t,
                         &source,
                         &id,
@@ -435,6 +435,10 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                             super::transitions::EndHeardBy::Follower
                         },
                     );
+                    // A wake that only names an ended task is retired; this one is still news.
+                    if turn_end_block && t.state == ExecutionState::Done {
+                        e.payload["after_turn"] = true.into();
+                    }
                     let told = event(tx, e)?;
                     // The child's end was already handled through its child_finished, or the
                     // run's end told by the agent's notification of it, so its receipt arrives

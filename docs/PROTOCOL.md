@@ -5194,7 +5194,9 @@ ends, settlement can finish the wait immediately. Done requires public output an
 unresolved obligation, except open watched processes, jobs, terminal watches and
 delegates: the turn ends done and their end wakes the agent as an `after_turn`
 event. For any other unresolved obligation one persisted correction is permitted;
-another invalid end blocks on one kernel-owned interaction. Provider failures also block.
+another invalid end blocks on one kernel-owned interaction. An outcome that comes too late for
+those turns to read ends the work and wakes the agent as an `after_turn` event. Provider failures
+also block.
 The kernel sweeps every 30 seconds; 15 minutes without progress notifies
 attached/reconnecting clients; uncertain submission escalates after 2 minutes
 without replay.

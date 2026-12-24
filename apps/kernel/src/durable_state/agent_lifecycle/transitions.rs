@@ -914,8 +914,10 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     ));
                     t.reason="Turn ended without completing its obligations or a valid live wait; correct once".into();
                 } else if only_unacknowledged_outcomes(&t) {
-                    // Every source finished and its outcome was shown to two turns. Nothing is
-                    // left that a person could decide: the outcomes stay in the inbox.
+                    // Every source finished, and nothing is left that a person could decide: the
+                    // outcomes stay in the inbox. One that came too late for these turns to read
+                    // wakes the agent.
+                    super::told_answers::tell_after_turn(tx, &t)?;
                     for o in &mut t.obligations {
                         if o.status == "settling" {
                             o.status = "satisfied".into();

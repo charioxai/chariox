@@ -34,3 +34,29 @@ impl DurableKernelStateStore {
         .map_err(sql)
     }
 }
+
+/// Outcomes of `task`'s sources that no turn has read reach the agent by themselves: `task` ends
+/// here, and a wake that only names an ended task is retired.
+pub(super) fn tell_after_turn(
+    tx: &Transaction<'_>,
+    task: &AgentTaskExecution,
+) -> Result<(), DaemonError> {
+    for source in task
+        .obligations
+        .iter()
+        .filter(|o| o.status == "settling")
+        .filter_map(AgentObligation::completion_source)
+    {
+        tx.execute(
+            "UPDATE agent_inbox SET payload=json_set(payload,'$.payload.after_turn',json('true'))
+             WHERE room_id=?1 AND agent_id=?2 AND source_id=?3
+             AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state')='pending'
+                 AND json_extract(payload,'$.kind') IN ('source_completed','source_lost')
+                 AND json_extract(payload,'$.payload.task_id')=?4 END
+             AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence)",
+            params![task.room_id, task.agent_id, source, task.task_id],
+        )
+        .map_err(sql)?;
+    }
+    Ok(())
+}

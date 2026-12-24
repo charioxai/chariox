@@ -464,3 +464,73 @@ fn a_later_turn_lists_every_live_registration_of_its_agents_other_tasks() {
         "another agent's registrations are not listed"
     );
 }
+
+/// The parent asks a peer and its turn ends with the question open: the correction turn runs.
+fn corrected_after_asking(f: &Fixture) -> (Operation, String) {
+    f.begin("p");
+    let Outcome::Event(asked) = send_to_peer_room(f, "first", "room").unwrap() else {
+        panic!("event")
+    };
+    let Outcome::Settled { task, correction } = f.settle("p", true) else {
+        panic!("settled")
+    };
+    assert!(correction, "the open question is corrected once");
+    let corrects = task.pending_prompt_id.expect("the correction turn");
+    f.begin(&corrects);
+    let answers = Operation::SourceOutcome {
+        room: "peer-room".into(),
+        source: format!("agent-event-peer-{}", asked.sequence),
+        occurrence: "done".into(),
+        success: true,
+        public_answer: Some(serde_json::json!({"text":"notes compared"})),
+        now: 2,
+    };
+    (answers, corrects)
+}
+
+fn the_reply(f: &Fixture) -> InboxEvent {
+    let mut inbox = f.store.agent_inbox("room", "parent", 0).unwrap();
+    assert_eq!(inbox.len(), 1, "{inbox:?}");
+    inbox.remove(0)
+}
+
+/// Row 2054: the reply comes in while the turn that corrects the first one is running. That turn
+/// ends the task; a reply it did not read still wakes the agent, one it read does not.
+#[test]
+fn row2054_a_reply_the_last_turn_did_not_read_is_still_told() {
+    for read in [false, true] {
+        let f = Fixture::new();
+        let (answers, corrects) = corrected_after_asking(&f);
+        f.apply(answers);
+        if read {
+            f.apply(Operation::MarkRead {
+                room: "room".into(),
+                agent: "parent".into(),
+                sequences: vec![the_reply(&f).sequence],
+                reader: None,
+            });
+        }
+        f.settle(&corrects, true);
+        assert_eq!(f.task().state, ExecutionState::Done, "read: {read}");
+        let reply = the_reply(&f);
+        assert_eq!(reply.state, "pending");
+        assert_eq!(reply.payload["after_turn"] == true, !read, "{reply:?}");
+    }
+}
+
+/// Row 2054: the reply comes after both turns ended and the owner was asked. It closes the task
+/// and wakes the agent.
+#[test]
+fn row2054_a_reply_after_the_turn_end_block_is_still_told() {
+    let f = Fixture::new();
+    let (answers, corrects) = corrected_after_asking(&f);
+    f.settle(&corrects, true);
+    assert_eq!(f.task().state, ExecutionState::Blocked);
+    f.apply(answers);
+    assert_eq!(f.task().state, ExecutionState::Done);
+    let reply = the_reply(&f);
+    assert!(
+        reply.state == "pending" && reply.payload["after_turn"] == true,
+        "{reply:?}"
+    );
+}
