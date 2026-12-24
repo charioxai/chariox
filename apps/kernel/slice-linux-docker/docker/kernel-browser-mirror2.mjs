@@ -53,14 +53,24 @@ const BULK_PACKET_BYTES = 32 * 1024;
 const VALUE_SELECTOR = { href: /\[\s*chariox-href\s*[~|^$*]?=/i, src: /\[\s*chariox-src\s*[~|^$*]?=/i };
 // A font sent as a subset is checked against the document's characters at most this often.
 const FONT_REFRESH_MS = 1000;
+// Row 2271: a page is asked whether it takes the wheel with its first copy, and then only after this viewer's mouse moved over
+// it or scrolled it: only a wheel uses the answer. No clock asks for it (a film under a resting mouse, a phone's finger).
 // Y3-C1a: how often, at most, a page whose script changed its DOM is asked again whether it takes the wheel.
 const WHEEL_REFRESH_MS = 1000;
-// Adding or removing a listener changes no DOM: an unchanged page is asked again this often (also while the viewer waits).
+// Adding or removing a listener changes no DOM: an unchanged page is asked again this often at most.
 const WHEEL_RECHECK_MS = 2000;
 // Row 1106: cap subtree wheel listener targets resolved per document so a pathological page with hundreds of listeners stays bounded.
 const MAX_WHEEL_TARGETS = 64;
 const isActiveWheelListener = listener => (listener.type === 'wheel' || listener.type === 'mousewheel') && !listener.passive;
 const sameIdSet = (a, b) => a.size === b.size && [...a].every(id => b.has(id));
+// Row 2271: the listeners of one main-world object. The object belongs to no object group: for one in a group Chrome adds to
+// every listener its function with the whole source text. That made 2.3 MB instead of 0.4 MB on a YouTube page, every one to
+// two seconds, through the one pipe that also carries the page's video. Only type, passive and node are read here.
+const mainListeners = async (send, expression, params = {}) => {
+  const { result: { objectId } } = await send('Runtime.evaluate', { expression, silent: true });
+  try { return (await send('DOMDebugger.getEventListeners', { objectId, ...params })).listeners; }
+  finally { send('Runtime.releaseObject', { objectId }).catch(() => {}); }
+};
 // Y3-C1a + Row 1106: detect non-passive wheel/mousewheel listeners across the main world's global and document tree.
 // Listeners on window, document, html or body set `page: true` (full-page smooth-scroll / wheel hijack). Listeners on
 // deeper elements (e.g. embedded maps, editors, custom scrollbars) are resolved to observer node ids in `nodes` so the
@@ -71,15 +81,12 @@ async function pageWheelTargets(world) {
   try {
     // Check globalThis first so pages with window-level wheel listeners (e.g. Lenis/smooth-scroll
     // on dropbox.com) short-circuit before running the expensive depth:-1 full-DOM walk.
-    const global = await send('Runtime.evaluate', { expression: 'globalThis', objectGroup, silent: true });
-    const globalList = await send('DOMDebugger.getEventListeners', { objectId: global.result.objectId });
-    if (globalList.listeners.some(isActiveWheelListener)) return { page: true, nodes: new Set() };
-    const doc = await send('Runtime.evaluate', { expression: 'document', objectGroup, silent: true });
-    const docList = await send('DOMDebugger.getEventListeners', { objectId: doc.result.objectId, depth: -1 });
+    if ((await mainListeners(send, 'globalThis')).some(isActiveWheelListener)) return { page: true, nodes: new Set() };
+    const listeners = await mainListeners(send, 'document', { depth: -1 });
     let page = false;
     const backendIds = [];
     const seen = new Set();
-    for (const listener of docList.listeners) {
+    for (const listener of listeners) {
       if (!isActiveWheelListener(listener)) continue;
       if (!Number.isSafeInteger(listener.backendNodeId) || listener.backendNodeId <= 0) { page = true; break; }
       if (seen.has(listener.backendNodeId)) continue;
@@ -1397,11 +1404,22 @@ export class Mirror2 {
   }
   // Defer DOMDebugger.getEventListeners refreshes while the viewer is actively interacting or
   // scrolling: Chromium walks listeners on the renderer main thread, which stalls scroll rAF loops.
+  // Row 2271: and until this viewer's mouse gives a reason (wantWheel) after the last question.
   wheelRefreshDeferred(stream) {
     const now = Date.now();
-    return this.recentInput(stream)
+    return (stream.wheelWantedAt ?? -1) <= (stream.wheelAt ?? 0)
+      || this.recentInput(stream)
       || now - (stream.movedAt ?? 0) < QUIET_MS
       || now - (stream.scrollInputAt ?? 0) < QUIET_MS;
+  }
+  // Row 2271: a wheel comes from a mouse, and the viewer reports that mouse first: `move` over the page, `scroll` for a wheel
+  // the page takes, `scroll_to` for one its copy took. A finger sends only `scroll_to`. Called before the scroll counts as input,
+  // so the first step of a scroll still asks; the viewer never waits for it, it decides on the last answer.
+  wantWheel(stream, kind) {
+    if (kind === 'leave') { stream.wheelWantedAt = -1; return; }
+    if (kind === 'move' || kind === 'scroll') stream.wheelMouse = true; else if (kind !== 'scroll_to' || !stream.wheelMouse) return;
+    stream.wheelWantedAt = Date.now();
+    if (stream.world) this.askWheelBackground(stream, stream.world);
   }
   // The viewer's own scroll position coming back is not news to that viewer.
   // Y3-C1a: whether the page takes the wheel is asked on a snapshot, after the page's script changed its DOM (a library sets
@@ -2204,6 +2222,7 @@ export class Mirror2 {
     // Row 1106: a hover move is never refused here; the move branch skips it only on a changed identity.
     if (action.kind !== 'move') for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
     const inputNow = Date.now();
+    this.wantWheel(stream, action.kind);
     // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
     // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
     if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = inputNow;
