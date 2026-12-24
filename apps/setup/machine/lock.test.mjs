@@ -60,6 +60,24 @@ test("of many Setups that find the same dead lock at once, exactly one takes it"
     for (const one of all) one.child.kill("SIGKILL")
   }
 })
+test("a takeover killed right after its claim leaves a lock that the next Setup takes", async t => {
+  const lock = join(await folder(t), ".local.lock")
+  await deadLock(t, lock)
+  const dead = await readFile(join(lock, "owner.json"), "utf8")
+  // Twice: the second takeover finds the claim of the first and is killed at the same point.
+  for (let claims = 1; claims <= 2; claims++) {
+    const taker = spawn(process.execPath, ["--input-type=module", "-e", `
+      import fs from "node:fs/promises"; import { syncBuiltinESMExports } from "node:module"
+      for (const name of ["link", "writeFile"]) { const real = fs[name]; fs[name] = async (...args) => { const done = await real(...args); if (/after-[^/]*$/.test(args[name === "link" ? 1 : 0])) process.kill(process.pid, "SIGKILL"); return done } }
+      syncBuiltinESMExports()
+      const { takeLock } = await import(${module("./lock.mjs")}); await takeLock(${JSON.stringify(lock)})`], { stdio: "inherit" })
+    assert.deepEqual(await once(taker, "close"), [null, "SIGKILL"])
+    assert.equal(await readFile(join(lock, "owner.json"), "utf8"), dead, "it was not the owner yet")
+    assert.equal((await readdir(lock)).filter(name => name.startsWith("after-")).length, claims)
+  }
+  await requireUnlocked(lock); await takeLock(lock)
+  assert.equal(JSON.parse(await readFile(join(lock, "owner.json"))).pid, process.pid)
+})
 test("a takeover that was killed itself is taken over too, and a running one is not", linux, async t => {
   const dir = await folder(t), mark = async name => { await deadLock(t, join(dir, name)); return await readFile(join(dir, name, "owner.json"), "utf8") }
   const [first, second] = [await mark("first"), await mark("second")], id = value => JSON.parse(value).id
@@ -143,9 +161,9 @@ esac
   const f = await setupFixture(dir, { kernel }), files = new Map([[".manifest.json", f.manifest], [".manifest.sig", f.signature], [".tar.gz", await readFile(f.archive)]])
   const server = createServer((req, res) => res.end(files.get([...files.keys()].find(end => req.url.endsWith(end)))))
   await new Promise(done => server.listen(0, "127.0.0.1", done)); t.after(() => server.close())
-  // Not Setup's own port: Chariox may be installed on the computer that runs this test.
-  const free = createServer(); await new Promise(done => free.listen(0, "127.0.0.1", done))
-  const { port } = free.address(); await new Promise(done => free.close(done))
+  // Not Setup's own port: Chariox may be installed on the computer that runs this test. Setup needs the next one too.
+  const listens = (port, server = createServer()) => new Promise(done => server.once("error", () => done()).listen(port, "127.0.0.1", () => { const { port: got } = server.address(); server.close(() => done(got)) }))
+  let port; while (!port) { const one = await listens(0); if (one && await listens(one + 1)) port = one }
   for (const signal of ["SIGINT", "SIGHUP", "SIGTERM"]) {
     const home = join(dir, signal); await mkdir(home)
     const options = { home, port, platform: f.platform, version: f.version, publicKeyHex: f.publicKeyHex, releaseBase: `http://127.0.0.1:${server.address().port}`, apiUrl: "http://127.0.0.1:1" }
