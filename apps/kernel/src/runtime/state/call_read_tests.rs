@@ -136,11 +136,11 @@ fn row_1802_only_an_answer_with_words_leaves_a_row_also_from_a_newer_phone() {
     let none = serde_json::Value::Null;
     assert_eq!(
         calls_read(&answer(words.clone(), none.clone())),
-        [row.clone()]
+        std::slice::from_ref(&row)
     );
     assert_eq!(
         calls_read(&answer(serde_json::json!([]), "Friday".into())),
-        [row.clone()]
+        std::slice::from_ref(&row)
     );
     assert!(calls_read(&answer(serde_json::json!([]), none.clone())).is_empty());
     let open = answer(words, none);
