@@ -10585,7 +10585,7 @@ test("1394 Wave 104: sameOutlineKernelChoices tracks shared/stale and root kerne
   assert.match(indexSource, /useActiveAgentCalls\(navigator, kernelChoicesOutline, cards, announce\)/)
   assert.match(indexSource, /useMessagesUnread\(navigator, kernelChoicesOutline\)/)
   assert.match(indexSource, /useReachableStores\(navigator, kernelChoicesOutline\)/)
-  assert.match(indexSource, /useComponentUpdates\(navigator, kernelChoicesOutline, storage\)/)
+  assert.match(indexSource, /useComponentUpdates\(navigator, kernelChoicesOutline, storage, notSaving\)/)
 })
 
 test("1394 Wave 105: remove :has() selectors from prototype favorite tiles, phone topbar auto-hide, and narrow room terminal layout", async () => {
