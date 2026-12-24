@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings → Machines: the Cloud account of the device this page belongs to. An agent cannot reach these controls: none is a UI action.
 import { Icon } from "./icon.js"
+import { BeforeSignIn, NotShownHere } from "./settings-account-join.js"
 import { ensureSettingsAccountsStyles } from "./settings-accounts-styles.js"
 import { ShellLink } from "./shell-link.js"
 import { useStore } from "./use-store.js"
 import type { LocalUiAccount } from "@chariox/ui-web-platform/local-ui-account"
+import { hasThings } from "@chariox/ui-web-platform/local-ui-account-join"
 import { memo, useEffect, useState } from "react"
 
 const Waiting = ({ text, hint }: { readonly text: string; readonly hint?: string }) => (
@@ -18,14 +20,18 @@ const Waiting = ({ text, hint }: { readonly text: string; readonly hint?: string
 export const CloudAccount = memo(function CloudAccount({ account }: { readonly account: LocalUiAccount }) {
   ensureSettingsAccountsStyles()
   const state = useStore(account.state)
+  const stored = useStore(account.others.state).view?.others.filter(hasThings) ?? []
   const [asking, setAsking] = useState(false)
+  const [choosing, setChoosing] = useState(false)
+  const signIn = (bringAlong: boolean) => { setChoosing(false); void account.signIn(bringAlong) }
   useEffect(() => { void account.read() }, [account])
   return (
     <section className="settings-account-group" aria-label="Account" data-cloud-account={state.phase}>
       <h3 className="settings-window-section">Account</h3>
       {state.phase === "signed-out" ? <>
         {state.problem ? <p role="alert">{state.problem}</p> : <p className="settings-accounts-note">Connect an account to use your other machines here. This device keeps working on its own.</p>}
-        <button type="button" className="nav-row nav-row-primary" data-action="connect-account" onClick={() => { void account.signIn() }}><Icon name="plus" /><span>Connect an account</span></button>
+        {choosing ? <BeforeSignIn others={stored} signIn={signIn} cancel={() => setChoosing(false)} />
+          : <button type="button" className="nav-row nav-row-primary" data-action="connect-account" onClick={() => { if (stored.length > 0) setChoosing(true); else signIn(false) }}><Icon name="plus" /><span>Connect an account</span></button>}
       </> : null}
       {state.phase === "starting" ? <Waiting text="Getting a code…" /> : null}
       {state.phase === "waiting" ? <>
@@ -48,6 +54,7 @@ export const CloudAccount = memo(function CloudAccount({ account }: { readonly a
             <button type="button" className="button-secondary" data-action="keep-account" onClick={() => setAsking(false)}>Cancel</button>
           </div>
         </> : <button type="button" className="button-secondary settings-accounts-refresh" data-action="sign-out" onClick={() => { if (state.problem) void account.signOut(); else setAsking(true) }}>{state.problem ? "Try again" : "Sign out"}</button>}
+        <NotShownHere joining={account.others} />
       </> : null}
       {state.phase === "signing-out" ? <Waiting text="Signing out…" hint="Without a connection to Chariox Cloud this can take half a minute." /> : null}
       {state.phase === "finished" ? <Waiting text="Opening Chariox again…" /> : null}

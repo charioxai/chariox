@@ -50,7 +50,12 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-account-popup p { margin: 0 0 var(--ap-kind); }
 .terminal-os .settings-account-login-links { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); margin-bottom: var(--ap-kind); }
 .terminal-os .settings-account-code { font-weight: 600; letter-spacing: 0.08em; white-space: nowrap; }
-@media (max-width: 700px) { .terminal-os [data-cloud-account] :is(.settings-account-login-links > *, .settings-accounts-refresh) { min-height: var(--touch-target); } }
+@media (max-width: 700px) { .terminal-os [data-cloud-account] :is(.settings-account-login-links > *, .settings-accounts-refresh), .terminal-os .settings-account-join-line :is(.button-secondary, .button-inverted):is(button, a) { min-height: var(--touch-target); } }
+.terminal-os .settings-account-join-list { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; border-top: var(--rule); }
+.terminal-os .settings-account-join-line { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-pad-block); padding-block: var(--density-gap); border-bottom: var(--rule); }
+.terminal-os .settings-account-join-line p { margin: 0; overflow-wrap: anywhere; }
+.terminal-os .settings-account-join-line .settings-account-login-links { margin: 0; }
+.terminal-os .settings-account-join-line .settings-account-text :is(strong, small) { white-space: normal; overflow-wrap: anywhere; }
 .terminal-os .settings-account-waiting { display: flex; align-items: flex-start; gap: var(--density-gap); margin: var(--density-gap) 0 0; }
 .terminal-os .settings-account-waiting > .agent-dot { margin-top: var(--density-pad-block); }
 .terminal-os .settings-account-waiting-text { display: grid; gap: calc(var(--density-pad-block) / 2); }
