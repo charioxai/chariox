@@ -4228,6 +4228,11 @@ async fn row1477_steer_active_metaagent_prompt_stays_inline_in_open_turn() {
         .expect("should produce a steering dispatch");
     assert_eq!(dispatches.local.len(), 1);
     assert!(dispatches.local[0].steering);
+    // The turn takes it (row 2157): only then does the history show it there.
+    runtime
+        .owned
+        .record_spawned_steer(&dispatches.local[0])
+        .unwrap();
 
     let outline = crate::runtime::history_requests::execute_session_history_outline_request(
         runtime.owned.operational_history_store.clone(),
