@@ -210,10 +210,22 @@ impl HandOver {
 /// What the agent that asked for a call is told when it ended: nothing of what was said. `phone` is this kernel, for an
 /// agent of another one.
 fn ended_call_message(call: &CallSnapshot, outcome: &str, phone: Option<&str>) -> String {
-    let id = &call.call_id;
-    let number = call.number.as_deref().unwrap_or("the number");
+    let number = call.number.as_deref().unwrap_or(NO_NUMBER);
+    let answered = call.answered_at_ms.is_some();
+    ended_call_text(&call.call_id, number, outcome, answered, phone)
+}
+
+const NO_NUMBER: &str = "the number";
+
+fn ended_call_text(
+    id: &str,
+    number: &str,
+    outcome: &str,
+    answered: bool,
+    phone: Option<&str>,
+) -> String {
     let ended = format!("Your call request {id} to {number} ended: {outcome}.");
-    if call.answered_at_ms.is_none() {
+    if !answered {
         return format!("{ended} Nobody answered.");
     }
     let read = match phone {
@@ -226,6 +238,33 @@ fn ended_call_message(call: &CallSnapshot, outcome: &str, phone: Option<&str>) -
     format!(
         "{ended} What was said is kept on the phone only. Read it with {read}. You need not ask the person first. If the phone is locked or its Vault is closed, tell the person: they have to unlock it."
     )
+}
+
+/// Whether this message from the kernel `phone` is that sentence and nothing more: then no guest and no agent says
+/// anything in it, and the agent that asked for the call may read it.
+pub(super) fn only_says_that_a_call_ended(message: &str, phone: &str) -> bool {
+    let of = |text: &str, also: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || also.contains(c))
+    };
+    message
+        .strip_prefix("Your call request ")
+        .and_then(|rest| rest.split_once(" to "))
+        .and_then(|(id, rest)| Some((id, rest.split_once(" ended: ")?)))
+        .and_then(|(id, (number, rest))| Some((id, number, rest.split_once('.')?.0)))
+        .is_some_and(|(id, number, outcome)| {
+            let dialled = number
+                .chars()
+                .all(|c| c.is_ascii_digit() || "+*#".contains(c));
+            of(id, "-_")
+                && of(outcome, "_")
+                && (number == NO_NUMBER || dialled)
+                && [false, true].iter().any(|answered| {
+                    message == ended_call_text(id, number, outcome, *answered, Some(phone))
+                })
+        })
 }
 
 /// The agent behind a tool call: its Room, its id, and that the Room is the kernel owner's.

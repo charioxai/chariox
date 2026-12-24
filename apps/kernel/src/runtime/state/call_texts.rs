@@ -227,19 +227,33 @@ impl KernelRuntimeState {
 
     /// Whether this inbox event is a message that an agent sent for a guest: the sending turn may have ended since, so
     /// the event itself says so. One on another kernel counts as a guest's too: who asked it is not known here. So does
-    /// one that is gone.
+    /// one that is gone. A phone's own sentence that a call has ended is nobody's message.
     pub(super) fn is_from_a_guests_agent(
         &self,
         event: &crate::durable_state::agent_lifecycle::InboxEvent,
     ) -> bool {
-        event.kind == "message"
-            && (event.payload["for_a_guest"] == true
-                || !event.payload["sender_kernel_id"].is_null()
-                || !self
-                    .owned
-                    .agent_store
-                    .get_agent(&event.source_id)
-                    .is_ok_and(|sender| self.acts_for_kernel_owner(sender.owner_user_id())))
+        let payload = &event.payload;
+        if event.kind != "message" {
+            return false;
+        }
+        if payload["for_a_guest"] == true {
+            return true;
+        }
+        match &payload["sender_kernel_id"] {
+            serde_json::Value::Null => !self
+                .owned
+                .agent_store
+                .get_agent(&event.source_id)
+                .is_ok_and(|sender| self.acts_for_kernel_owner(sender.owner_user_id())),
+            kernel => {
+                let alone = payload["attachments"].as_array().is_none_or(Vec::is_empty);
+                let (kernel, message) = (kernel.as_str(), payload["message"].as_str());
+                !alone
+                    || !kernel.zip(message).is_some_and(|(kernel, message)| {
+                        super::call_tools::only_says_that_a_call_ended(message, kernel)
+                    })
+            }
+        }
     }
 
     /// The agent reads its inbox in its turn: a guest's agent's message there takes the words of calls from that turn.
