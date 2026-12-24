@@ -17,7 +17,7 @@ use crate::error::DaemonError;
 use crate::test_temp_dir::TestTempDir;
 
 const AMIXER: &str = r#"#!/bin/bash
-# amixer stand-in: -c CARD contents | -c CARD -q cset name=NAME VALUE
+# amixer stand-in: -c CARD contents | -c CARD cget iface=CARD,name=NAME | -c CARD -q cset name=NAME VALUE
 set -u
 dir=$(dirname "$0")
 [ "$1" = -c ] || exit 64
@@ -28,6 +28,7 @@ contents)
 	n=0
 	while IFS=$'\t' read -r name type value items; do
 		n=$((n + 1))
+		[ -f "$dir/signal-$name" ] && value=$(cat "$dir/signal-$name")
 		echo "numid=$n,iface=MIXER,name='$name'"
 		if [ "$type" = ENUMERATED ]; then
 			IFS=, read -ra it <<<"$items"
@@ -38,6 +39,14 @@ contents)
 		fi
 		echo "  : values=$value"
 	done < "$dir/controls.tsv"
+	;;
+cget)
+	name=${2#iface=CARD,name=}
+	echo "$name" >> "$dir/cget.log"
+	[ -f "$dir/signal-$name" ] || { echo "amixer: Cannot find the given element from control hw:0" >&2; exit 1; }
+	echo "numid=1,iface=CARD,name='$name'"
+	echo "  ; type=BOOLEAN,access=r-------,values=1"
+	echo "  : values=$(cat "$dir/signal-$name")"
 	;;
 cset)
 	name=${2#name=}
@@ -161,6 +170,11 @@ case "${1:-} ${2:-}" in
 		exit 0
 	fi
 	printf '%s\n' "$want" > "$dir/card.profile"
+	# The profile of the earpiece opens it, the one of the loudspeaker closes it.
+	if [ -f "$dir/profile-has-the-ear" ]; then
+		case $want in *Earpiece*) ear=on ;; *) ear=off ;; esac
+		"$dir/amixer" -c 0 -q cset "name=EAR" $ear
+	fi
 	# A Voice Call UCM profile switch can re-apply SectionVerb and reopen the codec mic mux.
 	if [ -f "$dir/reset-mic" ]; then
 		"$dir/amixer" -c 0 -q cset "name=CDC_IF TX7 MUX" DEC7
@@ -1450,6 +1464,147 @@ fn row_1845_a_phone_output_that_fails_leaves_the_call_alone_and_is_not_started_i
     bridge.set_audio_route("8", false, true).unwrap();
     bridge.stop_bridge("8").unwrap();
     assert_eq!(stock.mixer(), before);
+}
+
+/// The card of a phone whose pack names the switches of the headphone jack, with nothing plugged in.
+fn phone_with_a_jack(name: &str) -> (Phone, DspCallBridge) {
+    let mut controls = card_with_person_output("off");
+    controls.extend([("EAR", "on"), ("HEADPHONES", "off"), ("HEADSET MIC", "off")]);
+    let phone = Phone::new(name, &controls, "b true\n");
+    std::fs::write(phone.dir.path().join("profile-has-the-ear"), "").unwrap();
+    plug(&phone, false, false);
+    let switch = |control: &str, plugged: &str, unplugged: &str| serde_json::json!({ "control": control, "plugged": plugged, "unplugged": unplugged });
+    let profile = serde_json::from_value(serde_json::json!({
+        "voice_stream_socket": null,
+        "headphones": {
+            "jack": "Headphone Jack",
+            "outputs": [switch("HEADPHONES", "on", "off")],
+            "earpiece": switch("EAR", "off", "on"),
+            "microphone": {
+                "jack": "Headset Mic Jack",
+                "switches": [switch("HEADSET MIC", "on", "off")],
+            },
+        },
+    }))
+    .unwrap();
+    let bridge = DspCallBridge::with_binaries_and_profile(
+        phone.bin("amixer"),
+        phone.bin("busctl"),
+        phone.bin("pactl"),
+        profile,
+    );
+    (phone, bridge)
+}
+
+fn plug(phone: &Phone, headphones: bool, microphone: bool) {
+    // The microphone first, as the headphones make the bridge look at it.
+    for (signal, on) in [
+        ("Headset Mic Jack", microphone),
+        ("Headphone Jack", headphones),
+    ] {
+        let path = phone.dir.path().join(format!("signal-{signal}"));
+        let new = path.with_extension("new");
+        std::fs::write(&new, if on { "on" } else { "off" }).unwrap();
+        std::fs::rename(new, path).unwrap();
+    }
+}
+
+/// Where the call is: ear, headphones, headset microphone.
+fn places(phone: &Phone) -> [String; 3] {
+    let mixer = phone.mixer();
+    ["EAR", "HEADPHONES", "HEADSET MIC"].map(|control| mixer[control].clone())
+}
+
+#[test]
+fn row_1848_a_call_moves_to_wired_headphones_and_back() {
+    let (phone, bridge) = phone_with_a_jack("q6-headphones");
+    let before = phone.mixer();
+    for audio_use in [CallAudioUse::Person, CallAudioUse::KernelVoice] {
+        let agent = audio_use == CallAudioUse::KernelVoice;
+        // In when the call starts, with a microphone.
+        plug(&phone, true, true);
+        let writes = phone.log("cset.log").len();
+        bridge.start_bridge("7", audio_use).unwrap();
+        wait_until("the headset has the call", || {
+            places(&phone) == ["off", "on", "on"]
+        });
+        plug(&phone, false, false);
+        wait_until("the ear has the call", || {
+            places(&phone) == ["on", "off", "off"]
+        });
+        plug(&phone, true, false);
+        wait_until("headphones without a microphone", || {
+            places(&phone) == ["off", "on", "off"]
+        });
+        assert_eq!(phone.mixer()[MIC_MUX], if agent { "ZERO" } else { "DEC7" });
+        let written = phone.log("cset.log").split_off(writes);
+        let at = |entry: &str| written.iter().position(|line| line == entry).unwrap();
+        assert!(
+            at("HEADPHONES=on") < at("EAR=off") && at("EAR=on") < at("HEADPHONES=off"),
+            "the call always has a place: {written:?}"
+        );
+        assert!(
+            !agent || !written.contains(&format!("{MIC_MUX}=DEC7")),
+            "a plug never opens a microphone that is cut: {written:?}"
+        );
+        bridge.stop_bridge("7").unwrap();
+        let after = phone.mixer();
+        assert_eq!(after["HEADPHONES"], "off", "the everyday profile decides");
+        assert_eq!(after[MIC_MUX], before[MIC_MUX]);
+        plug(&phone, false, false);
+        std::process::Command::new(phone.bin("amixer"))
+            .args(["-c", "0", "-q", "cset", "name=EAR", "on"])
+            .status()
+            .unwrap();
+        assert_eq!(phone.mixer(), before);
+    }
+}
+
+#[test]
+fn row_1848_the_loudspeaker_keeps_the_call_until_it_is_turned_off() {
+    let (phone, bridge) = phone_with_a_jack("q6-headphones-speaker");
+    bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+    bridge.set_audio_route("7", true, true).unwrap();
+    plug(&phone, true, true);
+    wait_until("the headphones are ready", || {
+        places(&phone) == ["off", "on", "on"]
+    });
+    assert_eq!(phone.card_profile(), "Voice Call (Mic, Speaker)");
+    // The earpiece's profile opens the ear; the headphones have the call.
+    bridge.set_audio_route("7", true, false).unwrap();
+    assert_eq!(places(&phone), ["off", "on", "on"]);
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO", "still muted");
+    // Out while the loudspeaker plays: the ear stays closed until the loudspeaker is off.
+    bridge.set_audio_route("7", true, true).unwrap();
+    plug(&phone, false, false);
+    wait_until("the jack is free", || {
+        places(&phone) == ["off", "off", "off"]
+    });
+    bridge.set_audio_route("7", true, false).unwrap();
+    assert_eq!(places(&phone), ["on", "off", "off"]);
+    bridge.stop_bridge("7").unwrap();
+}
+
+#[test]
+fn row_1848_a_jack_that_cannot_be_used_leaves_the_call_at_the_ear() {
+    let (phone, bridge) = phone_with_a_jack("q6-headphones-refused");
+    std::fs::write(phone.dir.path().join("fail-cset"), "HEADPHONES=on\n").unwrap();
+    plug(&phone, true, false);
+    bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+    wait_until("it was tried", || {
+        phone.log("cset.log").contains(&"HEADPHONES=on".to_string())
+    });
+    bridge.set_audio_route("7", true, false).unwrap();
+    assert_eq!(places(&phone), ["on", "off", "off"]);
+    bridge.stop_bridge("7").unwrap();
+
+    // A pack that names no jack: nobody looks at one.
+    let phone = Phone::new("q6-no-jack", PATCHED_CARD, "b true\n");
+    let bridge =
+        DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
+    bridge.start_bridge("8", CallAudioUse::Person).unwrap();
+    bridge.stop_bridge("8").unwrap();
+    assert!(phone.log("cget.log").is_empty());
 }
 
 /// The agent cannot have the call's sound: the person keeps the call with their microphone as it was, and muting and

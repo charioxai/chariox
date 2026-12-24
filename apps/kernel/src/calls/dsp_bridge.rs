@@ -13,13 +13,14 @@
 //! mixed by the DSP with the caller, so the person hears both at the call's volume. The bridge asks callaudiod for call mode; a refusal is logged and shown on the call, and the call
 //! goes on. At the end it puts back every control it changed.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 
 use super::alsa_bridge::AlsaCallBridge;
 use super::bridge::{
     BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
 use super::callaudiod::{CallAudioDaemon, CallAudioMode};
+use super::headphones::{DspHeadphones, Until};
 use super::mixer::{AlsaMixer, MixerValues};
 use super::modem::validate_call_id;
 use super::person_output::PersonCallOutput;
@@ -91,12 +92,26 @@ struct ActiveCallAudio {
     pre_call_source_muted: Option<bool>,
     /// The agent's voice on the phone's own output, while an agent talks.
     person: Option<PersonOutput>,
+    /// Whether headphones were in at some time of this call.
+    used_headphones: bool,
+    /// Ends the look at the headphone jack with the call.
+    _plugs: Option<mpsc::Sender<()>>,
 }
 
 struct PersonOutput {
     sink: Arc<PersonCallOutput>,
     /// Its two routes as they were.
     saved: MixerValues,
+}
+
+const PLUG_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn headphones_not_followed(call_id: &str, error: &DaemonError) {
+    crate::logging::warn_with_fields(
+        "calls.audio",
+        "the call's sound did not follow the headphone jack",
+        serde_json::json!({ "modem_call_id": call_id, "error": error.to_string() }),
+    );
 }
 
 /// What a refused route change had already applied when it stopped.
@@ -125,6 +140,8 @@ pub struct DspProfile {
     pub voice_stream_socket: Option<std::path::PathBuf>,
     /// Where the person hears the agent; `null` when the device cannot play it beside the call.
     pub person_output: Option<DspPersonOutput>,
+    /// Wired headphones in a call. Without it the jack is not used: a pack turns it on once it is proven on its phone.
+    pub headphones: Option<DspHeadphones>,
 }
 
 /// A playback front end and its switch to each of the phone's outputs. q6routing gives a front end one output at a
@@ -166,6 +183,7 @@ impl Default for DspProfile {
                 earpiece: PERSON_EARPIECE.into(),
                 speaker: PERSON_SPEAKER.into(),
             }),
+            headphones: None,
         }
     }
 }
@@ -180,7 +198,7 @@ pub struct DspCallBridge {
     speaker_profile: SpeakerProfileSwitcher,
     pub(super) voice_socket: Option<std::path::PathBuf>,
     pub(super) players: AlsaCallBridge,
-    active: Mutex<Option<ActiveCallAudio>>,
+    active: Arc<Mutex<Option<ActiveCallAudio>>>,
 }
 
 impl Default for DspCallBridge {
@@ -227,7 +245,7 @@ impl DspCallBridge {
             voice_socket: profile.voice_stream_socket.clone(),
             profile,
             players: AlsaCallBridge::new(),
-            active: Mutex::new(None),
+            active: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -280,6 +298,65 @@ impl DspCallBridge {
                 .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())?;
         }
         Ok(())
+    }
+
+    /// Looks at the headphone jack once a second while this call has the sound, and moves the call when something is
+    /// plugged in or out. The first look comes at once: headphones may be in when the call starts.
+    fn watch_plugs(&self, call_id: &str) -> Option<mpsc::Sender<()>> {
+        let names = self.profile.headphones.clone()?;
+        let (ends, ended) = mpsc::channel::<()>();
+        let mixer = self.mixer.clone();
+        let active = Arc::clone(&self.active);
+        let call_id = call_id.to_string();
+        let look = move || {
+            let mut placed = None;
+            let mut failed = false;
+            loop {
+                let followed = names.plugged(&mixer).and_then(|plugged| {
+                    let mut active = active.lock().unwrap_or_else(|locked| locked.into_inner());
+                    let current = active
+                        .as_mut()
+                        .filter(|current| current.call_id == call_id && placed != Some(plugged));
+                    if let Some(current) = current {
+                        let speaker = current.route.speaker;
+                        current.used_headphones |= plugged.headphones;
+                        if current.used_headphones {
+                            names.follow(&mixer, plugged, Until::CallGoesOn { speaker })?;
+                        }
+                        placed = Some(plugged);
+                    }
+                    Ok(())
+                });
+                // Tried again at the next look, said once.
+                if let Some(error) = followed.as_ref().err().filter(|_| !failed) {
+                    headphones_not_followed(&call_id, error);
+                }
+                failed = followed.is_err();
+                if ended.recv_timeout(PLUG_LOOK) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("chariox-call-plugs".into());
+        thread.spawn(look).ok().map(|_| ends)
+    }
+
+    fn follow_headphones(&self, current: &mut ActiveCallAudio, until: Until) {
+        let Some(names) = &self.profile.headphones else {
+            return;
+        };
+        let followed = names.plugged(&self.mixer).and_then(|plugged| {
+            current.used_headphones |= plugged.headphones;
+            // Without headphones in this call their switches are as the everyday profile left them.
+            if current.used_headphones {
+                names.follow(&self.mixer, plugged, until)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = followed {
+            headphones_not_followed(&current.call_id, &error);
+        }
     }
 
     /// Lets the agent's voice out at the ear or on the loudspeaker. A refusal leaves the person without it and the
@@ -686,6 +763,8 @@ impl CallAudioBridge for DspCallBridge {
             daemon_muted: false,
             pre_call_source_muted,
             person: None,
+            used_headphones: false,
+            _plugs: self.watch_plugs(call_id),
         });
         Ok(BridgeHandle {
             call_id: call_id.to_string(),
@@ -715,6 +794,7 @@ impl CallAudioBridge for DspCallBridge {
         } else {
             Ok(())
         };
+        self.follow_headphones(&mut current, Until::CallEnds);
         let restored = self.give_back(&current.saved, &current.displaced);
         let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
         // After switching back to HiFi, avoid leaving built-in dictation pinned to the far-side
@@ -989,13 +1069,17 @@ impl CallAudioBridge for DspCallBridge {
                 error,
             );
             if switching {
-                self.route_person_output(current, current.route.speaker);
+                let speaker = current.route.speaker;
+                self.follow_headphones(current, Until::CallGoesOn { speaker });
+                self.route_person_output(current, speaker);
             }
             return Err(settled);
         }
         current.route = CallAudioRoute { muted, speaker };
         current.daemon_muted = daemon_muted;
         if switching {
+            // The profile of the ear opens it, also while headphones are in.
+            self.follow_headphones(current, Until::CallGoesOn { speaker });
             self.route_person_output(current, speaker);
         }
         Ok(())

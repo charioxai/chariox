@@ -14,6 +14,7 @@ pub mod dsp_bridge;
 pub mod emergency;
 mod end_tones;
 pub mod generic_bridge;
+mod headphones;
 pub mod live_voice;
 pub mod mixer;
 pub mod modem;
