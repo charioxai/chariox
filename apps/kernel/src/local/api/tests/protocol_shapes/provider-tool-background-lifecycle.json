@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1051,
+  "local_protocol": 1088,
   "peer_protocol": 469,
   "claude_foreground_completed": {
     "tool": "Read",

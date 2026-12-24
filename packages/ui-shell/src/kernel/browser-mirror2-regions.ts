@@ -22,7 +22,7 @@ const isLocalSurfaceReopen = (error: unknown): boolean =>
 export const pageRegionMinimumProtocolVersion = 529
 /** Sends a claimed region input; resolves with the kernel's acceptance, rejects when it is refused. */
 export type Mirror2RegionSend = () => Promise<void>
-export type Mirror2RegionGeometry = { x: number; y: number; width: number; height: number; scale: 1 | 2 }
+export type Mirror2RegionGeometry = { x: number; y: number; width: number; height: number; scale: 1 | 2; layered?: true }
 export type Mirror2RegionPresentation = {sequence:number;stream:number;exact?:boolean;receivedAt?:number;decodedAt?:number;writtenAt?:number;mediaTimestamp?:number;videoFrame?:VideoFrame;snapshot?:(context:CanvasRenderingContext2D)=>boolean|void;writeFrame?:(frame:VideoFrame)=>void}
 export type Mirror2RegionSurface = {
   canvas: HTMLCanvasElement
@@ -45,6 +45,8 @@ export type Mirror2RegionSlot = {
 export type Mirror2RegionBinding = {
   source_kind: string; binding_id: string; generation: number; document_id: string; sequence: number
   device_scale_factor: number; css_width: number; css_height: number; region_offset?: { x: number; y: number }
+  /** The pixels are cut out of the screen: what the page draws over the region is in them. */
+  layers_included?: boolean
 }
 type RegionDisplay = {
   readonly region?: Mirror2RegionBinding
@@ -70,7 +72,7 @@ function geometry(binding: Mirror2RegionBinding | undefined, entry: Entry, tab: 
       !offset || !Number.isFinite(offset.x) || !Number.isFinite(offset.y) || !Number.isFinite(binding.css_width) || !Number.isFinite(binding.css_height) || offset.x < 0 || offset.y < 0 ||
       binding.css_width <= 0 || binding.css_height <= 0 || offset.x + binding.css_width > width || offset.y + binding.css_height > height)
     throw Error('invalid page region placement')
-  return { x: offset.x, y: offset.y, width: binding.css_width, height: binding.css_height, scale: entry.slot.device_scale_factor }
+  return { x: offset.x, y: offset.y, width: binding.css_width, height: binding.css_height, scale: entry.slot.device_scale_factor, ...(binding.layers_included ? { layered: true as const } : {}) }
 }
 
 export class Mirror2RegionConsumer {

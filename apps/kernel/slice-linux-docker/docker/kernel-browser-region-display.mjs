@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: one region stream lifetime for page crops and Chrome UI.
 import {randomUUID} from 'node:crypto';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
@@ -68,7 +70,7 @@ export async function createRegionDisplay({host,command,scope,signal,target,leas
   const result={source_kind:'region',binding_id:lease.binding_id,document_id:lease.document_id,sequence:lease.sequence,
    generation,subscription_id:`host-display-${randomUUID()}`,codec:'avc1.420033',bitrate:command.bitrate,
    device_scale_factor:scale,css_width:source.region.css_width,css_height:source.region.css_height,
-   ...(placement?{region_offset:placement}:{})};
+   ...(placement?{region_offset:placement}:{}),...(target.kind==='region'?{layers_included:true}:{})};
   // Row 332: the visible page's whole-page video sizes its rate by its picture (areaBitrate); element crops keep theirs.
   stream=new DisplayStream({...result,...(target.kind==='visible_page'?{whole_page:true}:{}),...regionViewerScale(target,command),tab_id:tab.tab_id,observed_by:scope,relay_binary:command.codecs.includes('chariox-relay-binary-v96'),
    // Crops use whole-video dependencies; an eight-row encoder cannot divide

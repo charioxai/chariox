@@ -1,8 +1,10 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11 Row 1449: held region snapshots honor CSS html zoom, ancestor overflow clips,
-// and scroll tracking (both composited patches and direct-video clip handoffs), and <video> with
+// and scroll tracking (composited patches), and <video> with
 // object-fit: scale-down promotes to a root patch so downscaled streams fill the element box.
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -32,7 +34,9 @@ test('MP-08/MP-10 Row 1449: held patches track html zoom, clip, and scroll; scal
   const page = await browser.newPage({ viewport: { width: 900, height: 700 }, deviceScaleFactor: 1 })
   await page.route('**/*', route => route.request().url() === 'https://viewer.invalid/'
     ? route.fulfill({ contentType: 'text/html', body: '<!doctype html><iframe id="mirror" style="width:860px;height:660px;border:0"></iframe>' })
-    : route.abort())
+    : /^https:\/\/viewer\.invalid\/(decoder-worker|video-sink)\.mjs$/.test(route.request().url())
+      ? readFile(src(`../../../apps/browser-display${new URL(route.request().url()).pathname}`)).then(body => route.fulfill({ contentType: 'text/javascript', body }))
+      : route.abort())
   await page.goto('https://viewer.invalid/')
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
 
@@ -85,69 +89,123 @@ test('MP-08/MP-10 Row 1449: held patches track html zoom, clip, and scroll; scal
   assert.ok(Math.abs(case1.held.y - case1.target.y) <= 1.5, `held y should match zoomed target (${case1.target.y}), got ${case1.held.y}`)
   assert.equal(case1.held.clip, case1.live.clip, `held clip-path should match live zoomed clip-path`)
 
-  // Case 2: holdDirectVideo (uncomposited <video> transitioning to clipped offset surface) honors zoom, clip, and scroll tracking.
+  // Case 2: the first picture of a video in the page is already the cut-out part (a display's crop never changes), so it reopens as a
+  // clipped one. Until then the video shows that part at its place: the parent clips it, the page's
+  // text stays above it, it scrolls with the page, and no image lies on the page's root.
+  const colorAt = async (x, y) => page.evaluate(async shot => {
+    const image = new Image(); image.src = `data:image/png;base64,${shot}`; await image.decode()
+    const c = document.createElement('canvas'); c.width = c.height = 1
+    const context = c.getContext('2d'); context.drawImage(image, 0, 0)
+    return [...context.getImageData(0, 0, 1, 1).data.slice(0, 3)]
+  }, (await page.screenshot({ clip: { x, y, width: 1, height: 1 } })).toString('base64'))
+  const near = (got, want, name) => assert.ok(got.every((v, i) => Math.abs(v - want[i]) <= 6), `${name}: ${got} for ${want}`)
+  const green = [52, 199, 89], half = green.map(v => v / 2), below = [20, 20, 100], title = [255, 0, 0], ground = [255, 255, 255]
   const case2 = await page.evaluate(async () => {
-    const mirror = document.getElementById('mirror')
-    const doc = mirror.contentDocument
-    doc.documentElement.style.cssText = 'zoom: 1.25;'
-    doc.body.style.cssText = 'margin: 0; padding: 12px;'
+    const mirror = document.getElementById('mirror'), doc = mirror.contentDocument
+    mirror.style.cssText = 'position:absolute;left:0;top:0;width:860px;height:660px;border:0'
+    doc.documentElement.style.cssText = ''
+    doc.body.style.cssText = 'margin: 0; background: #fff'
     doc.body.innerHTML = `
-      <div id="scroller" style="width: 220px; height: 140px; overflow-y: auto; overflow-x: hidden;">
-        <div style="height: 20px;"></div>
+      <div id="scroller" style="position: relative; width: 220px; height: 100px; overflow-y: auto; overflow-x: hidden; scrollbar-width: none">
         <video id="v" style="display: block; width: 200px; height: 120px;"></video>
+        <div style="position: absolute; left: 0; top: 0; width: 200px; height: 120px; background: rgba(0,0,0,.5)"></div>
+        <div style="position: absolute; left: 20px; top: 60px; width: 40px; height: 20px; background: #f00"></div>
         <div style="height: 400px;"></div>
       </div>
     `
-    const scroller = doc.getElementById('scroller')
-    const videoEl = doc.getElementById('v')
-    const beforeRect = videoEl.getBoundingClientRect()
-    const surface = await Surf.openMirror2RegionSurface(videoEl, [200, 120], document, () => () => {}, undefined, false)
-    void surface.failed.catch(() => {})
-    const fullSrc = document.createElement('canvas')
-    fullSrc.width = 200; fullSrc.height = 120
-    fullSrc.getContext('2d').fillStyle = '#34c759'
-    fullSrc.getContext('2d').fillRect(0, 0, 200, 120)
-    surface.present(fullSrc, { x: 0, y: 0, width: 200, height: 120, scale: 1 }, {
-      snapshot: c => { c.fillStyle = '#34c759'; c.fillRect(0, 0, 200, 120); return true },
-    })
-
-    // Trigger clipped-video handoff (holdDirectVideo = true -> close()).
-    const clipSrc = document.createElement('canvas')
-    clipSrc.width = 200; clipSrc.height = 100
-    surface.present(clipSrc, { x: 0, y: 20, width: 200, height: 100, scale: 1 })
-
-    const held = doc.querySelector('[data-chariox-region-held]')
-    const heldBefore = held?.getBoundingClientRect() ?? null
-    const clipBefore = held?.style.getPropertyValue('clip-path') ?? ''
-
-    // Scroll the ancestor container while the direct-video held snapshot is visible.
-    scroller.scrollTop = 48
-    await new Promise(r => doc.defaultView.requestAnimationFrame(() => doc.defaultView.requestAnimationFrame(r)))
-    const afterRect = videoEl.getBoundingClientRect()
-    const heldAfter = held?.isConnected ? held.getBoundingClientRect() : null
-    const clipAfter = held?.style.getPropertyValue('clip-path') ?? ''
-
-    // Scrolling completely past the clip container must release the held snapshot cleanly.
-    scroller.scrollTop = 300
-    await new Promise(r => doc.defaultView.requestAnimationFrame(() => doc.defaultView.requestAnimationFrame(r)))
-    const connectedAfterHidden = Boolean(held?.isConnected)
-    Surf.releasePatch(videoEl)
-    return {
-      before: { x: beforeRect.x, y: beforeRect.y, w: beforeRect.width, h: beforeRect.height },
-      heldBefore: heldBefore ? { x: heldBefore.x, y: heldBefore.y, w: heldBefore.width, h: heldBefore.height, clip: clipBefore } : null,
-      after: { x: afterRect.x, y: afterRect.y, w: afterRect.width, h: afterRect.height },
-      heldAfter: heldAfter ? { x: heldAfter.x, y: heldAfter.y, w: heldAfter.width, h: heldAfter.height, clip: clipAfter } : null,
-      connectedAfterHidden,
+    const video = doc.getElementById('v')
+    // The screen's pixels: the page's green video under its half black layer.
+    const picture = window.picture = () => { const c = document.createElement('canvas'); c.width = 200; c.height = 120; const x = c.getContext('2d'); x.fillStyle = 'rgb(26,100,45)'; x.fillRect(0, 0, 200, 120); x.fillStyle = 'rgb(20,20,100)'; x.fillRect(0, 80, 200, 40); return c }
+    window.openVideo = async () => {
+      const surface = await Surf.openMirror2RegionSurface(doc.getElementById('v'), [200, 120], document, () => () => {}, undefined, false)
+      const failure = surface.failed.catch(error => error)
+      const writer = surface.sinkFactory?.().getWriter(), writeFrame = writer && (image => { void writer.write(image).catch(() => {}) })
+      return { surface, failure, show: async (g, frames, first = false, wait = 0) => { for (let i = 0; i < frames; i += 1) {
+        const full = picture(), source = document.createElement('canvas'); source.width = g.width; source.height = g.height
+        source.getContext('2d').drawImage(full, -g.x, -g.y)
+        // The decode worker writes a picture to the video before the page hears of it.
+        if (first) { writeFrame?.(new VideoFrame(source, { timestamp: 1 })); await new Promise(r => setTimeout(r, wait)) }
+        surface.present(source, { ...g, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) })
+        await new Promise(r => setTimeout(r, 40))
+      } } }
     }
+    const first = await window.openVideo()
+    window.clipped = { x: 0, y: 20, width: 200, height: 100 }
+    await first.show(window.clipped, 1, true)
+    await new Promise(r => setTimeout(r, 150))
+    return { live: video.readyState, reopen: (await first.failure).localSurfaceReopen, held: doc.querySelectorAll('[data-chariox-region-held]').length }
   })
+  assert.deepEqual(case2, { live: 4, reopen: true, held: 0 })
+  const edge = async (name, top = half, bottom = below) => { near(await colorAt(100, 50), top, name); near(await colorAt(100, 77), top, `${name}: above the edge at row 80`); near(await colorAt(100, 83), bottom, `${name}: below it`) }
+  await edge('the cut-out part stands at its place, its layer drawn once')
+  near(await colorAt(30, 70), title, 'the title above the video stays above it')
+  near(await colorAt(100, 110), ground, 'the parent clips it')
+  await page.evaluate(async () => { document.getElementById('mirror').contentDocument.getElementById('scroller').scrollTop = 40 })
+  near(await colorAt(30, 30), title, 'the title scrolls with the page')
+  near(await colorAt(100, 90), ground, 'the picture scrolls with the page')
+  const again = await page.evaluate(async () => {
+    const doc = document.getElementById('mirror').contentDocument, video = doc.getElementById('v')
+    doc.getElementById('scroller').scrollTop = 0
+    const next = await window.openVideo()
+    const before = { stands: video.readyState >= 2, filter: getComputedStyle(video).filter !== 'none' }
+    await next.show(window.clipped, 45)
+    window.next = next
+    return { before, live: video.readyState, filter: getComputedStyle(video).filter !== 'none' }
+  })
+  assert.deepEqual(again, { before: { stands: true, filter: true }, live: 4, filter: true }, 'the new picture takes over, past the hold time too')
+  await edge('the new picture')
+  assert.equal(await page.evaluate(() => { window.next.surface.close(); return getComputedStyle(document.getElementById('mirror').contentDocument.getElementById('v')).filter }), 'none', 'the filter goes with the live video')
+  const alone = await page.evaluate(async () => {
+    const old = document.getElementById('mirror').contentDocument.getElementById('v'), video = old.cloneNode()
+    old.replaceWith(video)
+    const last = await window.openVideo()
+    await last.show(window.clipped, 1, true, 100)
+    const stands = video.srcObject !== null
+    await new Promise(r => setTimeout(r, 1600))
+    return { stands, gone: video.srcObject === null, filter: getComputedStyle(video).filter }
+  })
+  assert.deepEqual(alone, { stands: true, gone: true, filter: 'none' }, 'nobody reopened it: the picture goes after the hold time')
 
-  assert.ok(case2.heldBefore, 'clipped direct-video handoff should create a held snapshot')
-  assert.ok(Math.abs(case2.heldBefore.w - case2.before.w) <= 1.5, `direct-video held width should match zoomed video (${case2.before.w}), got ${case2.heldBefore.w}`)
-  assert.ok(Math.abs(case2.heldBefore.y - case2.before.y) <= 1.5, `direct-video held y should match zoomed video (${case2.before.y}), got ${case2.heldBefore.y}`)
-  assert.ok(case2.heldAfter, 'direct-video held snapshot should remain visible while partially scrolled')
-  assert.ok(Math.abs(case2.heldAfter.y - case2.after.y) <= 1.5, `direct-video held snapshot should track scroll (expected y=${case2.after.y}, got ${case2.heldAfter.y})`)
-  assert.ok(case2.heldAfter.clip.startsWith('inset('), `direct-video held snapshot should clip to overflow container after scroll, got ${JSON.stringify(case2.heldAfter.clip)}`)
-  assert.equal(case2.connectedAfterHidden, false, 'direct-video held snapshot should release once scrolled completely out of clip container')
+  // A real first picture: an encoded key frame that the decode worker writes to the video. The canvas stays empty then.
+  const encoded = await page.evaluate(async () => {
+    const { WorkerVideoDecoder } = await import('https://viewer.invalid/decoder-worker.mjs'), { VideoSink } = await import('https://viewer.invalid/video-sink.mjs')
+    const old = document.getElementById('mirror').contentDocument.getElementById('v'), video = old.cloneNode()
+    old.replaceWith(video)
+    const g = window.clipped, { surface, failure } = await window.openVideo()
+    const cut = document.createElement('canvas'); cut.width = g.width; cut.height = g.height
+    cut.getContext('2d').drawImage(window.picture(), -g.x, -g.y)
+    const packet = await new Promise((resolve, reject) => {
+      const encoder = new VideoEncoder({ output: chunk => { const bytes = new Uint8Array(chunk.byteLength); chunk.copyTo(bytes); resolve(bytes) }, error: reject })
+      encoder.configure({ codec: 'vp8', width: g.width, height: g.height, bitrate: 4_000_000 })
+      const frame = new VideoFrame(cut, { timestamp: 0 }); encoder.encode(frame, { keyFrame: true }); frame.close(); void encoder.flush()
+    })
+    surface.canvas.width = g.width; surface.canvas.height = g.height
+    const decoder = new WorkerVideoDecoder(), sink = new VideoSink(surface.canvas, () => {}, { sinkFactory: surface.sinkFactory })
+    sink.setup(decoder)
+    const result = await decoder.decode({ codec: 'vp8', key: true, sequence: 1, width: g.width, height: g.height, css_width: g.width, css_height: g.height }, packet, 0, true, true)
+    const drawn = await sink.commit(result), pixel = surface.canvas.getContext('2d').getImageData(100, 30, 1, 1).data[3]
+    surface.present(surface.canvas, { ...g, scale: 1, layered: true }, { sequence: 1, stream: 1, writtenAt: drawn.writtenAt, mediaTimestamp: drawn.mediaTimestamp })
+    const reopen = (await failure).localSurfaceReopen
+    const last = await decoder.lastSinkFrame(), seen = document.createElement('canvas').getContext('2d'); seen.drawImage(last, 0, 0); last.close()
+    const at = y => [...seen.getImageData(100, y, 1, 1).data.slice(0, 3)]
+    sink.close(); decoder.close()
+    await new Promise(r => setTimeout(r, 100))
+    return { sent: { image: result.image, pixel, reopen }, above: at(30), below: at(70) }
+  })
+  assert.deepEqual(encoded.sent, { image: null, pixel: 0, reopen: true }, 'the worker keeps its picture, the canvas is empty')
+  // The encoder changes the colours a little: what the worker decoded is the measure.
+  await edge('the picture that only the video has', encoded.above, encoded.below)
+
+  // Without a picture nothing is held and no filter lies on the kernel's still behind the video.
+  const empty = await page.evaluate(async () => {
+    const old = document.getElementById('mirror').contentDocument.getElementById('v'), video = old.cloneNode()
+    old.replaceWith(video)
+    const { surface, failure } = await window.openVideo(), source = document.createElement('canvas')
+    source.width = window.clipped.width; source.height = window.clipped.height
+    surface.present(source, { ...window.clipped, scale: 1, layered: true }, { sequence: 1, stream: 1, writtenAt: performance.now() })
+    return { reopen: (await failure).localSurfaceReopen, held: video.srcObject !== null, filter: getComputedStyle(video).filter }
+  })
+  assert.deepEqual(empty, { reopen: true, held: false, filter: 'none' })
 
   // Case 3: object-fit: scale-down promotes <video> to root patch, while object-fit: contain stays direct.
   const case3 = await page.evaluate(() => {

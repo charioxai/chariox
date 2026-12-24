@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1473: what the person kept on an App's first-use card for one of their agents, listed and ended
 //! from Settings > Apps.
 use crate::local::*;
@@ -36,7 +38,7 @@ fn app_agent_permissions_contract_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "b188ba06983c7fe9f814c314f7cefaa8318bdf483ec4e295f22109379cfd012f"
+        "cd5fcddd83bbd6b85c37314a89bae27d0dd0399bc8a4e2b781d855fc9b992c3a"
     );
     // Only the person ends a kept answer, and only by agent: no field names a decision or an owner.
     for forged in [

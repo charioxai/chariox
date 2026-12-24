@@ -3,14 +3,15 @@
 import type { Mirror2RegionGeometry, Mirror2RegionSurface } from './browser-mirror2-regions.js'
 import {regionVideoWriter} from './browser-mirror2-region-video.js'
 import {browserDisplayTiming} from '@chariox/kernel-transport/browser-room-display-timing'
-import { ancestorClipRect, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
+import { withoutLayersFilter } from './browser-mirror2-region-layers.js'
+import { ancestorClipRect, dropLayersFilter, putLayersFilter, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
 import { keepTileInkLayout, paddingOrigin, registerTileInkPositionGuard, tileInkSlot } from './browser-mirror2-tile-ink.js'
 
 // A composited patch that just closed keeps its last frame for a moment: a retire and reopen (a fade, a scroll, a
 // moved box) must not flash the bare placeholder.
 const HOLD_MS = 1500
-const held = new WeakMap<Element, {node: HTMLElement; timer?: ReturnType<typeof setTimeout>; cleanup?: () => void}>()
-export const releasePatch = (element: Element) => { const old = held.get(element); if (!old) return; held.delete(element); clearTimeout(old.timer); old.cleanup?.(); old.node.remove() }
+const held = new WeakMap<Element, {node?: HTMLElement; timer?: ReturnType<typeof setTimeout>; cleanup?: () => void}>()
+export const releasePatch = (element: Element) => { const old = held.get(element); if (!old) return; held.delete(element); clearTimeout(old.timer); old.cleanup?.(); old.node?.remove() }
 const release = releasePatch
 
 const overlayClipPath = (x: number, y: number, width: number, height: number, bounds: RegionClipBounds | undefined): { css: string; visible: boolean } => {
@@ -285,6 +286,22 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (wantCrisp) video.style.setProperty('image-rendering', 'pixelated', 'important')
     else restoreImageRendering(video)
   }
+  // Inside the page the mirrored layers above the video are drawn over it again: a picture that already holds them loses their share.
+  let layersAt = -Infinity, layersTimer: ReturnType<typeof setTimeout> | undefined
+  const takeLayersOut = (layered: boolean | undefined) => {
+    if (closed || overlay || !originalVideo?.style?.getPropertyValue) return
+    clearTimeout(layersTimer); layersTimer = undefined
+    // Once more after the last picture: a layer can come or go in the page a moment after it, and one picture alone can come before the video shows it.
+    if (layered) layersTimer = setTimeout(() => { layersAt = -Infinity; applyLayers(true) }, 250)
+    if (video.readyState >= 2 && performance.now() - layersAt >= 120) applyLayers(layered)
+  }
+  const applyLayers = (layered: boolean | undefined) => {
+    if (closed || !heldPicture && video.readyState < 2) return
+    layersAt = performance.now()
+    const next = layered ? withoutLayersFilter(originalVideo!) : null
+    if (next) putLayersFilter(originalVideo!, driver, next)
+    else dropLayersFilter(originalVideo!)
+  }
   if (overlay) {
     // The patch is a child of the mirror's root document at the element's on-screen rect, never of the transformed element.
     video = rootRect(element, owner).doc.createElement('video')
@@ -443,7 +460,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   // The patch tracks the element's current on-screen rect in the root document (it scrolls with it); its own rect
   // corrects whatever offset the containing block adds. Avoid forcing synchronous layout on every video frame:
   // re-place only on initial mount, geometry change, scroll, or element resize.
-  let placed = false, validPlacement = false, clip: Mirror2RegionGeometry | undefined, placeDirty = true, lastClipKey = '', lastPlaceKey = '', lastPlacedAt = 0, holdVideoStill = false
+  let placed = false, validPlacement = false, clip: Mirror2RegionGeometry | undefined, placeDirty = true, lastClipKey = '', lastPlaceKey = '', lastPlacedAt = 0, heldPicture: HTMLCanvasElement | undefined, reopening = false
   let lastSource: HTMLCanvasElement | undefined, paintHasFrame = false, lastVideoFrame: VideoFrame | undefined
   let lastSnapshot: ((context: CanvasRenderingContext2D) => boolean | void) | undefined, lastWidth = 0, lastHeight = 0, lastOffsetX = 0, lastOffsetY = 0
   let watchingPlacement = false
@@ -488,20 +505,21 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   }
   const close = (preserveFrame = false) => {
     if (closed) return
-    closed = true; wakeAckWaiters(); off(); placeWatchOff()
+    closed = true; wakeAckWaiters(); off(); placeWatchOff(); clearTimeout(layersTimer)
     if (workerCallback !== undefined) video.cancelVideoFrameCallback?.(workerCallback)
     workerCallback = undefined
-    const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected)
+    // A video in the page shows the picture itself, where the page clips it and lays its text over it; an image on the root would cover both.
+    const holdDirectVideo = Boolean(heldPicture && originalVideo && element.isConnected)
     const heldBox = (): { doc: Document; box: PatchBox } | null => {
       if (!element.isConnected) return null
       const r = rootRect(element, owner), view = r.doc.defaultView
       if (!view || !r.doc.documentElement || r.width < 1 || r.height < 1) return null
-      const size = clip ?? (overlay ? { width, height } : r)
+      const size = clip ?? { width, height }
       const box = patchBox(element, owner, r.doc.documentElement, view, r.x + (clip?.x ?? 0), r.y + (clip?.y ?? 0), size.width, size.height)
       return box.shown ? { doc: r.doc, box } : null
     }
     // Asked before a picture is captured and encoded: a region that retires off-screen or clipped away needs none.
-    const hold = holdDirectVideo || (overlay && stream && validPlacement) ? heldBox() : null
+    const hold = overlay && stream && validPlacement ? heldBox() : null
     const willHold = Boolean(hold || (shadow && element === element.ownerDocument.body && stream))
     // Capture retirement still BEFORE detaching video.srcObject / stopping tracks so drawImage(video) can read live decoded pixels when snapshot() returns false.
     if (willHold && lastSnapshot && lastWidth > 0 && lastHeight > 0) {
@@ -546,19 +564,17 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (originalVideo) {
       Object.assign(originalVideo, previous)
       if (crispRendering) { crispRendering = false; restoreImageRendering(originalVideo) }
+      // The picture that stays in a retiring mirror keeps its filter too.
+      if (!(preserveFrame || holdDirectVideo)) dropLayersFilter(originalVideo, driver)
     }
     if (video !== element) video.remove()
     lastVideoFrame = undefined; lastSnapshot = undefined
     const snapshotCanvas = paintHasFrame ? paint : (!workerTrack ? lastSource : undefined)
-    if (hold && (snapshotCanvas || holdDirectVideo)) {
+    if (hold && snapshotCanvas) {
       // The sandboxed mirror draws no canvas bitmap: the held frame is an image.
       const { doc } = hold, snap = doc.createElement('img')
-      snap.src = (snapshotCanvas ?? paint).toDataURL?.('image/jpeg', 0.85) ?? paint.toDataURL('image/jpeg', 0.85)
-      if (overlay) snap.style.cssText = video.style.cssText
-      else {
-        for (const [key, value] of PATCH_STYLE_ENTRIES) snap.style.setProperty(key, value, 'important')
-        snap.style.setProperty('object-fit', 'fill', 'important')
-      }
+      snap.src = snapshotCanvas.toDataURL?.('image/jpeg', 0.85) ?? paint.toDataURL('image/jpeg', 0.85)
+      snap.style.cssText = video.style.cssText
       snap.setAttribute('data-chariox-region-held', '')
       let key = hold.box.key
       writePatchBox(snap, hold.box)
@@ -573,6 +589,14 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       }
       held.set(element, { node: snap, timer: setTimeout(() => release(element), HOLD_MS), cleanup: watchOverlayMovement(element, doc, owner, follow, false) })
     } else if (overlay || originalVideo) release(element)
+    if (holdDirectVideo) {
+      const last = video.srcObject = heldPicture!.captureStream(0)
+      void video.play().catch(() => {}); (last.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack).requestFrame()
+      held.set(element, { timer: setTimeout(() => release(element), HOLD_MS), cleanup: () => {
+        if (video.srcObject === last) video.srcObject = null
+        dropLayersFilter(originalVideo!, driver)
+      } })
+    }
     if (iframe) { iframe.setAttribute('sandbox', ''); iframe.removeAttribute('srcdoc') }
     if (shadow) {
       // A document such as Chromium's PDF viewer has no readable still of its
@@ -635,11 +659,33 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
         lastOffsetX = g.x * g.scale
         lastOffsetY = g.y * g.scale
       }
+      takeLayersOut(g.layered)
       syncImageRendering(presentation?.exact ?? (presentation?.writtenAt === undefined && presentation?.videoFrame === undefined), g.scale)
       if (workerTrack) {
         if (!overlay && !fitsUnclippedVideo(g, width, height)) {
-          clippedVideo.add(element); holdVideoStill = true; close()
-          rejectFailure(Object.assign(Error('clipped video requires offset surface'), { localSurfaceReopen: true }))
+          if (reopening) return
+          reopening = true
+          clippedVideo.add(element)
+          const reopen = (image?: CanvasImageSource) => {
+            if (closed) return
+            // The picture of the cut-out part at its place in the whole video, until the surface that opens now shows the same.
+            const picture = owner.createElement('canvas'), context = image && picture.getContext('2d')
+            if (context) {
+              picture.width = Math.ceil(width * g.scale); picture.height = Math.ceil(height * g.scale)
+              context.drawImage(image!, g.x * g.scale, g.y * g.scale, source.width, source.height)
+              heldPicture = picture; applyLayers(g.layered)
+            }
+            close()
+            rejectFailure(Object.assign(Error('clipped video requires offset surface'), { localSurfaceReopen: true }))
+          }
+          // The decode worker writes a video picture to the video alone: the canvas is empty, and the video has it a moment later.
+          if (presentation?.writtenAt === undefined) reopen(source)
+          else if (video.readyState >= 2 || !video.requestVideoFrameCallback) reopen(video.readyState >= 2 ? video : undefined)
+          else {
+            const shown = () => { clearTimeout(timer); reopen(video.readyState >= 2 ? video : undefined) }
+            const timer = setTimeout(shown, 100)
+            video.requestVideoFrameCallback(shown)
+          }
           return
         }
         paintHasFrame = false

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: DOM mirror v2 observer (local protocol 489). Installed only
 // in the controller's isolated world. One full snapshot per document, then
 // MutationObserver deltas (rrweb's model): the page's own stylesheets and
@@ -2566,92 +2568,92 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (fullscreenOccluded(node)) continue;
         const own = topBox(node), ink = closedInk(node, own), [x, y, width, height] = ink ?? own;
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
-        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node); out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}) }); }
+        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node), layers = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video' ? layersOver(node) : []; out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(layers.length ? { layers } : {}) }); }
       }
       return out;
     };
     // §2a lease geometry: live protection/identity and every owning viewport.
     // Private values only; no new packet fields or client-selected rectangles.
+    const intersect = (a,b) => { const x=Math.max(a[0],b[0]),y=Math.max(a[1],b[1]);return [x,y,Math.max(0,Math.min(a[0]+a[2],b[0]+b[2])-x),Math.max(0,Math.min(a[1]+a[3],b[1]+b[3])-y)]; };
+    const clipsOverflow = v => v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
+    const createsContainingBlock = s =>
+      (s.transform && s.transform !== 'none')
+      || (s.translate && s.translate !== 'none')
+      || (s.rotate && s.rotate !== 'none')
+      || (s.scale && s.scale !== 'none')
+      || (s.filter && s.filter !== 'none')
+      || (s.perspective && s.perspective !== 'none')
+      || (s.backdropFilter && s.backdropFilter !== 'none')
+      || /\b(?:paint|layout|strict|content)\b/.test(s.contain ?? '')
+      || s.contentVisibility === 'auto' || s.contentVisibility === 'hidden'
+      || /(?:^|[\s,])(?:transform|translate|rotate|scale|filter|perspective|backdrop-filter|contain)(?=$|[\s,])/.test(s.willChange ?? '');
+    const axisAlignedScale = el => {
+      for (let at = el, depth = 0; at && depth < DEPTH; depth++, at = at.assignedSlot ?? at.parentElement ?? (at.getRootNode?.()?.nodeType === 11 ? at.getRootNode().host : null) ?? at.ownerDocument?.defaultView?.frameElement) {
+        if (at.nodeType !== 1) continue;
+        const s = at.ownerDocument?.defaultView?.getComputedStyle(at);
+        if (!s || (at !== el && s.display === 'contents')) continue;
+        if (s.rotate && s.rotate !== 'none') return false;
+        if (s.scale && s.scale !== 'none') {
+          const parts = s.scale.trim().split(/\s+/).map(Number);
+          if (parts.some(n => !Number.isFinite(n) || n <= 0)) return false;
+        }
+        if (s.transform && s.transform !== 'none') {
+          if (typeof DOMMatrixReadOnly === 'undefined') return false;
+          const m = new DOMMatrixReadOnly(s.transform);
+          if (!(m.is2D && m.b === 0 && m.c === 0 && m.a > 0 && m.d > 0)) return false;
+        }
+      }
+      return true;
+    };
+    const clipAncestors = (target, rect) => {
+      if (closedRoots.has(target) || topLayer(target)) return rect;
+      const doc = target.ownerDocument, view = doc?.defaultView;
+      let pos = view?.getComputedStyle(target).position ?? 'static';
+      const step = el => el.assignedSlot ?? el.parentElement ?? (el.getRootNode?.()?.nodeType === 11 ? el.getRootNode().host : null);
+      for (let at = step(target), depth = 0; at && depth < DEPTH; depth++, at = step(at)) {
+        if (at.nodeType !== 1 || at === doc.documentElement || at === doc.body) continue;
+        const s = view?.getComputedStyle(at);
+        if (!s || s.display === 'contents') continue;
+        const ancestorTopLayer = topLayer(at);
+        if (pos === 'fixed') {
+          if (!createsContainingBlock(s)) {
+            if (ancestorTopLayer) break;
+            continue;
+          }
+        } else if (pos === 'absolute') {
+          if (s.position === 'static' && !createsContainingBlock(s)) {
+            if (ancestorTopLayer) break;
+            continue;
+          }
+        }
+        if (s.display !== 'inline') {
+          const cx = clipsOverflow(s.overflowX), cy = clipsOverflow(s.overflowY);
+          if ((cx || cy) && axisAlignedScale(at)) {
+            const r = at.getBoundingClientRect();
+            const ow = at.offsetWidth, oh = at.offsetHeight;
+            const sx = ow > 0 ? r.width / ow : (moved(at) ? 0 : 1);
+            const sy = oh > 0 ? r.height / oh : (moved(at) ? 0 : 1);
+            if (sx > 0 && sy > 0) {
+              const left = r.x + (at.clientLeft || 0) * sx, top = r.y + (at.clientTop || 0) * sy;
+              const width = at.clientWidth !== undefined ? at.clientWidth * sx : r.width;
+              const height = at.clientHeight !== undefined ? at.clientHeight * sy : r.height;
+              if (cx) rect = intersect(rect, [left, -1e9, width, 2e9]);
+              if (cy) rect = intersect(rect, [-1e9, top, 2e9, height]);
+            }
+          }
+        }
+        if (ancestorTopLayer) break;
+        pos = s.position || 'static';
+      }
+      return rect;
+    };
     const regionShape = id => {
       const node = live(id), kind = kindOf.get(id);
       if (kind !== 'tile' && !(kind === 'frame' && foreign.has(id))) throw new Error('mirror2 region required');
       if (invisible(node) || fullscreenOccluded(node)) throw new Error('mirror2 region invisible');
-      const intersect = (a,b) => { const x=Math.max(a[0],b[0]),y=Math.max(a[1],b[1]);return [x,y,Math.max(0,Math.min(a[0]+a[2],b[0]+b[2])-x),Math.max(0,Math.min(a[1]+a[3],b[1]+b[3])-y)]; };
       // Row 489: a closed root's content can paint outside its host's box (Chromium's PDF body is 0 high, its viewer
       // iframe absolute in the root): the region covers that ink, as opaqueBoxes reports it.
       // The host's own box stays the origin (element offset, input); only the captured area grows to the root's ink.
-      const clipsOverflow = v => v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
-      const createsContainingBlock = s =>
-        (s.transform && s.transform !== 'none')
-        || (s.translate && s.translate !== 'none')
-        || (s.rotate && s.rotate !== 'none')
-        || (s.scale && s.scale !== 'none')
-        || (s.filter && s.filter !== 'none')
-        || (s.perspective && s.perspective !== 'none')
-        || (s.backdropFilter && s.backdropFilter !== 'none')
-        || /\b(?:paint|layout|strict|content)\b/.test(s.contain ?? '')
-        || s.contentVisibility === 'auto' || s.contentVisibility === 'hidden'
-        || /(?:^|[\s,])(?:transform|translate|rotate|scale|filter|perspective|backdrop-filter|contain)(?=$|[\s,])/.test(s.willChange ?? '');
-      const axisAlignedScale = el => {
-        for (let at = el, depth = 0; at && depth < DEPTH; depth++, at = at.assignedSlot ?? at.parentElement ?? (at.getRootNode?.()?.nodeType === 11 ? at.getRootNode().host : null) ?? at.ownerDocument?.defaultView?.frameElement) {
-          if (at.nodeType !== 1) continue;
-          const s = at.ownerDocument?.defaultView?.getComputedStyle(at);
-          if (!s || (at !== el && s.display === 'contents')) continue;
-          if (s.rotate && s.rotate !== 'none') return false;
-          if (s.scale && s.scale !== 'none') {
-            const parts = s.scale.trim().split(/\s+/).map(Number);
-            if (parts.some(n => !Number.isFinite(n) || n <= 0)) return false;
-          }
-          if (s.transform && s.transform !== 'none') {
-            if (typeof DOMMatrixReadOnly === 'undefined') return false;
-            const m = new DOMMatrixReadOnly(s.transform);
-            if (!(m.is2D && m.b === 0 && m.c === 0 && m.a > 0 && m.d > 0)) return false;
-          }
-        }
-        return true;
-      };
-      const clipAncestors = (target, rect) => {
-        if (closedRoots.has(target) || topLayer(target)) return rect;
-        const doc = target.ownerDocument, view = doc?.defaultView;
-        let pos = view?.getComputedStyle(target).position ?? 'static';
-        const step = el => el.assignedSlot ?? el.parentElement ?? (el.getRootNode?.()?.nodeType === 11 ? el.getRootNode().host : null);
-        for (let at = step(target), depth = 0; at && depth < DEPTH; depth++, at = step(at)) {
-          if (at.nodeType !== 1 || at === doc.documentElement || at === doc.body) continue;
-          const s = view?.getComputedStyle(at);
-          if (!s || s.display === 'contents') continue;
-          const ancestorTopLayer = topLayer(at);
-          if (pos === 'fixed') {
-            if (!createsContainingBlock(s)) {
-              if (ancestorTopLayer) break;
-              continue;
-            }
-          } else if (pos === 'absolute') {
-            if (s.position === 'static' && !createsContainingBlock(s)) {
-              if (ancestorTopLayer) break;
-              continue;
-            }
-          }
-          if (s.display !== 'inline') {
-            const cx = clipsOverflow(s.overflowX), cy = clipsOverflow(s.overflowY);
-            if ((cx || cy) && axisAlignedScale(at)) {
-              const r = at.getBoundingClientRect();
-              const ow = at.offsetWidth, oh = at.offsetHeight;
-              const sx = ow > 0 ? r.width / ow : (moved(at) ? 0 : 1);
-              const sy = oh > 0 ? r.height / oh : (moved(at) ? 0 : 1);
-              if (sx > 0 && sy > 0) {
-                const left = r.x + (at.clientLeft || 0) * sx, top = r.y + (at.clientTop || 0) * sy;
-                const width = at.clientWidth !== undefined ? at.clientWidth * sx : r.width;
-                const height = at.clientHeight !== undefined ? at.clientHeight * sy : r.height;
-                if (cx) rect = intersect(rect, [left, -1e9, width, 2e9]);
-                if (cy) rect = intersect(rect, [-1e9, top, 2e9, height]);
-              }
-            }
-          }
-          if (ancestorTopLayer) break;
-          pos = s.position || 'static';
-        }
-        return rect;
-      };
       let bounds=box(node),clip=clipAncestors(node,intersect(closedInk(node,bounds)??bounds,[0,0,node.ownerDocument.defaultView.innerWidth,node.ownerDocument.defaultView.innerHeight]));
       for(let view=node.ownerDocument.defaultView;view !== window;view=view.parent){
         const owner=view.frameElement;if(!owner)throw new Error('mirror2 frame unavailable');
@@ -2991,6 +2993,46 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // predicts (side x 0.9 x sqrt(budget / bytes), drawn again from the full-size pixels), again until it fits. Halving left a
     // video frame that missed the budget by 1% at a quarter of its density (subvysion, T3).
     const drawnCanvases = new WeakSet();
+    // The plain see-through layers a page lays over the whole of a video (a dark one under a title, anthropic.com; the one behind a
+    // cookie window, cnn.com), lowest first, as [red, green, blue, alpha]. A still taken from the screen already holds them, and the
+    // viewer's own copy draws them again. Only what is certain counts: one even colour over all of the video that shows.
+    const layersOver = node => {
+      const own = clipAncestors(node, box(node)), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(innerWidth, own[0] + own[2]), bottom = Math.min(innerHeight, own[1] + own[3]);
+      if (!(right - left > 2 && bottom - top > 2)) return [];
+      const styleAt = at => (at.ownerDocument?.defaultView ?? window).getComputedStyle(at), level = style => style.position === 'static' ? 0 : Number(style.zIndex) || 0;
+      const layer = at => {
+        const style = styleAt(at), [x, y, width, height] = box(at);
+        if (style.visibility !== 'visible' || style.backgroundImage !== 'none' || x > left + 0.5 || y > top + 0.5 || x + width < right - 0.5 || y + height < bottom - 0.5 || parseFloat(style.borderTopLeftRadius) || parseFloat(style.borderBottomRightRadius)) return null;
+        const colour = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/.exec(style.backgroundColor), wide = colour ? null : /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)$/.exec(style.backgroundColor);
+        const parts = colour?.slice(1, 4).map(Number) ?? wide?.slice(1, 4).map(v => v * 255);
+        let alpha = Number((colour ?? wide)?.[4] ?? 1);
+        // What the layer shares with the video is not its own: a region faded by an ancestor is told by distorted().
+        for (let up = at; up?.nodeType === 1 && !up.contains(node); up = up.parentElement) {
+          const outer = styleAt(up);
+          if (outer.filter !== 'none' || outer.mixBlendMode !== 'normal' || outer.clipPath !== 'none' || outer.maskImage && outer.maskImage !== 'none' || linear(outer.transform)) return null;
+          alpha *= Number(outer.opacity);
+        }
+        return parts && alpha > 0.004 && alpha < 0.9 ? [...parts, alpha] : null;
+      };
+      // Layers that take no pointer are not in a hit test: a positioned box that comes after the video and is not below it.
+      const found = [];
+      for (let at = node, depth = 0, base = 0; at?.nodeType === 1 && depth < 8; depth++, at = at.parentElement) {
+        // The video stands at its own level until a box above it orders its content by itself.
+        const own = styleAt(at);
+        if (at === node || own.position !== 'static' && own.zIndex !== 'auto' || own.position === 'fixed' || own.position === 'sticky' || Number(own.opacity) < 1 || own.transform !== 'none' || own.isolation === 'isolate') base = level(own);
+        for (let next = at.nextElementSibling, n = 0; next && n < 32; n++, next = next.nextElementSibling) {
+          const style = styleAt(next);
+          if (style.position !== 'static' && style.pointerEvents === 'none' && level(style) >= base) found.push(next);
+        }
+      }
+      // The others stand above the video in the hit tests at its middle and near its corners.
+      const over = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]].map(([x, y]) => {
+        const hits = node.getRootNode().elementsFromPoint(left + (right - left) * x, top + (bottom - top) * y), at = hits.indexOf(node);
+        return at < 0 ? [] : hits.slice(0, at);
+      });
+      for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
+      return found.map(layer).filter(Boolean);
+    };
     const elementPixels = async (id, scale, budget) => {
       const node = nodes.get(id);
       if (!node?.isConnected || kindOf.get(id) !== 'tile' || node.namespaceURI !== HTML || !['canvas', 'video'].includes(node.localName) || node.localName === 'video' && node.readyState < 2) return null;
