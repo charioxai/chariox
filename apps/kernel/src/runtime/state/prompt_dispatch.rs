@@ -1498,9 +1498,10 @@ impl KernelRuntimeState {
             }
         };
         let runs = active.filter(|turn| turn.id() == prompt_id);
+        // A message that may already be with the agent (its receipt was lost) is no plain next turn.
         let next = queued
             .front()
-            .filter(|next| turn_is_over && next.id() == prompt_id);
+            .filter(|next| turn_is_over && next.id() == prompt_id && !next.remote_steer_reserved());
         let Some(prompt) = runs.or_else(|| next.cloned()) else {
             return Err(refused);
         };
