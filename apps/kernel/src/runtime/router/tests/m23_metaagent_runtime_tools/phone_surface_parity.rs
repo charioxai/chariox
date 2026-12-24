@@ -1034,13 +1034,14 @@ async fn row_1936_a_waiting_meta_task_of_a_guest_starts_as_the_guests_turn() {
             ),
             "{submitted:?}"
         );
-        let ends =
-            LocalDaemonRequest::AbortMetaagentTask(crate::local::AbortMetaagentTaskRequest {
-                session_id: room.session_id.clone(),
-                metaagent_id: room.agent_id.clone(),
-                reason: None,
-            });
-        send_as(&room, None, ends).await;
+        // The first task is done, and its turn ends.
+        room.app
+            .lock()
+            .await
+            .sessions_mut()
+            .complete_metaagent_task(&room.session_id, &room.agent_id, None)
+            .unwrap();
+        the_turn_ends(&room).await;
 
         let runtime = room.router.runtime_state();
         let session = async || runtime.session_snapshot(&room.session_id).await.unwrap();
