@@ -251,6 +251,17 @@ enum ReplyWindow {
     ListeningUntil(tokio::time::Instant),
 }
 
+/// The agent's goodbye from its start to its end, as far as the caller is concerned (row 2269).
+#[derive(Default)]
+struct Goodbye {
+    /// The caller made a sound since it began: it waits until it is known whether they said something.
+    caller_started: bool,
+    /// What they said since.
+    words: Vec<String>,
+    /// The service last recognised a piece of a sentence of theirs that is not over.
+    piece_at: Option<tokio::time::Instant>,
+}
+
 #[derive(Default)]
 struct ConversationState {
     lines: Vec<CallTranscriptLine>,
@@ -287,8 +298,12 @@ struct ConversationState {
     timer: TurnTimer,
     /// The agent is hanging up: its last words are said without waiting for a pause and are never dropped.
     farewell: bool,
-    /// The caller talked over that goodbye: it was not heard to its end.
-    farewell_stopped: bool,
+    /// The goodbye of the agent's `hang_up`, while the caller's words can still call it off (row 2269).
+    goodbye: Option<Goodbye>,
+    /// They did: a voice that holds it drops it.
+    goodbye_called_off: bool,
+    /// It was said, or its time was up.
+    goodbye_over: bool,
     /// What the caller said since anybody answered them.
     open_words: Vec<String>,
     /// The live voice's caller has the turn, or their words are still being recognized.
@@ -811,17 +826,19 @@ impl AgentConversation {
         }
     }
 
-    /// The agent's own `hang_up` (row 2269): its goodbye is said and the call may end, or the caller still talks and
-    /// their words come back. That happens once in a call, and never after the person told the agent something: a
-    /// caller who does not stop cannot hold the line. A caller who is silent is no reason to wait.
+    /// The agent's own `hang_up` (row 2269): its goodbye is said and the call may end, or the caller talks before or
+    /// during it and their words come back. That happens once in a call, and never after the person told the agent
+    /// something: a caller who does not stop cannot hold the line. A caller who is silent is no reason to wait. This is
+    /// the only wait for the goodbye: `None` means the call ends now.
     pub(super) async fn say_goodbye(&self, farewell: Option<&str>) -> Option<String> {
         let farewell = farewell.map(str::trim).filter(|text| !text.is_empty());
         let asks = {
             let state = self.lock();
             !(state.hang_up_came_back || state.person_steered)
         };
+        let _given_up = GoodbyeEnds(self);
         if asks {
-            if let Some(words) = self.caller_goes_on(farewell.is_some(), false).await {
+            if let Some(words) = self.caller_goes_on(farewell.is_some()).await {
                 return Some(words);
             }
         }
@@ -829,27 +846,48 @@ impl AgentConversation {
             self.queue_farewell(farewell);
         }
         self.say_queued_before_hang_up();
-        let within = {
-            let state = self.lock();
-            if !asks && (state.caller_speaking || state.turn_open) {
-                GOODBYE_WAIT_NO_PAUSE
-            } else {
-                GOODBYE_WAIT
+        let started = tokio::time::Instant::now();
+        let mut talking_since = None;
+        loop {
+            let caller_first = {
+                let mut state = self.lock();
+                let now = tokio::time::Instant::now();
+                let talking = state.caller_speaking || state.turn_open;
+                let over = now - started >= GOODBYE_WAIT;
+                let caller_first = state.caller_first() && (talking || !over);
+                if state.ended.is_some() {
+                    return None;
+                }
+                if !caller_first {
+                    let since = talking.then(|| *talking_since.get_or_insert(now));
+                    talking_since = since;
+                    let said = !state.agent_speaking && state.speech.is_empty();
+                    let talks_on = state.goodbye.is_none()
+                        && since.is_some_and(|since| now - since >= GOODBYE_WAIT_NO_PAUSE);
+                    if said || over || talks_on {
+                        state.goodbye = None;
+                        state.goodbye_over = true;
+                        return None;
+                    }
+                }
+                caller_first
+            };
+            if caller_first {
+                if let Some(words) = self.caller_goes_on(false).await {
+                    return Some(words);
+                }
             }
-        };
-        self.finish_speaking(within).await;
-        let stopped = std::mem::take(&mut self.lock().farewell_stopped);
-        if asks && stopped {
-            return self.caller_goes_on(false, true).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        None
     }
 
-    /// What the caller is saying, or said last without an answer. `talked`: they have just started. Words the agent
-    /// has already heard are answered by its goodbye when it talks itself; a live voice answers them on its own.
-    async fn caller_goes_on(&self, answers: bool, mut talked: bool) -> Option<String> {
+    /// What the caller is saying, or said last without an answer. Words the agent has already heard are answered by its
+    /// goodbye when it talks itself; a live voice answers them on its own. During the goodbye only what the caller says
+    /// from then on counts, and their words call it off. Without any the goodbye begins, or goes on after a noise.
+    async fn caller_goes_on(&self, answers: bool) -> Option<String> {
         let started = tokio::time::Instant::now();
         let mut quiet_since = started;
+        let mut talked = self.lock().goodbye.is_some();
         loop {
             {
                 let mut state = self.lock();
@@ -863,15 +901,32 @@ impl AgentConversation {
                     talked = true;
                     quiet_since = now;
                 }
+                if let Some(at) = state.goodbye.as_ref().and_then(|goodbye| goodbye.piece_at) {
+                    quiet_since = quiet_since.max(at);
+                }
+                let waited = now - quiet_since >= WORDS_AFTER_SPEECH;
                 if !talking || too_long {
                     let unheard = state
                         .heard
                         .iter()
                         .any(|heard| matches!(heard, Heard::Reply(_) | Heard::Interrupted(_)));
-                    let open = !state.open_words.is_empty()
-                        && (state.live || talked || unheard || !answers);
+                    let open = match &state.goodbye {
+                        Some(goodbye) => {
+                            !goodbye.words.is_empty() || (waited && goodbye.piece_at.is_some())
+                        }
+                        None => {
+                            !state.open_words.is_empty()
+                                && (state.live || talked || unheard || !answers)
+                        }
+                    };
                     if open || (talking && too_long) {
                         let mut words = std::mem::take(&mut state.open_words);
+                        if let Some(goodbye) = state.goodbye.take() {
+                            words = goodbye.words;
+                            state.speech.clear();
+                            state.speech_queued_at = None;
+                            state.goodbye_called_off = true;
+                        }
                         if let Some(partial) = state.partial.as_ref().filter(|_| talking) {
                             words.push(partial.text.clone());
                         }
@@ -884,7 +939,9 @@ impl AgentConversation {
                         state.hang_up_came_back = true;
                         return Some(words.join(" "));
                     }
-                    if !talked || now - quiet_since >= WORDS_AFTER_SPEECH {
+                    if !talked || waited {
+                        state.goodbye = Some(Goodbye::default());
+                        self.speech_ready.notify_one();
                         return None;
                     }
                 }
@@ -893,17 +950,36 @@ impl AgentConversation {
         }
     }
 
-    /// The caller talked over the agent's voice: a goodbye that was being said was not heard to its end.
-    pub(super) fn goodbye_stopped(&self) {
-        let mut state = self.lock();
-        if state.farewell && state.speech.is_empty() {
-            state.farewell_stopped = true;
+    /// Whether the goodbye was said or given up: the call ends without waiting for it again.
+    pub(super) fn goodbye_over(&self) -> bool {
+        self.lock().goodbye_over
+    }
+
+    /// The caller talked before or during the goodbye: nothing of it is said now.
+    pub(super) fn caller_first(&self) -> bool {
+        self.lock().caller_first()
+    }
+
+    /// True once after the caller's words called the goodbye off: a voice that holds it drops it.
+    pub(super) fn goodbye_called_off(&self) -> bool {
+        std::mem::take(&mut self.lock().goodbye_called_off)
+    }
+
+    /// The live voice's service recognised a piece of what the caller is saying.
+    pub(super) fn caller_piece(&self) {
+        if let Some(goodbye) = &mut self.lock().goodbye {
+            goodbye.caller_started = true;
+            goodbye.piece_at = Some(tokio::time::Instant::now());
         }
     }
 
     /// The live voice's view of the caller's turn.
     pub(super) fn set_turn_open(&self, open: bool) {
-        self.lock().turn_open = open;
+        let mut state = self.lock();
+        state.turn_open = open;
+        if open {
+            state.caller_starts();
+        }
     }
 
     pub(super) fn caller_said(&self, text: String) {
@@ -913,6 +989,10 @@ impl AgentConversation {
             let barged = std::mem::take(&mut state.barged_in);
             state.unanswered = true;
             state.open_words.push(text.clone());
+            if let Some(goodbye) = &mut state.goodbye {
+                goodbye.caller_started = true;
+                goodbye.words.push(text.clone());
+            }
             state.heard.push_back(if barged {
                 Heard::Interrupted(text)
             } else {
@@ -920,6 +1000,31 @@ impl AgentConversation {
             });
         }
         self.changed.notify_waiters();
+    }
+}
+
+impl ConversationState {
+    fn caller_starts(&mut self) {
+        if let Some(goodbye) = &mut self.goodbye {
+            goodbye.caller_started = true;
+        }
+    }
+
+    /// The goodbye waits for the caller. The kernel's own words, once the agent cannot go on, do not.
+    fn caller_first(&self) -> bool {
+        self.agent_failed.is_none()
+            && self.goodbye.as_ref().is_some_and(|goodbye| {
+                goodbye.caller_started || self.caller_speaking || self.turn_open
+            })
+    }
+}
+
+/// A `hang_up` that is cancelled in the middle leaves no goodbye behind: the agent's next words would wait for ever.
+struct GoodbyeEnds<'a>(&'a AgentConversation);
+
+impl Drop for GoodbyeEnds<'_> {
+    fn drop(&mut self) {
+        self.0.lock().goodbye = None;
     }
 }
 
@@ -957,6 +1062,9 @@ impl AgentConversation {
             return None;
         }
         let mut state = self.lock();
+        if state.caller_first() {
+            return None;
+        }
         let next = state.speech.pop_front();
         if next.is_some() {
             state.agent_speaking = true;
@@ -964,12 +1072,15 @@ impl AgentConversation {
         next
     }
 
-    /// The cascade's next words, held while muted or while the caller talks (at most [`HOLD_FOR_CALLER`]); a farewell is not held for the caller.
+    /// The cascade's next words, held while muted or while the caller talks (at most [`HOLD_FOR_CALLER`]); a farewell is held only while their words can call it off.
     pub(super) fn take_speech_after_caller(&self, caller_speaking: bool) -> Option<String> {
         if self.is_muted() {
             return None;
         }
         let mut state = self.lock();
+        if state.caller_first() || (caller_speaking && state.goodbye.is_some()) {
+            return None;
+        }
         let waited = state
             .speech_queued_at
             .map_or(Duration::ZERO, |at| at.elapsed());
@@ -1002,6 +1113,9 @@ impl AgentConversation {
     pub(super) fn set_speaking(&self, agent_speaking: bool, caller_speaking: Option<bool>) {
         let mut state = self.lock();
         let caller_speaking = caller_speaking.unwrap_or(state.caller_speaking);
+        if caller_speaking {
+            state.caller_starts();
+        }
         if state.agent_speaking && !agent_speaking && state.speech.is_empty() {
             match state.reply {
                 ReplyWindow::Playing => {
@@ -1025,7 +1139,9 @@ impl AgentConversation {
 
     /// The caller talked over the voice: their next words arrive as an interruption.
     pub(super) fn barged_in(&self) {
-        self.lock().barged_in = true;
+        let mut state = self.lock();
+        state.barged_in = true;
+        state.caller_starts();
     }
 
     pub(super) fn caller_said_live(&self, text: String) {
@@ -1214,7 +1330,6 @@ impl DuplexConversation for LoopHook {
         let cleared = match event {
             CallLoopEvent::BargeInInterrupted => {
                 self.0.barged_in();
-                self.0.goodbye_stopped();
                 false
             }
             CallLoopEvent::EmptyTranscript => {

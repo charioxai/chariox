@@ -1479,9 +1479,10 @@ impl CallService {
             if let Some(farewell) = farewell.filter(|text| !text.trim().is_empty()) {
                 conversation.queue_farewell(farewell);
             }
-            // Row 1297: words the agent queued are said before the line closes, never cut silently.
+            // Row 1297: words the agent queued are said before the line closes, never cut silently. The agent's own
+            // `hang_up` has waited for them already ([`Self::agent_says_goodbye`]).
             conversation.say_queued_before_hang_up();
-            if conversation.is_agent_speaking() {
+            if conversation.is_agent_speaking() && !conversation.goodbye_over() {
                 conversation
                     .finish_speaking(std::time::Duration::from_secs(15))
                     .await;

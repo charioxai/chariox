@@ -782,6 +782,7 @@ pub async fn run_live_voice(
     }
     // The voice owns the turn: the agent's guidance never cuts off a reply or adds a second answer to one caller turn.
     let mut held: Option<String> = None;
+    let mut held_since = Instant::now();
     let mut caller_voiced_at: Option<Instant> = None;
     // The phone's own ear for words: it follows the noise of the line.
     let mut caller_voice = BargeInDetector::for_phone_call();
@@ -824,6 +825,9 @@ pub async fn run_live_voice(
                     caller_voiced_at = Some(Instant::now());
                     // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
                     // folded in: the voice says it on its own turn once the caller stops, before the call ends.
+                    if conversation.goodbye_called_off() {
+                        held = None;
+                    }
                     if let Some(text) = held.take_if(|_| !conversation.farewell_queued()) {
                         let guidance = DuplexGuidance::new(text);
                         if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
@@ -842,7 +846,11 @@ pub async fn run_live_voice(
                 if tokio::time::Instant::now() >= deadline {
                     break None;
                 }
+                if conversation.goodbye_called_off() {
+                    held = None;
+                }
                 if let Some(text) = conversation.take_speech() {
+                    held_since = Instant::now();
                     held = Some(match held.take() {
                         Some(earlier) => format!("{earlier} {text}"),
                         None => text,
@@ -870,13 +878,21 @@ pub async fn run_live_voice(
                 let caller_speaking = caller_turn_open
                     || caller_turn.waiting()
                     || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
-                conversation.set_turn_open(caller_turn_open || caller_turn.waiting());
+                // Not every service says at once that the caller starts. While a goodbye waits and the line is quiet,
+                // the phone's own ear does.
+                let over_goodbye = held.is_some()
+                    && conversation.farewell_queued()
+                    && !response_active
+                    && outbound.is_empty()
+                    && caller_voiced_at
+                        .is_some_and(|at| at > held_since && at.elapsed() < CALLER_HANGOVER);
+                conversation.set_turn_open(caller_turn_open || caller_turn.waiting() || over_goodbye);
                 let pause = if conversation.farewell_queued() { FAREWELL_SETTLE } else { GUIDANCE_PAUSE };
                 // A mute takes the voice from the caller at the sink; the person hears the reply out that is on the line.
                 let muted = conversation.is_muted();
                 if muted || response_active || !outbound.is_empty() || caller_speaking {
                     line_quiet_since = Instant::now();
-                } else if line_quiet_since.elapsed() >= pause {
+                } else if line_quiet_since.elapsed() >= pause && !conversation.caller_first() {
                     if let Some(text) = held.take() {
                         let guidance = DuplexGuidance::new(text).with_speak_now(true);
                         if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
@@ -984,9 +1000,6 @@ pub async fn run_live_voice(
                         };
                     if !reply.waits(muted) && (response_active || !outbound.is_empty()) {
                         conversation.barged_in();
-                        if held.is_none() {
-                            conversation.goodbye_stopped();
-                        }
                     }
                     if waiting {
                         // A noise can have made the service think so: the answer is in doubt, not gone.
@@ -1045,6 +1058,7 @@ pub async fn run_live_voice(
                         DuplexMark::CallerWords => {
                             // The service also understands a caller too quiet for the loudness check above.
                             only_first_words = false;
+                            conversation.caller_piece();
                             if reply.outdated_by_words(response_active) {
                                 outbound.truncate(reply.earlier);
                             }
@@ -1053,6 +1067,7 @@ pub async fn run_live_voice(
                         DuplexMark::ResponseStarted => {
                             // An answer means the caller's turn is over, also for a service that never marks its end.
                             caller_turn_open = false;
+                            conversation.set_speaking(talks || held.is_some(), Some(false));
                             response_active = true;
                             reply.started(outbound.len());
                             if outbound.is_empty() {
