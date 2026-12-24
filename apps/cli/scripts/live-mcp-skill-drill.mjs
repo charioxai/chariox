@@ -3,6 +3,7 @@ import { access, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promise
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from './lib/drill-artifacts.mjs'
+import { installDrillSkill, listDrillSkills } from './lib/drill-skills.mjs'
 import { parseArgs, printHelp } from './lib/live-mcp-skill-drill-options.mjs'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
@@ -472,11 +473,9 @@ async function main() {
     getSessionStateRequest,
     grantAgentExtensionRequest,
     installMcpServerRequest,
-    installSkillRequest,
     launchProviderRunRequest,
     listMcpServersRequest,
     listProviderProcessesRequest,
-    listSkillsRequest,
     spawnAgentRequest,
     submitPromptRequest,
     teardownProviderProcessesRequest,
@@ -529,22 +528,15 @@ async function main() {
 
       const markerSkillSource = await createDeterministicSkill(rootDir)
       const echoMcpSource = await createDeterministicEchoMcp(rootDir)
-      const markerInstall = unwrapVariant(
-        await client.send(installSkillRequest(workspace, markerSkillSource)),
-        'SkillInstalled',
-      )
-      const markerSkillName = markerInstall.skill.name
+      const { id: markerSkillId, name: markerSkillName } = await installDrillSkill(client, markerSkillSource)
 
       const cloned = await clonePublicSkillRepo(rootDir, options.webSkillRepo, options.requireWebSkill)
       if (cloned.sourceDirs.length > 0) {
         const installErrors = []
         for (const sourceDir of cloned.sourceDirs) {
           try {
-            const installed = unwrapVariant(
-              await client.send(installSkillRequest(workspace, sourceDir)),
-              'SkillInstalled',
-            )
-            webSkill = { installed: true, name: installed.skill.name, source: sourceDir, skippedReason: null }
+            const installed = await installDrillSkill(client, sourceDir)
+            webSkill = { installed: true, name: installed.name, source: sourceDir, skippedReason: null }
             break
           } catch (error) {
             installErrors.push(`${sourceDir}: ${error.message ?? error}`)
@@ -581,7 +573,7 @@ async function main() {
       }
 
       const listedMcps = unwrapVariant(await client.send(listMcpServersRequest(workspace)), 'McpServersListed').mcps ?? []
-      const listedSkills = unwrapVariant(await client.send(listSkillsRequest(workspace)), 'SkillsListed').skills ?? []
+      const listedSkills = await listDrillSkills(client)
       if (!listedMcps.some((mcp) => mcp.name === 'playwright')) throw new Error('Playwright MCP was not listed after install')
       if (!listedMcps.some((mcp) => mcp.name === 'echo')) throw new Error('echo MCP was not listed after install')
       if (!listedSkills.some((skill) => skill.name === markerSkillName)) throw new Error('marker skill was not listed after install')
@@ -610,12 +602,10 @@ async function main() {
 
         const grantedAgent = agents[0]
         await client.send(grantAgentExtensionRequest(workspace, grantedAgent.agent.id, 'mcp', 'playwright'))
-        await client.send(grantAgentExtensionRequest(workspace, grantedAgent.agent.id, 'skill', markerSkillName))
 
         const stateAfterGrant = unwrapVariant(await client.send(getSessionStateRequest(session.id)), 'SessionStateLoaded', 'SessionState')
         const grantedState = (stateAfterGrant.session ?? stateAfterGrant).agents.find((agent) => agent.id === grantedAgent.agent.id)
         if (!grantedState?.extension_grants?.some?.((grant) => grant.kind === 'mcp' && grant.name === 'playwright')) throw new Error('granted agent is missing playwright MCP grant')
-        if (!grantedState?.extension_grants?.some?.((grant) => grant.kind === 'skill' && grant.name === markerSkillName)) throw new Error('granted agent is missing marker skill grant')
 
         const pregrantBefore = events.filter((event) => event.event === 'assistant_message_completed').length
         await client.send(submitPromptRequest(session.id, attachment.id, grantedAgent.agent.id, [
@@ -644,14 +634,11 @@ async function main() {
         }
 
         const requestAgent = agents[1] ?? agents[0]
-        if (requestAgent.agent.id === grantedAgent.agent.id) {
-          await client.send(grantAgentExtensionRequest(workspace, requestAgent.agent.id, 'skill', markerSkillName))
-        }
         const sameTurnBefore = events.filter((event) => event.event === 'assistant_message_completed').length
         await client.send(submitPromptRequest(session.id, attachment.id, requestAgent.agent.id, [
-          'This is a Chariox runtime capability request drill.',
-          `First call \`list_extensions\` with {"kind":"skill"} and find ${JSON.stringify(markerSkillName)}.`,
-          `Then call \`request_extension\` with {"kind":"skill","name":${JSON.stringify(markerSkillName)}}.`,
+          'This is a Chariox skill loading drill.',
+          `First call \`list_skills\` and find ${JSON.stringify(markerSkillName)}.`,
+          'Then call `load_skill` with its skill_id.',
           'Read the returned skill.body and follow its same-turn marker instruction immediately.',
           'Use only Chariox workspace live sync to write the required marker file.',
           'When done, reply exactly M7_SAME_TURN_SKILL_DONE.',
@@ -678,10 +665,9 @@ async function main() {
           historyDir,
           timeoutMs: options.timeoutMs,
           pollMs: options.pollMs,
-          predicate: (update) => String(update.tool ?? '').endsWith('request_extension') &&
+          predicate: (update) => String(update.tool ?? '').endsWith('load_skill') &&
             update.status === 'completed' &&
-            update.input?.kind === 'skill' &&
-            update.input?.name === markerSkillName,
+            update.input?.skill_id === markerSkillId,
         })
 
         if (options.liveMcpUse) {

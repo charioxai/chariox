@@ -10,15 +10,21 @@ import {
 } from "./native-tui-capabilities.mjs"
 
 function fakeClient(requests) {
+  const skills = []
+  const answers = {
+    catalog: () => ({ revision: skills.length, skills: skills.map((skill) => ({ skill })) }),
+    preview: () => ({ review_receipt: { id: "review-1" } }),
+    mutate: ({ mutation }) => {
+      const folder = mutation.actions[0].source.path
+      skills.push({ id: "skill-1", name: path.basename(folder) })
+      return { revision: skills.length }
+    },
+  }
   return {
     async send(request) {
-      requests.push(request)
-      if (request.InstallSkill) {
-        return {
-          SkillInstalled: {
-            skill: { name: path.basename(request.InstallSkill.source_path) },
-          },
-        }
+      if (!request.SkillsV2 || request.SkillsV2.action === "mutate") requests.push(request)
+      if (request.SkillsV2) {
+        return { SkillsV2: { result: answers[request.SkillsV2.action](request.SkillsV2) } }
       }
       return { McpServerInstalled: {} }
     },
@@ -67,7 +73,8 @@ test("installs matching MCP and skill capabilities on a relay-addressed remote k
   )
   // MP-11: the scoped executable fixture is the command; no generic Node argv.
   assert.deepEqual(workerRequests[0].InstallMcpServer.config.transport.args, [])
-  assert.equal(workerRequests[1].InstallSkill.source_path, synced[0].skillSource)
+  assert.equal(workerRequests[1].SkillsV2.mutation.actions[0].source.path, synced[0].skillSource)
+  assert.equal(installed.skillName, path.basename(synced[0].skillSource))
 
   await cleanupNativeDrillCapabilities(workspace, installed)
 })

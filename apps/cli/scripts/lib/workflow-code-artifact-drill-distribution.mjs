@@ -2,10 +2,11 @@ import { execFile, spawn } from 'node:child_process'
 import { cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { LocalIpcClient, applyWorkflowCodeArtifactRequest, applyWorkflowCodeRequest, createSessionRequest, endSessionRequest, importWorkflowCodePackageRequest, installSkillRequest, runWorkflowCodeArtifactRequest, runWorkflowCodeRequest, uninstallSkillRequest, validateWorkflowCodeRequest } from '@chariox/kernel-client'
+import { LocalIpcClient, applyWorkflowCodeArtifactRequest, applyWorkflowCodeRequest, createSessionRequest, endSessionRequest, importWorkflowCodePackageRequest, runWorkflowCodeArtifactRequest, runWorkflowCodeRequest, validateWorkflowCodeRequest } from '@chariox/kernel-client'
 import { assertRemoteKernelCharioxBinaries, runRemoteKernelCommand, shellQuote } from './native-tui-remote-execution.mjs'
 import { assert, buildKernel, expectationFromDefinition, rebindingsForDefinition, repoRoot, sha256Hex, sleep, spawnedKernel, topologyRuntimeExpectation, unwrap, waitForKernel, writeSourceDirectoryExport } from './workflow-code-artifact-drill-runtime.mjs'
 import { completeAppliedTopologyWorkflow, validateApplyResult, validateLiveExportedTopologyDefinition, validateSessionProjection } from './workflow-code-artifact-drill-topology.mjs'
+import { installDrillSkill, removeDrillSkill } from './drill-skills.mjs'
 import { remoteWorkflowCodeRunnerSource } from './workflow-code-artifact-drill-remote-runner.mjs'
 
 const execFileAsync = promisify(execFile)
@@ -112,11 +113,8 @@ export async function validateSecondKernelDistribution({
       'SessionCreated',
     ).session
     sessionId = session.id
-    const skillInstall = unwrap(
-      await client.send(installSkillRequest(secondWorkspace, skillSourceDir)),
-      'SkillInstalled',
-    )
-    assert(skillInstall?.skill?.name === skillName, 'second kernel should install workflow-code drill skill', skillInstall)
+    const skill = await installDrillSkill(client, skillSourceDir)
+    assert(skill.name === skillName, 'second kernel should install workflow-code drill skill', skill)
     installedSkill = true
 
     const importedName = `second-kernel-package-${Date.now()}`
@@ -184,7 +182,7 @@ export async function validateSecondKernelDistribution({
   } finally {
     if (client && sessionId) {
       if (installedSkill) {
-        await client.send(uninstallSkillRequest(secondWorkspace, skillName)).catch(() => {})
+        await removeDrillSkill(client, skillName).catch(() => {})
       }
       await client.send(endSessionRequest(sessionId)).catch(() => {})
     }
@@ -454,6 +452,7 @@ export async function writeRemoteKernelWorkflowCodeBundle(localBundle, {
     dereference: true,
     force: true,
   })
+  await cp(path.join(repoRoot, 'apps/cli/scripts/lib/drill-skills.mjs'), path.join(localBundle, 'drill-skills.mjs'))
   await writeFile(path.join(localBundle, 'remote-runner.mjs'), remoteWorkflowCodeRunnerSource(), 'utf8')
 }
 

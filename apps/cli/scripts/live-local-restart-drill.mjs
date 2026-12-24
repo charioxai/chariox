@@ -5,6 +5,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from './lib/drill-artifacts.mjs'
 import { historyOutlineText } from './lib/drill-history-outline.mjs'
+import { installDrillSkill, listDrillSkills } from './lib/drill-skills.mjs'
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const repoRoot = path.resolve(cliRoot, '..', '..')
@@ -19,7 +20,6 @@ const {
   launchProviderRunRequest,
   installMcpServerRequest,
   grantAgentExtensionRequest,
-  installSkillRequest,
   createWorkflowRequest,
   addWorkflowNodeRequest,
   createWorkflowEndpointRequest,
@@ -290,9 +290,8 @@ async function main() {
       enabled: true,
       required: false,
     }))
-    await client.send(installSkillRequest(workspace, skillDir))
+    const skill = await installDrillSkill(client, skillDir)
     await client.send(grantAgentExtensionRequest(workspace, agent.id, 'mcp', 'm8_restart_echo'))
-    await client.send(grantAgentExtensionRequest(workspace, agent.id, 'skill', 'm8-restart-skill'))
 
     const launched = oneOfVariant(
       await client.send(launchProviderRunRequest(sessionId, 'dev-stub', 'default', 'm8-restart-profile', 'low', agent.id)),
@@ -398,7 +397,7 @@ async function main() {
     assert(restoredAgent.provider === 'dev-stub', `expected restored provider dev-stub, got ${restoredAgent.provider}`)
     assert(restoredAgent.model === 'workflow-drill-node-1', `expected restored model workflow-drill-node-1, got ${restoredAgent.model}`)
     assert(hasExtensionGrant(restoredAgent, 'mcp', 'm8_restart_echo'), 'MCP grant did not restore')
-    assert(hasExtensionGrant(restoredAgent, 'skill', 'm8-restart-skill'), 'skill grant did not restore')
+    assert((await listDrillSkills(client)).some((candidate) => candidate.id === skill.id), 'skill did not stay in the catalog')
     assert(asArray(restored.workflows).some((candidate) => candidate.id === workflow.id), 'workflow definition did not restore')
     const restoredRun = asArray(restored.workflow_runs).find((candidate) => candidate.id === workflowRun.id)
     assert(restoredRun, 'workflow run did not restore')

@@ -32,7 +32,6 @@
     "external-provider-live-parity:drill": "pnpm run build && node scripts/live-external-provider-live-parity-drill.mjs",
     "prompt-assembly:drill": "node scripts/live-prompt-assembly-drill.mjs --providers codex,opencode,claude-p,claude-headless",
     "remote-popup:drill": "node scripts/live-remote-popup-drill.mjs --providers opencode,codex",
-    "remote-skill:drill": "node scripts/live-remote-skill-drill.mjs",
     "remote-home-extension:matrix-drill": "node scripts/live-remote-home-extension-matrix-drill.mjs",
     "remote-home-extension:local-matrix-drill": "node scripts/live-remote-home-extension-matrix-drill.mjs --only local-single,local-collab",
     "tui-remote-owner:drill": "pnpm run build && node scripts/live-tui-remote-owner-drill.mjs",

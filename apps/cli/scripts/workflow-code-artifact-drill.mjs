@@ -3,8 +3,9 @@ import { spawn } from 'node:child_process'
 import { mkdir, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { LocalIpcClient, applyWorkflowCodeArtifactRequest, attachToSessionRequest, createSessionRequest, createWorkflowCodeArtifactRequest, deleteWorkflowCodeArtifactRequest, endSessionRequest, exportWorkflowCodePackageRequest, exportWorkflowCodeSourceRequest, getSessionStateRequest, getWorkflowCodeArtifactRequest, importWorkflowCodeArtifactRequest, installSkillRequest, listWorkflowCodeArtifactsRequest, runWorkflowCodeArtifactRequest, uninstallSkillRequest, updateWorkflowCodeArtifactRequest } from '@chariox/kernel-client'
+import { LocalIpcClient, applyWorkflowCodeArtifactRequest, attachToSessionRequest, createSessionRequest, createWorkflowCodeArtifactRequest, deleteWorkflowCodeArtifactRequest, endSessionRequest, exportWorkflowCodePackageRequest, exportWorkflowCodeSourceRequest, getSessionStateRequest, getWorkflowCodeArtifactRequest, importWorkflowCodeArtifactRequest, listWorkflowCodeArtifactsRequest, runWorkflowCodeArtifactRequest, updateWorkflowCodeArtifactRequest } from '@chariox/kernel-client'
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from './lib/drill-artifacts.mjs'
+import { installDrillSkill, removeDrillSkill } from './lib/drill-skills.mjs'
 import { WORKFLOW_CODE_ARTIFACT_SKILL_PREFIX, assert, buildKernel, cliRoot, defaultToyExpectation, parseArgs, providerRebindings, repoRoot, sleep, spawnedKernel, unwrap, waitForKernel, workflowCodeSource } from './lib/workflow-code-artifact-drill-runtime.mjs'
 import { validateArtifactHistory, validateRemoteKernelSecondKernelDistribution, validateSecondKernelDistribution, validateSecondKernelExampleSuite } from './lib/workflow-code-artifact-drill-distribution.mjs'
 import { applyExampleSuite, runRealProviderTopologyDrill, validateApplyResult, validateSessionProjection, writeWorkflowCodeArtifactSkillSource } from './lib/workflow-code-artifact-drill-topology.mjs'
@@ -87,11 +88,8 @@ async function main() {
     ).attachment
     attachmentId = attachment.id
 
-    const skillInstall = unwrap(
-      await client.send(installSkillRequest(workspace, skillSourceDir)),
-      'SkillInstalled',
-    )
-    assert(skillInstall?.skill?.name === skillName, 'workflow-code artifact drill skill should install', skillInstall)
+    const skill = await installDrillSkill(client, skillSourceDir)
+    assert(skill.name === skillName, 'workflow-code artifact drill skill should install', skill)
     installedSkill = true
 
     const artifactName = `artifact-drill-${Date.now()}`
@@ -242,7 +240,7 @@ async function main() {
       }
     }
     if ((options.secondKernel || options.remoteKernelSecondKernel) && installedSkill) {
-      await client.send(uninstallSkillRequest(workspace, skillName)).catch(() => {})
+      await removeDrillSkill(client, skillName).catch(() => {})
       installedSkill = false
     }
     const secondKernel = options.secondKernel
@@ -302,7 +300,7 @@ async function main() {
     console.log(JSON.stringify(summary, null, 2))
 
     if (installedSkill) {
-      await client.send(uninstallSkillRequest(workspace, skillName)).catch(() => {})
+      await removeDrillSkill(client, skillName).catch(() => {})
       installedSkill = false
     }
     await client.send(endSessionRequest(session.id)).catch(() => {})
@@ -313,7 +311,7 @@ async function main() {
     console.error(error)
     if (client && sessionId) {
       if (installedSkill) {
-        await client.send(uninstallSkillRequest(workspace, skillName)).catch(() => {})
+        await removeDrillSkill(client, skillName).catch(() => {})
       }
       await client.send(endSessionRequest(sessionId)).catch(() => {})
     }

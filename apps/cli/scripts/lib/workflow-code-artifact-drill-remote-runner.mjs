@@ -392,6 +392,7 @@ export async function main() {
   stage('loading bundled kernel client and workflow-code exports')
   const ipcModule = await import(pathToFileURL(path.join(options.bundle, 'kernel-client-dist/ipc.js')))
   const requests = await import(pathToFileURL(path.join(options.bundle, 'kernel-client-dist/ipc-requests.js')))
+  const { installDrillSkill, removeDrillSkill } = await import(pathToFileURL(path.join(options.bundle, 'drill-skills.mjs')))
   const packageExport = JSON.parse(await readFile(path.join(options.bundle, 'package-export.json'), 'utf8'))
   const inlineSource = JSON.parse(await readFile(path.join(options.bundle, 'inline-source.json'), 'utf8'))
   const directorySource = JSON.parse(await readFile(path.join(options.bundle, 'directory-source.json'), 'utf8'))
@@ -413,11 +414,8 @@ export async function main() {
     const skillRoot = path.join(options.bundle, 'skill')
     const skillDirs = await readdir(skillRoot)
     const skillSourceDir = path.join(skillRoot, skillDirs[0])
-    const skillInstall = unwrap(
-      await send(kernel.client, requests.installSkillRequest(kernel.workspace, skillSourceDir), 'install bundled drill skill'),
-      'SkillInstalled',
-    )
-    assert(skillInstall?.skill?.name === metadata.skillName, 'remote kernel kernel should install workflow-code drill skill', skillInstall)
+    const skill = await installDrillSkill(kernel.client, skillSourceDir)
+    assert(skill.name === metadata.skillName, 'remote kernel should install workflow-code drill skill', skill)
     installedSkill = true
     const nodePath = process.execPath
     const importedName = 'remote-kernel-package-' + Date.now()
@@ -522,12 +520,7 @@ export async function main() {
   } finally {
     for (const sessionId of sessionIds) {
       if (installedSkill) {
-        await send(
-          kernel.client,
-          requests.uninstallSkillRequest(kernel.workspace, metadata.skillName),
-          'uninstall bundled drill skill',
-          10_000,
-        ).catch(() => {})
+        await removeDrillSkill(kernel.client, metadata.skillName).catch(() => {})
         installedSkill = false
       }
       await send(kernel.client, requests.endSessionRequest(sessionId), 'end validation session', 10_000).catch(() => {})
