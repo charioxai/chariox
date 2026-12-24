@@ -2897,12 +2897,17 @@ impl KernelRuntimeState {
                             && turn.prompt_id == task.prompt_id
                     }))
             // The prompt waits for a provider that is still starting. OpenCode may install what
-            // the person's own tools need first, which takes minutes (row 2144).
+            // the person's own tools need first, which takes minutes (row 2144). The prompt goes out
+            // a moment after the provider is ready, so its time to get there counts from then.
             || self
                 .owned
                 .provider_store
                 .get_run_for_agent(&task.room_id, &task.agent_id)
-                .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Starting);
+                .is_some_and(|run| {
+                    run.state() == crate::provider::ProviderRunState::Starting
+                        || (task.provider_run_id.as_deref() != Some(run.id())
+                            && now.saturating_sub(run.ready_at_ms()) < ledger::DELIVERY_TIMEOUT_MS)
+                });
         let queued = session
             .queued_prompts_for_agent(&task.agent_id)
             .is_some_and(|q| {

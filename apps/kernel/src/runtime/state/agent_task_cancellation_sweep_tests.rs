@@ -1,7 +1,9 @@
 //! MP-08 / MP-09 / MP-10 / MP-11: a sweep re-cancels nothing for a cancelled task whose
 //! resources are settled, so its writes do not grow with the cancelled tasks a room keeps.
 use super::*;
-use crate::durable_state::agent_lifecycle::{ExecutionState, Operation, Outcome};
+use crate::durable_state::agent_lifecycle::{
+    ExecutionState, Operation, Outcome, DELIVERY_TIMEOUT_MS,
+};
 
 /// Writer requests made by a second sweep over `cancelled` settled, cancelled turns.
 async fn second_sweep_writes(cancelled: usize) -> u64 {
@@ -109,12 +111,21 @@ async fn a_message_whose_provider_is_still_starting_is_not_ended_by_the_sweep() 
     runtime.sweep_agent_lifecycle().await.unwrap();
     assert_eq!(state(), ExecutionState::Working);
 
-    runtime
+    // The provider is ready and the prompt is on its way to it.
+    let ready = runtime
         .owned
         .provider_store
-        .write()
         .mark_run_running(run.id())
         .unwrap();
+    runtime.sweep_agent_lifecycle().await.unwrap();
+    assert_eq!(state(), ExecutionState::Working);
+
+    // It never got there.
+    runtime.owned.provider_store.write().insert_run_for_test(
+        ready
+            .clone()
+            .with_ready_at_ms_for_test(ready.ready_at_ms() - DELIVERY_TIMEOUT_MS),
+    );
     runtime.sweep_agent_lifecycle().await.unwrap();
     assert_eq!(state(), ExecutionState::Cancelled);
 }

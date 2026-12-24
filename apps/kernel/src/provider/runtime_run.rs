@@ -167,6 +167,9 @@ pub struct RuntimeProviderRun {
     /// Kept in memory only: a restarted kernel counts a turn's quiet from its start.
     #[serde(skip)]
     last_output_at_ms: u64,
+    /// When the provider became ready for prompts; 0 until then. Kept in memory only.
+    #[serde(skip)]
+    ready_at_ms: u64,
 }
 
 impl std::fmt::Debug for RuntimeProviderRun {
@@ -273,6 +276,7 @@ impl RuntimeProviderRun {
             process_started_at_ms: ProcessStart::default(),
             last_activity_at_ms: now,
             last_output_at_ms: now,
+            ready_at_ms: 0,
         }
     }
 
@@ -352,6 +356,7 @@ impl RuntimeProviderRun {
             process_started_at_ms: ProcessStart::default(),
             last_activity_at_ms: now,
             last_output_at_ms: now,
+            ready_at_ms: 0,
         }
     }
 
@@ -698,6 +703,12 @@ impl RuntimeProviderRun {
     #[cfg(test)]
     pub(crate) fn with_started_at_ms_for_test(mut self, at_ms: u64) -> Self {
         self.started_at_ms = at_ms;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ready_at_ms_for_test(mut self, at_ms: u64) -> Self {
+        self.ready_at_ms = at_ms;
         self
     }
 
@@ -1169,6 +1180,11 @@ impl RuntimeProviderRun {
 
     pub fn mark_running(&mut self) {
         self.state = ProviderRunState::Running;
+        self.ready_at_ms = unix_epoch_ms();
+    }
+
+    pub(crate) fn ready_at_ms(&self) -> u64 {
+        self.ready_at_ms
     }
 
     pub fn mark_parked(&mut self) {
