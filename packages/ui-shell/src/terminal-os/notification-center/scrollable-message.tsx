@@ -122,17 +122,23 @@ export const ScrollableMessage = memo(function ScrollableMessage({ contentKey, c
       clearScrollState(el)
       return
     }
+    // Re-measure when an embedded <details> (such as sudo Details) opens or closes:
+    // toggle does not bubble, so capture it on the scrollable container.
+    el.addEventListener("toggle", measure, true)
     const view = el.ownerDocument.defaultView
     const shared = view ? getSharedResizeObserver(view) : null
     if (!shared) {
       measure()
-      return
+      return () => {
+        el.removeEventListener("toggle", measure, true)
+      }
     }
     // Share one ResizeObserver per window so opening Notification Center never constructs
     // one observer per card or forces synchronous layout across off-screen cards (Row 1394).
     shared.elements.add(el)
     shared.observer.observe(el)
     return () => {
+      el.removeEventListener("toggle", measure, true)
       shared.observer.unobserve(el)
       shared.elements.delete(el)
     }

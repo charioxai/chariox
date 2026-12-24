@@ -89,7 +89,7 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
       : notice.action?.kind === "open_messages" ? "Message"
         : notice.action?.kind === "open_app" ? (kindLabel ?? "App")
           : notice.action?.kind === "turn_on_battery_saving" ? "Battery"
-            : notice.action ? "Sign in"
+            : notice.action?.kind === "provider_sign_in" ? "Sign in"
               : "Update"
   const standing = standingAction !== undefined
   const actionLabel = standingAction ?? (notice.action?.kind === "open_phone"
@@ -138,7 +138,7 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   const bodylessNonTap = !tapOpensAction && !notice.body
   return <article ref={root} className={`center-card${notice.read ? " is-read" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-card-id={cardId} data-notice-card-id={cardId} data-body-empty={bodylessNonTap ? "true" : undefined} aria-label={centerWords}>
     <div className="center-card-head">
-      <div className="center-card-top">
+      <div className="center-card-top" data-has-origin-badge={originBadge ? "true" : undefined}>
         <span className="center-card-kind">
           {originBadge ? <span className="center-origin">{originBadge}</span> : origin ? <span className="center-origin">{origin}</span> : null}
         </span>

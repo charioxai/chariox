@@ -72,7 +72,7 @@ export const OriginBadge = memo(function OriginBadge({ origin, machineName, kern
         <span className="center-origin-label">{primary}</span>
       </span>
       {room || machine ? (
-        <span className="center-origin-context" data-origin-context>
+        <span className="center-origin-context" data-origin-context data-has-machine={machine ? "true" : undefined}>
           {room ? <span className="center-origin-room" data-origin-room title={room}>{room}</span> : null}
           {room && machine ? <span className="center-origin-sep" aria-hidden="true">·</span> : null}
           {machine ? (

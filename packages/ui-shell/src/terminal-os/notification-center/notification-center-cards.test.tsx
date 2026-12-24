@@ -201,11 +201,21 @@ test("row 1817: scrollable cards show a persistent scroll indicator even when a 
     /\.center-card-scroll-thumb\s*\{[^}]*height:\s*var\(--scroll-thumb-h/,
     "scroll rail thumb must reflect scroll proportion and position",
   )
-  // 2) Card head second line spans full width under the time and shrinks the machine before the Room
+  // 2) Card head second line spans full width under the time via explicit data attributes (no :has()) and shrinks the machine before the Room
+  assert.doesNotMatch(
+    notificationCenterStyles,
+    /:has\(/,
+    "notification center styles must use explicit data-* attributes instead of structural :has() selectors",
+  )
   assert.match(
     notificationCenterStyles,
-    /\.center-card-top:has\(\.center-origin-badge\)\s+\.center-origin-context\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/,
+    /\.center-card-top\[data-has-origin-badge="true"\]\s+\.center-origin-context\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/,
     "card head second line must span full width under the timestamp",
+  )
+  assert.match(
+    notificationCenterStyles,
+    /\.center-origin-context\[data-has-machine="true"\]\s+\.center-origin-room\s*\{[^}]*max-width:/,
+    "Room label cap must use explicit data-has-machine attribute",
   )
   assert.match(
     notificationCenterStyles,
@@ -295,4 +305,135 @@ test("row 1817: scrollable cards show a persistent scroll indicator even when a 
   assert.equal(longBox.dataset.overflowTop, "true", "bottom-scrolled message must fade at top")
   assert.equal(longBox.dataset.overflowBottom, undefined, "scroll indicator must disappear when bottom is reached")
   assert.equal(longBox.style.getPropertyValue("--scroll-rail-h"), "", "scroll rail clears at bottom")
+})
+
+test("row 1817 review fixes: sign_out_device paneKind, details toggle scroll re-measure, appInstall single heading, and data-* header attributes", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  // 1) Pane-mode notice with sign_out_device action must NOT be labeled "Sign in" (only provider_sign_in gets "Sign in")
+  const signOutNotice = {
+    cardType: "notify_person_notice_origin_agent",
+    agentId: null,
+    agentName: null,
+    title: "Another device signed in",
+    body: "Sign out that device if it was not you.",
+    link: null,
+    priority: "normal" as const,
+    createdAtMs: Date.now() - 10_000,
+    read: false,
+    seenAtMs: null,
+    folded: 0,
+    origin: "kernel" as const,
+    action: { kind: "sign_out_device" as const, label: "Sign out device", deviceId: "dev-1" },
+  }
+  const providerSignInNotice = {
+    ...signOutNotice,
+    title: "Sign in to Codex",
+    action: { kind: "provider_sign_in" as const, label: "Sign in", provider: "codex" as const },
+  }
+
+  // 2) App-install card must not repeat heading in message body
+  const appInstallInteraction: RoomInteraction = {
+    id: "int-app-install",
+    kind: "permission",
+    level: "normal",
+    title: "Install Mail?",
+    message: "",
+    requestedAtMs: Date.now() - 5_000,
+    choices: [{ id: "allow", label: "Install", style: "primary" }],
+    appInstall: {
+      operation: "install",
+      review: {
+        appId: "mail",
+        displayName: "Mail",
+        capabilities: { network: { allowAllHosts: false, allowedHosts: ["imap.example.com"] } },
+      },
+    },
+  } as unknown as RoomInteraction
+
+  await act(async () => {
+    root.render(
+      <>
+        <NoticeRow cardId="n-sign-out" notice={signOutNotice as never} origin={null} held={false} onOpenLink={() => {}} />
+        <NoticeRow cardId="n-provider-signin" notice={providerSignInNotice as never} origin={null} held={false} onOpenLink={() => {}} />
+        <div className="center-card-grid">
+          {renderCenterInteractionCard(
+            {
+              interaction: appInstallInteraction,
+              failed: null,
+              now: Date.now(),
+              pending: false,
+              onRead: () => {},
+              onSend: () => {},
+              onChooseFiles: () => {},
+            },
+            {
+              origin: <OriginBadge origin={{ kind: "room_agent", label: "Writer", appId: null, appName: null, agentId: "agent-1", agentName: "Writer", roomTitle: "night_shift", itemTarget: null }} machineName="Studio" kernelId="k1" kernelsById={{ k1: kernel }} />,
+              held: false,
+              actions: {} as never,
+              menu: () => null,
+            },
+          )}
+        </div>
+        <ScrollableMessage contentKey="sudo-details">
+          <span className="center-card-sudo-request">Short request</span>
+          <details className="center-card-details" data-sudo-details>
+            <summary>Details</summary>
+            <p className="center-card-details-policy">Long policy details revealed on expand.</p>
+          </details>
+        </ScrollableMessage>
+      </>,
+    )
+  })
+
+  // 1) Check paneKind labels
+  const signOutRow = host.querySelector<HTMLElement>('[data-notice-card-id="n-sign-out"]')!
+  const signInRow = host.querySelector<HTMLElement>('[data-notice-card-id="n-provider-signin"]')!
+  assert.equal(signOutRow.querySelector(".work-kind")?.textContent, "Update", "sign_out_device notice must not be labeled 'Sign in'")
+  assert.equal(signInRow.querySelector(".work-kind")?.textContent, "Sign in", "provider_sign_in notice keeps 'Sign in' label")
+
+  // 2) Check appInstall card does not repeat heading inside message body
+  const appCard = host.querySelector<HTMLElement>('[data-interaction-id="int-app-install"]')!
+  assert.equal(appCard.querySelector(".center-card-title")?.textContent, "Install Mail?")
+  const appBodyText = appCard.querySelector(".center-card-message")?.textContent ?? ""
+  assert.ok(!appBodyText.includes("Install Mail?"), `appInstall message must not repeat heading; got: ${appBodyText}`)
+
+  // 3) Check explicit data-* attributes for card header layout (replacing :has())
+  assert.equal(appCard.querySelector(".center-card-top")?.getAttribute("data-has-origin-badge"), "true")
+  assert.equal(appCard.querySelector("[data-origin-context]")?.getAttribute("data-has-machine"), "true")
+
+  // 4) Check <details> toggle re-measures scroll state so rail and fade appear immediately on expand and clear on collapse
+  const detailsBox = host.querySelector<HTMLElement>('[data-sudo-details]')!.closest<HTMLElement>(".center-card-message")!
+  const detailsEl = host.querySelector<HTMLDetailsElement>("[data-sudo-details]")!
+  const DomEvent = detailsBox.ownerDocument.defaultView!.Event
+  let currentScrollH = 50
+  Object.defineProperty(detailsBox, "clientHeight", { configurable: true, value: 80 })
+  Object.defineProperty(detailsBox, "scrollHeight", { configurable: true, get: () => currentScrollH })
+  await act(async () => {
+    detailsEl.dispatchEvent(new DomEvent("toggle"))
+  })
+  assert.equal(detailsBox.dataset.overflowBottom, undefined, "collapsed details card fits without scroll bar")
+
+  currentScrollH = 220
+  detailsEl.open = true
+  await act(async () => {
+    detailsEl.dispatchEvent(new DomEvent("toggle"))
+  })
+  assert.equal(detailsBox.dataset.scrollable, "true", "expanding details marks card scrollable")
+  assert.equal(detailsBox.dataset.overflowBottom, "true", "expanding details immediately shows scroll bar and bottom fade")
+  assert.equal(detailsBox.style.getPropertyValue("--scroll-rail-h"), "80px", "expanding details sizes scroll rail")
+
+  currentScrollH = 50
+  detailsEl.open = false
+  await act(async () => {
+    detailsEl.dispatchEvent(new DomEvent("toggle"))
+  })
+  assert.equal(detailsBox.dataset.overflowBottom, undefined, "collapsing details clears scroll bar and bottom fade")
+  assert.equal(detailsBox.style.getPropertyValue("--scroll-rail-h"), "", "collapsing details clears scroll rail size")
 })

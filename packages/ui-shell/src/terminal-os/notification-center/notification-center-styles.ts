@@ -31,7 +31,7 @@ export const notificationCenterStyles = `
 .terminal-os .center-origin-label { color:var(--ink); font-weight:600; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .terminal-os .center-origin-context { display:inline-flex; align-items:center; gap:calc(var(--density-pad-block) * 0.75); min-width:0; color:var(--muted); line-height:1.3; }
 .terminal-os .center-origin-room { flex:0 0 auto; max-width:100%; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); }
-.terminal-os .center-origin-context:has(.center-origin-machine-wrap) .center-origin-room { max-width:calc(100% - var(--density-gap) * 8); }
+.terminal-os .center-origin-context[data-has-machine="true"] .center-origin-room { max-width:calc(100% - var(--density-gap) * 8); }
 .terminal-os .center-origin-sep { flex:0 0 auto; color:var(--muted); opacity:0.65; }
 .terminal-os .center-origin-machine-wrap { display:inline-flex; align-items:center; gap:calc(var(--density-pad-block) * 0.6); min-width:0; flex:0 1 auto; }
 .terminal-os .center-origin-machine-wrap .kernel-status-dot { width:calc(var(--density-pad-block) * 1.75); height:calc(var(--density-pad-block) * 1.75); flex:0 0 auto; margin:0; }
@@ -48,13 +48,13 @@ export const notificationCenterStyles = `
 .terminal-os .center-card:hover { border-color:var(--pane-focus-border); background:var(--surface-hover); }
 .terminal-os .center-card-head { display:flex; flex-direction:column; justify-content:flex-start; gap:calc(var(--density-pad-block) / 2); min-width:0; min-height:calc(var(--ui-text) * 3.1); }
 .terminal-os .center-card-top { display:flex; align-items:flex-start; justify-content:space-between; gap:var(--density-gap); min-height:calc(var(--density-gap) * 2.5); }
-.terminal-os .center-card-top:has(.center-origin-badge) { display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:center; column-gap:var(--density-gap); row-gap:calc(var(--density-pad-block) * 0.35); }
-.terminal-os .center-card-top:has(.center-origin-badge) > .center-card-kind,
-.terminal-os .center-card-top:has(.center-origin-badge) .center-origin,
-.terminal-os .center-card-top:has(.center-origin-badge) .center-origin-badge { display:contents; }
-.terminal-os .center-card-top:has(.center-origin-badge) .center-origin-primary { grid-column:1; grid-row:1; }
-.terminal-os .center-card-top:has(.center-origin-badge) > .center-card-meta { grid-column:2; grid-row:1; justify-self:end; }
-.terminal-os .center-card-top:has(.center-origin-badge) .center-origin-context { grid-column:1 / -1; grid-row:2; display:flex; width:100%; }
+.terminal-os .center-card-top[data-has-origin-badge="true"] { display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:center; column-gap:var(--density-gap); row-gap:calc(var(--density-pad-block) * 0.35); }
+.terminal-os .center-card-top[data-has-origin-badge="true"] > .center-card-kind,
+.terminal-os .center-card-top[data-has-origin-badge="true"] .center-origin,
+.terminal-os .center-card-top[data-has-origin-badge="true"] .center-origin-badge { display:contents; }
+.terminal-os .center-card-top[data-has-origin-badge="true"] .center-origin-primary { grid-column:1; grid-row:1; }
+.terminal-os .center-card-top[data-has-origin-badge="true"] > .center-card-meta { grid-column:2; grid-row:1; justify-self:end; }
+.terminal-os .center-card-top[data-has-origin-badge="true"] .center-origin-context { grid-column:1 / -1; grid-row:2; display:flex; width:100%; }
 .terminal-os .center-card-kind { display:flex; flex:1 1 auto; align-items:flex-start; gap:calc(var(--density-gap) * 0.75); min-width:0; }
 .terminal-os .center-card .work-kind { color:var(--muted); font-weight:400; line-height:1.2; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .terminal-os .center-card-meta { display:inline-flex; align-items:center; gap:calc(var(--density-pad-block) / 2); flex:0 0 auto; margin-right:calc(var(--density-pad-block) * -1); }

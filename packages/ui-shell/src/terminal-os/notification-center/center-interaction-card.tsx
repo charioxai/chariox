@@ -77,7 +77,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
   const cardMessage = confirming
     ? null
     : appInstallNotice
-      ? (appInstallNotice.oneLine && appInstallNotice.oneLine !== appInstallNotice.heading ? appInstallNotice.oneLine : null)
+      ? (appInstallNotice.summary && appInstallNotice.summary !== appInstallNotice.heading ? appInstallNotice.summary : null)
       : interaction.payment
         ? `At ${interaction.payment.origin.replace(/^https:\/\//, "")}`
         : command
@@ -165,7 +165,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
     <article key={interaction.id} className="center-card" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending}>
       {summary ?? <>
         <div className="center-card-head">
-          <div className="center-card-top">
+          <div className="center-card-top" data-has-origin-badge={origin ? "true" : undefined}>
             <span className="center-card-kind">
               {origin ? <span className="center-origin">{origin}</span> : null}
             </span>
