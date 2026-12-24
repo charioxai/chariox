@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { PhoneSheet } from "./phone-sheet.js"
 import { AgentTriggerMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptNotificationSourceMenu } from "./lazy-surfaces.js"
-import { createWorktreeValue, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
+import { createWorktreeValue, promptStarting, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
 import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
 import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/prompt-draft-events.js"
@@ -618,10 +618,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       : ""
   const stopTurn = useStopTurn(navigator, agent)
   const [machineNote, setMachineNote] = useState<string | null>(null)
-  // A turn this client's send just started runs from the kernel's answer, before the Room's agent list says the agent works.
+  // A prompt this client sent makes the agent work at once: the kernel answers it only when the agent's program runs, and its Room list names the turn later still.
   const started = useSyncExternalStore(
     navigator.prompts.pending.subscribe,
-    () => agent !== null && navigator.prompts.pending.get().some(row => row.state === "accepted" && row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId),
+    () => agent !== null && navigator.prompts.pending.get().some(row => (row.state === "accepted" || promptStarting([row], agent)) && row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId),
   )
   const working = listedAgent?.working === true || started
   const stopAsked = useStopConfirmation(storage, agent, agentDisplayName || "this agent", working, stopTurn.ends, stopTurn.stop)

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Stops people have pressed and not yet seen through. The Navigator owns them, so a Stop keeps its outcome
 // whatever the views do: switching to another agent or closing the node inspector never drops one.
-import { StopScopeChanged, StopUnconfirmed, type PromptService, type StopScope } from "./prompt-service.js"
+import { promptStarting, StopScopeChanged, StopUnconfirmed, type PromptService, type StopScope } from "./prompt-service.js"
 import type { AgentRef } from "../prompt-target.js"
 import { agentsOfRoom, type AgentsState } from "../navigator/agents-store.js"
 import { kernelConnectivity, type KernelsState } from "../navigator/kernels-store.js"
@@ -41,7 +41,7 @@ export interface StopTurns {
 export interface StopTurnsDeps {
   /** Sends the Stop; it reports a kernel refusal itself. */
   readonly request: (agent: AgentRef, scope: StopScope) => Promise<{ readonly startedNext: boolean; readonly cancelledPromptId: string | null }>
-  readonly prompts: Pick<PromptService, "activePrompt" | "fail" | "failures" | "dismissFailure">
+  readonly prompts: Pick<PromptService, "activePrompt" | "fail" | "failures" | "dismissFailure" | "pending">
   readonly agents: Store<AgentsState>
   readonly kernels: Store<KernelsState>
   readonly schedule: (run: () => void, delayMs: number) => () => void
@@ -95,7 +95,7 @@ export function startStopTurns(deps: StopTurnsDeps): StopTurns {
   const attempts = new Map<string, Attempt>()
   const publish = () => turns.update(() => [...attempts.values()].map(({ agent, phase, linkDown }) => ({ agent, phase, linkDown })))
   const listed = (agent: AgentRef) => agentsOfRoom(agents.get(), agent.kernelId, agent.sessionId).find(candidate => candidate.id === agent.agentId)
-  const idle = (agent: AgentRef) => { const row = listed(agent); return row !== undefined && !row.working }
+  const idle = (agent: AgentRef) => { const row = listed(agent); return row !== undefined && !row.working && !promptStarting(prompts.pending.get(), agent) }
   const linkDownFor = (agent: AgentRef) => { const kernel = kernels.get().byId[agent.kernelId]; return !kernel || kernel.link?.state !== "ready" || kernelConnectivity(kernel).state !== "connected" }
   const disarm = (mine: Attempt) => { mine.cancelTimer?.(); mine.cancelTimer = null }
   const arm = (mine: Attempt) => {
@@ -122,6 +122,8 @@ export function startStopTurns(deps: StopTurnsDeps): StopTurns {
   const open = (mine: Attempt) => attempts.get(keyOf(mine.agent)) === mine
   /** Reads the targeted turn from the kernel and ends the attempt by it. `back`: the link has just returned, so a turn the kernel is still ending gets one more settle window. */
   const settle = async (mine: Attempt, back: boolean) => {
+    // The agent's program is still starting: the Stop holds until the kernel answers the prompt.
+    if (mine.prompt === null && open(mine) && promptStarting(prompts.pending.get(), mine.agent)) { if (!mine.linkDown) arm(mine); return }
     if (mine.prompt === null) return open(mine) ? fail(mine, "the machine has not answered the Stop and this turn is still running") : undefined
     let result: Standing
     // A failed read is not an answer: keep what is shown and ask again at the next settle window.

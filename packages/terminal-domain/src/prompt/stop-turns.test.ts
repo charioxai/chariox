@@ -8,7 +8,7 @@ import type { KernelItem, KernelsState } from "../navigator/kernels-store.js"
 import { kernelId } from "../navigator/test-support.js"
 import type { AgentRef } from "../prompt-target.js"
 import type { PromptFailure } from "./prompt-failure.js"
-import { StopScopeChanged, StopUnconfirmed, turnOnlyStop, type StopScope } from "./prompt-service.js"
+import { StopScopeChanged, StopUnconfirmed, turnOnlyStop, type PendingUserPrompt, type StopScope } from "./prompt-service.js"
 import { readStopEnds, startStopTurns, stopEndsOf, stopTurnOf } from "./stop-turns.js"
 
 type Receipt = { readonly startedNext: boolean; readonly cancelledPromptId: string | null }
@@ -29,13 +29,14 @@ function harness() {
   const agents = createStore<AgentsState>({ k1: { r: [listing(agentA, true), listing(agentB, true)] } })
   const kernels = createStore<KernelsState>({ order: [k1], byId: { k1: kernelItem(true) } })
   const failures = createStore<readonly PromptFailure[]>([])
+  const pending = createStore<readonly PendingUserPrompt[]>([])
   const requests: { readonly agent: AgentRef; readonly scope: StopScope; readonly resolve: (receipt: Receipt) => void; readonly reject: (error: Error) => void }[] = []
   const kernel = { active: null as { id: string; status: string } | null, readsFail: false, reads: 0 }
   const timers = new Set<() => void>()
   const stops = startStopTurns({
     request: (agent, scope) => new Promise<Receipt>((resolve, reject) => { requests.push({ agent, scope, resolve, reject }) }),
     prompts: {
-      failures,
+      failures, pending,
       activePrompt: async () => { kernel.reads++; if (kernel.readsFail) throw new Error("The machine is not answering"); return kernel.active },
       fail: failure => failures.update(rows => [...rows, failure]),
       dismissFailure: (agent, action) => failures.update(rows => rows.filter(row => !(row.agent.agentId === agent.agentId && (action === undefined || row.action === action)))),
@@ -52,9 +53,27 @@ function harness() {
   const list = (working: boolean, agent = agentA) => agents.update(state => ({ k1: { r: (state.k1!.r!).map(row => row.id === agent.agentId ? listing(agent, working) : { ...row }) } }))
   const link = (up: boolean) => kernels.update(() => ({ order: [k1], byId: { k1: kernelItem(up) } }))
   const settleTimer = async () => { for (const run of [...timers]) { timers.delete(run); run() } await flush() }
-  return { stops, requests, kernel, failures, said, turn, phase, list, link, flush, settleTimer, timers, agents, kernels }
+  return { stops, requests, kernel, failures, pending, said, turn, phase, list, link, flush, settleTimer, timers, agents, kernels }
 }
 const lose = (request: { reject(error: Error): void }, promptId: string) => request.reject(new StopUnconfirmed(promptId, new Error("websocket closed")))
+
+test("row 2067 a Stop during the start stays Stopping… while the Room list calls the agent idle, however long the start takes, and ends with it", async () => {
+  const h = harness()
+  h.pending.update(() => [{ id: "row", agent: agentA, text: "Add up the list", attachments: [], state: "sending", sentAtMs: 0 }])
+  h.list(false)
+  h.stops.stop(agentA, { turn: true, ends: [] })
+  h.list(false)
+  assert.equal(h.phase(), "asking")
+  await h.settleTimer()
+  await h.settleTimer()
+  assert.equal(h.phase(), "asking")
+  assert.deepEqual(h.said(), [], "a start that takes long is no Stop that failed")
+  h.pending.update(() => [])
+  h.requests[0]!.resolve({ startedNext: false, cancelledPromptId: null })
+  await h.flush()
+  assert.equal(h.phase(), null)
+  assert.deepEqual(h.said(), [])
+})
 
 test("UX-STOP-TURN a Stop shows asking until the kernel answers, then accepted until the Room list reports the agent idle", async () => {
   const h = harness()

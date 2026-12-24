@@ -54,6 +54,12 @@ export interface PendingUserPrompt {
   /** Room state read order when the kernel accepted/queued this row; fresher state without `promptId` prunes stale queued rows immediately. */
   readonly answeredRoomReadOrder?: number
 }
+/**
+ * Whether a prompt of this client is with the kernel and not answered yet. The kernel answers once the agent's program runs, which can take most of a minute, so the
+ * agent counts as working from then on and can be stopped. A command (`/goal …`) starts no program.
+ */
+export const promptStarting = (rows: readonly PendingUserPrompt[], agent: AgentRef): boolean => startingRow(rows, agent) !== undefined
+const startingRow = (rows: readonly PendingUserPrompt[], agent: AgentRef) => rows.find(row => row.state === "sending" && !row.text.trimStart().startsWith("/") && row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId)
 /** The longest an accepted prompt stays on screen without its turn appearing in the Room's history. */
 export const acceptedRowLifetimeMs = 15_000
 /** How long a /sudo prompt waits for its connection's passkey feed before the client's own refusal is shown. */
@@ -583,6 +589,32 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
     const cancelled = record(cancellation?.prompt)
     return cancelled?.target_agent_id === agent.agentId && text(cancelled.id) ? { startedNext: record(cancellation?.started_next) !== null, cancelledPromptId: text(cancelled.id) } : null
   }
+  /** Prompts stopped before the kernel answered them, by their row: each is told how the kernel answered, null when it took none. */
+  const stoppedStarts = new Map<string, (answer: { readonly promptId: string; readonly queued: boolean } | null) => void>()
+  /**
+   * Stops a prompt the kernel has not answered yet. No turn has an id, so the Stop names none, and its answer does not say whether the start ended with it:
+   * the prompt's own answer does. A stopped prompt is answered as started, with its turn already over; a turn that still runs is then stopped by its id. An error there is a start that failed by itself.
+   */
+  const stopStart = async (link: KernelLink, agent: AgentRef, rowId: string, cancel: Record<string, unknown>, changed: (reply: Record<string, unknown>) => void): Promise<{ readonly startedNext: boolean; readonly cancelledPromptId: string | null }> => {
+    const answered = new Promise<{ readonly promptId: string; readonly queued: boolean } | null>(resolve => stoppedStarts.set(rowId, resolve))
+    try {
+      const reply = await link.send<Record<string, unknown>>({ CancelActivePrompt: cancel }, { timeoutMs: stopRequestTimeoutMs }).catch(error => { if (refusedByKernel(error) && pending.get().some(row => row.id === rowId && row.state === "sending")) throw error; return null })
+      if (reply) {
+        changed(reply)
+        const turn = cancelledTurn(reply, agent)
+        if (turn) return turn
+      }
+    } catch (error) { stoppedStarts.delete(rowId); throw error }
+    const answer = await answered
+    if (!answer) return { startedNext: false, cancelledPromptId: null }
+    if (answer.queued) { await queueCommand(agent, "CancelQueuedPrompt", answer.promptId); return { startedNext: false, cancelledPromptId: null } }
+    const standing = await activePrompt(link, agent)
+    if (standing?.id !== answer.promptId || standing.status === "Cancelling") return { startedNext: false, cancelledPromptId: answer.promptId }
+    const turn = cancelledTurn(await link.send<Record<string, unknown>>({ CancelActivePrompt: { ...cancel, expected_prompt_id: answer.promptId } }, { timeoutMs: stopRequestTimeoutMs })
+      .catch(error => { throw refusedByKernel(error) ? error : new StopUnconfirmed(answer.promptId, error) }), agent)
+    if (!turn) throw new Error("The machine did not confirm the stop for this agent. Check the Room before pressing Stop again.")
+    return turn
+  }
   const attachmentFor = (link: KernelLink, roomId: string) => {
     const key = JSON.stringify([link.kernelId, roomId])
     let entry = attachments.get(key)
@@ -973,7 +1005,10 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
       await service.submit({ kind: "agent", source: "explicit", agent }, `/goal cancel ${ref.id} ${ref.revision}`, [])
     },
     stop: (agent, scope) => use(agent.kernelId, link => attached(link, agent.sessionId, async attachmentId => {
-      const { active, ends } = await stopStanding(link, agent)
+      const starting = startingRow(pending.get(), agent)
+      let { active, ends } = await stopStanding(link, agent)
+      // The turn started while the Room was being read: the read has not seen it yet.
+      if (starting && !active && startingRow(pending.get(), agent)?.id !== starting.id) ({ active, ends } = await stopStanding(link, agent))
       // From protocol 1024 the kernel checks the approved list itself as it cancels, which closes the gap between this read and the Stop.
       // A turn-only Stop names no list: the kernel then cancels just the fenced turn and never compares or ends what the agent waits on.
       const status = link.status()
@@ -984,6 +1019,11 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
         const refusal = record(reply.StopScopeChanged)
         if (refusal?.agent_id !== agent.agentId) return
         throw new StopScopeChanged({ turn: text(refusal.active_prompt_id) !== "", ends: readLiveness({ stop_ends: refusal.stop_ends })?.stopEnds ?? [] })
+      }
+      const start = active ? undefined : startingRow(pending.get(), agent)
+      if (start) {
+        if (!scope.turn || !sameStopEnds(ends, scope.ends)) throw new StopScopeChanged({ turn: true, ends })
+        return stopStart(link, agent, start.id, cancel, changed)
       }
       if (!active) {
         // The turn is over and nothing waits: there is nothing left to stop.
@@ -1059,6 +1099,7 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
             if ((started || queued) && text(acceptedPrompt?.id)) {
               keepAccepted = true
               const answeredRoomReadOrder = currentRoomStateReadOrder()
+              stoppedStarts.get(localId)?.({ promptId: text(acceptedPrompt?.id), queued: !started })
               pending.update(rows => rows.map(row => row.id === localId ? { ...row, state: started ? "accepted" : "queued", promptId: text(acceptedPrompt?.id), answeredRoomReadOrder } : row))
               const expiry = setTimeout(() => { expiries.delete(expiry); pending.update(rows => rows.filter(row => row.id !== localId)) }, acceptedRowLifetimeMs)
               expiry.unref?.()
@@ -1071,7 +1112,11 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
               if (!prompt.trimStart().startsWith("/") || (commandSession?.id !== room.sessionId && task?.session_id !== room.sessionId)) throw new Error("The machine did not confirm this prompt. Your draft is kept; check the Room before retrying.")
             }
           })
-        } finally { if (!keepAccepted) pending.update(rows => rows.filter(row => row.id !== localId)) }
+        } finally {
+          if (!keepAccepted) pending.update(rows => rows.filter(row => row.id !== localId))
+          stoppedStarts.get(localId)?.(null)
+          stoppedStarts.delete(localId)
+        }
       })
     },
     roomSetup: kernelId => use(kernelId, readRoomSetup),

@@ -108,6 +108,8 @@ export interface RoomAgent extends Partial<AgentSettings> {
   readonly model: string
   // effort, mode and permission are the kernel's own words; absent while only the Room list has spoken of the agent.
   readonly status: AgentStatus
+  /** This client's prompt is with the kernel and no turn runs yet; the view shows the agent as working. */
+  readonly starting?: true
   readonly outcome?: TurnOutcome
   readonly unread: boolean
   /** The kernel says the agent has armed waits or events; its dot is orange once nothing unread or running outranks it. */
