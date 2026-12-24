@@ -110,6 +110,15 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             Ok(Outcome::Saved)
         }
         Operation::Outside(mutation) => super::outside::apply(tx, mutation),
+        Operation::EnrollOwner { rooms, old, new } => {
+            super::owner_enrollment::enroll_owner_in(
+                tx,
+                rooms.iter().map(String::as_str),
+                &old,
+                &new,
+            )?;
+            Ok(Outcome::Saved)
+        }
         Operation::SetDeadline {
             room,
             agent,

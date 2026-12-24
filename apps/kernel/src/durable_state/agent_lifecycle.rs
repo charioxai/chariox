@@ -61,6 +61,7 @@ mod message_reply_tests;
 pub(crate) mod outside;
 #[cfg(test)]
 mod outside_tests;
+pub(in crate::durable_state) mod owner_enrollment;
 pub(crate) mod peer_follows;
 #[cfg(test)]
 mod peer_room_reply_tests;

@@ -611,6 +611,12 @@ pub(crate) struct InboxReader {
 )]
 pub(crate) enum Operation {
     Outside(super::outside::Mutation),
+    /// The first sign-in: the tasks of these Rooms follow them to their signed-in owner.
+    EnrollOwner {
+        rooms: Vec<String>,
+        old: String,
+        new: String,
+    },
     SetDeadline {
         room: String,
         agent: String,
