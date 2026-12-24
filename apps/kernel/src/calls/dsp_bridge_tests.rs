@@ -8,7 +8,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::dsp_bridge::{CALLER_CAPTURE_PCM, CALL_PLAYBACK_PCM, MIC_MUX, PLAYBACK_MIXER};
+use super::dsp_bridge::{
+    CALLER_CAPTURE_PCM, CALL_PLAYBACK_PCM, MIC_MUX, PERSON_EARPIECE, PERSON_SPEAKER, PLAYBACK_MIXER,
+};
 use super::mixer::{parse_amixer_contents, MixerValues};
 use super::*;
 use crate::error::DaemonError;
@@ -42,6 +44,7 @@ cset)
 	want=$3
 	echo "$name=$want" >> "$dir/cset.log"
     if [ "$want" = ZERO ] && [ -f "$dir/ignore-cut" ]; then exit 0; fi
+    if grep -qxF "$name=$want" "$dir/fail-cset" 2>/dev/null; then echo "amixer: Input/output error" >&2; exit 1; fi
 	found=0
 	: > "$dir/controls.new"
 	while IFS=$'\t' read -r cname type value items; do
@@ -1281,4 +1284,299 @@ async fn agent_call_mute_silences_playback_mixer_and_pre_arms_handset_mute_for_t
     );
     bridge.stop_bridge("9").expect("stop bridge");
     assert_eq!(phone.mixer(), before);
+}
+
+/// `aplay` in place of the sound card: every device plays into its own file, and a start is one line of `aplay.log`.
+const APLAY: &str = r#"#!/bin/bash
+dir=$(dirname "$0")
+echo "$2" >> "$dir/aplay.log"
+[ -f "$dir/busy-$2" ] && { echo "aplay: audio open error: Device or resource busy" >&2; exit 1; }
+exec cat >> "$dir/heard-$2"
+"#;
+
+/// The card with the front end that plays the agent to the person; HiFi had it on the loudspeaker.
+fn card_with_person_output(hifi_speaker: &'static str) -> Vec<(&'static str, &'static str)> {
+    let mut controls = PATCHED_CARD.to_vec();
+    controls.push((PERSON_EARPIECE, "off"));
+    controls.push((PERSON_SPEAKER, hifi_speaker));
+    controls
+}
+
+fn agent_bridge(phone: &Phone) -> DspCallBridge {
+    let aplay = phone.dir.path().join("aplay");
+    std::fs::write(&aplay, APLAY).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut bridge =
+        DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
+    bridge.voice_socket = phone.socket.clone();
+    bridge.players = AlsaCallBridge::with_binaries("arecord", phone.bin("aplay"));
+    bridge
+}
+
+fn heard(phone: &Phone, device: &str) -> Vec<u8> {
+    std::fs::read(phone.dir.path().join(format!("heard-{device}"))).unwrap_or_default()
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn row_1845_the_person_hears_the_agent_at_the_ear_and_on_the_speaker_until_they_take_over() {
+    for hifi_speaker in ["off", "on"] {
+        let phone = Phone::new(
+            "q6-person-hears",
+            &card_with_person_output(hifi_speaker),
+            "b true\n",
+        );
+        std::fs::write(phone.dir.path().join("reset-mic"), "").unwrap();
+        let before = phone.mixer();
+        let bridge = agent_bridge(&phone);
+        let handle = bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+        assert_eq!(
+            phone.mixer()[PERSON_EARPIECE],
+            "off",
+            "a person's own call plays nothing beside the caller"
+        );
+
+        bridge
+            .hand_over("7", CallAudioUse::KernelVoice, false)
+            .unwrap();
+        let person = bridge.open_person_output(&handle).expect("the ear");
+        assert_eq!(phone.mixer()[PERSON_EARPIECE], "on");
+        assert_eq!(phone.mixer()[PERSON_SPEAKER], "off");
+        assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+        person.write_16khz_pcm(&[1; 640]).unwrap();
+        wait_until("the ear plays", || heard(&phone, "hw:0,2").len() == 640);
+
+        // The loudspeaker: the same sound moves over, the microphone stays cut.
+        bridge.set_audio_route("7", false, true).unwrap();
+        assert_eq!(phone.mixer()[PERSON_EARPIECE], "off");
+        assert_eq!(phone.mixer()[PERSON_SPEAKER], "on");
+        assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+        person.write_16khz_pcm(&[2; 640]).unwrap();
+        wait_until("the loudspeaker plays", || {
+            heard(&phone, "hw:0,2").len() == 1280
+        });
+        assert_eq!(
+            phone.log("aplay.log"),
+            ["hw:0,2", "hw:0,2"],
+            "the player starts again on the new output"
+        );
+
+        // A muted agent stays audible to the person.
+        bridge.set_audio_route("7", true, true).unwrap();
+        assert_eq!(phone.mixer()[PLAYBACK_MIXER], "off");
+        assert_eq!(phone.mixer()[PERSON_SPEAKER], "on");
+
+        // Take over: the agent is off the phone's output before the microphone opens, and stays off.
+        bridge.hand_over("7", CallAudioUse::Person, false).unwrap();
+        assert_eq!(
+            phone.mixer()[MIC_MUX],
+            before[MIC_MUX],
+            "a muted agent is not a muted microphone"
+        );
+        let writes = phone.log("cset.log");
+        let last = |entry: &str| writes.iter().rposition(|line| line == entry).unwrap();
+        assert!(last(&format!("{PERSON_SPEAKER}=off")) < last(&format!("{MIC_MUX}=DEC7")));
+        person.write_16khz_pcm(&[3; 640]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(heard(&phone, "hw:0,2").len(), 1280);
+
+        bridge.stop_bridge("7").unwrap();
+        assert_eq!(phone.mixer(), before, "the front end went back to HiFi");
+    }
+}
+
+#[test]
+fn row_1845_a_muted_microphone_is_no_muted_agent_and_is_muted_again_after_take_over() {
+    let phone = Phone::new("q6-own-mutes", &card_with_person_output("off"), "b true\n");
+    let before = phone.mixer();
+    let bridge = agent_bridge(&phone);
+    bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+    bridge.set_audio_route("7", true, false).unwrap();
+
+    bridge
+        .hand_over("7", CallAudioUse::KernelVoice, false)
+        .unwrap();
+    assert_eq!(
+        phone.mixer()[PLAYBACK_MIXER],
+        "on",
+        "the caller hears the agent"
+    );
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+
+    let writes = phone.log("cset.log").len();
+    bridge.hand_over("7", CallAudioUse::Person, true).unwrap();
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    assert!(
+        !phone.log("cset.log")[writes..].contains(&format!("{MIC_MUX}=DEC7")),
+        "a muted microphone never opens on the way back"
+    );
+    bridge.stop_bridge("7").unwrap();
+    assert_eq!(phone.mixer(), before);
+}
+
+#[test]
+fn row_1845_a_phone_output_that_fails_leaves_the_call_alone_and_is_not_started_in_a_loop() {
+    let phone = Phone::new(
+        "q6-person-busy",
+        &card_with_person_output("off"),
+        "b true\n",
+    );
+    std::fs::write(phone.dir.path().join("busy-hw:0,2"), "").unwrap();
+    let bridge = agent_bridge(&phone);
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    let person = bridge.open_person_output(&handle).unwrap();
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_millis(600) {
+        person.write_16khz_pcm(&[1; 640]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let starts = phone.log("aplay.log").len();
+    assert!((1..=3).contains(&starts), "{starts} starts in 600 ms");
+    bridge.stop_bridge("7").unwrap();
+
+    // A sound driver without the front end: no output, the call goes on.
+    let stock = Phone::new("q6-person-none", PATCHED_CARD, "b true\n");
+    let before = stock.mixer();
+    let bridge = agent_bridge(&stock);
+    let handle = bridge.start_bridge("8", CallAudioUse::KernelVoice).unwrap();
+    assert!(bridge.open_person_output(&handle).is_none());
+    bridge.set_audio_route("8", false, true).unwrap();
+    bridge.stop_bridge("8").unwrap();
+    assert_eq!(stock.mixer(), before);
+}
+
+/// The agent cannot have the call's sound: the person keeps the call with their microphone as it was, and muting and
+/// unmuting it goes on working (row 1845).
+#[test]
+fn row_1845_a_refused_hand_over_gives_the_person_their_microphone_back() {
+    for muted in [true, false] {
+        let phone = Phone::new(
+            "q6-hand-over-refused",
+            &card_with_person_output("off"),
+            "b true\n",
+        );
+        let before = phone.mixer();
+        let bridge = agent_bridge(&phone);
+        bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+        bridge.set_audio_route("7", muted, false).unwrap();
+        let fails = phone.dir.path().join("fail-cset");
+        std::fs::write(&fails, format!("{PLAYBACK_MIXER}=on\n")).unwrap();
+
+        assert!(bridge
+            .hand_over("7", CallAudioUse::KernelVoice, false)
+            .is_err());
+        let microphone = |muted: bool| {
+            if muted {
+                "ZERO"
+            } else {
+                before[MIC_MUX].as_str()
+            }
+        };
+        assert_eq!(phone.mixer()[MIC_MUX], microphone(muted), "muted {muted}");
+        assert_eq!(bridge.audio_route("7").unwrap().muted, muted);
+        for muted in [false, true, false] {
+            bridge.set_audio_route("7", muted, false).unwrap();
+            assert_eq!(phone.mixer()[MIC_MUX], microphone(muted));
+        }
+
+        std::fs::remove_file(fails).unwrap();
+        bridge
+            .hand_over("7", CallAudioUse::KernelVoice, false)
+            .expect("the next press works");
+        assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+        assert_eq!(phone.mixer()[PLAYBACK_MIXER], "on");
+        bridge.stop_bridge("7").unwrap();
+        assert_eq!(phone.mixer(), before);
+    }
+}
+
+/// The person takes the call over while the agent's voice still opens: nothing of the agent opens on the phone.
+#[test]
+fn row_1845_no_agent_sound_opens_on_a_call_the_person_has_taken_over() {
+    let phone = Phone::new(
+        "q6-person-took-over",
+        &card_with_person_output("off"),
+        "b true\n",
+    );
+    let before = phone.mixer();
+    let bridge = agent_bridge(&phone);
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    bridge.hand_over("7", CallAudioUse::Person, false).unwrap();
+    assert!(bridge.open_person_output(&handle).is_none());
+    assert_eq!(phone.mixer()[PERSON_EARPIECE], "off");
+    assert_eq!(phone.mixer()[PERSON_SPEAKER], "off");
+    bridge.stop_bridge("7").unwrap();
+    assert_eq!(phone.mixer(), before);
+}
+
+/// Between two replies the person's player closes; the next reply starts it again at once and loses nothing.
+#[test]
+fn row_1845_the_persons_player_closes_between_two_replies() {
+    let phone = Phone::new(
+        "q6-person-turns",
+        &card_with_person_output("off"),
+        "b true\n",
+    );
+    let bridge = agent_bridge(&phone);
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    let person = bridge.open_person_output(&handle).unwrap();
+    for reply in 1..=3 {
+        for _ in 0..2 {
+            person.write_16khz_pcm(&[1; 640]).unwrap();
+        }
+        person.finish_turn_playback().unwrap();
+        wait_until("the reply plays whole", || {
+            heard(&phone, "hw:0,2").len() == reply * 1280
+        });
+        assert_eq!(phone.log("aplay.log").len(), reply, "one player per reply");
+    }
+    bridge.stop_bridge("7").unwrap();
+}
+
+#[test]
+fn row_1803_the_end_tones_play_at_the_ear_or_on_the_speaker_and_leave_the_card_as_it_was() {
+    let tones = super::end_tones::pcm();
+    for speaker in [false, true] {
+        let phone = Phone::new("q6-end-tones", &card_with_person_output("on"), "b true\n");
+        let before = phone.mixer();
+        let bridge = agent_bridge(&phone);
+        bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+        bridge.set_audio_route("7", false, speaker).unwrap();
+        assert!(bridge.plays_end_tones());
+        bridge.play_end_tones("7");
+        // Out before it returns: what follows takes the sound card away.
+        assert_eq!(heard(&phone, "hw:0,2"), tones);
+        let (on, off) = if speaker {
+            (PERSON_SPEAKER, PERSON_EARPIECE)
+        } else {
+            (PERSON_EARPIECE, PERSON_SPEAKER)
+        };
+        let now = phone.mixer();
+        assert_eq!((now[on].as_str(), now[off].as_str()), ("on", "off"));
+        bridge.stop_bridge("7").unwrap();
+        assert_eq!(phone.mixer(), before);
+    }
+
+    // An output that is busy holds nothing up, and a call that is gone plays nothing.
+    let phone = Phone::new(
+        "q6-end-tones-busy",
+        &card_with_person_output("off"),
+        "b true\n",
+    );
+    std::fs::write(phone.dir.path().join("busy-hw:0,2"), "").unwrap();
+    let bridge = agent_bridge(&phone);
+    bridge.play_end_tones("7");
+    assert!(phone.log("aplay.log").is_empty());
+    bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+    let started = std::time::Instant::now();
+    bridge.play_end_tones("7");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    bridge.stop_bridge("7").unwrap();
 }

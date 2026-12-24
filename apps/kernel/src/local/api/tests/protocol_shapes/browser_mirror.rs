@@ -283,7 +283,7 @@ fn browser_mirror2_font_cache_1011_shape_is_pinned() {
     let snapshot = include_str!("browser-mirror2-font-cache-1011.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(snapshot.as_bytes())),
-        "6514d263c2bdb9959e39f7bf8080978150dcf93ecb798a74aea6f688f4d5672b"
+        "6d57f0686923e94fac8585dcacf140adf34f49161a2f469570b68953c323859a"
     );
     let fixture: serde_json::Value = serde_json::from_str(snapshot).unwrap();
     assert!(LOCAL_DAEMON_PROTOCOL_VERSION as u64 >= fixture["protocol_version"].as_u64().unwrap());
@@ -327,7 +327,7 @@ fn browser_mirror2_native_font_failures_550_shape_is_pinned() {
     let bytes = include_bytes!("browser-mirror2-font-failures-550.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "0a6e867008f6a9093e4df559f58867dfcf44b0cfb225645fbafc9323b571cae0"
+        "b695dcc7ce20c34a0758dc077137c35463f645116cc808e4102cb32912de902e"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -348,7 +348,7 @@ fn browser_mirror2_font_absent_567_shape_is_pinned() {
     let bytes = include_bytes!("browser-mirror2-font-absent-567.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "2a96345f9bbefe7daa611946e34f743c7533ba0ee3bdd551a804abf769163776"
+        "80bd8693cefde99cefd945a24867537bde566322df68add9b8c9d660ebdcd141"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -376,7 +376,7 @@ fn browser_mirror2_viewport_first_629_shape_is_pinned() {
     let bytes = include_bytes!("browser-mirror2-viewport-first-629.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "b905384dfb4927f043f56f8244bc4b23cf30e9b28f2bc1e73e129d4a89b872dc"
+        "f907d798ef52b22ee30f2419c47dbf596f171529334d699c1602e497fdfa896d"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -404,7 +404,7 @@ fn browser_mirror2_visited_links_629_shape_is_pinned() {
     let bytes = include_bytes!("browser-mirror2-visited-links-629.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "e412b746d99a3754915f96ca2a92316cf88115dab18d7e92591d27c7d6843255"
+        "86246092c3a3b4c82b47ceaeae5403cf113aabab155861da401b49c9d764f8fa"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -433,7 +433,7 @@ fn browser_mirror2_layout_delta_1015_shape_is_pinned() {
     let bytes = include_bytes!("browser-mirror2-layout-delta-1015.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "0be0648e11e615b126156396d873f649a99fadca7f2d9d7bc6e52804a00164d2"
+        "b1638453920d21d7f4e4cda583b935fa5388b4cebd87841c92b5766945d9a574"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -461,7 +461,7 @@ fn browser_mirror2_focus_visible_1013_shape_is_pinned() {
     let bytes = include_bytes!("browser-mirror2-focus-visible-1013.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "3d294a572f5ff9ead12b11d31c99c5360559a67d519106f8cda4410ad96180b3"
+        "0bbc661ce829446809787bd83b70a10031332f33467098da4fc0fb251b03cabe"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -488,7 +488,7 @@ fn browser_mirror2_document_font_requirements_550_shape_is_pinned() {
     let bytes = include_bytes!("browser-mirror2-font-requirements-550.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "0dfbeed3a654b4367ecc66260c65db2bebe2eee2f50d7b1a91dcd46354dad74a"
+        "56073bbf70f99de991d04ac6ca25a69aedcfbc8801d3b99c2ea13a962ddbcf0d"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -536,7 +536,7 @@ fn browser_pointer_cursor_and_document_mode_920_shape_is_pinned() {
     let bytes = include_bytes!("browser-pointer-cursor-document-mode-920.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "82112afe6105608e7b254a1dd0895e253eacdbd2c96543169f7da1889c74c6a6"
+        "9ad233e113fb1408d1a43357f50b5df5ccb39ef2eb30cce0be3e122fc7271f75"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -564,7 +564,7 @@ fn browser_mirror2_page_wheel_1014_shape_is_pinned() {
     let bytes = include_bytes!("browser-mirror2-page-wheel-1014.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "ea8c28a00eb1702765ef2313e3f9660c51f30b294ea9f080cc9ce284a7287d09"
+        "83df86795c1705f258fd194116b21a5fc2903ab684e1b1d98d959a069cb5fd34"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -592,7 +592,7 @@ fn browser_mirror2_media_playing_1015_shape_is_pinned() {
     let bytes = include_bytes!("browser-mirror2-media-playing-1015.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "7be447211879155119d9d20960f6e3dcaf6e8c8eca1ce8e4ff5f8a3aa227304d"
+        "edce0d203cc871988318b75dd6df927c06a12f3431968f757830943bd1536316"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -620,7 +620,7 @@ fn browser_mirror2_continued_build_1051_shape_is_pinned() {
     let bytes = include_bytes!("browser-mirror2-continued-build-1051.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "ff21cdba7bfce9b99b50c66ad5b5d5c685dd18f49568621f699d1a4db9272760"
+        "c02f879cf14bba3b53e417075e1cbe96614fc6e817f8a6185a416b0cf3bfdac2"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

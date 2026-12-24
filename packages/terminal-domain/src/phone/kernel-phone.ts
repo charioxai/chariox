@@ -101,10 +101,19 @@ export interface CallAgentConfig {
   readonly system_prompt_additions?: string | null
 }
 
+/** The settings page that helps a call agent that cannot take a call. */
+export type CallAgentRemedy = "wifi" | "call_agent" | "accounts"
+
+/** Why the call agent cannot take a call, in the machine's plain words. */
+export interface CallAgentUnavailable {
+  readonly reason: string
+  readonly remedy?: CallAgentRemedy
+}
+
 export type CallAgentAvailability =
   | { readonly state: "ready" }
   | { readonly state: "busy" }
-  | { readonly state: "unavailable"; readonly reason: string }
+  | { readonly state: "unavailable" } & CallAgentUnavailable
 
 export interface CallAgentStatus {
   readonly provider: string
@@ -297,16 +306,36 @@ export const callTranscriptLineOf: Read<CallTranscriptLine> = value => {
   return { seq: value.seq, speaker: value.speaker, text: value.text, at_ms: atMs, final: isFinal }
 }
 
+/** An unknown remedy leaves the reason without a page to open. */
+export const callAgentUnavailableOf: Read<CallAgentUnavailable> = value => {
+  if (!isRecord(value) || !words(value.reason) || !value.reason.trim()) return undefined
+  const { remedy } = value
+  return remedy === "wifi" || remedy === "call_agent" || remedy === "accounts"
+    ? { reason: value.reason, remedy }
+    : { reason: value.reason }
+}
+
+/** Why the person cannot hand this machine's call to the call agent now; null when they can, undefined while not known. */
+export function callHandOverUnavailable(status: PhoneStatus | null | undefined): CallAgentUnavailable | null | undefined {
+  if (!status || (status.policy === undefined && status.call_agent === undefined)) return undefined
+  if (!status.policy?.call_agent && !status.call_agent) {
+    return { reason: "Choose a call agent in Phone settings.", remedy: "call_agent" }
+  }
+  const availability = status.call_agent?.availability
+  if (availability?.state === "busy") return { reason: "Your agent is working on something else." }
+  return availability?.state === "unavailable"
+    ? { reason: availability.reason, ...given("remedy", availability.remedy) }
+    : null
+}
+
 function readCallAgentAvailability(value: unknown): CallAgentAvailability | undefined {
   if (value === "ready") return { state: "ready" }
   if (value === "busy") return { state: "busy" }
   if (isRecord(value)) {
     if (value.state === "ready") return { state: "ready" }
     if (value.state === "busy") return { state: "busy" }
-    if (value.state === "unavailable" && words(value.reason)) return { state: "unavailable", reason: value.reason }
-    if (isRecord(value.unavailable) && words(value.unavailable.reason)) {
-      return { state: "unavailable", reason: value.unavailable.reason }
-    }
+    const unavailable = callAgentUnavailableOf(value.state === "unavailable" ? value : value.unavailable)
+    if (unavailable) return { state: "unavailable", ...unavailable }
   }
   return undefined
 }

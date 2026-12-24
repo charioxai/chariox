@@ -12,6 +12,26 @@ pub struct CallCard {
     pub contact_name: Option<String>,
     pub machine_id: String,
     pub machine_name: Option<String>,
+    /// Local 1066 (row 1801): why the ringing card does not offer the call agent; none = it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_unavailable: Option<CallAgentUnavailable>,
+}
+
+/// Why the call agent cannot take a call, in plain words, and the settings page that helps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallAgentUnavailable {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<CallAgentRemedy>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallAgentRemedy {
+    Wifi,
+    CallAgent,
+    Accounts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +274,9 @@ pub enum CallAgentState {
     /// Why it cannot take a call, in plain words with what to do.
     Unavailable {
         reason: String,
+        /// Local 1066 (row 1801): the settings page that helps, when one does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remedy: Option<CallAgentRemedy>,
     },
 }
 

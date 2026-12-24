@@ -7,6 +7,8 @@ import { phoneHistoryResource } from "../data/window-resources.js"
 import type { KernelEventRecord, KernelId, KernelLink, KernelLinkStatus, KernelRequest } from "../platform/kernel-link.js"
 import { shareKernelLinks } from "../platform/shared-kernel-links.js"
 import {
+  callAgentUnavailableOf,
+  callHandOverUnavailable,
   CALL_AGENT_PROMPT_ADDITIONS_MAX_CHARS,
   callAudioOwnerOf,
   callHandToAgentRequest,
@@ -557,6 +559,24 @@ test("designated call agent status, set_policy, and instruct requests match the 
     state: "unavailable",
     reason: "Unlock the phone Vault to use this account.",
   })
+})
+
+test("row 1801: the reason and the page that helps come from the machine; an unknown page leaves the reason", () => {
+  assert.deepEqual(callAgentUnavailableOf({ reason: "On Wi-Fi it can.", remedy: "wifi" }), { reason: "On Wi-Fi it can.", remedy: "wifi" })
+  assert.deepEqual(callAgentUnavailableOf({ reason: "Later.", remedy: "new_page" }), { reason: "Later." })
+  assert.equal(callAgentUnavailableOf({ reason: " " }), undefined)
+
+  const agent = { provider: "claude", model: "m", account_id: null }
+  const status = { voice_capable: true, open_calls: [], missed_count: 0 }
+  assert.equal(callHandOverUnavailable(null), undefined, "not known yet")
+  assert.equal(callHandOverUnavailable(status), undefined, "a machine that does not tell")
+  assert.equal(callHandOverUnavailable({ ...status, policy: { call_agent: null }, call_agent: null })?.remedy, "call_agent")
+  assert.equal(callHandOverUnavailable({ ...status, policy: { call_agent: agent }, call_agent: { ...agent, availability: { state: "ready" } } }), null)
+  assert.equal(callHandOverUnavailable({ ...status, policy: { call_agent: agent } }), null, "an older machine that names only the choice")
+  assert.deepEqual(
+    callHandOverUnavailable({ ...status, call_agent: { ...agent, availability: { state: "unavailable", reason: "On Wi-Fi it can.", remedy: "wifi" } } }),
+    { reason: "On Wi-Fi it can.", remedy: "wifi" },
+  )
 })
 
 // What the web receives for a call refusal (OSS kernel_protocol.rs maps the calls `RelayTransport` refusal to `local_transport_error`

@@ -352,24 +352,31 @@ impl CallService {
             state.calls.retain(|_, tracked| {
                 let open = !matches!(tracked.snapshot.state, CallState::Ended { .. });
                 if !open {
+                    // The person listened on this phone and did not hang up: they hear that the line is dead.
+                    let tones = tracked.snapshot.answered_at_ms.is_some()
+                        && !matches!(
+                            tracked.snapshot.audio_owner,
+                            Some(CallAudioOwner::Remote { .. })
+                        );
                     ended.push((
                         tracked.snapshot.call_id.clone(),
                         tracked.modem_id.clone(),
                         tracked.modem_call_id.clone(),
+                        tones,
                     ));
                 }
                 open
             });
-            for (_, modem_id, modem_call_id) in &ended {
+            for (_, modem_id, modem_call_id, _) in &ended {
                 state
                     .kernel_ended
                     .insert((modem_id.clone(), modem_call_id.clone()));
             }
         }
-        for (call_id, modem_id, modem_call_id) in ended {
+        for (call_id, modem_id, modem_call_id, tones) in ended {
             self.stop_remote_audio(&call_id, "call_ended");
             self.stop_agent_voice(&call_id);
-            self.release_bridge(modem_id, modem_call_id).await;
+            self.release_bridge(modem_id, modem_call_id, tones).await;
         }
         for call_id in agent_answered {
             self.start_answered_agent_voice(&call_id).await;
@@ -511,14 +518,19 @@ impl CallService {
     }
 
     /// Stops the call audio of a call that ended by itself (a no-op when it had none).
-    async fn release_bridge(&self, modem_id: String, modem_call_id: String) {
+    async fn release_bridge(&self, modem_id: String, modem_call_id: String, tones: bool) {
         let had_audio = self
             .lock()
             .active_calls
             .remove(&(modem_id, modem_call_id.clone()))
             .is_some();
         if had_audio {
-            if let Err(error) = self.stop_bridge_after_end(&modem_call_id).await {
+            let stopped = if tones {
+                self.stop_bridge_with_end_tones(&modem_call_id).await
+            } else {
+                self.stop_bridge_after_end(&modem_call_id).await
+            };
+            if let Err(error) = stopped {
                 crate::logging::warn_with_fields(
                     "calls.audio",
                     "the call audio of an ended call did not stop cleanly",

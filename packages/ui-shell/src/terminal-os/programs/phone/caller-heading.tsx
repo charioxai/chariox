@@ -5,10 +5,17 @@ import { contactAvatarStyles } from "../contacts/contacts-styles.js"
 import { Icon } from "../../icon.js"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { memo, useEffect, useLayoutEffect, useRef } from "react"
+import type { CallSnapshot } from "@chariox/terminal-domain"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 
 export const displayParty = (contactName: string | null | undefined, number: string | null | undefined) =>
   contactName?.trim() || (number && formatDialNumber(number)) || "Unknown caller"
+
+/** The mute button says whom it silences: the agent while it talks for the person, else the person's own microphone. */
+export const muteLabel = ({ handler, muted }: Pick<CallSnapshot, "handler" | "muted">) =>
+  handler.kind === "agent" || handler.kind === "message_taker"
+    ? muted ? "Agent muted" : "Mute agent"
+    : muted ? "Muted" : "Mute"
 
 /** Fit the name to the visible screen after zoom, resizing or a change of caller. */
 export const CallerHeading = memo(function CallerHeading({ name, number }: { readonly name: string; readonly number?: string | null | undefined }) {
@@ -79,6 +86,7 @@ ${contactAvatarStyles}
 .terminal-os .phone-conversation-actions .icon-phone {
   transform: rotate(135deg); width: calc(30 * var(--px)); height: calc(30 * var(--px));
 }
+.terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-secondary,
 .terminal-os .shell :is(.phone-incall, [data-agent-call-fullscreen]) .phone-conversation-actions > button.button-inverted {
   flex: none; width: auto; height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding-inline: calc(24 * var(--px)); border-radius: calc(999 * var(--px)); corner-shape: round;
 }

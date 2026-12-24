@@ -273,6 +273,24 @@ impl KernelRuntimeOwnedState {
         title: String,
         call: crate::local::CallCard,
     ) {
+        self.update_call_card(id, |card| {
+            // Whether the agent is offered is kept up to date on its own.
+            let agent_unavailable = card
+                .call()
+                .and_then(|shown| shown.agent_unavailable.clone());
+            card.with_title(title).with_call(crate::local::CallCard {
+                agent_unavailable,
+                ..call
+            })
+        });
+    }
+
+    /// Changes a call card that still waits for the person; an unchanged card is not shown again.
+    pub(in crate::runtime::state) fn update_call_card(
+        &self,
+        id: &str,
+        change: impl FnOnce(crate::session::RuntimeInteraction) -> crate::session::RuntimeInteraction,
+    ) {
         let Ok(_mutation) = self.pending_interactions.mutation.lock() else {
             return;
         };
@@ -281,11 +299,15 @@ impl KernelRuntimeOwnedState {
             .get_mut(id)
             .filter(|pending| pending.belongs_to(&self.session_store))
             .and_then(|pending| pending.kernel_wide_interaction.as_mut())
-            .filter(|card| card.call().is_some_and(|shown| *shown != call))
+            .filter(|card| card.call().is_some())
         else {
             return;
         };
-        *card = card.clone().with_title(title).with_call(call);
+        let changed = change(card.clone());
+        if *card == changed {
+            return;
+        }
+        *card = changed;
         drop(pending);
         self.person_inbox_changes.record_change();
     }

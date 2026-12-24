@@ -130,6 +130,10 @@ pub trait CallAgentResponder: Send + Sync {
 pub trait CallAudioSink: Send + Sync {
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError>;
     fn stop_playback(&self) -> Result<(), DaemonError>;
+    /// Stops what the caller hears of the words being said. The person beside the caller may hear them out.
+    fn silence_line(&self) -> Result<(), DaemonError> {
+        self.stop_playback()
+    }
     /// Gracefully closes the current turn's playback stream after all reply frames have been
     /// enqueued so the underlying sink drains its buffered tail and exits cleanly instead of
     /// suffering idle ALSA DMA underruns between turns.

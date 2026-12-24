@@ -18,7 +18,7 @@ use super::agent_call::{AgentConversation, Heard, DISCLOSURE_INCOMING, VOICE_RES
 use super::modem::{MockModemBackend, ModemCallState};
 use super::policy::{CallAgentChoice, CallPolicy};
 use super::voice_fixture::ScriptedVoiceKit;
-use super::CallService;
+use super::{BufferCallAudioSink, CallService};
 use crate::config::UserCredentialVaultConfig;
 use crate::error::DaemonError;
 use crate::local::{CallActor, CallState, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage};
@@ -82,6 +82,8 @@ enum Service {
     /// Answers the caller's first speech with one turn (as the service's own turn detection does: silence is not a
     /// turn), and every `response.create` with a short reply.
     Talks,
+    /// Says only what the test tells it and never marks the caller's speech, as Gemini Live once its turn is complete.
+    TalksWithoutMarks,
     /// Talks like `Talks` until the caller's first speech, then closes the connection.
     DropsOnFirstSpeech,
     /// An OpenAI account without API credit: OpenAI's error on the first response, then the connection closes.
@@ -142,7 +144,11 @@ impl LoopbackVoice {
                             break;
                         }
                         let replies = match kind.as_str() {
-                            "input_audio_buffer.append" if !heard_audio && speech => {
+                            "input_audio_buffer.append"
+                                if !heard_audio
+                                    && speech
+                                    && service != Service::TalksWithoutMarks =>
+                            {
                                 heard_audio = true;
                                 if service == Service::DropsOnFirstSpeech {
                                     break;
@@ -710,6 +716,9 @@ async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
         LiveVoiceSettings::default(),
     )
     .await;
+    // Row 1845: a live voice is heard on the person's phone as well.
+    let ear = Arc::new(BufferCallAudioSink::new());
+    *phone.voice.person.lock().unwrap() = Some(ear.clone());
     let (_call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
     voice
         .until_received("conversation.item.create", |frame| {
@@ -747,6 +756,9 @@ async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
         played,
         "the rest of the reply never reaches the line"
     );
+    assert_eq!(ear.pcm_bytes(), phone.voice.sink.pcm_bytes());
+    assert_eq!(ear.stop_count(), phone.voice.sink.stop_count());
+    assert!(ear.stop_count() > 0, "the interruption stops both outputs");
 }
 
 #[tokio::test]
@@ -2057,4 +2069,266 @@ async fn row1245_live_voice_prewarms_slow_sink_across_turns_and_preserves_barge_
     );
 
     let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
+}
+
+/// A live call whose opening line is over, with the person's own output beside the line.
+async fn talking_with_an_ear(
+    name: &str,
+    voice: &LoopbackVoice,
+) -> (
+    Phone,
+    String,
+    Arc<AgentConversation>,
+    Arc<BufferCallAudioSink>,
+) {
+    let phone = Phone::new(
+        name,
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let ear = Arc::new(BufferCallAudioSink::new());
+    *phone.voice.person.lock().unwrap() = Some(ear.clone());
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    until("the opening line is over", || {
+        phone.voice.sink.total_bytes_written() >= 6_000 && !conversation.is_agent_speaking()
+    })
+    .await;
+    (phone, call_id, conversation, ear)
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+impl LoopbackVoice {
+    fn says(&self, text: &str, ms: usize) {
+        for frame in reply_lasting(text, ms) {
+            self.send.send(frame).unwrap();
+        }
+    }
+
+    /// The service hears the caller and answers.
+    fn answers(&self, caller: &str, text: &str, ms: usize) {
+        for frame in [
+            json!({"type": "input_audio_buffer.speech_started"}),
+            json!({"type": "input_audio_buffer.speech_stopped"}),
+            json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": caller}),
+        ] {
+            self.send.send(frame).unwrap();
+        }
+        self.says(text, ms);
+    }
+}
+
+impl Phone {
+    async fn mute(&self, call_id: &str, muted: bool) {
+        self.service
+            .set_audio_route(call_id, muted, false)
+            .await
+            .unwrap();
+    }
+
+    fn agent_lines(&self, call_id: &str) -> Vec<String> {
+        self.service
+            .lines(call_id, 0)
+            .into_iter()
+            .filter(|line| line.speaker == CallTranscriptSpeaker::Agent)
+            .map(|line| line.text)
+            .collect()
+    }
+}
+
+/// 16 kHz mono, 16 bit.
+const BYTES_PER_MS: usize = 32;
+
+fn about(bytes: usize, ms: usize) -> bool {
+    bytes.abs_diff(ms * BYTES_PER_MS) <= 25 * BYTES_PER_MS
+}
+
+/// "Mute agent" on a live voice: the reply on the line goes on for the person alone. A reply that starts meanwhile
+/// waits whole; the caller's next words replace it; the unmute plays it to both (row 1845).
+#[tokio::test]
+async fn row_1845_a_live_reply_that_starts_while_muted_waits_for_the_unmute() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let (phone, call_id, conversation, ear) =
+        talking_with_an_ear("row1845-live-mute", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+
+    voice.answers("One pizza.", "One pizza, noted.", 600);
+    until("the reply is on the line", || {
+        line.total_bytes_written() >= sent + 100 * BYTES_PER_MS
+    })
+    .await;
+    phone.mute(&call_id, true).await;
+    let silent_at = line.total_bytes_written();
+    until("the person hears the reply out", || {
+        about(ear.total_bytes_written() - heard, 600) && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert_eq!(line.total_bytes_written(), silent_at);
+    let heard = ear.total_bytes_written();
+
+    for (caller, reply) in [
+        ("Is it hot?", "Yes, it is hot."),
+        ("With cheese?", "Yes, with cheese."),
+    ] {
+        voice.answers(caller, reply, 300);
+        until("the caller's words arrive", || {
+            phone
+                .service
+                .lines(&call_id, 0)
+                .iter()
+                .any(|line| line.text == caller)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            ear.total_bytes_written(),
+            heard,
+            "{reply}: not for the person"
+        );
+        assert_eq!(
+            line.total_bytes_written(),
+            silent_at,
+            "{reply}: not for the caller"
+        );
+        assert!(!conversation.is_agent_speaking(), "nobody hears the agent");
+        assert!(!phone.agent_lines(&call_id).contains(&reply.to_owned()));
+    }
+
+    phone.mute(&call_id, false).await;
+    until("the caller hears the last reply whole", || {
+        about(line.total_bytes_written() - silent_at, 300) && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert_eq!(
+        ear.total_bytes_written() - heard,
+        line.total_bytes_written() - silent_at,
+        "both hear it"
+    );
+    let lines = phone.agent_lines(&call_id);
+    assert!(lines.contains(&"One pizza, noted.".to_owned()), "{lines:?}");
+    assert_eq!(lines.last().unwrap(), "Yes, with cheese.");
+    assert!(
+        !lines.contains(&"Yes, it is hot.".to_owned()),
+        "nobody ever heard it: {lines:?}"
+    );
+    let timing = conversation.voice_timing().unwrap();
+    assert_eq!(timing.interrupted, 0, "a waiting reply is not interrupted");
+    let slowest = timing.stages.iter().filter_map(|stage| stage.p95_ms).max();
+    assert!(
+        slowest < Some(400),
+        "the wait is not the voice's: {timing:?}"
+    );
+}
+
+/// Gemini Live's order: it stops nothing when the caller speaks after a finished turn. The answer to what they say now
+/// replaces the one that waits for the unmute; a second part without the caller in between joins it (row 1845).
+#[tokio::test]
+async fn row_1845_the_answer_to_new_words_replaces_a_waiting_one_without_a_stop_from_the_service() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let (phone, call_id, conversation, ear) =
+        talking_with_an_ear("row1845-live-gemini", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+    let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+    phone.mute(&call_id, true).await;
+    phone.caller_speaks();
+    pause().await;
+    voice.says("Yes, it is hot.", 300);
+    pause().await;
+    phone.caller_speaks();
+    pause().await;
+    voice.says("Yes, with cheese.", 300);
+    pause().await;
+    voice.says("And a drink.", 200);
+    pause().await;
+    assert_eq!(line.total_bytes_written(), sent);
+    assert_eq!(ear.total_bytes_written(), heard);
+
+    phone.mute(&call_id, false).await;
+    until("the caller hears the last answer whole", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        about(line.total_bytes_written() - sent, 500),
+        "only the last answer and its second part: {}",
+        line.total_bytes_written() - sent
+    );
+    assert_eq!(
+        ear.total_bytes_written() - heard,
+        line.total_bytes_written() - sent,
+        "both hear it"
+    );
+    let lines = phone.agent_lines(&call_id);
+    assert!(
+        lines.ends_with(&["Yes, with cheese.".to_owned(), "And a drink.".to_owned()]),
+        "{lines:?}"
+    );
+    assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
+}
+
+/// The service starts its next reply while the one before still plays, as after a look at something: the mute lets the
+/// first go on for the person and holds the second for both (row 1845).
+#[tokio::test]
+async fn row_1845_a_mute_between_two_live_replies_holds_only_the_second() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let (phone, call_id, conversation, ear) = talking_with_an_ear("row1845-live-two", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+
+    voice.says("Let me look.", 600);
+    voice.says("They open at nine.", 300);
+    until("the first reply is on the line", || {
+        line.total_bytes_written() >= sent + 100 * BYTES_PER_MS
+    })
+    .await;
+    // The second reply is there, words and sound, before the mute: it waits behind the first.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!phone
+        .agent_lines(&call_id)
+        .contains(&"They open at nine.".to_owned()));
+    phone.mute(&call_id, true).await;
+    let silent_at = line.total_bytes_written();
+    until("the person hears the first reply out", || {
+        about(ear.total_bytes_written() - heard, 600)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let first = ear.total_bytes_written();
+    assert!(
+        about(first - heard, 600),
+        "only the first: {}",
+        first - heard
+    );
+    assert_eq!(line.total_bytes_written(), silent_at);
+    assert!(!phone
+        .agent_lines(&call_id)
+        .contains(&"They open at nine.".to_owned()));
+
+    phone.mute(&call_id, false).await;
+    until("both hear the second reply", || {
+        about(line.total_bytes_written() - silent_at, 300) && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert_eq!(
+        ear.total_bytes_written() - first,
+        line.total_bytes_written() - silent_at
+    );
+    assert_eq!(
+        phone.agent_lines(&call_id).last().unwrap(),
+        "They open at nine."
+    );
 }

@@ -68,6 +68,70 @@ pub trait CallAudioBridge: Send + Sync {
         let _ = call_id;
         Ok(())
     }
+    /// Moves the call between the person and the agent with the mute of the part that starts: the person's muted
+    /// microphone and a muted agent are two things, neither carries over to the other (row 1845). When the agent cannot
+    /// have the call's sound, the person keeps it as it was.
+    fn hand_over(&self, call_id: &str, to: CallAudioUse, muted: bool) -> Result<(), DaemonError> {
+        let route = self.audio_route(call_id);
+        let settle = |wanted: bool| match route {
+            Some(route) if route.muted != wanted => {
+                self.set_audio_route(call_id, wanted, route.speaker)
+            }
+            _ => Ok(()),
+        };
+        // Silence first, sound last: nobody is heard for a moment in between.
+        let moved = (|| {
+            if muted {
+                settle(true)?;
+            }
+            match to {
+                CallAudioUse::Person => self.hand_to_person(call_id)?,
+                CallAudioUse::KernelVoice => self.hand_to_kernel_voice(call_id)?,
+            }
+            if muted {
+                Ok(())
+            } else {
+                settle(false)
+            }
+        })();
+        if moved.is_err() && to == CallAudioUse::KernelVoice {
+            let back = self.hand_to_person(call_id).and_then(|()| {
+                match (route, self.audio_route(call_id)) {
+                    (Some(was), Some(now)) if was.muted != now.muted => {
+                        self.set_audio_route(call_id, was.muted, now.speaker)
+                    }
+                    _ => Ok(()),
+                }
+            });
+            if let Err(error) = back {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the person's microphone did not come back after a refused hand-over",
+                    serde_json::json!({ "modem_call_id": call_id, "error": error.to_string() }),
+                );
+            }
+        }
+        moved
+    }
+    /// The phone's own output during the agent's part: the person hears the agent there beside the caller, at the
+    /// ear or on the loudspeaker. `None` when this device cannot do it. It ends with [`Self::hand_to_person`] and
+    /// [`Self::stop_bridge`].
+    fn open_person_output(
+        &self,
+        handle: &BridgeHandle,
+    ) -> Option<std::sync::Arc<dyn super::CallAudioSink>> {
+        let _ = handle;
+        None
+    }
+    /// Whether [`Self::play_end_tones`] can be heard on this device.
+    fn plays_end_tones(&self) -> bool {
+        false
+    }
+    /// Two short soft tones where the person hears the call, after the other side ended it and before
+    /// [`Self::stop_bridge`]. Returns once they are out, within about a second when the output hangs (row 1803).
+    fn play_end_tones(&self, call_id: &str) {
+        let _ = call_id;
+    }
     /// Opens the kernel's own streams of a bridged call: what the caller says, and a sink into what the caller
     /// hears. The kernel's call voice (an agent on the call) and remote call audio use them. By default they are
     /// the ALSA PCMs the handle names, played and recorded with `aplay`/`arecord`.
@@ -92,6 +156,8 @@ struct LoopbackState {
     stopped_calls: Vec<String>,
     #[cfg(test)]
     handoffs: Vec<CallAudioUse>,
+    /// The calls that got the end tones, once a test offers them.
+    end_tones: Option<Vec<String>>,
     rx_pcm: BTreeMap<String, Vec<u8>>,
     tx_pcm: BTreeMap<String, Vec<u8>>,
     routes: BTreeMap<String, (bool, bool)>,
@@ -160,6 +226,17 @@ impl LoopbackCallBridge {
     #[cfg(test)]
     pub(super) fn handoffs(&self) -> Vec<CallAudioUse> {
         self.lock().handoffs.clone()
+    }
+
+    /// From now on this phone plays the end tones.
+    #[cfg(test)]
+    pub(super) fn offer_end_tones(&self) {
+        self.lock().end_tones = Some(Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(super) fn end_tones(&self) -> Vec<String> {
+        self.lock().end_tones.clone().unwrap_or_default()
     }
 
     pub fn stopped_history(&self) -> Vec<String> {
@@ -259,6 +336,26 @@ impl CallAudioBridge for LoopbackCallBridge {
         state.tx_pcm.remove(call_id);
         state.routes.remove(call_id);
         Ok(())
+    }
+
+    fn plays_end_tones(&self) -> bool {
+        self.lock().end_tones.is_some()
+    }
+
+    fn play_end_tones(&self, call_id: &str) {
+        let mut state = self.lock();
+        // Only a call that still has its audio can be heard.
+        if state.active.contains_key(call_id) {
+            state
+                .end_tones
+                .get_or_insert_default()
+                .push(call_id.to_string());
+        }
+    }
+
+    fn audio_route(&self, call_id: &str) -> Option<crate::local::CallAudioRoute> {
+        let (muted, speaker) = Self::audio_route(self, call_id)?;
+        Some(crate::local::CallAudioRoute { muted, speaker })
     }
 
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {
