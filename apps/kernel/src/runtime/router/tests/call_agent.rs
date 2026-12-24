@@ -13,6 +13,7 @@ use crate::local::{
 };
 use crate::session::RuntimeInteraction;
 
+mod second_call;
 mod startup;
 
 struct Rig {
