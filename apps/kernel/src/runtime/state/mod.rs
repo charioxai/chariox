@@ -620,6 +620,7 @@ struct KernelRuntimeOwnedState {
     remote_prompt_projection_serial: Arc<remote_prompt_claim_runtime::RemotePromptProjectionSerialStore>,
     /// Rung on every Stop of a remote turn.
     remote_prompt_stopped: Arc<tokio::sync::Notify>,
+    remote_prompt_stop_limits: remote_prompt_stop_runtime::StopLimits,
     remote_prompt_recoveries: remote_prompt_claim_runtime::RemotePromptRecoveryClaimStore,
     remote_steer_receipt_reconciliations:
         Arc<std::sync::Mutex<BTreeSet<(String, String, String)>>>,
@@ -863,11 +864,11 @@ mod remote_prompt_projection_drain_runtime;
 mod remote_prompt_receipt_reconciliation_runtime;
 mod remote_prompt_stop_runtime;
 mod remote_prompt_worker_submission_runtime;
-mod stopped_turn_rest_runtime;
 mod remote_provider_failure_runtime;
 #[cfg(test)]
 mod remote_queue_advance_tests;
 mod restart_recovery_runtime;
+mod stopped_turn_rest_runtime;
 mod worker_lease_trust;
 pub(crate) use restart_recovery_runtime::is_internal_recovery_prompt_attachment;
 mod agent_batch_runtime_state;
@@ -1728,6 +1729,7 @@ impl KernelRuntimeState {
                 remote_prompt_projection_drains: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 remote_prompt_projection_serial: Arc::default(),
                 remote_prompt_stopped: Arc::default(),
+                remote_prompt_stop_limits: Arc::default(),
                 remote_prompt_recoveries: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 remote_steer_receipt_reconciliations: Arc::new(std::sync::Mutex::new(
                     BTreeSet::new(),

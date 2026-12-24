@@ -46,7 +46,59 @@ pub(super) const EARLIER_RUN_NOT_STOPPED_OPERATION: &str = "wait for a stopped r
 /// finds it over.
 static ENDING_STOPPED_PROMPT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The stopped turns whose time limit runs, by session and prompt.
+pub(super) type StopLimits =
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<(String, String), usize>>>;
+
+struct RunningStopLimit(StopLimits, (String, String));
+
+impl RunningStopLimit {
+    fn start(limits: &StopLimits, session_id: &str, prompt_id: &str) -> Self {
+        let turn = (session_id.to_string(), prompt_id.to_string());
+        *limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(turn.clone())
+            .or_default() += 1;
+        Self(limits.clone(), turn)
+    }
+}
+
+impl Drop for RunningStopLimit {
+    fn drop(&mut self) {
+        let mut limits = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(running) = limits.get_mut(&self.1) {
+            *running -= 1;
+            if *running == 0 {
+                limits.remove(&self.1);
+            }
+        }
+    }
+}
+
 impl KernelRuntimeState {
+    /// A Stop that goes on has a limit that ends its turn: the one that runs since it was pressed
+    /// or since this program found it, or one from now on.
+    pub(super) fn keep_limit_of_stopped_remote_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) {
+        let runs = self
+            .owned
+            .remote_prompt_stop_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&(session_id.to_string(), prompt_id.to_string()));
+        if !runs {
+            self.end_stopped_remote_prompt_after_grace(session_id, agent_id, prompt_id);
+        }
+    }
+
     /// Ends the stopped turn at home when the worker has not ended it within the grace.
     pub(super) fn end_stopped_remote_prompt_after_grace(
         &self,
@@ -75,6 +127,8 @@ impl KernelRuntimeState {
         restarted: bool,
     ) {
         self.owned.remote_prompt_stopped.notify_waiters();
+        let limit =
+            RunningStopLimit::start(&self.owned.remote_prompt_stop_limits, session_id, prompt_id);
         let state = self.clone();
         let (session_id, agent_id, prompt_id) = (
             session_id.to_string(),
@@ -82,6 +136,7 @@ impl KernelRuntimeState {
             prompt_id.to_string(),
         );
         tokio::spawn(async move {
+            let _limit = limit;
             let mut attempt = 0_u32;
             if restarted {
                 let _ = tokio::time::timeout(

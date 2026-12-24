@@ -1099,7 +1099,7 @@ impl StopWorld {
                 "managed-dev-stub",
             ))
             .expect("the parent should be created");
-        let mut app = self.app.lock().await;
+        let app = self.app.lock().await;
         app.agents_mut()
             .set_parent_agent(
                 &self.agent_id,

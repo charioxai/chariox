@@ -232,6 +232,11 @@ impl KernelRuntimeState {
             );
             super::remote_prompt_stop_runtime::STOP_WORKER_ANSWER_GRACE
         } else {
+            self.keep_limit_of_stopped_remote_prompt(
+                session_id,
+                target_agent_id,
+                active_prompt.id(),
+            );
             super::remote_prompt_stop_runtime::STOP_AFTER_RESTART_GRACE
         };
         let Some(mut cancellation_claim) =

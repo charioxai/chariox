@@ -7972,9 +7972,6 @@ mod lost_worker_run {
     ) -> ReceiptReconciliationFixture {
         let fixture = make_receipt_reconciliation_fixture(relay_url, suffix).await;
         let owned = &fixture.runtime.owned;
-        let mut config = owned.config_projection.snapshot();
-        config.room_agent_tools = true;
-        owned.config_projection.update(config);
         owned
             .mark_active_prompt_delivery(
                 &fixture.session_id,
@@ -7992,6 +7989,22 @@ mod lost_worker_run {
                 Some(worker_run.to_string()),
             )
             .expect("the agent binding names the accepted worker run");
+        begin_turn_task(
+            &fixture,
+            Some(crate::provider::projected_leased_provider_run_id(
+                &fixture.leased_agent_id,
+                worker_run,
+            )),
+        );
+        fixture
+    }
+
+    /// The turn has the task that says whether it works or is over.
+    fn begin_turn_task(fixture: &ReceiptReconciliationFixture, run: Option<String>) {
+        let owned = &fixture.runtime.owned;
+        let mut config = owned.config_projection.snapshot();
+        config.room_agent_tools = true;
+        owned.config_projection.update(config);
         let owner = owned
             .session_store
             .get_session(&fixture.session_id)
@@ -8005,14 +8018,10 @@ mod lost_worker_run {
                 room: fixture.session_id.clone(),
                 agent: fixture.agent_id.clone(),
                 prompt: fixture.dispatch.prompt_id.clone(),
-                run: Some(crate::provider::projected_leased_provider_run_id(
-                    &fixture.leased_agent_id,
-                    worker_run,
-                )),
+                run,
                 now: crate::session::unix_epoch_ms(),
             })
             .expect("the accepted turn has a working task");
-        fixture
     }
 
     pub(super) fn submitted(
@@ -8386,6 +8395,7 @@ mod lost_worker_run {
             .expect("fake relay listener should bind");
         let relay_url = format!("ws://{}", listener.local_addr().unwrap());
         let fixture = make_receipt_reconciliation_fixture(&relay_url, "restart-unclear").await;
+        begin_turn_task(&fixture, None);
         fixture
             .runtime
             .owned
