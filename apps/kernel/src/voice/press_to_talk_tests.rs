@@ -226,6 +226,11 @@ async fn slowly_compared(
     (last, asked, check.started.elapsed())
 }
 
+/// The sound before the voice does not count; the detector needs a moment to begin.
+fn five_seconds_and_the_start(bytes: usize) -> bool {
+    (5 * SECOND_OF_SOUND + PRE_ROLL / 2..=5 * SECOND_OF_SOUND + PRE_ROLL).contains(&bytes)
+}
+
 #[tokio::test(start_paused = true)]
 async fn row_1409_the_first_five_seconds_say_whose_voice_it_is_while_the_person_still_speaks() {
     let long = [
@@ -239,8 +244,8 @@ async fn row_1409_the_first_five_seconds_say_whose_voice_it_is_while_the_person_
     assert_eq!(last.state, LockTalkState::Heard);
     // Once, without a pause, and never again.
     assert_eq!(asked.len(), 1, "{asked:?}");
-    assert_eq!(asked[0].1, 5 * SECOND_OF_SOUND);
-    assert!(asked[0].0 < Duration::from_millis(5300), "{asked:?}");
+    assert!(five_seconds_and_the_start(asked[0].1), "{asked:?}");
+    assert!(asked[0].0 < Duration::from_millis(5700), "{asked:?}");
     // The person ends at 11.9 s and the pause counts after 1.2 s: nothing waits for the voice.
     assert!(took < Duration::from_millis(13_300), "{took:?}");
 }
@@ -273,7 +278,41 @@ async fn row_1409_a_voice_check_that_failed_while_the_person_spoke_is_made_again
     let (last, asked, _) = slowly_compared(300, true, &long).await;
     assert_eq!(last.state, LockTalkState::Heard);
     assert_eq!(asked.len(), 2, "{asked:?}");
-    assert!(asked.iter().all(|(_, bytes)| *bytes == 5 * SECOND_OF_SOUND));
+    assert!(
+        asked
+            .iter()
+            .all(|(_, bytes)| five_seconds_and_the_start(*bytes)),
+        "{asked:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_1409_pauses_do_not_count_as_the_voice_that_is_compared() {
+    let hesitating = [
+        (ROOM, 500),
+        (VOICE, 1000),
+        (ROOM, 1000),
+        (VOICE, 1000),
+        (ROOM, 1000),
+        (VOICE, 5000),
+        (ROOM, 5000),
+    ];
+    let (last, asked, _) = slowly_compared(200, false, &hesitating).await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    // The two pauses are 2 s of sound; 0.4 s of them count as speech.
+    let (_, bytes) = *asked.last().unwrap();
+    assert!(
+        five_seconds_and_the_start(bytes - 8 * SECOND_OF_SOUND / 5),
+        "{asked:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_1409_silence_alone_is_no_reason_to_compare_the_voice_again() {
+    let ends_just_before = [(ROOM, 500), (VOICE, 4700), (ROOM, 5000)];
+    let (last, asked, _) = slowly_compared(100, false, &ends_just_before).await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert_eq!(asked.len(), 1, "{asked:?}");
 }
 
 /// Fails once, as soon as it has heard this much.

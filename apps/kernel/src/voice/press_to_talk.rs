@@ -48,11 +48,14 @@ const LOOK_BACK: usize = 60;
 const QUIET: usize = 5;
 /// Silence that belongs to the piece after the breath as well, for a soft first sound.
 const SOFT_START: usize = VAD_FRAME_BYTES * 6;
-/// The first sound that says whose voice it is; what is said later is not compared. On 1600 questions of 8.5 and 12 s by
-/// 80 people in open recordings, half of them with noise, other people passed as the owner in 996 of 126,400 tries
-/// instead of 1292 with the first 10 s, and the owner was refused 41 times instead of 39. The check is over sooner, too:
-/// on a phone it takes more than half as long as the sound.
+/// The first speech that says whose voice it is; what is said later is not compared. On 800 questions of 10 s by 40 people
+/// in open recordings, half of them hesitating and half with noise, other people passed as the owner in 266 of 31,200
+/// tries instead of 359 with the first 10 s. The owner was refused 6 times instead of once, each time hesitating in noise.
+/// The check is over sooner, too: on a phone it takes more than half as long as the sound.
 const WHOSE: usize = SECOND_OF_SOUND * 5;
+/// A pause counts as speech for this many frames only: the check leaves out the rest of it, so who thinks for a moment
+/// is still judged on five seconds of voice.
+const SHORT_GAP: usize = 10;
 /// One bar of the level sign, short enough that it answers a voice within 100 ms.
 const BAR: usize = VAD_FRAME_BYTES * 3;
 /// As many bars as the level sign of dictation has.
@@ -167,7 +170,7 @@ fn compare_voice(
     owner: &Arc<dyn CallerVoiceCheck>,
     heard: &[u8],
 ) -> Early<(VoiceMatch, Option<Instant>)> {
-    let (owner, sound) = (Arc::clone(owner), heard[..heard.len().min(WHOSE)].to_vec());
+    let (owner, sound) = (Arc::clone(owner), heard.to_vec());
     Early::start(async move {
         let voice = owner.compare(sound).await?;
         Ok((voice, Some(Instant::now())))
@@ -311,7 +314,8 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     let mut silence = 0;
     // Started with each pause, like the words, so that the answer does not wait for it.
     let mut recognise: Option<Early<(VoiceMatch, Option<Instant>)>> = None;
-    let mut compared = 0;
+    // `whose`: where the sound ends that says whose voice it is, once so much was spoken.
+    let (mut compared, mut spoken, mut whose) = (0, 0, None);
     let (mut first_sound, mut voiced_at) = (None, started);
     let mut levels = Levels::new();
     let listening = |words: &str, levels: &Levels| {
@@ -373,6 +377,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
                 heard.drain(..heard.len() - PRE_ROLL);
                 (voiced_until, decoded, compared, understood) = (0, 0, 0, 0);
                 (decode, recognise) = (None, None);
+                (spoken, whose) = (0, None);
                 (kept, piece, keep, silence) = (String::new(), 0, None, 0);
                 if !words.is_empty() {
                     words.clear();
@@ -394,6 +399,10 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
             voiced_at = Instant::now();
         }
         silence = detector.pause_frames();
+        if silence <= SHORT_GAP && whose.is_none() {
+            spoken += sound.len();
+            whose = (spoken >= WHOSE).then_some(heard.len());
+        }
         if understood > voiced_until
             && voiced_until < SHORT
             && detector.pause_frames() >= PAUSE_AFTER_SHORT_SENTENCE
@@ -404,12 +413,12 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         }
         let pause = detector.ready_for_early_decode(CALL_MIN_UTTERANCE_SPEECH_FRAMES);
         // A check cannot be stopped, so the next one waits for it.
-        let voice_is_due = compared < WHOSE
-            && (heard.len() >= WHOSE || pause && voiced_until > compared)
+        let voice_is_due = voiced_until.min(whose.unwrap_or(usize::MAX)) > compared
+            && (pause || whose.is_some())
             && recognise.as_ref().is_none_or(Early::is_over);
         if let Some(owner) = owner.as_ref().filter(|_| voice_is_due) {
             compared = heard.len();
-            recognise = Some(compare_voice(owner, &heard));
+            recognise = Some(compare_voice(owner, &heard[..whose.unwrap_or(compared)]));
         }
         let paused = pause && voiced_until > decoded && (!slow || silence >= BREATH);
         let in_between = !slow && heard.len() - decoded >= SECOND_OF_SOUND;
@@ -471,20 +480,21 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         };
         (said, voiced_at.elapsed())
     };
+    let whose = whose.unwrap_or(heard.len());
     let recognise = async {
         let Some(owner) = owner.as_ref() else {
             return Ok((VoiceMatch::Fits, None));
         };
         if let Some(last) = recognise
             .as_mut()
-            .filter(|_| compared >= voiced_until.min(WHOSE))
+            .filter(|_| compared >= voiced_until.min(whose))
         {
             if let Ok(known) = last.result().await {
                 return Ok(known);
             }
         }
         // Nothing was compared yet, or it failed while the person spoke.
-        compare_voice(owner, &heard).result().await
+        compare_voice(owner, &heard[..whose]).result().await
     };
     let ((words, words_ready), voice) = tokio::join!(understand, recognise);
     let (words, (voice, known_at)) = match (words, voice) {
