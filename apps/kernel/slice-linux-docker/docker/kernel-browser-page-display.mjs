@@ -8,6 +8,8 @@ import {reserveDisplay} from './kernel-browser-display-admission.mjs';
 import {createRegionDisplay,rebindRegion} from './kernel-browser-region-display.mjs';
 import {VisiblePageCapture,visiblePageGeometry} from './kernel-browser-visible-page.mjs';
 import {nativeRefusalReason} from './kernel-browser-native.mjs';
+import {pressAsWhole,validPress} from './kernel-browser-held-press.mjs';
+import {popupActionId} from './kernel-browser-popup-evidence.mjs';
 import {observeLayout} from './kernel-browser-layout-observer.mjs';
 const refuse=()=>{throw new UserDomainRefusal('stale_reference','region_retired');};
 // MP-08/MP-10/MP-11: one shared human-viewer predicate, also used before
@@ -201,11 +203,43 @@ export async function inputVisiblePage(host,stream,command,scope,signal){
  // The caller already re-admitted this exact source/window/document. Keep all
  // normal page target, focus, cancellation and actor checks in host.request.
  const input=command.input;
+ if(input?.kind==='press')return pressVisiblePage(host,stream,command,scope,signal);
  if(!['click','drag','scroll','key','text'].includes(input?.kind))refuse();
  for(const [x,y]of input.kind==='drag'?[[input.x,input.y],[input.to_x,input.to_y]]:
   ['click','scroll'].includes(input.kind)?[[input.x,input.y]]:[])
   if(!Number.isSafeInteger(x)||!Number.isSafeInteger(y)||x<0||y<0||x>=stream.css_width||y>=stream.css_height)refuse();
- const {binding_id,sequence,region_document_id,...page}=command;
+ // One pointer, one button: whatever else presses or drags ends a press that is still down.
+ if(['click','drag'].includes(input.kind))await host.heldPress?.end('other');
+ return dispatchVisiblePage(host,stream,command,scope,signal);
+}
+// Row 1448, local protocol 1089: a person's button goes down, moves and up again. Going down passes every check of a click;
+// what follows belongs to that press alone. An `up` for a press that something else has ended does nothing.
+async function pressVisiblePage(host,stream,command,scope,signal){
+ const held=host.heldPress,input=command.input,state=()=>host.observe(host.tabState(),null,scope);
+ if(!validPress(input))refuse();
+ if(input.phase==='down'){
+  if(input.x>=stream.css_width||input.y>=stream.css_height)refuse();
+  await held.end('second');
+  return dispatchVisiblePage(host,stream,command,scope,signal);
+ }
+ if(!held.is(scope,command.tab_id,input))return state();
+ if(input.phase==='hold'||input.phase==='move'){if(input.phase==='move')held.move(input);else held.touch();host.notePersonInput?.(command);return state();}
+ if(input.phase==='cancel'){await held.end('viewer');return state();}
+ const entry=held.take(),tab=host.tabs.get(command.tab_id);
+ // Never held: the ordinary click or drag of the whole press, with every check of its own.
+ if(!entry.source){const whole=pressAsWhole(entry,input);return inputVisiblePage(host,stream,{...command,input:whole},scope,signal);}
+ try{
+  await host.popupEvidence.capture(host.browser,tab,popupActionId(command),async beginDispatch=>{
+   const ended=beginDispatch();
+   try{await entry.source.press('up',input.x,input.y);}finally{ended?.();}
+   host.inputChangedAt.set(tab.tab_id,performance.now());host.inputEpochs.set(tab.tab_id,(host.inputEpochs.get(tab.tab_id)??0)+1);entry.source.wake?.();
+  });
+ }catch(error){if(error?.code!=='native_input_uncertain')throw error;}
+ const timer=setTimeout(()=>{void host.reconcile().catch(()=>{});},25);timer.unref?.();
+ return state();
+}
+function dispatchVisiblePage(host,stream,command,scope,signal){
+ const {binding_id,sequence,region_document_id,...page}=command,input=command.input;
  assertNotCancelled(signal);
  const inputGuard=async()=>{
   assertNotCancelled(signal);

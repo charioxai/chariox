@@ -55,7 +55,7 @@ async function nativeOnce(dispatch) {
 const MULTI_CLICK_MAX_MS = 500;
 const MULTI_CLICK_MAX_PX = 4;
 
-export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
+export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, nativeWheel = null, nativeClick = null, nativePress = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
     assertNotCancelled(signal);
     const lastClicks = (browser.chariox_last_clicks ??= new Map());
     const clearLastClick = () => lastClicks.delete(tab.target_id);
@@ -387,6 +387,12 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           onDispatch?.();
           await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: input.x * viewScale, y: input.y * viewScale, button: "none", buttons: 0, ...stamp }, sessionId);
           assertNotCancelled(signal); return;
+        }
+        if (input.kind === "press") {
+          // Row 1448: only the way down. A display that does not take it leaves the press to its release (HeldPress).
+          await check(); await mirrorGuard?.(); clearLastClick();
+          if (nativePress && await nativeOnce(() => nativePress(input.x, input.y))) onDispatch?.();
+          return;
         }
         if (input.kind === "click") {
           // MP-08/MP-10: a viewer click on the owned display goes through

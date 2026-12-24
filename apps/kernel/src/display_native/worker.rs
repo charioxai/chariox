@@ -380,6 +380,9 @@ enum Command {
     Drag {
         drag: Pointer,
     },
+    Press {
+        press: HeldPress,
+    },
     Windows {
         windows: WindowsQuery,
     },
@@ -434,6 +437,21 @@ struct Pointer {
     /// Protocol 530: a drag's end point.
     #[serde(default)]
     to: Option<[i32; 2]>,
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PressPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeldPress {
+    id: u64,
+    phase: PressPhase,
+    point: [i32; 2],
 }
 /// Protocol 530: the bound owner's window inventory from the running worker.
 #[derive(Deserialize)]
@@ -1197,6 +1215,22 @@ pub(super) fn run() -> Result<(), String> {
                         wake = Some(epoch());
                     }
                     reply(p.id, json!({ "dragged": dragged }))?;
+                }
+                // Row 1448: a person's button down, its moves, and up again; `cancel` lets go away from the place.
+                Command::Press { press: p } => {
+                    let [x, y] = p.point;
+                    let done = unsafe {
+                        match p.phase {
+                            PressPhase::Down => ffi::cx_capture_press(capture.0, x, y),
+                            PressPhase::Move => ffi::cx_capture_press_move(capture.0, x, y),
+                            PressPhase::Up => ffi::cx_capture_let_go(capture.0, x, y, 0),
+                            PressPhase::Cancel => ffi::cx_capture_let_go(capture.0, x, y, 1),
+                        }
+                    } == 0;
+                    if done {
+                        wake = Some(epoch());
+                    }
+                    reply(p.id, json!({ "pressed": done }))?;
                 }
                 // A failed read refuses this request only; the capture keeps running.
                 // The walk runs on its own thread: it never blocks readbacks or encodes.

@@ -35,6 +35,13 @@ static int released_at(Display *d,Window w,struct Capture *c,int *x,int *y){
     }
     return n==1?motions:-1;
 }
+static int button_down(Display *d){
+    Window r,ch;int a,b2,e,f;unsigned mask;XSync(d,False);
+    assert(XQueryPointer(d,DefaultRootWindow(d),&r,&ch,&a,&b2,&e,&f,&mask));return (mask&Button1Mask)!=0;
+}
+static void pointer_at(Display *d,int *x,int *y){
+    Window r,ch;int e,f;unsigned mask;XSync(d,False);assert(XQueryPointer(d,DefaultRootWindow(d),&r,&ch,x,y,&e,&f,&mask));
+}
 int main(void) {
     Display *d=XOpenDisplay(NULL);assert(d);
     Window w=XCreateSimpleWindow(d,DefaultRootWindow(d),0,0,128,128,0,0,0xffffff);
@@ -63,6 +70,25 @@ int main(void) {
     XSelectInput(d,w,ButtonPressMask);XSync(d,False);
     XUnmapWindow(d,popup);XSync(d,False);
     assert(cx_capture_click(c,70,70)==0);assert(presses(d,w,c)==1);
+    /* Row 1448: a held button. Down at the place, moves clamped to the picture, up at the finger. */
+    XSelectInput(d,w,PointerMotionMask|ButtonPressMask|ButtonReleaseMask);XSync(d,False);
+    { int x=0,y=0;
+      assert(cx_capture_press_move(c,1,1)==-1&&cx_capture_let_go(c,1,1,0)==-1); /* nothing held */
+      assert(cx_capture_press(c,20,40)==0);assert(button_down(d));assert(presses(d,w,c)==1);
+      assert(cx_capture_press(c,20,40)==-1&&cx_capture_click(c,20,40)==-1&&cx_capture_drag(c,1,1,9,9)==-1);assert(presses(d,w,c)==0);
+      assert(cx_capture_press_move(c,50,45)==0&&cx_capture_press_move(c,-9,999)==0);
+      assert(cx_capture_let_go(c,30,50,0)==0);assert(!button_down(d));
+      assert(released_at(d,w,c,&x,&y)>=2);assert(x==30&&y==50);
+      assert(cx_capture_let_go(c,30,50,0)==-1); /* a second up does nothing */
+      /* Let go away: same x, far from the place; the window is the whole screen's lower part here, so the farther edge. */
+      assert(cx_capture_press(c,20,40)==0&&cx_capture_let_go(c,20,40,1)==0);assert(!button_down(d));
+      int far=DisplayHeight(d,DefaultScreen(d))-1;pointer_at(d,&x,&y);assert(x==20&&y==far);
+      /* A capture that ends lets go of its button. */
+      assert(cx_capture_press(c,20,40)==0);assert(button_down(d));cx_capture_close(c);assert(!button_down(d));
+      /* A killed one could not: the next input of another capture lets go first, and is itself whole. */
+      c=cx_capture_open(pid,128,128);assert(c);
+      XTestFakeButtonEvent(d,1,True,CurrentTime);XSync(d,False);assert(button_down(d));
+      assert(cx_capture_click(c,20,40)==0);XSync(c->display,False);assert(!button_down(d)); }
     cx_capture_close(c);XDestroyWindow(d,popup);XDestroyWindow(d,w);XCloseDisplay(d);
     puts("MP-11 native pointer input reaches only the uncovered owned window");
 }
