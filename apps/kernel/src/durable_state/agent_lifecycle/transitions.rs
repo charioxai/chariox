@@ -16,6 +16,14 @@ fn only_unacknowledged_outcomes(task: &AgentTaskExecution) -> bool {
 pub(super) const INVALID_TURN_END_REASON: &str =
     "Repeated invalid turn end; owner must resume or cancel";
 
+/// The kernel blocked `t` only because its corrected turn ended with work still open.
+pub(super) fn blocked_by_its_turn_end(t: &AgentTaskExecution) -> bool {
+    t.state == ExecutionState::Blocked
+        && t.reason == INVALID_TURN_END_REASON
+        && t.goal.is_none()
+        && t.wait.is_none()
+}
+
 pub(super) fn registration_by_id(
     tx: &Transaction<'_>,
     id: &str,

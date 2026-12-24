@@ -67,7 +67,7 @@ pub(super) fn tell_unread_ends_after_turn(
     let sources = t
         .obligations
         .iter()
-        .filter(|o| o.reports_after_turn(&t.state))
+        .filter(|o| o.reports_after_turn())
         .filter_map(|o| o.completion_source());
     for source in sources {
         let unread: Vec<i64> = tx
@@ -394,20 +394,16 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 };
                 // The owner was asked only because the turn ended with this work still open; its
                 // success answers that, and no model is left to acknowledge it.
-                let turn_end_block = success
-                    && t.state == ExecutionState::Blocked
-                    && t.reason == super::transitions::INVALID_TURN_END_REASON
-                    && t.goal.is_none()
-                    && t.wait.is_none();
-                // Its turn is over all the same: the agent hears of watched work in a new turn.
-                let after_turn = t.state == ExecutionState::Blocked
-                    && t.reason == super::transitions::INVALID_TURN_END_REASON
-                    && t.goal.is_none()
-                    && t.wait.is_none()
+                let turn_end_block = success && super::transitions::blocked_by_its_turn_end(&t);
+                // Its turn is over all the same: the agent hears of watched work in a new turn, but
+                // not of work the person cancelled or a timer that ended without firing.
+                let after_turn = super::transitions::blocked_by_its_turn_end(&t)
                     && t.obligations.iter().any(|o| {
                         o.completion_source() == Some(&source)
                             && o.status == "open"
-                            && o.reports_after_turn(&t.state)
+                            && o.dispatch_state != "cancel_requested"
+                            && o.reports_after_turn()
+                            && (success || o.kind != "timer")
                     });
                 let mut changed = false;
                 for o in &mut t.obligations {

@@ -680,7 +680,10 @@ fn fire_one(
     }
     // A blocked task takes no further paid check-in until its owner decides. Its timer
     // ends here with that reason; left scheduled it would sit past due with no outcome.
-    if t.state == ExecutionState::Blocked {
+    // A one-shot timer still fires, once, when only the end of its turn blocked the task: it may be
+    // the agent's second wake for work it watches (row 2129).
+    let last_wake = wake.interval_ms.is_none() && super::transitions::blocked_by_its_turn_end(&t);
+    if t.state == ExecutionState::Blocked && !last_wake {
         let reason = format!("the agent is waiting: {}", t.reason);
         cancel_settle_because(tx, &mut wake, now, Some(&reason))?;
         return Ok(Some(wake));

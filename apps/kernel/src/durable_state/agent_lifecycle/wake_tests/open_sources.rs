@@ -263,16 +263,7 @@ impl Corrected {
             sequences: vec![f.inbox()[0].sequence],
             reader: None,
         });
-        let mut wake = f.wake("first");
-        wake.id = "build".into();
-        wake.registration_id = "completion-build".into();
-        wake.state = String::new();
-        wake.pid = None;
-        wake.exit_code = None;
-        wake.last_sequence = None;
-        wake.last_delivery = None;
-        wake.last_fired_at_ms = None;
-        wake.fire_count = 0;
+        let wake = unused(&f, "build");
         f.apply(Operation::CreateWake {
             task: "p".into(),
             prompt: correction.clone(),
@@ -302,6 +293,21 @@ impl Corrected {
         assert_eq!(events[0].state, "pending");
         events.into_iter().next().unwrap()
     }
+}
+
+/// The record of a new process watch `id` of the same task.
+fn unused(f: &Fixture, id: &str) -> AgentWake {
+    let mut wake = f.wake("first");
+    wake.id = id.into();
+    wake.registration_id = format!("completion-{id}");
+    wake.state = String::new();
+    wake.pid = None;
+    wake.exit_code = None;
+    wake.last_sequence = None;
+    wake.last_delivery = None;
+    wake.last_fired_at_ms = None;
+    wake.fire_count = 0;
+    wake
 }
 
 fn started(f: &Fixture, id: &str) {
@@ -377,4 +383,84 @@ fn a_process_that_ends_unread_before_an_invalid_correction_end_still_wakes_the_a
     ended(&c.f, "build", Some(0));
     assert_eq!(c.end_turn().state, ExecutionState::Blocked);
     assert_eq!(c.told().payload["after_turn"], true, "{:?}", c.told());
+}
+
+/// Arms a timer due at 60 s in the correction turn.
+fn arm_timer(c: &Corrected, id: &str, interval: Option<u64>) {
+    let mut wake = unused(&c.f, id);
+    wake.kind = "timer".into();
+    wake.state = "scheduled".into();
+    wake.next_due_ms = Some(60_000);
+    wake.interval_ms = interval;
+    c.f.apply(Operation::CreateWake {
+        task: "p".into(),
+        prompt: c.correction.clone(),
+        wake,
+    });
+}
+
+fn events_of(c: &Corrected, id: &str) -> Vec<InboxEvent> {
+    let events = c.f.inbox().into_iter();
+    events.filter(|e| e.source_id == id).collect()
+}
+
+#[test]
+fn a_timer_that_fires_unread_in_the_correction_turn_wakes_the_agent_after_it() {
+    for owed in [false, true] {
+        let c = Corrected::new(owed);
+        ended(&c.f, "build", Some(0));
+        arm_timer(&c, "check", None);
+        c.f.wakes(Operation::FireWakes { now: 60_000 });
+        let expected = if owed {
+            ExecutionState::Blocked
+        } else {
+            ExecutionState::Done
+        };
+        assert_eq!(c.end_turn().state, expected);
+        let fired = events_of(&c, "check");
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(fired[0].payload["after_turn"], true, "{fired:?}");
+    }
+}
+
+#[test]
+fn a_one_shot_timer_from_a_correction_turn_that_ended_invalid_fires_once() {
+    let c = Corrected::new(true);
+    arm_timer(&c, "check", None);
+    assert_eq!(c.end_turn().state, ExecutionState::Blocked);
+    c.f.wakes(Operation::FireWakes { now: 60_000 });
+    c.f.wakes(Operation::FireWakes { now: 600_000 });
+    assert_eq!(c.f.wake("check").state, "fired");
+    let fired = events_of(&c, "check");
+    assert_eq!(fired.len(), 1, "{fired:?}");
+    assert_eq!(fired[0].kind, "source_completed");
+    assert_eq!(fired[0].payload["after_turn"], true, "{fired:?}");
+    assert_eq!(c.f.task().state, ExecutionState::Blocked);
+}
+
+#[test]
+fn a_recurring_timer_of_a_task_blocked_by_its_turn_end_stops_and_wakes_nobody() {
+    let c = Corrected::new(true);
+    arm_timer(&c, "check", Some(60_000));
+    assert_eq!(c.end_turn().state, ExecutionState::Blocked);
+    c.f.wakes(Operation::FireWakes { now: 60_000 });
+    assert_eq!(c.f.wake("check").state, "cancelled");
+    for event in events_of(&c, "check") {
+        assert!(event.payload["after_turn"].is_null(), "{event:?}");
+    }
+}
+
+#[test]
+fn work_the_person_cancels_after_an_invalid_correction_end_wakes_nobody() {
+    let c = Corrected::new(true);
+    assert_eq!(c.end_turn().state, ExecutionState::Blocked);
+    c.f.apply(Operation::CancelOwnerWake {
+        id: "build".into(),
+        room: "room".into(),
+        owner: "owner".into(),
+    });
+    ended(&c.f, "build", None);
+    for event in events_of(&c, "build") {
+        assert!(event.payload["after_turn"].is_null(), "{event:?}");
+    }
 }
