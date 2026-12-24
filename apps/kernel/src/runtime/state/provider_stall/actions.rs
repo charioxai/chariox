@@ -113,10 +113,23 @@ impl KernelRuntimeState {
         still: &StillCommand,
         action: RecoveryAction,
     ) -> Result<(), DaemonError> {
-        let there = notice.run.as_deref().is_some_and(|run| {
-            crate::runtime::process_resources::lists_process(run, &still.process_id)
-        });
-        if action != RecoveryAction::EndCommand || !there {
+        let Some(run) = notice
+            .run
+            .clone()
+            .filter(|_| action == RecoveryAction::EndCommand)
+        else {
+            return Ok(());
+        };
+        let process_id = still.process_id.clone();
+        let there = tokio::task::spawn_blocking(move || {
+            crate::runtime::process_resources::lists_process(&run, &process_id)
+        })
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "end a standing command",
+            message: error.to_string(),
+        })?;
+        if !there {
             return Ok(());
         }
         let agent = self.owned.agent_store.get_agent(&notice.agent)?;
