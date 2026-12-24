@@ -980,6 +980,7 @@ mod structured_provider_output_runtime;
 mod terminal_runtime_state;
 mod terminal_subscription_runtime;
 mod tool_dispatch;
+pub(crate) use call_read::row_without_call_words;
 #[cfg(test)]
 pub(crate) use tool_dispatch::extra_runtime_tool_specs_for_test;
 pub(crate) use tool_dispatch::ui_command;
