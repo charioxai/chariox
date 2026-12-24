@@ -125,8 +125,9 @@ export const BACKGROUND_FREEZE_MS = 30_000;
 const SHOWN_IDLE_CHECK_MS = 5_000;
 // Unwatched Tabs pause playing <video> elements (stopping background video playback/30fps decode)
 // while leaving <audio> / Web Audio music playing on Home or behind another tab (Row 1566).
+// Returns the paused <video> elements alongside the counts so a returning viewer resumes only what this host paused.
 const PAUSE_VIDEO_EXPRESSION = `(() => {
-  let paused = 0;
+  const paused = [];
   let pausedAudible = 0;
   let audioPlaying = 0;
   const visit = (doc) => {
@@ -136,7 +137,7 @@ const PAUSE_VIDEO_EXPRESSION = `(() => {
         if (!video.paused) {
           const audible = !video.muted && (video.volume ?? 1) > 0;
           video.pause();
-          paused++;
+          paused.push(video);
           if (audible) pausedAudible++;
         }
       } catch {}
@@ -149,8 +150,13 @@ const PAUSE_VIDEO_EXPRESSION = `(() => {
     }
   };
   visit(document);
-  return { paused, pausedAudible, audioPlaying };
+  return { paused, pausedCount: paused.length, pausedAudible, audioPlaying };
 })()`;
+const RESUME_MEDIA_FUNCTION = `function () {
+  const list = Array.isArray(this) ? this : this?.paused;
+  if (!Array.isArray(list)) return;
+  for (const media of list) if (media.paused && !media.ended && media.isConnected) media.play().catch(() => {});
+}`;
 // A group's mark: a dot at rest, a spinner while the agent acts, and "needs you" while a card asks the person to act in one of its Tabs.
 const SPINNER = ['◐', '◓', '◑', '◒'], IDLE_MARK = '●', NEEDS_MARK = '▲';
 // How long a spinner stays after an agent's last action in a Tab, so a short action is still seen.
@@ -189,6 +195,8 @@ export class KernelBrowserHost {
     this.usedAt = Date.now(); this.running = 0; this.frozen = null; this.freezing = null;
     this.agentActivity = new Map(); this.tabUnwatchedAt = new Map();
     this.frozenTargets = new Map(); this.mediaPausedTargets = new Set(); this.audioPlayingTargets = new Set();
+    // Per target: the videos this host paused while nobody watched, as page objects, to play again for the next viewer.
+    this.pausedMedia = new Map();
     this.shownTimer = setInterval(() => { this.freezing ??= this.freezeIdleShown().catch(() => {}).finally(() => { this.freezing = null; }); }, SHOWN_IDLE_CHECK_MS);
     this.shownTimer.unref?.();
     this.timing = displayTiming(root);
@@ -461,7 +469,7 @@ export class KernelBrowserHost {
     if(this.displayTeardownErrors.length)throw new AggregateError(this.displayTeardownErrors.splice(0),'MD-DISPLAY: owned display teardown failed');
     this.backgroundHolds.clear();this.personInputAt.clear();
     clearInterval(this.spinner);this.spinner=null;this.agentBusy.clear();clearInterval(this.keepTimer);this.keepTimer=null;this.frozen=null;
-    this.agentActivity.clear();this.tabUnwatchedAt.clear();this.frozenTargets.clear();this.mediaPausedTargets.clear();this.audioPlayingTargets.clear();
+    this.agentActivity.clear();this.tabUnwatchedAt.clear();this.frozenTargets.clear();this.mediaPausedTargets.clear();this.audioPlayingTargets.clear();this.pausedMedia.clear();
     this.tabs.clear();this.restoredOpeners.clear();this.tabHistory.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
     this.quarantinedRestoreUrls.clear();
     this.popupEvidence.clear();
@@ -2070,6 +2078,42 @@ export class KernelBrowserHost {
     const pausedCount = Number(raw ?? 0);
     return { pausedCount, pausedAudibleCount: pausedCount, audioPlaying: 0 };
   }
+  // Pauses playing <video> elements (leaving <audio> playing per Row 1566) and remembers the paused page objects so a returning viewer resumes only what this host paused.
+  async pauseMedia(targetId, connection, sessionId) {
+    const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION }, sessionId);
+    const objectId = evalResult?.result?.objectId;
+    if (!objectId) return this.parsePauseVideoResult(evalResult);
+    let counts = { pausedCount: 1, pausedAudibleCount: 1, audioPlaying: 0 };
+    const props = await connection.send('Runtime.getProperties', { objectId, ownProperties: true }, sessionId).catch(() => null);
+    if (Array.isArray(props?.result)) {
+      const byName = new Map(props.result.map(entry => [entry.name, entry.value?.value]));
+      if (byName.has('pausedCount')) {
+        const pausedCount = Number(byName.get('pausedCount') ?? 0);
+        const pausedAudibleCount = byName.has('pausedAudible') ? Number(byName.get('pausedAudible') ?? 0) : pausedCount;
+        counts = { pausedCount, pausedAudibleCount, audioPlaying: Number(byName.get('audioPlaying') ?? 0) };
+      }
+    }
+    if (counts.pausedCount > 0) {
+      this.pausedMedia.set(targetId, [...this.pausedMedia.get(targetId) ?? [], { connection, sessionId, objectId }]);
+    } else {
+      await connection.send('Runtime.releaseObject', { objectId }, sessionId).catch(() => {});
+    }
+    return counts;
+  }
+  // The page a display shows: its own Tab, or on the whole desktop the Tab in front.
+  shownTarget(stream) { return stream.source_kind === 'desktop' ? this.activeTarget : this.tabs.get(stream.tab_id)?.target_id; }
+  // A viewer watches the target again: it wakes, and the media paused because nobody watched goes on where it was.
+  async wakeForViewer(targetId) {
+    await this.wakeTarget(targetId);
+    const paused = this.pausedMedia.get(targetId);
+    if (!paused) return;
+    this.pausedMedia.delete(targetId);
+    for (const { connection, sessionId, objectId } of paused) {
+      // A page that navigated since has no such objects any more.
+      await connection.send('Runtime.callFunctionOn', { objectId, functionDeclaration: RESUME_MEDIA_FUNCTION, userGesture: true }, sessionId).catch(() => {});
+      await connection.send('Runtime.releaseObject', { objectId }, sessionId).catch(() => {});
+    }
+  }
   async pauseUnwatchedMedia() {
     if (this.running || !this.browser) return;
     const now = Date.now();
@@ -2080,6 +2124,7 @@ export class KernelBrowserHost {
     for (const targetId of this.mediaPausedTargets) if (!liveTargets.has(targetId)) this.mediaPausedTargets.delete(targetId);
     for (const targetId of this.audioPlayingTargets) if (!liveTargets.has(targetId)) this.audioPlayingTargets.delete(targetId);
     for (const targetId of this.frozenTargets.keys()) if (!liveTargets.has(targetId)) this.frozenTargets.delete(targetId);
+    for (const targetId of this.pausedMedia.keys()) if (!liveTargets.has(targetId)) this.pausedMedia.delete(targetId);
     for (const tab of this.tabs.values()) {
       if (this.running || !this.browser) return;
       if (this.isTabActiveOrProtected(tab, now)) {
@@ -2097,8 +2142,7 @@ export class KernelBrowserHost {
       try {
         const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
         if (this.running || this.isTabActiveOrProtected(tab)) continue;
-        const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId);
-        const { pausedCount, pausedAudibleCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
+        const { pausedCount, pausedAudibleCount, audioPlaying } = await this.pauseMedia(tab.target_id, connection, sessionId);
         // Keep a tab that already had confirmed background audio unfrozen even when a later <video> (e.g. ad) is paused;
         // once Chrome reports audible=false or muted=true, protection drops and idle freeze proceeds normally.
         const keepsAudio = !tab.muted && (audioPlaying > 0 || (Boolean(tab.audible) && (pausedAudibleCount === 0 || this.audioPlayingTargets.has(tab.target_id))));
@@ -2144,8 +2188,7 @@ export class KernelBrowserHost {
       try {
         const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
         if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.isTabPlayingBackgroundAudio(tab) || this.frozenTargets.has(tab.target_id)) continue;
-        const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId).catch(() => null);
-        const { pausedCount, pausedAudibleCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
+        const { pausedAudibleCount, audioPlaying } = await this.pauseMedia(tab.target_id, connection, sessionId).catch(() => ({ pausedCount: 0, pausedAudibleCount: 0, audioPlaying: 0 }));
         if (!tab.muted && (audioPlaying > 0 || (pausedAudibleCount === 0 && Boolean(tab.audible)))) {
           this.audioPlayingTargets.add(tab.target_id);
           continue;
@@ -2360,7 +2403,7 @@ export class KernelBrowserHost {
       const binding=stream=>this.displayResumeBinding(stream,signal);
       if (command.op === 'display_resume') {
         const stream = this.displays.get(command.subscription_id);
-        if (stream?.tab_id) await this.wakeTarget(this.tabs.get(stream.tab_id)?.target_id);
+        if (stream) await this.wakeForViewer(this.shownTarget(stream));
         return this.displaySessions.resume(command.subscription_id,scope,command.generation,binding);
       }
       const stream = this.displays.get(command.subscription_id);
@@ -2386,7 +2429,7 @@ export class KernelBrowserHost {
       else stream.park(command.parked,command.watch===true);
       this.cpuGovernor?.setParked(stream.subscription_id, Boolean(stream.parked));
       if (command.parked) this.noteTabUnwatched(stream.tab_id);
-      else if (stream.tab_id) await this.wakeTarget(this.tabs.get(stream.tab_id)?.target_id);
+      else await this.wakeForViewer(this.shownTarget(stream));
       stream.lastCreditAt=Date.now();stream.expires=Date.now()+60_000;this.armDisplayExpiry(stream);
       return {generation:this.generation,parked:Boolean(stream.parked)};
     }
@@ -2402,7 +2445,7 @@ export class KernelBrowserHost {
       return {generation:this.generation,focused:stream.viewFocused};
     }
     if (command.op === 'display_subscribe' && typeof command.tab_id === 'string') {
-      await this.wakeTarget(this.tabs.get(command.tab_id)?.target_id);
+      await this.wakeForViewer(this.tabs.get(command.tab_id)?.target_id);
     }
     // A Tab display is a crop of the browser's own display. A browser without one would answer with a CDP display at the
     // viewer's layout size, which no viewer accepts as a Tab display: it says once that it never can.
@@ -2428,7 +2471,7 @@ export class KernelBrowserHost {
       return command.op==='display_input_target'?regionInputTarget(this,command,scope,signal):regionInput(this,command,scope,signal);
     }
     if(command.op==='mirror_subscribe') {
-      if (typeof command.tab_id === 'string') await this.wakeTarget(this.tabs.get(command.tab_id)?.target_id);
+      if (typeof command.tab_id === 'string') await this.wakeForViewer(this.tabs.get(command.tab_id)?.target_id);
       return this.mirror.subscribe(command,scope);
     }
     if(command.op==='mirror_next') return this.mirror.next(command,scope,{signal});
@@ -3102,7 +3145,9 @@ export class KernelBrowserHost {
         const nativeParams={...request.params,observed_by:observer};
         if (request.params.op === 'display_subscribe') {
           if(!featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY'))throw new Error('MP-08: display disabled');
-          return {id:request.id,ok:true,result:await this.desktopDisplay.subscribe(this.admittedOffer(nativeParams),request.params.observed_by??'terminal')};
+          const result=await this.desktopDisplay.subscribe(this.admittedOffer(nativeParams),request.params.observed_by??'terminal');
+          await this.wakeForViewer(this.activeTarget);
+          return {id:request.id,ok:true,result};
         }
         if (['installed_applications','launch_application'].includes(request.params.op)) {
           const binding=this.chromium.desktop?.binding();
