@@ -304,7 +304,7 @@ impl DspCallBridge {
             (&names.earpiece, &names.speaker)
         };
         let wanted = MixerValues::from([(off.clone(), OFF.into()), (on.clone(), ON.into())]);
-        let routed = self.speaker_profile.call_sink(speaker).and_then(|sink| {
+        let routed = self.speaker_profile.call_sink().and_then(|sink| {
             self.route_call_sound(Some(&sink), &wanted)?;
             self.players
                 .streams_into_sink(&person.handle, sink, self.speaker_profile.pactl())
@@ -360,7 +360,7 @@ impl DspCallBridge {
         if matches!(self.call_sound_goes_to(&person.saved), Ok(true)) {
             return;
         }
-        let sink = self.speaker_profile.call_sink(current.route.speaker).ok();
+        let sink = self.speaker_profile.call_sink().ok();
         if let Err(error) = self.route_call_sound(sink.as_deref(), &person.saved) {
             crate::logging::warn_with_fields(
                 "calls.audio",
