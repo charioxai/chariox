@@ -9,15 +9,17 @@ import type {
   RoomSession,
   PromptAgentConfiguration,
   PromptAttachment,
+  ProviderAccountProfile,
   WorkflowDesignNodePatch,
 } from "@chariox/terminal-domain"
-import { turnOnlyStop } from "@chariox/terminal-domain"
+import { launchOf, providerAccountProfilesForProvider, providerFamilyName, turnOnlyStop } from "@chariox/terminal-domain"
 import { promptFailureText } from "@chariox/terminal-domain/dist/prompt/prompt-failure-text.js"
 import type { RuntimeAgentSummary, RuntimeWorkflowNodeSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { RoomTranscript } from "../room-transcript.js"
 import { useStore } from "../use-store.js"
+import { useProviderRegistry } from "../use-provider-registry.js"
 import { useStopTurn } from "../use-stop-turn.js"
 import { useWorkflowCommands, type WorkflowInspectorTab } from "./workflow-commands.js"
 import type { WorkflowSession } from "./workflow-session.js"
@@ -59,7 +61,25 @@ export const NodeSettings = memo(function NodeSettings({ node, workflow, agent, 
   }, [navigator, kernelId, roomId, node.agent_id, agent?.model, agent?.variant, agent?.mode, agent?.permission])
   const state = useStore(room.state)
   const roomAgent = state.agents.find(candidate => candidate.id === node.agent_id)
-  const parameters = [["Provider", configuration?.provider ?? agent?.provider], ["Model", configuration?.model ?? agent?.model], ["Variant", configuration?.effort ?? agent?.variant], ["Permissions", configuration?.permission ?? agent?.permission], ["Mode", configuration?.mode ?? agent?.mode], ["Machine", navigator.kernels.get().byId[kernelId]?.name ?? kernelId]].map(([label, value]) => [label!, value || "—"])
+  useProviderRegistry()
+  const accountKernelId = (configuration?.workerKernelId || kernelId) as KernelId
+  const accounts = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => launchOf(navigator.launch.get(), accountKernelId).catalog?.accounts ?? null,
+  )
+  useEffect(() => {
+    if (node.agent_id && !accounts) navigator.warmLaunch?.(accountKernelId)
+  }, [navigator, node.agent_id, accountKernelId, accounts])
+  const account = nodeAccountDisplay(configuration?.provider ?? agent?.provider, configuration?.accountProfile, accounts)
+  const parameters: readonly (readonly [string, string])[] = [
+    ["Provider", (configuration?.provider ?? agent?.provider) || "—"],
+    ...(account ? [["Account", account] as const] : []),
+    ["Model", (configuration?.model ?? agent?.model) || "—"],
+    ["Variant", (configuration?.effort ?? agent?.variant) || "—"],
+    ["Permissions", (configuration?.permission ?? agent?.permission) || "—"],
+    ["Mode", (configuration?.mode ?? agent?.mode) || "—"],
+    ["Machine", (navigator.kernels.get().byId[kernelId]?.name ?? kernelId) || "—"],
+  ]
   const act = async (action: () => Promise<unknown>, message: string) => {
     if (busy) return
     setBusy(true); setNotice(null)
@@ -115,7 +135,7 @@ export const NodeSettings = memo(function NodeSettings({ node, workflow, agent, 
       </> : <section className="workflow-node-traces" aria-label="Selected model trace">
         <header><span>{agent?.alias || node.public_label || node.id}</span><span className="workflow-node-trace-status">{roomAgent?.status ?? "idle"}</span></header>
         <div className="workflow-node-transcript">{node.agent_id && state.transcripts[node.agent_id] ? <RoomTranscript agentId={node.agent_id} transcript={state.transcripts[node.agent_id]!} session={room} /> : null}</div>
-        <div className="workflow-node-trace-config" aria-label="Read-only trace configuration">{parameters.filter(([key]) => key !== "Machine").map(([key, value]) => <span key={key} title={`${key}: ${value} · Read-only`}>{value}</span>)}</div>
+        <div className="workflow-node-trace-config" aria-label="Read-only trace configuration">{parameters.filter(([key]) => key !== "Machine" && key !== "Account").map(([key, value]) => <span key={key} title={`${key}: ${value} · Read-only`}>{value}</span>)}</div>
         <label className="workflow-inspector-text"><span>Steer this node agent</span><textarea className="ui-textarea" data-node-field="steeringDraft" rows={3} placeholder="Steer this node agent" value={steering} onChange={event => setSteering(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && (steering.trim() || attachments.length)) { event.preventDefault(); event.currentTarget.closest(".workflow-node-traces")?.querySelector<HTMLButtonElement>("button[data-node-steer]")?.click() } }} /></label>
         {attachments.length ? <div className="workflow-node-attachments">{attachments.map(file => <span key={file.url}><Icon name="paperclip" />{file.filename}</span>)}<ActionControl action="workflow.node_steer"><button type="button" className="button-secondary button-compact" disabled={busy} onClick={() => setAttachments([])}>Clear attachments</button></ActionControl></div> : null}
         <input ref={fileInput} className="workflow-node-file-input" type="file" data-node-attachments multiple tabIndex={-1} aria-hidden="true" disabled={busy} onChange={event => { const files = Array.from(event.target.files ?? []); event.currentTarget.value = ""; void act(async () => setAttachments(await readPromptFiles(files)), "Files attached") }} />
@@ -132,3 +152,23 @@ const NoticeLine = memo(function NoticeLine({ line, stop }: { readonly line: str
 })
 
 const Parameter = memo(function Parameter({ label, value }: { readonly label: string; readonly value: string }) { return <><dt>{label}</dt><dd data-tooltip={value} data-tooltip-overflow="">{value}</dd></> })
+
+/** Plain provider + account label from the Accounts catalog, hiding missing, unconfigured, or raw internal ids. */
+function nodeAccountDisplay(
+  provider: string | null | undefined,
+  accountProfile: string | null | undefined,
+  accounts: readonly ProviderAccountProfile[] | null | undefined,
+): string | null {
+  const selectedProvider = provider?.trim() ?? ""
+  const profileId = accountProfile?.trim() ?? ""
+  if (!selectedProvider || !profileId || !accounts?.length) return null
+  const profiles = providerAccountProfilesForProvider(selectedProvider, accounts)
+  const matched = profiles.find(profile => profile.profile_id === profileId)
+    ?? (profileId === "default" ? profiles.find(profile => profile.is_default) : undefined)
+  if (!matched || matched.auth_state === "not_configured") return null
+  const accountName = matched.label.trim()
+  if (!accountName || /^copy-/i.test(accountName)) return null
+  const providerName = providerFamilyName(selectedProvider).trim()
+  if (!providerName || accountName.localeCompare(providerName, "en", { sensitivity: "base" }) === 0) return accountName
+  return `${providerName} · ${accountName}`
+}
