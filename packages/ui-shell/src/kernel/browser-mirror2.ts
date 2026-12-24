@@ -249,6 +249,9 @@ async function digest(bytes: Uint8Array): Promise<string> {
 
 export type Mirror2Timing = { stage: string; duration_ms: number; ended_ms: number }
 
+const ANCHOR_SPACE = ['margin-top', 'margin-right', 'margin-bottom', 'margin-left', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left']
+const ANCHOR_PLACE = [...ANCHOR_SPACE, 'top', 'right', 'bottom', 'left', 'width', 'height', 'min-width', 'min-height', 'max-width', 'max-height', 'transform', 'translate', 'rotate', 'scale']
+
 export class BrowserMirror2Renderer {
   private navigation: Mirror2Navigation
   get frame(): HTMLIFrameElement { return this.navigation.frame }
@@ -1982,6 +1985,37 @@ export class BrowserMirror2Renderer {
     anchors.sort((a, b) => (a.top >= 0 ? 0 : 1) - (b.top >= 0 ? 0 : 1) || (a.top >= 0 ? a.top - b.top : b.top - a.top))
     return anchors
   }
+  // Chrome follows a height change above the text only while nothing between the text and the page got another place or size of
+  // its own, and no box above it left or entered the flow (a header that becomes fixed): CSS Scroll Anchoring, suppression triggers.
+  // Reads the state before the packet; the result tells for an anchor whether the packet changed it.
+  private anchorSuppression(anchors: ReadonlyArray<{ el: Element }>, ops: readonly Mirror2Op[] | undefined): (anchor: Element) => boolean {
+    if (!anchors.length || !ops?.some(op => op.op === 'attr' || op.op === 'css' || op.op === 'adopted')) return () => false
+    const styleOf = (el: Element) => el.ownerDocument.defaultView!.getComputedStyle(el)
+    // The computed value, not the used one: a box of automatic height grows with its content and has not changed itself.
+    const place = (el: Element): string => {
+      const map = el.computedStyleMap?.()
+      if (map) return ANCHOR_PLACE.map(name => String(map.get(name) ?? '')).join('|')
+      const style = styleOf(el)
+      return ANCHOR_SPACE.map(name => style.getPropertyValue(name)).join('|')
+    }
+    const outOfFlow = (el: Element): boolean => { const { position } = styleOf(el); return position === 'absolute' || position === 'fixed' }
+    const path = (el: Element): Element[] => { const out: Element[] = []; for (let cur: Element | null = el; cur && out.length < 64; cur = cur.parentElement) out.push(cur); return out }
+    const places = new Map<Element, string>(), flow = new Map<Element, boolean>()
+    for (const { el } of anchors) for (const cur of path(el)) if (!places.has(cur)) places.set(cur, place(cur))
+    // The boxes before the text, the page's own first: a header stands there, seldom deep.
+    let level: Element[] = []
+    for (const cur of path(anchors[0]!.el).reverse()) for (let before = cur.parentElement?.firstElementChild; before && before !== cur && level.length < 100; before = before.nextElementSibling) level.push(before)
+    for (let depth = 0; depth < 4 && level.length && flow.size < 200; depth++) {
+      const next: Element[] = []
+      for (const el of level) {
+        if (flow.size >= 200) break
+        flow.set(el, outOfFlow(el))
+        for (let child = el.firstElementChild; child && next.length < 200; child = child.nextElementSibling) next.push(child)
+      }
+      level = next
+    }
+    return anchor => path(anchor).some(cur => places.has(cur) && places.get(cur) !== place(cur)) || [...flow].some(([el, was]) => el.isConnected && outOfFlow(el) !== was)
+  }
   private clearDeferredScrollFlush(): void {
     if (this.deferredFlushTimer !== undefined) { clearTimeout(this.deferredFlushTimer); this.deferredFlushTimer = undefined }
   }
@@ -3626,6 +3660,7 @@ export class BrowserMirror2Renderer {
       if (packet.reset) this.rootScrollExpected = 0 // a rebuilt page starts at the kernel's position; a scroll still under way is sent again below
       const outdatedScroll = includedScroll !== undefined && includedScroll < this.rootScrollExpected
       const scrollAnchors = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest) ? this.pickScrollAnchors(this.doc, packet.ops) : []
+      const anchorSuppressed = this.anchorSuppression(scrollAnchors, packet.ops)
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       if (!packet.reset && complete.length > 0) {
@@ -3685,7 +3720,7 @@ export class BrowserMirror2Renderer {
           if (!scrollAnchors.length) return false
           const chosen = scrollAnchors.find(a => a.el.isConnected && a.el.getBoundingClientRect().height > 0)
           const dy = chosen ? chosen.el.getBoundingClientRect().top - chosen.top : 0
-          if (Math.abs(dy) < 1) return false
+          if (Math.abs(dy) < 1 || anchorSuppressed(chosen!.el)) return false
           const beforeY = view.scrollY
           scrollInstantly(view, view.scrollX, Math.max(0, beforeY + dy))
           const actualDy = view.scrollY - beforeY
