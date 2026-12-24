@@ -3090,26 +3090,27 @@ test('MP-10 M2: a document that grows after an early small snapshot switches to 
     assert(texts(grown).has('Early paint'));assert((await next()).ops.some(op=>op.op==='children'));
   }));
 
+// The input names an element: a scroll of the page itself names none and passes these fences (row 1835).
 test('MP-10/MP-11 M2: snapshot preparation fences old inputs before replacing the observer tree',()=>mirrored(
-  '<div style="height:3000px">scrollable</div>',async({next,input,host})=>{
-    const first=await next(),mirror=host.mirror.v2,original=mirror.evaluate.bind(mirror);let enter,release;
+  '<div id="pane" style="height:200px;overflow:auto"><div style="height:3000px">scrollable</div></div>',async({next,input,host})=>{
+    const first=await next(),pane=elements(first).find(([,,attrs])=>attrs.id==='pane')[0],mirror=host.mirror.v2,original=mirror.evaluate.bind(mirror);let enter,release;
     const entered=new Promise(r=>enter=r),gate=new Promise(r=>release=r);let held=true;
     mirror.evaluate=async(w,expression,...args)=>{if(held&&expression.endsWith('.snapshot()')){held=false;enter();await gate}return original(w,expression,...args)};
     const reset=next(0,true);
-    try{await entered;await assert.rejects(input(first.sequence,{kind:'scroll_to',node_id:null,x:0,y:10}),/stale mirror input epoch/);}
+    try{await entered;await assert.rejects(input(first.sequence,{kind:'scroll_to',node_id:pane,x:0,y:10}),/stale mirror input epoch/);}
     finally{release();await reset;mirror.evaluate=original}
   }));
 
 test('MP-10/MP-11 M2: a cancelled snapshot stays fenced and the next credit rebuilds its full base',()=>mirrored(
-  '<div style="height:3000px">scrollable</div>',async({next,input,host,subscription_id,generation})=>{
-    const first=await next(),mirror=host.mirror.v2,original=mirror.evaluate.bind(mirror),controller=new AbortController();let enter,release;
+  '<div id="pane" style="height:200px;overflow:auto"><div style="height:3000px">scrollable</div></div>',async({next,input,host,subscription_id,generation})=>{
+    const first=await next(),pane=elements(first).find(([,,attrs])=>attrs.id==='pane')[0],mirror=host.mirror.v2,original=mirror.evaluate.bind(mirror),controller=new AbortController();let enter,release;
     const entered=new Promise(r=>enter=r),gate=new Promise(r=>release=r);let held=true;
     mirror.evaluate=async(w,expression,...args)=>{if(held&&expression.endsWith('.snapshot()')){held=false;enter();await gate}return original(w,expression,...args)};
     const reset=host.request({op:'mirror_next',subscription_id,generation,after_sequence:0,drift_nodes:[],wait_ms:0},{signal:controller.signal});
     try{await entered;controller.abort();release();await assert.rejects(reset,/cancel/i);mirror.evaluate=original;
-      await assert.rejects(input(first.sequence,{kind:'scroll_to',node_id:null,x:0,y:10}),/stale mirror input epoch/);
+      await assert.rejects(input(first.sequence,{kind:'scroll_to',node_id:pane,x:0,y:10}),/stale mirror input epoch/);
       const recovered=await next();assert.equal(recovered.reset,true,'a private cancelled snapshot never becomes a delta base');assert(!recovered.fallback);
-      await input(recovered.sequence,{kind:'scroll_to',node_id:null,x:0,y:10});
+      await input(recovered.sequence,{kind:'scroll_to',node_id:elements(recovered).find(([,,attrs])=>attrs.id==='pane')[0],x:0,y:10});
     }finally{release();await reset.catch(()=>{});mirror.evaluate=original}
   }));
 
