@@ -62,8 +62,8 @@ fn read_step(log: &str) -> (SliceStartStep, Option<String>) {
             continue;
         };
         building = true;
-        if is_work(work) {
-            return (SliceStartStep::BuildingImage, Some(activity(work)));
+        if let Some(work) = work_of(work) {
+            return (SliceStartStep::BuildingImage, Some(activity(&work)));
         }
     }
     if building {
@@ -88,20 +88,28 @@ fn builder_line(line: &str) -> Option<&str> {
     })
 }
 
-/// Finished steps and download counters say nothing about what runs now.
-fn is_work(text: &str) -> bool {
-    !text.is_empty()
-        && ![
-            "DONE",
-            "CACHED",
-            "...",
-            "sha256:",
-            "extracting ",
-            "transferring ",
-            "resolve ",
-        ]
-        .iter()
-        .any(|noise| text.starts_with(noise))
+/// What a builder line says to a person: the piece it works on, or which step has begun. Commands
+/// and the words of programs that run inside the build say nothing, or sound like a fault.
+fn work_of(text: &str) -> Option<String> {
+    if [
+        "Compiling ",
+        "Downloading ",
+        "Downloaded ",
+        "Collecting ",
+        "Installing ",
+        "Unpacking ",
+        "Setting up ",
+    ]
+    .iter()
+    .any(|work| text.starts_with(work))
+    {
+        return Some(text.to_owned());
+    }
+    // `[rust-builder 5/32] RUN …`, or `[5/32] RUN …` for a build of one stage
+    let heading = text.strip_prefix('[')?.split_once(']')?.0;
+    let (step, steps) = heading.rsplit(' ').next()?.split_once('/')?;
+    let (step, steps) = (step.parse::<u32>().ok()?, steps.parse::<u32>().ok()?);
+    Some(format!("Step {step} of {steps}"))
 }
 
 #[cfg(test)]
@@ -140,6 +148,26 @@ mod tests {
             )
         );
         assert_eq!(read_step(""), (SliceStartStep::Starting, None));
+    }
+
+    #[test]
+    fn a_build_never_shows_commands_or_the_words_of_programs_inside_it() {
+        let step = "#66 [stage-6 11/97] RUN --mount=type=bind python -m unittest\n";
+        assert_eq!(read_step(step), building(Some("Step 11 of 97")));
+        assert_eq!(
+            read_step(&format!(
+                "{step}#66 8.794 Selkies exited; restarted\n#66 8.8 ResourceWarning: Enable\n"
+            )),
+            building(Some("Step 11 of 97"))
+        );
+        assert_eq!(
+            read_step("#1 [internal] load build definition\n"),
+            building(None)
+        );
+        assert_eq!(
+            read_step("#5 [2/9] COPY . .\n"),
+            building(Some("Step 2 of 9"))
+        );
     }
 
     #[test]
