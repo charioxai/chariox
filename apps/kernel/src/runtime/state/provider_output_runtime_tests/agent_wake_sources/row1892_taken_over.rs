@@ -29,10 +29,18 @@ fn start_command(f: &Fixture, task: &AgentTaskExecution, id: &str, label: &str) 
 /// The turn of `task` ends waiting on `registration`.
 fn end_turn_waiting(f: &Fixture, task: &AgentTaskExecution, registration: &str) {
     f.wait_on(task, registration);
-    f.runtime
-        .owned
-        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
-        .unwrap();
+    let owned = &f.runtime.owned;
+    let session = owned.session_store.get_session(&f.room).unwrap();
+    // `begin` records a turn's task only: such a turn has no prompt to complete.
+    if owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, &f.agent)
+        .is_some_and(|prompt| prompt.id() == task.prompt_id)
+    {
+        owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
+    }
 }
 
 /// The command ends, and the turn that this starts reads and handles it.
