@@ -2985,7 +2985,7 @@ test("Row 2241: live agent call surfaces stay quiet without CallAudit.voice_fall
     availability: { listed: true },
   } as unknown as OutlineKernel
 
-  const fallbackReason = "Live voice was unavailable: Your OpenAI account has no API credit. The phone's voice was used."
+  const fallbackReason = "This call used Standard. Your OpenAI account has no API credit."
   const fallbackCall: CallSnapshot = {
     call_id: "call-voice-fallback",
     direction: "inbound",
@@ -3077,7 +3077,7 @@ test("Row 2241: taking over a voice-fallback agent call keeps the person-call sc
     availability: { listed: true },
   } as unknown as OutlineKernel
 
-  const fallbackReason = "Live voice was unavailable: Your OpenAI account has no API credit. The phone's voice was used."
+  const fallbackReason = "This call used Standard. Your OpenAI account has no API credit."
   const agentCall: CallSnapshot = {
     call_id: "call-takeover-fallback",
     direction: "inbound",
