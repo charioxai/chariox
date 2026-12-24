@@ -14,6 +14,8 @@ use std::time::Duration;
 #[derive(Default)]
 struct Cloud {
     open: Vec<(&'static str, &'static str)>,
+    /// When all of them happened; a notice says the same each time it is read.
+    at: String,
     asked: Vec<String>,
     refuses: bool,
     /// The phone may sign in other devices.
@@ -53,7 +55,7 @@ impl Cloud {
                 serde_json::json!({ "phoneSignInNotices": self.mark() }),
             ),
             "GET /v1/phone-sign-ins/notices" => {
-                let at = chrono::Utc::now().to_rfc3339();
+                let at = &self.at;
                 let notices = self.open.iter().map(|(kind, id)| match *kind {
                     "signed_in" => serde_json::json!({
                         "kind": kind, "id": id, "device": "Firefox on Windows", "place": null,
@@ -179,6 +181,7 @@ impl Machine {
     fn linked(open: &[(&'static str, &'static str)]) -> Self {
         let cloud = Arc::new(StdMutex::new(Cloud {
             open: open.to_vec(),
+            at: chrono::Utc::now().to_rfc3339(),
             ..Default::default()
         }));
         let mut config = DaemonConfig::for_tests();
@@ -484,9 +487,10 @@ async fn a_card_that_was_seen_does_not_come_back_as_new() {
         .change(&card, InboxCardChange::Seen {})
         .await
         .unwrap();
-    let store = machine.router.runtime_state.durable_state_store();
+    let state = &machine.router.runtime_state;
+    let store = state.durable_state_store();
     let two_days_on = crate::session::unix_epoch_ms() + 2 * 24 * 60 * 60 * 1000;
-    let owner = machine.router.runtime_state.kernel_owner_user_id();
+    let owner = state.provider_account_authority_owner_user_id(&state.kernel_owner_user_id());
     let kept = store.person_inbox_all_notices(&owner, two_days_on).unwrap();
     let kept: Vec<_> = kept
         .iter()
