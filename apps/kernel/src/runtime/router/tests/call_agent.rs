@@ -3909,7 +3909,8 @@ fn row_1371_owner_self_outgoing_call_greets_owner_by_name_and_injects_context() 
         "{owner_prompt}"
     );
     assert!(
-        owner_prompt.contains("Dr. Weber (Dental Clinic): +49 30 5550199"),
+        !owner_prompt.contains("5550199")
+            && owner_prompt.contains("give chariox.call.place that name"),
         "{owner_prompt}"
     );
     assert!(
@@ -3947,6 +3948,116 @@ fn row_1371_owner_self_outgoing_call_greets_owner_by_name_and_injects_context() 
         ),
         "{notices:?}"
     );
+}
+
+fn saved(name: &str, number: &str) -> crate::local::ContactSummary {
+    crate::local::ContactSummary {
+        id: format!("{name} {number}"),
+        name: name.into(),
+        phones: vec![crate::local::ContactPhone {
+            number: number.into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        emails: Vec::new(),
+        organization: None,
+        favorite: false,
+        is_me: false,
+        photo_data_url: None,
+    }
+}
+
+/// The person saves somebody and says "call X": the contacts of this moment count, not a list from an earlier call.
+#[test]
+fn the_agent_calls_a_saved_person_by_name_with_the_contacts_of_that_moment() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-by-name");
+    let phone = rig.harness.runtime_state().device_services().clone();
+    let place = |name: &str| {
+        rig.finish(rig.tool(
+            "chariox.call.place",
+            serde_json::json!({"number": name, "goal": "Say hello."}),
+        ))
+    };
+    let end = || {
+        let call = rig.open_calls().remove(0);
+        rig.call(CallCommand::Hangup {
+            call_id: call.call_id,
+        });
+        rig.until("the call is over", || rig.open_calls().is_empty());
+    };
+
+    // Nobody of that name: it says so in a plain sentence and dials nothing.
+    phone.set_test_contacts(row_1371_sample_contacts());
+    let nobody = place("Test Line").unwrap_err();
+    assert!(
+        nobody.contains("No saved contact with a phone number is called \"Test Line\"")
+            && nobody.contains("Nothing was dialled"),
+        "{nobody}"
+    );
+    assert!(rig.open_calls().is_empty());
+
+    // Saved after that: found at once.
+    let mut book = row_1371_sample_contacts();
+    book.push(saved("Test Line", "+12025550104"));
+    phone.set_test_contacts(book);
+    let dialled = place("test line").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+12025550104");
+    assert_eq!(dialled["call"]["contact_name"], "Test Line");
+    end();
+
+    // A changed number counts at once.
+    phone.set_test_contacts(vec![saved("Test Line", "+12025550199")]);
+    assert_eq!(
+        place("Test Line").unwrap()["call"]["number"],
+        "+12025550199"
+    );
+    end();
+
+    // Two with the same first name: it asks which one, and what it was told picks exactly one.
+    phone.set_test_contacts(vec![
+        saved("Ana Silva", "+358403334444"),
+        saved("Ana Costa", "+351915550102"),
+    ]);
+    let which = place("Ana").unwrap_err();
+    assert!(
+        which.contains("Ana Silva (mobile, ending 4444), Ana Costa (mobile, ending 0102)")
+            && which.contains("Ask the person which one"),
+        "{which}"
+    );
+    assert!(
+        !which.contains("333 4444") && !which.contains("3334444") && rig.open_calls().is_empty(),
+        "{which}"
+    );
+    assert_eq!(
+        place("Ana Costa (mobile, ending 0102)").unwrap()["call"]["number"],
+        "+351915550102"
+    );
+    end();
+}
+
+/// Another agent that passes the person's wish on gives the name too.
+#[test]
+fn a_call_request_of_another_agent_takes_the_name_too() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-request-by-name");
+    let (_, other) = rig.second_agent("helper");
+    rig.harness
+        .runtime_state()
+        .device_services()
+        .set_test_contacts(vec![saved("Test Line", "+12025550104")]);
+    let ask = |name: &str| {
+        rig.tool_as(
+            &other,
+            "chariox.call.request",
+            serde_json::json!({"number": name, "goal": "Say hello."}),
+        )
+    };
+    let nobody = ask("Somebody Else").unwrap_err();
+    assert!(nobody.contains("Nothing was dialled"), "{nobody}");
+    assert!(rig.open_calls().is_empty());
+    ask("Test Line").unwrap();
+    assert_eq!(rig.open_calls()[0].number.as_deref(), Some("+12025550104"));
 }
 
 #[test]

@@ -1148,7 +1148,7 @@ impl KernelRuntimeState {
     }
 
     /// The person's contacts, or `None` when the address book did not answer.
-    async fn read_call_contacts(&self) -> Option<Vec<crate::local::ContactSummary>> {
+    pub(super) async fn read_call_contacts(&self) -> Option<Vec<crate::local::ContactSummary>> {
         let request = self.device_request(crate::local::DeviceCommand::Contacts(
             crate::local::ContactsCommand::List {
                 query: None,
@@ -1557,7 +1557,8 @@ impl KernelRuntimeState {
         requester: Option<crate::local::CallRequester>,
         actor: CallActor,
     ) -> Result<CallResult, DaemonError> {
-        let dial = crate::calls::emergency::normalize_dial_number(number)
+        let number = self.number_to_dial(number).await?;
+        let dial = crate::calls::emergency::normalize_dial_number(&number)
             .map_err(|error| call_error("call_invalid_number", &format!("{error}.")))?;
         if crate::calls::emergency::is_emergency_number(&dial, &[]) {
             return Ok(CallResult::EmergencyNumber { number: dial });
