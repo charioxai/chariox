@@ -33,6 +33,8 @@ test("stdio cancellation interrupts a waiting action without losing the browser"
         case "Target.detachFromTarget":
         case "Page.enable":
         case "Page.setLifecycleEventsEnabled":
+        case "Runtime.addBinding":
+        case "Page.addScriptToEvaluateOnNewDocument":
         case "Runtime.enable":
         case "Network.enable":
         case "Inspector.enable":
