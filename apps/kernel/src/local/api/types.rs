@@ -12,6 +12,7 @@ use crate::slice::{
 use crate::terminal::{RuntimeNoticeRecord, TerminalOutputKind, TerminalOutputRecord};
 use chariox_relay::protocol::RelayKernelPresence;
 
+mod account_join;
 mod account_kernels;
 mod account_transfer;
 mod agent_deadline;
@@ -89,6 +90,7 @@ mod workflow;
 mod workflow_notification;
 mod workspace;
 
+pub use account_join::*;
 pub use account_kernels::*;
 pub use account_transfer::*;
 pub use agent_deadline::*;
@@ -926,4 +928,6 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;
+/// Local 1085 (row 1900, relay peer unchanged): `AccountJoin` (`look`, `approve`, `check`, `join`) -> `AccountJoin { view }`
+/// brings what several accounts of one person made on this kernel together, after an approval by each of them.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1085;

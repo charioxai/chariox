@@ -872,6 +872,7 @@ pub(crate) use runtime_interaction_owned_state::{
     antigravity_native_permission_card, antigravity_native_question_card, InteractionSurface,
     LiveRoomInteraction,
 };
+mod account_join_state;
 mod browser_input_log;
 mod browser_region_card;
 mod disk_pressure;

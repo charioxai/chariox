@@ -408,8 +408,8 @@ impl AgentTrigger {
         }
     }
 
-    pub(crate) fn enroll_local_owner(&mut self, owner: &str) {
-        if self.created_by_user_id.as_deref() == Some(super::DEFAULT_LOCAL_USER_ID) {
+    pub(crate) fn change_owner(&mut self, old: &str, owner: &str) {
+        if self.created_by_user_id.as_deref() == Some(old) {
             self.created_by_user_id = Some(owner.into());
         }
     }

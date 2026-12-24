@@ -664,7 +664,7 @@ fn enrollment_reowns_every_gate_entry_state_and_module_in_place() {
 
     // Enrollment moves the workflow endpoint owner and the gate rows together.
     let mut workflow: WorkflowDefinition = decode(&f.db.query_row("SELECT payload_json FROM durable_workflow_hot_entities WHERE entity_kind='workflow'",[],|r|r.get::<_,String>(0)).unwrap()).unwrap();
-    workflow.enroll_local_owner("enrolled");
+    workflow.change_owner(crate::session::DEFAULT_LOCAL_USER_ID, "enrolled");
     f.db.execute(
         "UPDATE durable_workflow_hot_entities SET payload_json=?1 WHERE entity_kind='workflow'",
         [encode(&workflow).unwrap()],

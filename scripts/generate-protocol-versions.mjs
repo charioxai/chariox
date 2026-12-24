@@ -17,6 +17,7 @@ update("fixtures/protocol-versions.json", JSON.stringify({ local: localProtocolV
 const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/provider-account-identity-452.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/account-kernels-1015.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/account-join-1085.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/account-limits-1023.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/assistants-1041.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/inbox-cards-1049.json",

@@ -1,0 +1,111 @@
+{
+  "local": 1085,
+  "relayPeer": 469,
+  "requests": [
+    {
+      "AccountJoin": {
+        "action": "look"
+      }
+    },
+    {
+      "AccountJoin": {
+        "action": "approve",
+        "account": "person-earlier"
+      }
+    },
+    {
+      "AccountJoin": {
+        "action": "check"
+      }
+    },
+    {
+      "AccountJoin": {
+        "action": "join",
+        "accounts": [
+          "person-earlier"
+        ]
+      }
+    }
+  ],
+  "responses": [
+    {
+      "AccountJoin": {
+        "view": {
+          "current": {
+            "account": "person-now",
+            "rooms": 22,
+            "agents": 30,
+            "texts": 10,
+            "apps": 12,
+            "first_used_ms": 1700000000000,
+            "last_used_ms": 1700000900000,
+            "email": "now@example.test",
+            "approval": {
+              "state": "approved",
+              "until_ms": 1700001500000
+            }
+          },
+          "others": [
+            {
+              "account": "person-earlier",
+              "rooms": 5,
+              "agents": 7,
+              "texts": 17,
+              "apps": 2,
+              "approval": {
+                "state": "waiting",
+                "user_code": "SAFE-CODE",
+                "verification_url": "https://cloud.example.test/activate?user_code=SAFE-CODE",
+                "until_ms": 1700001500000
+              }
+            },
+            {
+              "account": "person-first",
+              "rooms": 1,
+              "agents": 1,
+              "texts": 0,
+              "apps": 0,
+              "approval": {
+                "state": "none"
+              }
+            },
+            {
+              "account": "person-second",
+              "rooms": 1,
+              "agents": 1,
+              "texts": 0,
+              "apps": 0,
+              "approval": {
+                "state": "refused",
+                "reason": "This was denied in the browser."
+              }
+            }
+          ],
+          "last": {
+            "state": "done",
+            "accounts": [
+              "person-older"
+            ],
+            "apps_put_aside": [
+              "installation-1"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "AccountJoin": {
+        "view": {
+          "others": [],
+          "last": {
+            "state": "failed",
+            "accounts": [
+              "person-older"
+            ],
+            "reason": "another account is signed in now"
+          }
+        }
+      }
+    }
+  ]
+}

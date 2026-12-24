@@ -3,92 +3,18 @@ use crate::app::DaemonApp;
 use crate::durable_state::owner_enrollment::{EnrolledRoom, OwnerEnrollment};
 use crate::error::DaemonError;
 use crate::session::DEFAULT_LOCAL_USER_ID;
+use std::collections::BTreeSet;
 
 impl DaemonApp {
     pub(crate) fn enroll_existing_local_state(&self) -> Result<(), DaemonError> {
-        let Some(profile) = self.config.cloud_relay.as_ref() else {
+        let Some(owner) = self.signed_in_person() else {
             return Ok(());
         };
-        let owner = profile.user_id.trim();
-        if owner.is_empty() || owner == DEFAULT_LOCAL_USER_ID {
-            return Ok(());
-        }
         // The account is persisted before this. Startup runs it again, so an interrupted
         // sign-in is finished there; work of other people is untouched.
-        let mut enrollment = OwnerEnrollment::new(DEFAULT_LOCAL_USER_ID, owner);
-        let mut sessions = self.sessions.write();
-        for mut project in sessions.durable_projects() {
-            if project.owner_user_id() == DEFAULT_LOCAL_USER_ID {
-                project.enroll_local_owner(owner);
-                enrollment.projects.push(project);
-            }
-        }
-        for mut session in sessions.list_all_sessions() {
-            if session.host_daemon_id() != self.config.daemon_id {
-                continue;
-            }
-            if session.owner_user_id() == DEFAULT_LOCAL_USER_ID {
-                let mut agents = self.agents.get_session_agents(session.id());
-                agents.retain(|agent| agent.owner_user_id() == DEFAULT_LOCAL_USER_ID);
-                for agent in &mut agents {
-                    agent.set_owner_user_id(owner);
-                }
-                session.enroll_local_owner(owner);
-                enrollment.rooms.push(EnrolledRoom {
-                    session: session.clone(),
-                    agents,
-                });
-            }
-            if session.owner_user_id() == owner {
-                enrollment.owned_rooms.insert(session.id().into());
-                enrollment.room_cards.extend(
-                    session
-                        .named_active_interactions()
-                        .iter()
-                        .map(|question| question.id().to_owned()),
-                );
-            }
-        }
-        let enrollment = self.durable_state.enroll_owner(enrollment)?;
-        // Memory follows only what is stored: after a refused write nothing has moved.
-        let mut first_error = None;
-        let mut updated = Vec::new();
-        sessions.restore_projects(enrollment.projects);
-        for EnrolledRoom { session, agents } in enrollment.rooms {
-            // An agent may have changed since it was read: only its owner is set.
-            for agent in agents {
-                let followed = self.agents.enroll_agent_owner(
-                    &self.durable_state,
-                    DEFAULT_LOCAL_USER_ID,
-                    &agent,
-                );
-                first_error = first_error.or(followed.err());
-            }
-            let runs = self
-                .providers
-                .write()
-                .enroll_local_run_owner(session.id(), owner);
-            match runs {
-                Ok(runs) => runs
-                    .into_iter()
-                    .for_each(|run| self.update_provider_run_projection(run)),
-                Err(error) => first_error = first_error.or(Some(error)),
-            }
-            self.attachments
-                .write()
-                .enroll_local_session_owner(session.id(), owner);
-            updated.push(sessions.restore_session(session));
-        }
-        drop(sessions);
-        for session in updated {
-            self.update_session_projection(session);
-        }
-        self.person_inbox_changes.record_change();
-        if let Err(error) = self.operational_history.enroll_public_history_owner(
-            DEFAULT_LOCAL_USER_ID,
-            owner,
-            &enrollment.owned_rooms,
-        ) {
+        let run_error = self.change_owners(&[DEFAULT_LOCAL_USER_ID.to_owned()], owner, None)?;
+        if let Err(error) = self.history_follows_owners(&[DEFAULT_LOCAL_USER_ID.to_owned()], owner)
+        {
             crate::logging::warn_with_fields(
                 "kernel",
                 "searchable history follows its owner at the next start",
@@ -98,7 +24,136 @@ impl DaemonApp {
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         self.app_control
             .enroll_owner(DEFAULT_LOCAL_USER_ID, owner)?;
-        first_error.map_or(Ok(()), Err)
+        run_error.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn signed_in_person(&self) -> Option<&str> {
+        let owner = self.config.cloud_relay.as_ref()?.user_id.trim();
+        (!owner.is_empty() && owner != DEFAULT_LOCAL_USER_ID).then_some(owner)
+    }
+
+    /// Hands everything in the durable state that belongs to `accounts` to `owner`, all of
+    /// it or none, and lets memory follow. `order` is the join order this carries out.
+    /// Answers the error of a run that could not follow, once everything else has.
+    pub(super) fn change_owners(
+        &self,
+        accounts: &[String],
+        owner: &str,
+        order: Option<i64>,
+    ) -> Result<Option<DaemonError>, DaemonError> {
+        let mut enrollments = Vec::with_capacity(accounts.len());
+        let mut owned_rooms = BTreeSet::new();
+        let mut room_cards = Vec::new();
+        let mut sessions = self.sessions.write();
+        for old in accounts {
+            let mut enrollment = OwnerEnrollment::new(old, owner);
+            for mut project in sessions.durable_projects() {
+                if project.owner_user_id() == old {
+                    project.change_owner(old, owner);
+                    enrollment.projects.push(project);
+                }
+            }
+            enrollments.push(enrollment);
+        }
+        for mut session in sessions.list_all_sessions() {
+            if session.host_daemon_id() != self.config.daemon_id {
+                continue;
+            }
+            let moving = accounts
+                .iter()
+                .position(|old| old == session.owner_user_id());
+            if let Some(index) = moving {
+                let old = &accounts[index];
+                let mut agents = self.agents.get_session_agents(session.id());
+                agents.retain(|agent| agent.owner_user_id() == old);
+                for agent in &mut agents {
+                    agent.set_owner_user_id(owner);
+                }
+                session.change_owner(old, owner);
+                enrollments[index].rooms.push(EnrolledRoom {
+                    session: session.clone(),
+                    agents,
+                });
+            }
+            if session.owner_user_id() == owner {
+                owned_rooms.insert(session.id().to_owned());
+                room_cards.extend(
+                    session
+                        .named_active_interactions()
+                        .iter()
+                        .map(|question| question.id().to_owned()),
+                );
+            }
+        }
+        for enrollment in &mut enrollments {
+            enrollment.owned_rooms.clone_from(&owned_rooms);
+            enrollment.room_cards.clone_from(&room_cards);
+        }
+        let enrollments = self.durable_state.enroll_owners(enrollments, order)?;
+        // Memory follows only what is stored: after a refused write nothing has moved.
+        let mut first_error = None;
+        let mut updated = Vec::new();
+        for enrollment in enrollments {
+            sessions.restore_projects(enrollment.projects);
+            for EnrolledRoom { session, agents } in enrollment.rooms {
+                // An agent may have changed since it was read: only its owner is set.
+                for agent in agents {
+                    let followed = self.agents.enroll_agent_owner(
+                        &self.durable_state,
+                        &enrollment.old,
+                        &agent,
+                    );
+                    first_error = first_error.or(followed.err());
+                }
+                // Only the first sign-in happens while something runs; accounts are joined
+                // at a start, before the first run and the first client.
+                if enrollment.old == DEFAULT_LOCAL_USER_ID {
+                    let runs = self
+                        .providers
+                        .write()
+                        .enroll_local_run_owner(session.id(), owner);
+                    match runs {
+                        Ok(runs) => runs
+                            .into_iter()
+                            .for_each(|run| self.update_provider_run_projection(run)),
+                        Err(error) => first_error = first_error.or(Some(error)),
+                    }
+                    self.attachments
+                        .write()
+                        .enroll_local_session_owner(session.id(), owner);
+                }
+                updated.push(sessions.restore_session(session));
+            }
+        }
+        drop(sessions);
+        for session in updated {
+            self.update_session_projection(session);
+        }
+        self.person_inbox_changes.record_change();
+        Ok(first_error)
+    }
+
+    /// The searchable history is a file of its own, so it follows after the durable state.
+    /// Running it again changes nothing.
+    pub(super) fn history_follows_owners(
+        &self,
+        accounts: &[String],
+        owner: &str,
+    ) -> Result<(), DaemonError> {
+        let owned_rooms = self
+            .sessions
+            .list_all_sessions()
+            .into_iter()
+            .filter(|room| {
+                room.host_daemon_id() == self.config.daemon_id && room.owner_user_id() == owner
+            })
+            .map(|room| room.id().to_owned())
+            .collect::<BTreeSet<_>>();
+        for old in accounts {
+            self.operational_history
+                .enroll_public_history_owner(old, owner, &owned_rooms)?;
+        }
+        Ok(())
     }
 }
 

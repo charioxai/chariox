@@ -405,6 +405,17 @@ pub(crate) fn fixture_inbox_installation(
     package
 }
 
+/// The same App as `fixture_inbox_installation`, installed by `owner` under its own id.
+#[cfg(test)]
+pub(crate) fn fixture_named_installation(
+    store: &DurableKernelStateStore,
+    owner: &str,
+    installation_id: &str,
+) {
+    tests::trust_publisher(store, owner);
+    tests::install_package(store, owner, installation_id, tests::inbox_package());
+}
+
 /// `fixture_inbox_installation` with its release staged, so the incoming event's declared
 /// options can be read.
 #[cfg(test)]

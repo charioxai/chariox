@@ -5,6 +5,9 @@ use crate::runtime::command::{KernelCommand, KernelCommandSource};
 
 const OWNER_ONLY: &str = "kernel_restart_owner_only";
 const WORDS: &str = "Only the owner of this kernel or its agents can restart it.";
+const JOIN_OWNER_ONLY: &str = "account_join_owner_only";
+const JOIN_WORDS: &str =
+    "Only the owner of this kernel or its agents can bring the accounts on it together.";
 
 impl KernelRuntimeState {
     /// `Ok` for every request that is not a kernel restart. A restart is allowed for the owner's own client, for an agent acting
@@ -14,9 +17,12 @@ impl KernelRuntimeState {
         command: &KernelCommand,
         request: &LocalDaemonRequest,
     ) -> Result<(), DaemonError> {
-        if !matches!(request, LocalDaemonRequest::RestartKernel(_)) {
-            return Ok(());
-        }
+        let (code, message) = match request {
+            LocalDaemonRequest::RestartKernel(_) => (OWNER_ONLY, WORDS),
+            // Row 1900: it ends with a restart, and even the look is the owner's.
+            LocalDaemonRequest::AccountJoin(_) => (JOIN_OWNER_ONLY, JOIN_WORDS),
+            _ => return Ok(()),
+        };
         let class = command.caller.connection_class;
         let owner = self.owned.config_projection.local_owner_user_id();
         let caller_user = crate::runtime::command::command_caller_user_id(command);
@@ -38,8 +44,8 @@ impl KernelRuntimeState {
             Ok(())
         } else {
             Err(DaemonError::MachineRequest {
-                code: OWNER_ONLY.into(),
-                message: WORDS.into(),
+                code: code.into(),
+                message: message.into(),
             })
         }
     }

@@ -1,4 +1,5 @@
 mod enrollment;
+pub(crate) mod joined_accounts;
 use crate::app::DaemonApp;
 use crate::error::DaemonError;
 

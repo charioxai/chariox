@@ -499,6 +499,7 @@ pub use api::{
 };
 
 pub use api::{
-    CreateCredentialVaultRequest, CredentialVaultOrigin, IssueOwnMachineEnrollmentRequest,
-    OwnMachineEnrollmentCommand,
+    AccountApproval, AccountJoinLine, AccountJoinOutcome, AccountJoinRequest, AccountJoinState,
+    AccountJoinView, CreateCredentialVaultRequest, CredentialVaultOrigin,
+    IssueOwnMachineEnrollmentRequest, OwnMachineEnrollmentCommand,
 };

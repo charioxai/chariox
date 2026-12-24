@@ -64,6 +64,7 @@ mod apps_tests;
 pub(crate) mod browser_import;
 mod created_resources;
 mod decision_holders;
+pub(crate) mod joined_accounts;
 pub(crate) mod local_ui_state;
 pub(crate) mod owner_enrollment;
 mod owner_view;
@@ -715,6 +716,10 @@ impl DurableKernelStateStore {
         })?;
         local_ui_state::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.local_ui_state",
+            message: error.to_string(),
+        })?;
+        joined_accounts::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.joined_accounts",
             message: error.to_string(),
         })?;
         person_doc::initialize(&connection).map_err(|error| DaemonError::LocalTransport {

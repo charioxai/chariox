@@ -98,5 +98,6 @@ export * from "./user-domain-refusal.js"
 export * from "./provider-account-copy.js"
 
 export * from "./shell-workflow-gate-command.js"
+export * from "./account-join.js"
 export * from "./local-ui-state.js"
 export { agentsOffloadUsage, formatAgentsOffloadSummary, parseAgentsOffloadChange } from "./shell-config-command.js"

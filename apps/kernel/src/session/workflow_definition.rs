@@ -427,23 +427,22 @@ impl WorkflowDefinition {
         self.max_concurrent
     }
 
-    pub(crate) fn enroll_local_owner(&mut self, owner: &str) {
-        let local = super::DEFAULT_LOCAL_USER_ID;
+    pub(crate) fn change_owner(&mut self, old: &str, owner: &str) {
         for node in &mut self.nodes {
-            if node.owner_user_id() == local {
+            if node.owner_user_id() == old {
                 node.set_owner_user_id(owner);
             }
-            if node.created_by_user_id() == local {
+            if node.created_by_user_id() == old {
                 node.set_created_by_user_id(owner);
             }
         }
         for endpoint in &mut self.endpoints {
-            if endpoint.owner_user_id() == local {
+            if endpoint.owner_user_id() == old {
                 endpoint.set_owner_user_id(owner);
             }
         }
         for edge in &mut self.edges {
-            if edge.created_by_user_id() == local {
+            if edge.created_by_user_id() == old {
                 edge.set_created_by_user_id(owner);
             }
         }

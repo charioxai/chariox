@@ -537,6 +537,7 @@ response_policies! {
         AgentReleaseNotes,
         ComponentUpdates,
         KernelRestarting,
+        AccountJoin,
         KernelAccessDecisionResponded,
         InteractionResponded,
         DeploymentCredentialEnrollmentArmed,

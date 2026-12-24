@@ -69,6 +69,10 @@ pub(super) fn catalog_for_owner(
     owner: &str,
     package_bytes: (Vec<u8>, TrustedPublisher),
 ) -> Arc<EventCatalog> {
+    trust_publisher(store, owner);
+    install_package(store, owner, "installed", package_bytes)
+}
+pub(super) fn trust_publisher(store: &DurableKernelStateStore, owner: &str) {
     store
         .mutate_app_publisher(
             owner,
@@ -80,7 +84,6 @@ pub(super) fn catalog_for_owner(
             },
         )
         .unwrap();
-    install_package(store, owner, "installed", package_bytes)
 }
 /// Installs and activates `installation_id` from `package_bytes` for an
 /// owner who already trusts the fixture publisher.

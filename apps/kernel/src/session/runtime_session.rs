@@ -558,15 +558,14 @@ impl RuntimeSession {
     }
 
     /// MP-08/MP-10/MP-11: enrollment identifies the existing OS owner.
-    pub(crate) fn enroll_local_owner(&mut self, owner: &str) {
-        let local = super::DEFAULT_LOCAL_USER_ID;
-        if self.owner_user_id != local {
+    pub(crate) fn change_owner(&mut self, old: &str, owner: &str) {
+        if self.owner_user_id != old {
             return;
         }
         self.owner_user_id = owner.into();
         self.members.retain(|member| member.user_id() != owner);
         for member in &mut self.members {
-            if member.user_id() == local {
+            if member.user_id() == old {
                 *member = SessionMember::new(
                     owner,
                     member.joined_at_ms(),
@@ -576,23 +575,23 @@ impl RuntimeSession {
             }
         }
         for agent in Arc::make_mut(&mut self.agents) {
-            if agent.owner_user_id() == local {
+            if agent.owner_user_id() == old {
                 agent.set_owner_user_id(owner);
             }
         }
         for trigger in &mut self.agent_triggers.0 {
-            trigger.enroll_local_owner(owner);
+            trigger.change_owner(old, owner);
         }
         for window in &mut self.sudo_windows {
-            if window.owner_user_id == local {
+            if window.owner_user_id == old {
                 window.owner_user_id = owner.into();
             }
         }
         for workflow in &mut self.workflows {
-            workflow.enroll_local_owner(owner);
+            workflow.change_owner(old, owner);
         }
         for publication in &mut self.workflow_publication_state.workflow_publications {
-            publication.enroll_local_owner(owner);
+            publication.change_owner(old, owner);
         }
     }
 

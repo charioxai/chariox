@@ -56,7 +56,7 @@ const TRANSIENT_POLL_RETRY_SECONDS: u64 = 5;
 /// response body read failed before a complete reply arrived (a timeout, a reset connection). Every
 /// other failure — a non-transient 4xx answer or a reply the kernel cannot decode — would repeat
 /// until the code expires, so the client must see it.
-fn poll_failure_may_pass(error: &DaemonError) -> bool {
+pub(crate) fn poll_failure_may_pass(error: &DaemonError) -> bool {
     match error {
         DaemonError::LocalTransport {
             operation: "cloud relay request",

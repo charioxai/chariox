@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) mod attachment_artifacts;
-mod config_runtime;
+pub(crate) mod config_runtime;
 mod daemon_lifecycle;
 mod durable_runtime_state;
 mod state_check;
@@ -619,6 +619,7 @@ impl DaemonApp {
             .set_room_setup(app.room_setup.clone());
         let restore_started = Instant::now();
         app.restore_durable_state()?;
+        app.finish_account_join()?;
         app.enroll_existing_local_state()?;
         app.restore_agent_move_backings()?;
         #[cfg(unix)]

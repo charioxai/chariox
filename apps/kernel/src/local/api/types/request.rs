@@ -11,6 +11,8 @@ pub enum LocalDaemonRequest {
     ApplyComponentUpdate(ApplyComponentUpdateRequest),
     /// Row 551: restart this kernel as a hot reload (`docs/ARCHITECTURE.md` 3.3.2): runs, terminals and the Vault carry on.
     RestartKernel(RestartKernelRequest),
+    /// Local 1085 (row 1900): brings what several accounts of one person made on this kernel together.
+    AccountJoin(AccountJoinRequest),
     SubscribeEvents(SubscribeEventsRequest),
     UnsubscribeEvents(UnsubscribeEventsRequest),
     GetEventSubscription(GetEventSubscriptionRequest),

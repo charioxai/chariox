@@ -128,6 +128,7 @@
     "./notifications": "./dist/notifications.js",
     "./device": "./dist/kernel-types-device.js",
     "./lock": "./dist/kernel-types-lock.js",
+    "./account-join": "./dist/account-join.js",
     "./local-ui-state": "./dist/local-ui-state.js"
   },
   "types": "./dist/index.d.ts",

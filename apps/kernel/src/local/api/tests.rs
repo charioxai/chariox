@@ -77,6 +77,7 @@ use super::{
     WorkspaceRepoFileListing, LOCAL_DAEMON_PROTOCOL_VERSION,
 };
 
+mod account_join;
 mod agent_deadline_dispatch;
 mod cloud_kernel_ownership;
 mod first_sign_in_keeps_data;

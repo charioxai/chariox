@@ -791,6 +791,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::CoverKernelAccessJob(_)
         | LocalDaemonRequest::ListKernelAccessGrants(_)
         | LocalDaemonRequest::RestartKernel(_)
+        | LocalDaemonRequest::AccountJoin(_)
         | LocalDaemonRequest::ListOwnerInteractions(_)
         | LocalDaemonRequest::RevokeKernelAccessGrant(_)
         | LocalDaemonRequest::SubscribeEvents(_)

@@ -378,6 +378,12 @@ impl RuntimeProviderRun {
         Ok(())
     }
 
+    /// Row 1900: for a handed-over run, which has no resolved provider account yet.
+    #[cfg(unix)]
+    pub(crate) fn follow_joined_account(&mut self, owner: &str) {
+        self.owner_user_id = owner.into();
+    }
+
     pub fn owner_user_id(&self) -> &str {
         &self.owner_user_id
     }

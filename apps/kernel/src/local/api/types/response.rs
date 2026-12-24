@@ -108,6 +108,8 @@ pub enum LocalDaemonResponse {
     KernelBrowser { result: serde_json::Value, },
     /// Row 551: the hot reload was prepared; the kernel stops and its program starts again with the same PID.
     KernelRestarting { hot_reload: bool },
+    /// Local 1085 (row 1900): the accounts with something on this kernel, their approvals and the latest join.
+    AccountJoin { view: AccountJoinView },
     Notes { result: NoteResult, },
     Dictation { result: DictationResult, },
     Device { result: DeviceResult, },

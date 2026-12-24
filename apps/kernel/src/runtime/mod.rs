@@ -236,6 +236,7 @@ mod client_app_views;
 pub(crate) mod room_dispatch_registration;
 mod user_app_views;
 
+pub(crate) mod account_join;
 pub(crate) mod own_machine_enrollment;
 
 pub mod request_metrics;

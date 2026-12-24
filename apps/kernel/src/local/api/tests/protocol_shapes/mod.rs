@@ -189,6 +189,7 @@ mod vault_secret;
 mod vault_unlock;
 mod vault_use;
 
+mod account_join;
 mod agent_release_notes;
 mod async_questions;
 mod component_updates;

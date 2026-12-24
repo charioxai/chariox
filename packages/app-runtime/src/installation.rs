@@ -500,16 +500,28 @@ impl<'a> InstallationRegistry<'a> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let installation = load_installation(&transaction, installation_id)?;
+        let result = Self::uninstall_in(&transaction, installation_id, expected, now_ms)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    /// `uninstall` as part of the caller's transaction.
+    pub fn uninstall_in(
+        transaction: &Transaction<'_>,
+        installation_id: &str,
+        expected: u64,
+        now_ms: u64,
+    ) -> Result<Installation> {
+        let installation = load_installation(transaction, installation_id)?;
         expected_generation(&installation, expected)?;
         if let Some(pending) = installation.pending_generation {
-            let mut record = load_update(&transaction, installation_id, pending)?;
+            let mut record = load_update(transaction, installation_id, pending)?;
             record.phase = UpdatePhase::Aborted;
             record.abort_reason = Some("installation uninstalled".into());
             record.updated_at_ms = now_ms;
-            save_update(&transaction, &record)?;
+            save_update(transaction, &record)?;
         }
-        let generation = allocate_generation(&transaction, installation_id)?;
+        let generation = allocate_generation(transaction, installation_id)?;
         let changed = transaction.execute(
             "UPDATE app_installations SET generation = ?2,
                 retained_json = COALESCE(active_json, retained_json), active_json = NULL,
@@ -522,10 +534,8 @@ impl<'a> InstallationRegistry<'a> {
             ],
         )?;
         require_changed(changed)?;
-        prune_journal(&transaction, installation_id)?;
-        let result = load_installation(&transaction, installation_id)?;
-        transaction.commit()?;
-        Ok(result)
+        prune_journal(transaction, installation_id)?;
+        load_installation(transaction, installation_id)
     }
 
     /// At most one pending entry plus the most recent terminal records.

@@ -195,6 +195,17 @@ impl CommandRouter {
                 hot_reload: true,
             }));
         }
+        if let LocalDaemonRequest::AccountJoin(request) = request {
+            return crate::runtime::account_join::execute(
+                &self.runtime_state,
+                &self.config_projection,
+                &self.account_approvals,
+                restart_requester(&command.caller),
+                request.clone(),
+            )
+            .await
+            .map(Some);
+        }
         if let LocalDaemonRequest::SkillsV2(skills_request) = request {
             return self
                 .dispatch_skills_v2(command, skills_request.clone(), caller_user_id)
