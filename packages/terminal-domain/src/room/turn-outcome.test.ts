@@ -40,17 +40,7 @@ test("UIHC-FAILED-TURN a failed turn is explained in plain words, with the kerne
   assert.deepEqual(turnOutcomeExplanation({ kind: "network", retryable: true, reason: "The connection to the provider failed." }), { headline: "The connection to the provider failed.", reason: "" }, "a reason that only repeats the headline is not said twice")
 })
 
-test("row 1509: stream_ended (unresponsive provider) shows plain words and next step without duplicating it", () => {
-  assert.deepEqual(
-    turnOutcomeExplanation({ kind: "stream_ended", retryable: true, reason: "" }),
-    { headline: "The provider stopped responding.", reason: "Send your message again to continue." },
-  )
-  assert.deepEqual(
-    turnOutcomeExplanation({ kind: "stream_ended", retryable: true, reason: "OpenCode stopped responding, so Chariox stopped this reply." }),
-    { headline: "The provider stopped responding.", reason: "OpenCode stopped responding, so Chariox stopped this reply. Send your message again to continue." },
-  )
-  assert.deepEqual(
-    turnOutcomeExplanation({ kind: "stream_ended", retryable: true, reason: "Claude stopped responding, so Chariox stopped this reply. Send your message again to continue." }),
-    { headline: "The provider stopped responding.", reason: "Claude stopped responding, so Chariox stopped this reply. Send your message again to continue." },
-  )
+test("row 1509: a provider that stopped answering is named, and the card asks for nothing the kernel may be doing itself", () => {
+  const reason = "OpenCode stopped responding, so Chariox stopped this reply."
+  assert.deepEqual(turnOutcomeExplanation({ kind: "stream_ended", retryable: true, reason }), { headline: "The provider stopped responding.", reason })
 })

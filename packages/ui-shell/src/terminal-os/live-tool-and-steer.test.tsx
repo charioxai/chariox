@@ -128,7 +128,7 @@ test("a settled turn keeps the message nobody confirmed and says so in full righ
   }
 })
 
-test("row 1509: failed unresponsive turn explains why in plain words with next step and clears running tool indicators at once", () => {
+test("row 1509: failed unresponsive turn explains why in plain words and clears running tool indicators at once", () => {
   const now = Date.now()
   const failedTurn = {
     turn_id: "turn-hung",
@@ -138,7 +138,7 @@ test("row 1509: failed unresponsive turn explains why in plain words with next s
     outcome: {
       kind: "stream_ended",
       retryable: true,
-      reason: "OpenCode stopped responding, so Chariox stopped this reply. Send your message again to continue.",
+      reason: "OpenCode stopped responding, so Chariox stopped this reply.",
     },
     user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Check build status" } },
     entries: [
@@ -161,7 +161,7 @@ test("row 1509: failed unresponsive turn explains why in plain words with next s
   )
   assert.match(html, /The provider stopped responding\./, "plain headline appears in conversation")
   assert.match(html, /OpenCode stopped responding, so Chariox stopped this reply\./, "provider-specific plain explanation appears")
-  assert.match(html, /Send your message again to continue\./, "next step appears in conversation")
+  assert.doesNotMatch(html, /again/, "the kernel may be sending the message again itself: the card does not ask for it")
   assert.doesNotMatch(html, /ap-call-running|data-status="running"|class="[^"]*(?:running|\blive\b)[^"]*"/, "failed turn must clear every running indicator at once")
   assert.doesNotMatch(html, /ap-clock-time/, "failed turn must not leave a live elapsed clock ticking")
 })

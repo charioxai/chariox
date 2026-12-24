@@ -23,11 +23,6 @@ const headlines: Record<TurnOutcome["kind"], string> = {
 /** What a failed turn tells the reader: a plain headline for its kind, then the kernel's own reason when it says more. */
 export function turnOutcomeExplanation(outcome: TurnOutcome): { readonly headline: string; readonly reason: string } {
   const headline = headlines[outcome.kind]
-  const raw = outcome.reason.trim()
-  let reason = raw && raw.toLowerCase() !== headline.toLowerCase() ? raw : ""
-  if (outcome.kind === "stream_ended" && outcome.retryable && !/\b(?:send|try again|continue)\b/i.test(reason)) {
-    const nextStep = "Send your message again to continue."
-    reason = reason ? `${reason.endsWith(".") || reason.endsWith("!") || reason.endsWith("?") ? reason : `${reason}.`} ${nextStep}` : nextStep
-  }
-  return { headline, reason }
+  const reason = outcome.reason.trim()
+  return { headline, reason: reason && reason.toLowerCase() !== headline.toLowerCase() ? reason : "" }
 }
