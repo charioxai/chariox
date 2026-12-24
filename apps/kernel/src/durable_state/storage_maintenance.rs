@@ -309,10 +309,14 @@ static DELETE_CLOSED_REGISTRATION: LazyLock<String> = LazyLock::new(|| {
 
 const DELETE_TASK_REGISTRATIONS: &str = "DELETE FROM agent_registrations WHERE task_id = ?1";
 /// The other rows a pruned task leaves behind, each found through an index on the task.
-const TASK_ROW_DELETES: [(&str, &str); 6] = [
+const TASK_ROW_DELETES: [(&str, &str); 7] = [
     (
         "durable_state.maintenance.delete_wait_takeovers",
         "DELETE FROM agent_wait_takeovers WHERE task_id = ?1",
+    ),
+    (
+        "durable_state.maintenance.delete_wait_takeover_ends",
+        "DELETE FROM agent_wait_takeover_ends WHERE task_id = ?1",
     ),
     (
         "durable_state.maintenance.delete_progress",

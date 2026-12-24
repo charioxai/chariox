@@ -40,6 +40,52 @@ pub(super) fn began(tx: &Transaction<'_>, earlier: &str, task: &str) -> Result<b
     .map_err(sql)
 }
 
+/// A turn has read `event`, the end of work that a newer wait took over: the notice of that turn's
+/// task names the earlier task. The turn is the one the event was delivered to, or `reader`, which
+/// took it from the inbox while it did something else. While the task that took the wait over is
+/// still open, its own notice names the earlier one.
+pub(super) fn end_read(
+    tx: &Transaction<'_>,
+    event: &InboxEvent,
+    reader: Option<&InboxReader>,
+) -> Result<(), DaemonError> {
+    if !event.is_source_outcome() {
+        return Ok(());
+    }
+    let task = match reader {
+        Some(reader) => Some(reader.task.clone()),
+        None => {
+            let turn = event.target_prompt_id.as_ref().or(event.prompt_id.as_ref());
+            live_tasks(tx, &event.room_id, &event.agent_id)?
+                .into_iter()
+                .find(|task| {
+                    turn.is_some_and(|turn| {
+                        *turn == task.prompt_id || Some(turn) == task.pending_prompt_id.as_ref()
+                    })
+                })
+                .map(|task| task.task_id)
+        }
+    };
+    // The turn a wake is about to start has no task yet; `agent_tasks_ended_in` finds that one by
+    // the event's prompt, which is also the new task's id.
+    let Some(task) = task else {
+        return Ok(());
+    };
+    tx.execute(
+        "INSERT INTO agent_wait_takeover_ends(registration_id,task_id)
+         SELECT r.id,?2 FROM agent_inbox i JOIN agent_registrations r ON r.source_id=i.source_id
+         WHERE i.sequence=?1 AND json_valid(i.payload)
+         AND (json_extract(i.payload,'$.payload.task_id')=r.task_id
+             OR EXISTS(SELECT 1 FROM json_each(json_extract(i.payload,'$.payload.task_ids')) WHERE value=r.task_id))
+         AND EXISTS(SELECT 1 FROM agent_wait_takeovers k WHERE k.registration_id=r.id)
+         AND EXISTS(SELECT 1 FROM agent_tasks h WHERE h.task_id=r.task_id AND h.state IN ('done','cancelled'))
+         ON CONFLICT(registration_id) DO UPDATE SET task_id=excluded.task_id",
+        params![sql_integer(event.sequence)?, task],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
 impl DurableKernelStateStore {
     /// Where the work goes on that `earlier` waited for when a newer wait took it over; none once
     /// that work has ended.
@@ -72,8 +118,8 @@ impl DurableKernelStateStore {
     }
 
     /// The earlier tasks whose taken-over work has all ended and whose end `task` tells: it took
-    /// their wait over, or it is the later turn that got the end of such work, because the task
-    /// that took it over ended first.
+    /// their wait over, or one of its turns got the end of such work, because the task that took it
+    /// over ended first.
     pub(crate) fn agent_tasks_ended_in(
         &self,
         task: &AgentTaskExecution,
@@ -90,6 +136,8 @@ impl DurableKernelStateStore {
                      AND CASE WHEN json_valid(i.payload) THEN json_extract(i.payload,'$.target_prompt_id') END IN (?1,?4)
                  ), own AS (
                      SELECT id FROM agent_registrations WHERE task_id=?1
+                     UNION
+                     SELECT registration_id FROM agent_wait_takeover_ends WHERE task_id=?1
                      UNION
                      SELECT r.id FROM ends e JOIN agent_registrations r ON r.source_id=e.source_id
                      WHERE json_extract(e.payload,'$.payload.task_id')=r.task_id

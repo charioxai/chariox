@@ -156,10 +156,18 @@ impl Fixture {
         else {
             panic!("settled")
         };
-        self.runtime
-            .owned
-            .complete_local_prompt_without_advance(&self.room, &self.agent, Some(&self.run))
-            .unwrap();
+        let owned = &self.runtime.owned;
+        let session = owned.session_store.get_session(&self.room).unwrap();
+        // A turn that a test only began in the ledger has no prompt to complete.
+        if owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &self.agent)
+            .is_some()
+        {
+            owned
+                .complete_local_prompt_without_advance(&self.room, &self.agent, Some(&self.run))
+                .unwrap();
+        }
         let source = crate::session::PromptQueueItem::new(
             prompt,
             "client-watch-open",

@@ -3,7 +3,7 @@
 //! MCP entry. Regression coverage, not acceptance.
 use super::*;
 use crate::durable_state::agent_lifecycle::{
-    AgentTaskExecution, AgentWake, ExecutionState, Operation, Outcome, WakeEnd,
+    AgentTaskExecution, AgentWake, ExecutionState, InboxReader, Operation, Outcome, WakeEnd,
 };
 use crate::runtime::state::wake_driver::{
     Cancel, Liveness, Recovery, WakeDriver, WakeOccurrence, WakeSink,

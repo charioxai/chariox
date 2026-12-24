@@ -210,6 +210,81 @@ async fn row1892_the_real_end_is_told_when_the_newer_task_ends_first() {
     publisher.abort();
 }
 
+/// The newer task ended first, and the agent already works on a third one when the long command
+/// ends. That turn takes the end from the inbox and handles it, so no turn starts for it: the third
+/// task's notice names the first one, also when it waits once more before it ends.
+#[tokio::test]
+async fn row1892_the_real_end_is_told_by_the_turn_that_handles_it() {
+    for waits_again in [false, true] {
+        let f = child_fixture(&format!("row1892-handled-{waits_again}")).await;
+        let publisher = {
+            let runtime = f.runtime.clone();
+            tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+        };
+        let first = f.begin(&f.prompt_id);
+        let long = start_command(&f, &first, "long", "build of 40 s");
+        end_turn_waiting(&f, &first, &long);
+        let second = f.begin("turn-second");
+        let short = start_command(&f, &second, "short", "check of 6 s");
+        end_turn_waiting(&f, &second, &short);
+        told_about(&f, &first).await;
+        let next = end_command(&f, "short", &second).await;
+        f.end_turn(&next.prompt_id).await;
+        let told = told_about(&f, &second).await;
+        assert!(told.get("ends_earlier_tasks").is_none(), "{told}");
+
+        let third = f.begin("turn-third");
+        f.store()
+            .agent_lifecycle(Operation::ProcessExited {
+                id: "long".into(),
+                exit_code: Some(0),
+                tail: String::new(),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+        let end = f
+            .store()
+            .agent_inbox(&f.room, &f.agent, 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.occurrence_id.contains("long"))
+            .expect("the long command's end is in the inbox");
+        assert_eq!(
+            (end.state.as_str(), &end.payload["after_turn"]),
+            ("pending", &serde_json::json!(true)),
+            "it waits for a turn of its own"
+        );
+        f.store()
+            .agent_lifecycle(Operation::Ack {
+                room: f.room.clone(),
+                agent: f.agent.clone(),
+                sequence: end.sequence,
+                handled: true,
+                now: crate::session::unix_epoch_ms(),
+                reader: Some(InboxReader {
+                    task: third.task_id.clone(),
+                    prompt: third.prompt_id.clone(),
+                }),
+            })
+            .unwrap();
+        let last = if waits_again {
+            let more = start_command(&f, &third, "more", "one more check");
+            end_turn_waiting(&f, &third, &more);
+            end_command(&f, "more", &third).await
+        } else {
+            third.clone()
+        };
+        f.end_turn(&last.prompt_id).await;
+        let told = told_about(&f, &third).await;
+        assert_eq!(
+            told["ends_earlier_tasks"],
+            serde_json::json!([first.task_id]),
+            "waits again: {waits_again}, {told}"
+        );
+        publisher.abort();
+    }
+}
+
 /// The first task ended by itself with two commands left running, and its parent heard so. A later
 /// turn that waits for both is not told as the one that ended it, whichever command it names first.
 #[tokio::test]

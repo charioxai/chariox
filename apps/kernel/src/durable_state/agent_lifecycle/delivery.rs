@@ -462,6 +462,12 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 )
                 .map_err(sql)?;
                 super::replies::read_in_turn(tx, &room, &agent, sequence, reader.as_ref())?;
+                // One that is only read while it waits for a turn of its own still gets that turn.
+                if let Some(event) = find_event(tx, &room, &agent, sequence)?
+                    .filter(|e| matches!(e.state.as_str(), "submitting" | "uncertain" | "accepted"))
+                {
+                    super::wait_takeovers::end_read(tx, &event, reader.as_ref())?;
+                }
             }
             Ok(Outcome::Saved)
         }
@@ -764,6 +770,9 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 return Ok(Outcome::Event(e));
             }
             if !already_handled {
+                if e.state != "acknowledged" {
+                    super::wait_takeovers::end_read(tx, &e, reader.as_ref())?;
+                }
                 e.state = if handled { "handled" } else { "acknowledged" }.into();
                 save_event(tx, &e)?;
                 super::wakes::record_delivery(tx, &e)?;
