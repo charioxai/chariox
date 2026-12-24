@@ -239,6 +239,26 @@ impl SessionService {
         prompt: Option<String>,
         enabled: Option<bool>,
     ) -> Result<AgentTrigger, DaemonError> {
+        self.update_agent_trigger_and_visitor_access(
+            session_id,
+            trigger_id,
+            busy_policy,
+            prompt,
+            enabled,
+            None,
+        )
+    }
+
+    /// Also lets the agents of this trigger's visitors do more or less. What is refused changes nothing.
+    pub(crate) fn update_agent_trigger_and_visitor_access(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+        busy_policy: Option<AgentTriggerBusyPolicy>,
+        prompt: Option<String>,
+        enabled: Option<bool>,
+        visitor_access: Option<&std::collections::BTreeMap<String, bool>>,
+    ) -> Result<AgentTrigger, DaemonError> {
         let prompt = match prompt.map(|prompt| prompt.trim().to_string()) {
             Some(prompt) if prompt.is_empty() => {
                 return Err(DaemonError::LocalTransport {
@@ -255,27 +275,16 @@ impl SessionService {
             .iter_mut()
             .find(|trigger| trigger.id() == trigger_id)
             .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?;
+        if let Some(changes) = visitor_access {
+            trigger.change_visitor_access(changes).map_err(|message| {
+                DaemonError::LocalTransport {
+                    operation: "agent trigger update",
+                    message,
+                }
+            })?;
+        }
         trigger.update(busy_policy, prompt, enabled, unix_epoch_ms());
         Ok(trigger.clone())
-    }
-
-    /// Lets the agents of this trigger's visitors do more or less; an unknown name changes nothing.
-    pub(crate) fn change_agent_trigger_visitor_access(
-        &mut self,
-        session_id: &str,
-        trigger_id: &str,
-        changes: &std::collections::BTreeMap<String, bool>,
-    ) -> Result<(), DaemonError> {
-        self.agent_trigger_session_mut(session_id)?
-            .agent_triggers_mut()
-            .iter_mut()
-            .find(|trigger| trigger.id() == trigger_id)
-            .ok_or_else(|| agent_trigger_not_found(session_id, trigger_id))?
-            .change_visitor_access(changes)
-            .map_err(|message| DaemonError::LocalTransport {
-                operation: "agent trigger update",
-                message,
-            })
     }
 
     /// Sets the availability of each listed notification trigger; true when any changed.

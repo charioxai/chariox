@@ -207,7 +207,7 @@ impl KernelRuntimeState {
     }
 
     /// The owner changed what this trigger's visitors' agents may use. What is taken away ends at
-    /// once, also in the middle of an answer; what is given comes with the agent's next turn.
+    /// once, also in the middle of an answer; what is given comes with the next request to an idle agent.
     pub(super) async fn keep_visitors_agents_to_the_owners_choice(
         &self,
         session_id: &str,

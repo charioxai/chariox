@@ -473,6 +473,11 @@ async fn what_visitors_may_use_is_off_until_the_owner_turns_it_on() {
         let refused = change(&desk, names, Some("Other words")).await.unwrap_err();
         assert!(refused.to_string().contains("cannot let visitors use"));
     }
+    // So does an empty prompt: the switch it carries stays as it was.
+    let refused = change(&desk, &[("change_files", true)], Some(" "))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("must not be empty"));
     let same = change(&desk, &[], None).await.unwrap();
     assert_eq!(same.visitor_access(), Some(off));
     assert_ne!(same.prompt(), "Other words");
@@ -499,6 +504,9 @@ async fn what_visitors_may_use_is_off_until_the_owner_turns_it_on() {
         .unwrap();
     assert_eq!(on.visitor_access(), Some(CHANGE_FILES));
     assert_eq!(place.allowed(), CHANGE_FILES);
+    change(&desk, &[("change_files", false)], Some(" "))
+        .await
+        .unwrap_err();
     let ben = own_agent(&desk, &desk.visitor(None)).await;
     assert_eq!(
         VisitorPlace::of(&desk.session, &ben).allowed(),

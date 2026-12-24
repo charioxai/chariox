@@ -6452,7 +6452,8 @@ with the names to change; an unknown name, or a trigger that is not `http`, refu
 request. The first name is `change_files`: the visitors' agents may change files of the shared
 folder, except those that set up programs and agents there (`.git`, `AGENTS.md`, `.mcp.json` and
 the like). What is turned off ends at once, also in the middle of an answer; what is turned on comes
-with the agent's next turn. The shapes are pinned by
+with the next request an idle agent gets, so one already waiting behind an answer runs without it.
+The shapes are pinned by
 `local_daemon_protocol_http_agent_trigger_shape_is_versioned`.
 
 Allocated 1006 (relay peer 445) gives agent triggers the Workflows panel's trigger options. A

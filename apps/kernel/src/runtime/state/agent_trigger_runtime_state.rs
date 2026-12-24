@@ -187,24 +187,18 @@ impl KernelRuntimeState {
             caller_user_id,
             "update agent trigger",
         )?;
-        let trigger = {
-            let mut store = self.owned.session_store.write();
-            // First: it refuses as a whole, before anything else has changed.
-            if let Some(changes) = &request.visitor_access {
-                store.change_agent_trigger_visitor_access(
-                    &request.session_id,
-                    &request.trigger_id,
-                    changes,
-                )?;
-            }
-            store.update_agent_trigger(
+        let trigger = self
+            .owned
+            .session_store
+            .write()
+            .update_agent_trigger_and_visitor_access(
                 &request.session_id,
                 &request.trigger_id,
                 request.busy_policy,
                 request.prompt,
                 request.enabled,
-            )?
-        };
+                request.visitor_access.as_ref(),
+            )?;
         let session = self
             .owned
             .persist_agent_trigger_session(&request.session_id, "agent_trigger_updated")?;
