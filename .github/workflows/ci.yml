@@ -325,6 +325,26 @@ jobs:
           TEST_SHARD: ${{ matrix.shard }}
           RUST_MIN_STACK: 16777216
 
+      # Each Node release reserves memory in its own way, and people run the newest one (row 2177).
+      - name: Set up the newest Node.js release
+        if: matrix.shard == 0
+        uses: actions/setup-node@v4
+        with:
+          node-version: latest
+
+      - name: Test the workflow compiler with the newest Node.js release
+        if: matrix.shard == 0
+        run: |
+          bins="$RUNNER_TEMP/kernel-lib-bins"
+          test_bin="$bins/$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["test_binary"])' "$bins/manifest.json")"
+          export NODE="$(command -v node)"
+          "$NODE" --version
+          cd apps/kernel
+          ../../scripts/ci/delegated.sh "$test_bin" workflow_code
+        env:
+          RUST_MIN_STACK: 16777216
+          RUST_TEST_THREADS: 1
+
   rust:
     name: Rust (${{ matrix.label }})
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false

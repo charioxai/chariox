@@ -15,11 +15,11 @@ const WORKFLOW_CODE_CPU_LIMIT_REASON = "the workflow script used up its CPU time
 /** The kernel's message with this code is one plain sentence with the next step. */
 const WORKFLOW_CODE_COMPILER_STOPPED_CODE = "workflow_code_compiler_stopped"
 
-function workflowCodeRebuildReason(error: unknown): string | null {
+export function workflowCodeRebuildReason(error: unknown): string | null {
   if (typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === WORKFLOW_CODE_CPU_LIMIT_CODE) {
     return WORKFLOW_CODE_CPU_LIMIT_REASON
   }
-  if (error instanceof Error && (error as { code?: unknown }).code === WORKFLOW_CODE_COMPILER_STOPPED_CODE) return error.message
+  if (error instanceof Error && "code" in error && error.code === WORKFLOW_CODE_COMPILER_STOPPED_CODE) return error.message
   return null
 }
 
