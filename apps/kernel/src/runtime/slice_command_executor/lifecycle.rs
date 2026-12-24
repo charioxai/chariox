@@ -452,9 +452,19 @@ pub(super) async fn execute_restore_slice_backup_request(
     request: RestoreSliceBackupRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     const OPERATION: &str = "slice.backup.restore";
-    let _operation = runtime_state.begin_slice_operation(&request.slice_ref, OPERATION)?;
+    let _operation = runtime_state
+        .begin_slice_operation_after_restore_recovery(&request.slice_ref, OPERATION)?;
     let slice = runtime_state.resolve_slice(&request.slice_ref)?;
     runtime_state.record_slice_audit_event(&slice, "backup.restore", "accepted", None, None)?;
+    finish_pending_restore(
+        runtime_state,
+        config_projection,
+        &slice,
+        OPERATION,
+        "backup.restore",
+    )
+    .await?;
+    let slice = runtime_state.resolve_slice(&slice.id)?;
     let slice = runtime_state
         .reconcile_slice_agent_attachments(&slice)
         .await?;
@@ -564,6 +574,38 @@ pub(super) async fn execute_restore_slice_backup_request(
     Ok(LocalDaemonResponse::SliceBackupRestored { slice, backup })
 }
 
+/// An earlier restore that could not be rolled back is rolled back first, so
+/// a slice comes back without a restart of the kernel.
+async fn finish_pending_restore(
+    runtime_state: &KernelRuntimeState,
+    config_projection: &DaemonConfigProjectionStore,
+    slice: &crate::slice::SliceRecord,
+    operation: &'static str,
+    audit_action: &'static str,
+) -> Result<(), DaemonError> {
+    let options = crate::slice::LocalDockerSliceOptions::from_config(&config_projection.snapshot());
+    let task_state = runtime_state.clone();
+    let slice_id = slice.id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        task_state.finish_pending_slice_backup_restore(&slice_id, &options, operation)
+    })
+    .await
+    .map_err(|error| DaemonError::LocalTransport {
+        operation,
+        message: format!("slice restore recovery task failed: {error}"),
+    })?;
+    if let Err(error) = &result {
+        let _ = runtime_state.record_slice_audit_event(
+            slice,
+            audit_action,
+            "failed",
+            None,
+            Some(&error.to_string()),
+        );
+    }
+    result
+}
+
 pub(super) async fn execute_start_slice_request(
     runtime_state: &KernelRuntimeState,
     config_projection: &DaemonConfigProjectionStore,
@@ -572,7 +614,17 @@ pub(super) async fn execute_start_slice_request(
     request: SliceRefRequest,
     inherit_managed_git_credentials: bool,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let operation = runtime_state.begin_slice_operation(&request.slice_ref, "slice.start")?;
+    let operation = runtime_state
+        .begin_slice_operation_after_restore_recovery(&request.slice_ref, "slice.start")?;
+    let slice = runtime_state.resolve_slice(&request.slice_ref)?;
+    finish_pending_restore(
+        runtime_state,
+        config_projection,
+        &slice,
+        "slice.start",
+        "start",
+    )
+    .await?;
     execute_start_slice_request_with_relaunch_manifests(
         runtime_state,
         config_projection,

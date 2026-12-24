@@ -144,6 +144,7 @@ impl SliceStore {
             operation,
             true,
             require_route_idle,
+            false,
         )?;
         // Re-read under the use marker: binding cannot change until admission ends.
         let state = self
