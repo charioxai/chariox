@@ -6,7 +6,7 @@ import test, { type TestContext } from "node:test"
 import { act } from "react"
 import type { KernelEntry, KernelEventRecord } from "@chariox/terminal-domain"
 import { BANNER_AUTO_HIDE_MS } from "./notification-banner-state.js"
-import { setNotificationBannerImportForTests } from "./use-notification-banners.js"
+import { CALL_SETTLES_MS, setNotificationBannerImportForTests } from "./use-notification-banners.js"
 import { FakeKernel, id, mount } from "./shell-test-support.js"
 
 const callCard = {
@@ -44,15 +44,16 @@ async function phone(t: TestContext, startsLocked = false) {
     { kernelId: id("studio-1"), displayName: "Studio", machineId: "studio", machineName: "studio", issuer: "cloud", presence: "online" },
   ]
   const shell = await mount(t, { kernels: [kernel, studio], entries, compact: true, localKernelId: id("phone-1") })
-  const hides = new Map<unknown, () => void>()
+  const hides = new Map<unknown, () => void>(), settles = new Map<unknown, () => void>()
   const view = shell.doc.defaultView!
   const { setTimeout: later, clearTimeout: never } = view
   view.setTimeout = ((run: () => void, ms?: number) => {
-    const handle = later.call(view, ms === BANNER_AUTO_HIDE_MS ? () => {} : run, ms)
-    if (ms === BANNER_AUTO_HIDE_MS) hides.set(handle, run)
+    const held = ms === BANNER_AUTO_HIDE_MS ? hides : ms === CALL_SETTLES_MS ? settles : null
+    const handle = later.call(view, held ? () => {} : run, ms)
+    held?.set(handle, run)
     return handle
   }) as typeof view.setTimeout
-  view.clearTimeout = (handle => { hides.delete(handle); never.call(view, handle) }) as typeof view.clearTimeout
+  view.clearTimeout = (handle => { hides.delete(handle); settles.delete(handle); never.call(view, handle) }) as typeof view.clearTimeout
   await act(async () => { kernel.setStatus({ state: "ready", protocol: 1041 }); studio.setStatus({ state: "ready", protocol: 1041 }) })
   const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
   const emit = (event: object) => act(async () => { kernel.emit(event as KernelEventRecord) })
@@ -75,6 +76,12 @@ async function phone(t: TestContext, startsLocked = false) {
     await act(async () => { await studio.pushResources([{ resource: "person_inbox", params: {}, known_revision: null }]) })
     await settle()
   }
+  const elapse = async (held: Map<unknown, () => void>) => {
+    const due = [...held.values()]
+    held.clear()
+    await act(async () => { for (const run of due) run() })
+    await settle()
+  }
   await studioNotices()
   if (startsLocked) await lock(true)
   await push()
@@ -82,12 +89,10 @@ async function phone(t: TestContext, startsLocked = false) {
     shell,
     chimes: () => chimes,
     banner: () => shell.doc.querySelector("[data-notification-banner] [data-banner-title]")?.textContent ?? null,
-    beat: async () => {
-      const due = [...hides.values()]
-      hides.clear()
-      await act(async () => { for (const run of due) run() })
-      await settle()
-    },
+    /** The banner on the page has been there long enough to hide. */
+    beat: () => elapse(hides),
+    /** The machine has not said for a while whether the call was answered or is over. */
+    noWord: () => elapse(settles),
     notices: async (...notices: ReturnType<typeof missed>[]) => { all = notices; await push() },
     studioNotices,
     rings: async (ringing: boolean) => { kernel.kernelAccessInteractions = ringing ? [callCard] : []; await push() },
@@ -211,6 +216,39 @@ test("row 1546 a call that nobody answers on the open phone leaves one banner wi
   assert.deepEqual([p.banner(), p.chimes()], ["Ben", 1], "an answered call: the new one shows without a sound")
   await p.calls(null)
   assert.deepEqual([p.banner(), p.chimes()], ["Ben", 1])
+})
+
+test("row 1546 a machine that never says that the unanswered call is over keeps its notice silent for a moment only", async t => {
+  const p = await phone(t)
+  await p.calls("ringing_in")
+  await p.rings(true)
+  await p.noWord()
+  assert.equal(p.banner(), null, "a call that rings for long keeps its place")
+  await p.rings(false)
+  await p.notices(missed("Anna"))
+  assert.deepEqual([p.banner(), p.chimes()], [null, 0])
+  await p.noWord()
+  assert.deepEqual([p.banner(), p.chimes()], ["Anna", 1])
+  await p.calls(null)
+  assert.deepEqual([p.banner(), p.chimes()], ["Anna", 1], "a late word changes nothing")
+})
+
+test("row 1546 a new notice right after one that waited while a call rang has its own banner and chime", async t => {
+  const p = await phone(t)
+  await p.calls("ringing_in")
+  await p.rings(true)
+  const anna = missed("Anna")
+  await p.notices(anna)
+  await p.rings(false)
+  await p.calls(null)
+  assert.deepEqual([p.banner(), p.chimes()], ["Anna", 0], "it waited, so it comes without a sound")
+  const ben = missed("Ben")
+  await p.notices(anna, ben)
+  assert.deepEqual([p.banner(), p.chimes()], ["Anna", 0], "one after the other")
+  await p.beat()
+  assert.deepEqual([p.banner(), p.chimes()], ["Ben", 1])
+  await p.beat()
+  assert.deepEqual([p.banner(), p.chimes()], [null, 1])
 })
 
 test("row 1546 a new notice of another machine whose clock is behind this phone's raises its banner right after the unlock", async t => {

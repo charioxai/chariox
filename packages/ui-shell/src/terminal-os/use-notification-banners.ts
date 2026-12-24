@@ -3,7 +3,7 @@
 // The top notification banner (Row 1226): its rules, wording, queue and view are a chunk a cold load does not carry. The shell's idle
 // prefetch or the first Inbox change after a machine's Inbox loaded starts it; until it is in, each Inbox change waits here in order and
 // the chunk's host replays them, so a card that arrives while the chunk loads still gets its banner.
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react"
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { deviceLockResource, type ClientStorage, type KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import { useNotificationPreferences } from "./data/use-notification-preferences.js"
@@ -20,6 +20,21 @@ const notificationBanners = deferredChunk("notification-banner.load", () => (inj
 export const loadNotificationBanners = notificationBanners.load
 
 export function setNotificationBannerImportForTests(load: (() => Promise<NotificationBanners>) | null): void { injected = load }
+
+/** How long a call may settle: the word that it was answered or is over follows its card at once. Without it no notice waits any longer. */
+export const CALL_SETTLES_MS = 3_000
+
+/** What the calls mean for the banners: `ringing` while a call card is up, `open` as the list of calls has it. */
+export function useBannerCall(ringing: boolean, open: "rings" | "runs" | null): BannerCall {
+  const settles = !ringing && open === "rings"
+  const [late, setLate] = useState(false)
+  useEffect(() => {
+    if (!settles) return
+    const timer = window.setTimeout(() => setLate(true), CALL_SETTLES_MS)
+    return () => { window.clearTimeout(timer); setLate(false) }
+  }, [settles])
+  return ringing ? "rings" : !settles ? open : late ? null : "settles"
+}
 
 /**
  * The banner host once its chunk is in, with the Inbox changes it replays first; null while the chunk loads. Do Not Disturb comes from the
