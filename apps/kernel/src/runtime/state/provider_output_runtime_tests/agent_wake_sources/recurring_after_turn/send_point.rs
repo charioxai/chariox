@@ -919,7 +919,7 @@ async fn deliver_fire_and_long_messages(team: &Team, wake: &AgentWake, now: u64)
             "peer",
             marker,
             "message",
-            serde_json::json!({"message": long_text(marker, 1_990)}),
+            serde_json::json!({"message": long_text(marker, 8_200)}),
         );
         let Outcome::Event(message) = store.agent_lifecycle(Operation::Occur(message)).unwrap()
         else {
