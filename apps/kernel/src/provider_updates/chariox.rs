@@ -389,7 +389,7 @@ fn fetch_verified_feed(feed_url: &str, public_key_hex: &str) -> Result<LatestRel
             feed.schema
         ));
     }
-    if !is_dotted_numeric(&feed.version) {
+    if !is_release_version(&feed.version) {
         return Err(format!(
             "invalid Chariox release version `{}`",
             feed.version
@@ -877,7 +877,7 @@ fn read_manifest_version(path: &Path) -> Option<String> {
         version: Option<String>,
     }
     let parsed: MinimalManifest = serde_json::from_slice(&bytes).ok()?;
-    parsed.version.filter(|version| is_dotted_numeric(version))
+    parsed.version.filter(|version| is_release_version(version))
 }
 
 fn decode_verifying_key(hex: &str) -> Result<VerifyingKey, String> {
@@ -985,10 +985,8 @@ fn is_valid_install_id(value: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-fn is_dotted_numeric(version: &str) -> bool {
-    let mut parts = version.split('.');
-    let count = version.split('.').count();
-    count >= 2 && parts.all(|part| part.parse::<u64>().is_ok())
+fn is_release_version(version: &str) -> bool {
+    super::rank(version).is_some_and(|(numbers, ..)| numbers.len() >= 2)
 }
 
 #[cfg(unix)]

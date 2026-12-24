@@ -141,3 +141,13 @@ test("Row 2306: a release that unpacks to more than half of what the Update butt
     /unpackedBytes \d+, more than half .*Update button/,
   )
 })
+
+test("Row 2317: staging's numbers with an ending get a feed, unreadable ones do not", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-release-feed-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const key = generateEd25519()
+  const feedOf = async version => buildFeed({ version, publishedAt: "2026-12-11T15:00:00Z", publicKeyHex: key.pubHex,
+    bundles: [await makeSignedBundleFixture(dir, { version, platform: "linux-x64", privateKey: key.privateKey })] })
+  assert.equal((await feedOf("0.1.1-staging.1")).feed.version, "0.1.1-staging.1")
+  for (const version of ["0.1.1-", "0.1.1-staging..1", "0.1.1-staging_1", "0.1.1-staging.1\n"]) await assert.rejects(feedOf(version), /dotted numeric/)
+})

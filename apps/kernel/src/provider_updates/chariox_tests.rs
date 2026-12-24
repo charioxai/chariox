@@ -530,6 +530,40 @@ fn row_2306_a_release_bigger_than_v0_1_0_installs() {
     assert!(root.join("current").join(&files[6_499]).is_file());
 }
 
+/// Staging numbers its releases `0.1.1-staging.1`; its machines take the same way as everyone's.
+#[test]
+fn row_2317_a_staging_machine_updates_to_the_next_staging_release() {
+    let temp = TestTempDir::new("chariox-staging-number");
+    let parent = temp.path().join("machines");
+    fs::create_dir_all(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let (key, pub_hex) = test_signing_key(34);
+    let platform = current_platform().unwrap_or("linux-x64");
+    let (old, new) = ("0.1.0-staging.16", "0.1.1-staging.1");
+    let (root, exe, _) = create_setup_install(&parent, "local", old, platform, &key, &pub_hex);
+    let (setup, installed) = detect_setup_install_for_platform(&exe, platform).unwrap();
+    assert_eq!(installed, old);
+    let server = BinaryHttpServer::start();
+    let bundle = build_signed_bundle(
+        new,
+        platform,
+        &stub_kernel_script(1037, crate::hot_reload::HANDOVER_FORMAT),
+        &key,
+        None,
+        false,
+    );
+    publish_feed(&server, new, platform, &bundle, &key);
+    let feed_url = format!("{}/latest.json", server.base);
+
+    let latest = latest_release(&feed_url, &setup).unwrap();
+    assert!(crate::provider_updates::newer(&latest, &installed));
+    stage_and_activate(&feed_url, &setup, &latest).unwrap();
+    assert_eq!(
+        fs::read_link(root.join("current")).unwrap(),
+        PathBuf::from(format!("releases/{}", bundle.manifest_sha))
+    );
+}
+
 #[test]
 fn c1042_3_post_exec_serve_settles_applying_immediately_when_target_version_runs() {
     let temp = TestTempDir::new("chariox-settle");

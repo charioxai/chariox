@@ -20,8 +20,8 @@ const fail = message => { throw new Error(message) }
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex")
 
 function validateVersion(version) {
-  if (typeof version !== "string" || !/^\d+(?:\.\d+)+$/.test(version)) {
-    fail("release feed version must be dotted numeric (e.g. 0.2.0)")
+  if (typeof version !== "string" || !/^\d+(?:\.\d+)+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version)) {
+    fail("release feed version must be dotted numeric with an optional ending (e.g. 0.2.0 or 0.2.0-staging.1)")
   }
 }
 
