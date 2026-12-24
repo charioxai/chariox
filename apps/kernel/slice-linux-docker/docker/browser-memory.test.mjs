@@ -52,8 +52,10 @@ test('MP-08/MP-10: an unreadable vm_stat fails with its own reason, not a pressu
   assert.throws(() => browserMemory.availableMemory({ platform: 'darwin', vmStat: () => 'page size of 16384 bytes\nPages free: 1.' }), /Pages inactive/);
 });
 
-test('MP-08/MP-10: other platforms keep Node availableMemory', () => {
-  assert.equal(browserMemory.availableMemory({ platform: 'linux', vmStat: () => assert.fail('no vm_stat on linux') }), process.availableMemory());
+test('MP-08/MP-10: other platforms keep Node availableMemory', (t) => {
+  // Two live readings differ on a busy machine.
+  t.mock.method(process, 'availableMemory', () => 1234 * MiB);
+  assert.equal(browserMemory.availableMemory({ platform: 'linux', vmStat: () => assert.fail('no vm_stat on linux') }), 1234 * MiB);
 });
 
 test('MP-08/MP-10: cgroup pressure asks Chromium to reclaim once, escalates, and recovers', async () => {
