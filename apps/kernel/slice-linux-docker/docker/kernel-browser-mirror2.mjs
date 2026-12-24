@@ -700,6 +700,15 @@ export class Mirror2 {
     for (const answer of [...answers.values(), asked.closed.reply, asked.tree, ...asked.full]) answer.catch(() => {}); // reported where it is used
     world.asked = asked;
   }
+  // The page hands each full sheet out once, so after every read the ones asked for behind it are kept for the packet that
+  // takes them.
+  async keepFullSheets(stream, world, delta) {
+    if (Number.isInteger(delta.full_pending)) stream.fullPending = delta.full_pending;
+    for (const full of await Promise.all(world.asked?.full ?? [])) {
+      stream.fullPending = full ? Math.max(0, stream.fullPending - 1) : 0;
+      if (full) (stream.deferredSheets ??= []).push({ op: 'css', id: full.id, css: full.css, prunedFull: true });
+    }
+  }
   forgetAsked(world) {
     if (world.asked?.closed) releaseClosedCandidates(world, world.asked.closed);
     world.asked = null;
@@ -721,6 +730,7 @@ export class Mirror2 {
   invalidate(stream) { stream.policy = null; stream.early = null; stream.replies = null; stream.history = null; stream.historyBytes = 0; stream.resources.clear(); }
   dispose(stream) {
     if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
+    if (stream.askedFonts) this.host.browser?.responseBodies?.forgetFonts(stream.world);
     this.regions.retireStream(stream);
     stream.deflate?.close(); stream.deflate = null; this.css.release(stream.id);
     const drop = `globalThis.__charioxMirror2?.drop(${JSON.stringify(String(stream.id))})`;
@@ -1105,14 +1115,13 @@ export class Mirror2 {
       assertDocument();
       // T1: Chrome reports no target change when a page retitles itself; the drain sees it, so a parked state read wakes.
       if (typeof delta.title === 'string') { if (stream.title !== undefined && delta.title !== stream.title) this.host.stateSignal?.notify(); stream.title = delta.title; }
-      if (Number.isInteger(delta.full_pending)) stream.fullPending = delta.full_pending;
-      // The page hands each full sheet out once: the ones asked for behind the read wait here for the packet that takes them.
-      for (const full of await Promise.all(world.asked?.full ?? [])) {
-        stream.fullPending = full ? Math.max(0, stream.fullPending - 1) : 0;
-        if (full) (stream.deferredSheets ??= []).push({ op: 'css', id: full.id, css: full.css, prunedFull: true });
-      }
+      await this.keepFullSheets(stream, world, delta);
       // New/upgraded custom hosts trigger trusted discovery before their final projection. Steady-state credits add no round trip.
-      if (delta.closed_candidates && await this.markClosedHosts(world, delta)) delta = this.merge(delta, await drain());
+      if (delta.closed_candidates && await this.markClosedHosts(world, delta)) {
+        const more = await drain();
+        await this.keepFullSheets(stream, world, more);
+        delta = this.merge(delta, more);
+      }
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
       const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
       const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];

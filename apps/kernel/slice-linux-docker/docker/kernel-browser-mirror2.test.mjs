@@ -7861,18 +7861,19 @@ test('Row 1449: observer sheetChanged (CSS.enable initial flush / imports) does 
 // A loading page answers only between long pieces of work. What a message needs besides the read is asked right behind it, so
 // the page's next gap answers all of it; once the visible part is out, a read is a single question again.
 test('until the visible part is out, a message asks the page everything right behind the read', async () => {
-  const run = async (visible, fullPending = 0) => {
+  const run = async (visible, fullPending = 0, closedNow = false) => {
     const sent = [], waiting = [], tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
     const font = 'https://site.invalid/a.woff2';
-    const ops = fullPending ? [{ op: 'attr', id: 'n5', name: 'class', value: 'late' }] : [{ op: 'text', id: 'n5', text: 'x' }];
-    const answers = { drain: JSON.stringify({ ops, changed: [], resources: [{ key: 'r1', kind: 'font', url: font }], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 4, closed_candidates: true, snapshot_complete: false, snapshot_viewport_complete: true }),
+    const ops = fullPending || closedNow ? [{ op: 'attr', id: 'n5', name: 'class', value: 'late' }] : [{ op: 'text', id: 'n5', text: 'x' }];
+    const answers = { drain: JSON.stringify({ ops, ...(fullPending || closedNow ? { full_pending: 1 } : {}), changed: [], resources: [{ key: 'r1', kind: 'font', url: font }], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 4, closed_candidates: true, snapshot_complete: false, snapshot_viewport_complete: true }),
       fullSheet: { id: 'n2', css: '.late{color:red}' }, activeFontKeys: { active: ['r1'] }, loaded: [], textCodePoints: [120] };
     const connection = { isOpen: () => true, send: (method, params) => {
       const name = method === 'Runtime.evaluate' ? /m\.(\w+)\(/.exec(params.expression)?.[1] ?? 'other' : method;
       sent.push(name);
+      const value = name === 'fullSheet' && sent.filter(other => other === name).length > 1 ? null : answers[name] ?? null; // handed out once
       const reply = method === 'Page.getResourceTree' ? { frameTree: { frame: { id: 'F' }, resources: [] } }
         : name === 'customCandidates' ? { result: { objectId: 'none', deepSerializedValue: { type: 'array', value: [] } } }
-          : { result: { value: answers[name] ?? null } };
+          : { result: { value } };
       return method === 'Runtime.releaseObjectGroup' ? Promise.resolve({}) : new Promise(resolve => waiting.push(() => resolve(reply)));
     } };
     const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
@@ -7883,6 +7884,7 @@ test('until the visible part is out, a message asks the page everything right be
     const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
     mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
     mirror.syncScriptFonts = async () => {}; mirror.resourceBody = async () => null;
+    if (closedNow) { let marked = 0; mirror.markClosedHosts = async () => marked++ === 0; }
     const done = mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 1000 }, 'scope', undefined, Date.now() + 1000);
     let over = false, gaps = 0, asked;
     done.finally(() => { over = true; }).catch(() => {});
@@ -7895,7 +7897,7 @@ test('until the visible part is out, a message asks the page everything right be
     return { ops: packet.ops, asked, gaps, once: ['activeFontKeys', 'loaded', 'customCandidates', 'Page.getResourceTree'].every(name => sent.filter(other => other === name).length === 1) };
   };
   const loading = await run(false), after = await run(true);
-  assert.deepEqual(loading.ops, [{ op: 'text', id: 'n5', text: 'x' }]);
+  for (const { ops } of [loading, after]) assert.deepEqual(ops, [{ op: 'text', id: 'n5', text: 'x' }]);
   assert.deepEqual(loading.asked, ['drain', 'activeFontKeys', 'loaded', 'textCodePoints', 'customCandidates', 'Page.getResourceTree']);
   assert.equal(loading.once, true, 'an answer already asked for is not asked for again');
   assert.deepEqual(after.asked, ['drain']);
@@ -7904,4 +7906,8 @@ test('until the visible part is out, a message asks the page everything right be
   const styled = await run(false, 1), styledAfter = await run(true, 1);
   assert.deepEqual(styled.ops.filter(op => op.op === 'css'), [{ op: 'css', id: 'n2', css: '.late{color:red}' }]);
   assert.deepEqual([styled.gaps, styledAfter.gaps], [2, 7]);
+  // A host already sent turns out to be closed: the message reads twice, and the sheet asked for behind the second read counts.
+  const readTwice = await run(false, 0, true);
+  assert.equal(readTwice.asked.filter(name => name === 'fullSheet').length, 0, 'the first read did not know of the sheet');
+  assert.deepEqual(readTwice.ops.filter(op => op.op === 'css'), [{ op: 'css', id: 'n2', css: '.late{color:red}' }]);
 });
