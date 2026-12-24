@@ -9,7 +9,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -324,9 +324,30 @@ impl Drop for AlsaCallCapture {
 struct ActivePlayback {
     child: Child,
     started: Instant,
+    /// When it closed its error output, which it does by ending. The kernel may look at it only much later.
+    ended: Arc<OnceLock<Instant>>,
+    /// When it was last seen running.
+    seen: Instant,
     stdin: ChildStdin,
     stderr_reader: Option<JoinHandle<()>>,
     written: bool,
+}
+
+impl ActivePlayback {
+    /// Whether the player ended without being told to.
+    fn ended_by_itself(&mut self) -> bool {
+        let ended = self.child.try_wait().ok().flatten().is_some();
+        if !ended {
+            self.seen = Instant::now();
+        }
+        ended
+    }
+
+    /// How long it ran, as far as that was seen.
+    fn lived(&self) -> Duration {
+        let last = self.ended.get().copied().unwrap_or(self.seen);
+        last.saturating_duration_since(self.started)
+    }
 }
 
 /// A write that follows this much silence resumes playback after a normal pause (an idle caller
@@ -481,7 +502,10 @@ fn spawn_aplay_process(
             true,
         ));
     };
+    let started = Instant::now();
+    let ended = Arc::new(OnceLock::new());
     let stderr_reader = child.stderr.take().and_then(|stderr| {
+        let ended = Arc::clone(&ended);
         let underruns = Arc::clone(underruns);
         let pauses = Arc::clone(pauses);
         std::thread::Builder::new()
@@ -497,12 +521,15 @@ fn spawn_aplay_process(
                     }
                     line.clear();
                 }
+                let _ = ended.set(Instant::now());
             })
             .ok()
     });
     Ok(ActivePlayback {
         child,
-        started: Instant::now(),
+        started,
+        ended,
+        seen: started,
         stdin,
         stderr_reader,
         written: false,
@@ -517,9 +544,51 @@ struct PlayerLosses {
 }
 
 impl PlayerLosses {
+    /// The output works: a player ran on it, or played its words to their end.
+    fn played(&mut self) {
+        self.in_a_row = 0;
+    }
+
+    /// Takes a player that ended by itself, or no longer takes sound, out of `active`.
+    fn lose(&mut self, active: &mut Option<ActivePlayback>, output: &str) {
+        let Some(player) = active.take() else {
+            return;
+        };
+        let lived = player.lived();
+        kill_active_playback(Some(player));
+        self.count(lived, output);
+    }
+
+    fn count(&mut self, lived: Duration, output: &str) {
+        self.note(lived);
+        if self.failed() {
+            crate::logging::warn_with_fields(
+                "calls.audio",
+                "a sound output of the call stopped working",
+                serde_json::json!({ "output": output }),
+            );
+        }
+    }
+
+    /// Looks at the player before anything is done with it, so that its own end is never taken for one we asked for.
+    fn look(&mut self, active: &mut Option<ActivePlayback>, output: &str) {
+        let Some(player) = active.as_mut() else {
+            return;
+        };
+        if player.ended_by_itself() {
+            self.lose(active, output);
+        } else if player.lived() >= PLAYER_PLAYED {
+            self.played();
+        }
+    }
+
+    fn message(output: &str) -> String {
+        format!("The phone's sound output `{output}` stopped working.")
+    }
+
     fn note(&mut self, lived: Duration) {
         if lived >= PLAYER_PLAYED {
-            self.in_a_row = 0;
+            self.played();
         }
         let rest = PLAYER_RESTS.get(self.in_a_row);
         self.rest_until = rest.map(|rest| Instant::now() + *rest);
@@ -545,11 +614,22 @@ fn kill_active_playback(active: Option<ActivePlayback>) {
     }
 }
 
+/// How a player ended that was let finish.
+enum Drained {
+    /// It played its words to their end.
+    Played,
+    /// It gave up by itself after this long.
+    GaveUp(Duration),
+    /// It was stopped, or had nothing to play.
+    Stopped,
+}
+
 fn drain_active_playback(
     active: Option<ActivePlayback>,
     generation: &AtomicU64,
     expected_gen: u64,
-) {
+) -> Drained {
+    let mut end = Drained::Stopped;
     if let Some(mut active) = active {
         // Close stdin gracefully so `aplay` finishes playing its buffered tail into the DSP
         // and exits cleanly instead of sitting open to suffer idle-gap ALSA DMA XRUNs.
@@ -561,7 +641,14 @@ fn drain_active_playback(
                 break false;
             }
             match active.child.try_wait() {
-                Ok(Some(_)) => break true,
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        end = Drained::GaveUp(active.started.elapsed());
+                    } else if active.written {
+                        end = Drained::Played;
+                    }
+                    break true;
+                }
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         terminate_and_reap(&mut active.child);
@@ -583,6 +670,7 @@ fn drain_active_playback(
             drop(active.stderr_reader.take());
         }
     }
+    end
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -600,37 +688,28 @@ fn run_aplay_writer(
     let mut active: Option<ActivePlayback> = None;
     let mut losses = PlayerLosses::default();
     // `Ok` without a player: it ended by itself a moment ago and rests, so what comes now is not played.
-    let mut ensure_ready = |active: &mut Option<ActivePlayback>| -> Result<(), String> {
-        if let Some(proc) = active.as_mut() {
-            if proc.child.try_wait().ok().flatten().is_some() {
-                losses.note(proc.started.elapsed());
-                kill_active_playback(active.take());
-                if losses.failed() {
-                    crate::logging::warn_with_fields(
-                        "calls.audio",
-                        "a sound output of the call stopped working",
-                        serde_json::json!({ "output": config.playback_device }),
-                    );
+    let ensure_ready =
+        |active: &mut Option<ActivePlayback>, losses: &mut PlayerLosses| -> Result<(), String> {
+            losses.look(active, &config.playback_device);
+            if losses.failed() {
+                return Err(PlayerLosses::message(&config.playback_device));
+            }
+            if active.is_none() && !losses.resting() {
+                pauses.reset();
+                match spawn_aplay_process(&config, &underruns, &pauses, epoch) {
+                    Ok(proc) => {
+                        *active = Some(proc);
+                        spawns.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => return Err(error.to_string()),
                 }
             }
-        }
-        if losses.failed() {
-            return Err(format!(
-                "The phone's sound output `{}` stopped working.",
-                config.playback_device
-            ));
-        }
-        if active.is_none() && !losses.resting() {
-            pauses.reset();
-            match spawn_aplay_process(&config, &underruns, &pauses, epoch) {
-                Ok(proc) => {
-                    *active = Some(proc);
-                    spawns.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        Ok(())
+            Ok(())
+        };
+    let refuse_writes = |message: String| {
+        *last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
     };
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -641,7 +720,7 @@ fn run_aplay_writer(
                 let res = if cmd_gen != generation.load(Ordering::Acquire) {
                     Ok(())
                 } else {
-                    ensure_ready(&mut active)
+                    ensure_ready(&mut active, &mut losses)
                 };
                 let _ = ack.send(res);
             }
@@ -652,6 +731,7 @@ fn run_aplay_writer(
                 if cmd_gen == generation.load(Ordering::Acquire)
                     && active.as_ref().is_some_and(|proc| proc.written)
                 {
+                    losses.look(&mut active, &config.playback_device);
                     kill_active_playback(active.take());
                 }
                 let _ = ack.send(());
@@ -664,10 +744,8 @@ fn run_aplay_writer(
                 if cmd_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
-                if let Err(message) = ensure_ready(&mut active) {
-                    *last_error
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
+                if let Err(message) = ensure_ready(&mut active, &mut losses) {
+                    refuse_writes(message);
                     continue;
                 }
                 pauses.note_write(epoch);
@@ -676,12 +754,12 @@ fn run_aplay_writer(
                         proc.written = true;
                     })
                 });
-                if let Err(error) = write_result {
-                    kill_active_playback(active.take());
-                    *last_error
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                        Some(format!("Call audio playback write failed: {error}."));
+                // The pipe breaks when the player ends just now: that is one lost player, not yet a lost output.
+                if write_result.is_err() {
+                    losses.lose(&mut active, &config.playback_device);
+                    if losses.failed() {
+                        refuse_writes(PlayerLosses::message(&config.playback_device));
+                    }
                 }
             }
             WriterCommand::FinishTurn {
@@ -690,9 +768,18 @@ fn run_aplay_writer(
                 if cmd_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
-                drain_active_playback(active.take(), &generation, cmd_gen);
+                losses.look(&mut active, &config.playback_device);
+                match drain_active_playback(active.take(), &generation, cmd_gen) {
+                    Drained::Played => losses.played(),
+                    Drained::GaveUp(lived) => losses.count(lived, &config.playback_device),
+                    Drained::Stopped => {}
+                }
+                if losses.failed() {
+                    refuse_writes(PlayerLosses::message(&config.playback_device));
+                }
             }
             WriterCommand::StopImmediate { ack } => {
+                losses.look(&mut active, &config.playback_device);
                 kill_active_playback(active.take());
                 let _ = ack.send(());
             }
