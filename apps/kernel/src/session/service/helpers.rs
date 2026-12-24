@@ -210,11 +210,6 @@ pub(super) fn new_workflow_node_run_id() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
 
-// Links are stored with their Room and name a sync group: an id must never be given twice.
-pub(super) fn new_workspace_link_id() -> String {
-    format!("workspace-link-{:032x}", rand::random::<u128>())
-}
-
 fn next_workflow_node_iteration_index(workflow_run: &WorkflowRun, node_id: &str) -> u64 {
     workflow_run
         .node_runs()

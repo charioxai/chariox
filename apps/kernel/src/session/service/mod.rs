@@ -296,6 +296,7 @@ pub struct SessionService {
     next_agent_trigger_number: u64,
     max_workflow_queues_per_workflow: usize,
     workflow_default_max_concurrent: u32,
+    next_workspace_link_number: u64,
     /// Per session, the run a launch made its active run on going live, until anything else
     /// sets the active run: a later launch takes the session only from such a run, never from
     /// one chosen since (a person's focus).
@@ -330,7 +331,7 @@ mod workflow_responsible;
 pub use helpers::classify_workflow_failure_kind;
 use helpers::{
     collect_ready_workflow_dispatches, describe_session_match, new_workflow_node_run_id,
-    new_workspace_link_id, normalize_session_alias, normalize_workflow_alias,
-    normalize_workflow_endpoint_alias, normalize_workflow_publication_alias,
-    normalize_workflow_queue_alias, validate_workflow_edge_handoff,
+    normalize_session_alias, normalize_workflow_alias, normalize_workflow_endpoint_alias,
+    normalize_workflow_publication_alias, normalize_workflow_queue_alias,
+    validate_workflow_edge_handoff,
 };

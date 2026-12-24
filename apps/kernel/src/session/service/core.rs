@@ -46,6 +46,7 @@ impl SessionService {
             max_workflow_queues_per_workflow: crate::session::DEFAULT_WORKFLOW_CODE_MAX_QUEUES
                 as usize,
             workflow_default_max_concurrent: crate::session::DEFAULT_WORKFLOW_CODE_MAX_CONCURRENT,
+            next_workspace_link_number: 0,
             launch_claims: BTreeMap::new(),
             active_focus_generations: BTreeMap::new(),
         }
@@ -1055,7 +1056,7 @@ impl SessionService {
         created_by_user_id: String,
     ) -> Result<(RuntimeSession, WorkspaceLinkDefinition), DaemonError> {
         let normalized_name = normalize_workspace_link_name(&name)?;
-        let link_id = new_workspace_link_id();
+        let link_id = self.next_workspace_link_id();
         let session =
             self.store
                 .get_mut(session_id)
@@ -1188,6 +1189,20 @@ impl SessionService {
         let link = link.clone();
         session.touch();
         Ok((session.clone(), link, detached))
+    }
+
+    /// Counts on from the highest number of any stored link: a restart must not give one twice.
+    /// The other side of a link on another machine is found by this number and the link's name.
+    fn next_workspace_link_id(&mut self) -> String {
+        let stored = self
+            .store
+            .iter()
+            .flat_map(RuntimeSession::workspace_links)
+            .filter_map(|link| link.link_id().strip_prefix("workspace-link-")?.parse().ok())
+            .max()
+            .unwrap_or(0);
+        self.next_workspace_link_number = self.next_workspace_link_number.max(stored) + 1;
+        format!("workspace-link-{}", self.next_workspace_link_number)
     }
 
     pub fn create_session_invite(
