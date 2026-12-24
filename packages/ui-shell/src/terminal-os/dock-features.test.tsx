@@ -283,7 +283,7 @@ test("Start opens the agents panel; unpinned it closes on Esc and outside clicks
   await shell.press({ key: "Escape" })
   assert.ok(shell.doc.querySelector("[data-agents-panel]") === null, "Esc closes it")
   await shell.click("[data-dock-start]")
-  await act(async () => { shell.doc.querySelector(".desktop")!.dispatchEvent(new shell.doc.defaultView!.MouseEvent("pointerdown", { bubbles: true })) })
+  await shell.click(".desktop")
   assert.ok(shell.doc.querySelector("[data-agents-panel]") === null, "a click outside closes it")
   await shell.click("[data-dock-start]")
   await shell.click("[data-dock-start]")
@@ -293,7 +293,7 @@ test("Start opens the agents panel; unpinned it closes on Esc and outside clicks
   const pinned = await start(t, { storage })
   assert.ok(pinned.doc.querySelector(".shell.agents-panel-beside"), "after a reload the pinned compact panel is open beside the Desktop at once")
   await pinned.press({ key: "Escape" })
-  await act(async () => { pinned.doc.querySelector(".desktop")!.dispatchEvent(new pinned.doc.defaultView!.MouseEvent("pointerdown", { bubbles: true })) })
+  await pinned.click(".desktop")
   assert.ok(pinned.doc.querySelector("[data-agents-panel][data-pinned='true']"), "pinned, Esc and outside clicks leave it open")
 })
 
