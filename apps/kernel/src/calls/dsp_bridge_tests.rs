@@ -1720,16 +1720,19 @@ fn row_2267_after_a_failed_press_the_output_follows_the_call() {
     const EAR_FAILS: &str = "SLIMBUS_0_RX Voice Mixer VoiceMMode1=on";
     const LOUD_FAILS: &str = "QUAT_MI2S_RX Voice Mixer VoiceMMode1=on";
     assert!(EAR_FAILS.starts_with(VOICE_EARPIECE) && LOUD_FAILS.starts_with(VOICE_SPEAKER));
-    // From, the switches that fail after that, the stream's answers, and where the call ends up.
-    let cases: [(bool, &[&str], Vec<Option<&[u8]>>, bool); 3] = [
+    // Was the call on the loudspeaker, which switches fail after that, how many streams open badly and well, and where
+    // does the call end up?
+    let cases: [(bool, &[&str], usize, usize, bool); 3] = [
         // Back to the ear: the call goes there, and stays there when the stream fails.
-        (true, &[], vec![Some(b"0"), Some(b"1")], false),
+        (true, &[], 1, 1, false),
         // To the loudspeaker: the stream fails and the way back to the ear as well.
-        (false, &[EAR_FAILS], vec![Some(b"0")], true),
+        (false, &[EAR_FAILS], 1, 0, true),
         // No switch takes: the call never left the ear.
-        (false, &[EAR_FAILS, LOUD_FAILS], vec![], false),
+        (false, &[EAR_FAILS, LOUD_FAILS], 0, 0, false),
     ];
-    for (from, fails, replies, ends) in cases {
+    for (from, fails, bad, good, ends) in cases {
+        let mut replies: Vec<Option<&[u8]>> = vec![Some(b"0"); bad];
+        replies.extend(vec![Some(&b"1"[..]); good]);
         let mut phone = phone_with_two_outputs("q6-failed-press");
         let (owner, listener) = VoiceOwner::bind(&phone);
         let mut bridge = agent_bridge(&phone);
