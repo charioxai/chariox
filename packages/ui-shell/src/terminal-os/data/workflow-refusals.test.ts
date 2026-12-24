@@ -19,7 +19,12 @@ for (const [kernel, person] of [
   [`${queue} workflow prompt queue alias already exists`, "Another queue has this name."],
   [`${queue} default workflow prompt queue cannot be removed`, "Every workflow keeps its default queue."],
   ["workflow alias `nightly` is already in use for session `18f3a8e3b40bd4eb`", "Another workflow has this name."],
-  [`${queue} a step needs an agent (code=request_failed retryable=false)`, "A step needs an agent."],
+  ["workflow endpoint alias `morning` is already in use for workflow `01a2a5271c060001` in session `18f3a8e3b40bd4eb`", "Another entry point has this name."],
+  ["workflow edge `01a2a5271c510001` -> `01a2a5271c510002` already exists in workflow `01a2a5271c060001` for session `18f3a8e3b40bd4eb`", "These steps are already connected."],
+  ["workflow `01a2a5271c060001` in session `18f3a8e3b40bd4eb` already has a node for agent `agent-339e0a391af93884`", "This agent is already in the workflow."],
+  ["workflow run `ae0d0bcdb7ac92e441d2fee807d495ae` was not found in session `18f3a8e3b40bd4eb`", "It no longer exists."],
+  ["workflow edge `01a2a5271c510001` was not found in workflow `01a2a5271c060001` for session `18f3a8e3b40bd4eb`", "It no longer exists."],
+  [`${queue} source and target nodes must be different (code=request_failed retryable=false)`, "Source and target nodes must be different."],
   [`${queue} workflow prompt queue was not found`, "it no longer exists."],
   ["kernel request timed out after 20000 ms", "the machine didn’t answer in time."],
 ] as const) test(`a refused workflow change says why: ${kernel.replace(/`[0-9a-f]{12,}`/g, "…")}`, () => {
