@@ -6,7 +6,7 @@ import { browserRelayKeyStore } from "@chariox/kernel-transport/browser-relay-id
 import { createDataStore, personDocResource, startNavigator, whenKernelReady, type ClientStorage } from "@chariox/terminal-domain"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { closeOtherMachineWindows, loadShellState, lookKit, saveShellState, type ShellState } from "@chariox/terminal-os-model"
-import { startTerminalOs } from "@chariox/ui-shell"
+import { prepareTerminalOs, startTerminalOs } from "@chariox/ui-shell"
 import { promptCaptureHost } from "@chariox/ui-shell/platform/prompt-capture"
 import { promptNotesHost } from "@chariox/ui-shell/platform/prompt-notes"
 import { createKernelSetup } from "@chariox/ui-shell/terminal-os/kernel-setup"
@@ -75,6 +75,7 @@ function deviceAccount(view: Window, storage: ClientStorage, principal: string, 
 /** Starts the shell on the local kernel's session, or without one on the machines this browser paired, whose links `openLinks` opens. Returns its stop. */
 export async function mount(document: Document, local: Awaited<ReturnType<typeof connectLocalUi>> | null, openLinks: typeof browserKernelLinks = browserKernelLinks) {
   const view = document.defaultView!
+  void prepareTerminalOs(document)
   const storage = browserClientStorage()
   const connection = local ?? pairedMachines(storage, openLinks)
   const { identity, directory, openKernelLink, linkCarriers, display } = connection

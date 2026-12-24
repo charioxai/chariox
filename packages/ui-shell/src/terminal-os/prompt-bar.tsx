@@ -67,10 +67,10 @@ import { useDictation, type VoicePlaybackBridge } from "./use-dictation.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useAgentUsage } from "./use-usage-reference.js"
 
-import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
+import { useDeferredChunk } from "./deferred-chunk.js"
+import { phonePromptLayoutChunk } from "./phone-bar-chunk.js"
 
 const LazyAgentUsageMenu = lazy(() => import("./agent-usage-menu.js"))
-const phonePromptLayoutChunk = deferredChunk("phone-prompt-layout", () => import("./phone-prompt-layout.js"))
 const PhonePromptLayoutSlot = memo(function PhonePromptLayoutSlot(props: import("./phone-field-dictation.js").PhoneFieldDictationProps) {
   const state = useDeferredChunk(phonePromptLayoutChunk)
   if (state === "loading" || state === "failed") return null

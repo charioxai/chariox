@@ -75,7 +75,7 @@ import { syncRoomBrowsers } from "./room-browser-chunk.js"
 import type { SettingsRequest, SettingsSection, SettingsServices } from "./settings-window.js"
 import { ChunkedWindow, loadSettingsWindow, SettingsChunkedWindow, useCloseShellRegistries, useIdleWindowsLoad, useShellFilesRegistry } from "./programs/program-windows-chunk.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
-import { phoneBarChunk } from "./phone-bar-chunk.js"
+import { loadPhoneLook, phoneBarChunk } from "./phone-bar-chunk.js"
 import { roomTerminalChunk } from "./room-terminal-chunk.js"
 import { loadPhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { loadPhoneSheetControls } from "./phone-sheet.js"
@@ -116,7 +116,7 @@ import type { LinkCarriers } from "./link-developer-tool.js"
 import { LinkCarriersContext } from "./link-carriers-context.js"
 import { useWindowClose } from "./use-window-close.js"
 import { ProviderUsage } from "./provider-usage.js"
-import { useCompact, useOverlayPanel } from "./use-compact.js"
+import { compactScreen, useCompact, useOverlayPanel } from "./use-compact.js"
 import { usePhoneKeyboard } from "./use-phone-keyboard.js"
 import { LocalDeviceKernelContext } from "./use-dictation.js"
 import { startTalkEvent, unfoldPromptEvent } from "./use-phone-prompt.js"
@@ -201,10 +201,28 @@ export type TerminalOsOptions = {
   readonly assistants?: AssistantsController
 }
 
+const phoneLookWaitMs = 1000
+
+const phoneLookOf = (document: Document): Promise<unknown> | null =>
+  document.defaultView?.matchMedia?.(compactScreen).matches && !windowPopoutTarget(document.URL) ? loadPhoneLook() : null
+
+const earlySheets = new WeakMap<Document, () => void>()
+
+/**
+ * Loads what gives the page a phone's shape, when it will have one. A page that starts calls it first: the load then runs beside its other
+ * steps. The phone's rules win over the shell's by coming after them, so the shell's go in first; `startTerminalOs` takes them over.
+ */
+export function prepareTerminalOs(document: Document): Promise<unknown> | null {
+  const look = phoneLookOf(document)
+  if (look && !earlySheets.has(document)) earlySheets.set(document, mountShellSheets(document))
+  return look
+}
+
 export function startTerminalOs(document: Document, options: TerminalOsOptions): () => void {
   const app = document.getElementById("app")
   if (!app) throw new Error("The Chariox document has no #app element to mount the Web terminal in")
-  const unmountSheets = mountShellSheets(document)
+  const unmountSheets = earlySheets.get(document) ?? mountShellSheets(document)
+  earlySheets.delete(document)
   loadShellFonts(document.fonts)
   // The shell wears the prototype's own palette whatever theme the page stored; the transcript markup follows the document's theme.
   const storedTheme = document.documentElement.dataset.theme
@@ -219,13 +237,16 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   // Attach at its final size so panes can measure before the existing startup surface is replaced.
   root.style.visibility = "hidden"
   app.append(root)
+  // The phone's own rules come with its bar and its prompt. Without them the page shows once in the desktop's shape and then moves, so its first picture waits for them, but not for long.
+  const look = phoneLookOf(document)
+  const phoneLook = look && Promise.race([look, new Promise<void>(late => { setTimeout(late, phoneLookWaitMs) })])
   let revealed = false
   const reveal = () => { if (disposed || revealed) return; revealed = true; app.replaceChildren(root); root.style.removeProperty("visibility"); app.inert = false; app.removeAttribute("aria-hidden"); document.documentElement.dataset.terminalBoot = "ready"; document.querySelector("[data-terminal-boot-placeholder]")?.remove(); document.querySelector("[data-terminal-loading-delay]")?.remove() }
   const reactRoot = createRoot(root)
   let disposed = false
   // Owned here, not by a render: the first render opens the remembered Rooms, and React may start that render over, which must reuse them.
   const roomViews = new RoomViewRegistry()
-  const shell = <RoomViewRegistryContext.Provider value={roomViews}><PaneClipboardContext.Provider value={options.clipboard ?? null}><TerminalOs href={document.URL} {...options} host={root} roomViews={roomViews} onPrepared={reveal} /></PaneClipboardContext.Provider></RoomViewRegistryContext.Provider>
+  const shell = <RoomViewRegistryContext.Provider value={roomViews}><PaneClipboardContext.Provider value={options.clipboard ?? null}><TerminalOs href={document.URL} {...options} host={root} roomViews={roomViews} onPrepared={phoneLook ? () => { void phoneLook.then(reveal) } : reveal} /></PaneClipboardContext.Provider></RoomViewRegistryContext.Provider>
   // The prepared desktop reveals the shell from its layout effect. Until React commits it,
   // the startup surface can stay visible without forcing the first render into this task.
   reactRoot.render(<DataProvider store={options.data}>{shell}</DataProvider>)
