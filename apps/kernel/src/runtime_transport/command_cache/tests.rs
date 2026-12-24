@@ -1299,6 +1299,11 @@ async fn row_1575_answers_with_a_relay_token_or_the_account_never_reach_the_disk
             "relay_issuer.client_token.issue",
             serde_json::json!({"IssueRelayClientToken": {"client_id": "client-1", "public_key_thumbprint": "e".repeat(64), "scope": "metadata"}}),
         ),
+        (
+            "joined-link",
+            "terminal_pairing_link.join",
+            serde_json::json!({"JoinTerminalPairingLink": {"pairing_link": "synthetic-link", "terminal_id": "terminal-1", "public_key_thumbprint": "e".repeat(64)}}),
+        ),
     ] {
         let request: LocalDaemonRequest = serde_json::from_value(request).unwrap();
         assert!(

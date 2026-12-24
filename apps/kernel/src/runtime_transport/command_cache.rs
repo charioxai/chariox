@@ -1221,6 +1221,7 @@ fn should_persist_completed_result(fingerprint: &CommandFingerprint) -> bool {
             | "cloud_relay.client_token.issue"
             | "kernel.client_connection.resolve"
             | "relay_issuer.client_token.issue"
+            | "terminal_pairing_link.join"
     )
 }
 
