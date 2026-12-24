@@ -13,7 +13,7 @@ import { AgentInstructionsEditor, AgentInstructionsOption } from "./agent-instru
 const target = { kernelId: "k1", sessionId: "room", agentId: "a1" } as unknown as AgentRef
 const byPlanner = { text: "Answer in French.\nBe brief.", changed_at_ms: Date.now(), changed_by: { kind: "agent", agent_id: "a2", name: "Planner" } }
 
-async function open(t: TestContext, { stored = byPlanner as unknown, protocol = 1061, refuse = "", connected = true, loads = true } = {}) {
+async function open(t: TestContext, { stored = byPlanner as unknown, protocol = 1090, refuse = "", connected = true, loads = true } = {}) {
   const state = { stored, saved: [] as string[], closed: 0, edits: 0, refuse, connected, loads }
   const listeners = new Set<() => void>()
   const navigator = {

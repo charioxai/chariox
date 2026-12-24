@@ -1,5 +1,5 @@
 {
-  "protocol_version": 1061,
+  "protocol_version": 1090,
   "peer_protocol_version": 445,
   "command": {
     "KernelBrowser": {

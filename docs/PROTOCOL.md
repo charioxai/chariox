@@ -1132,7 +1132,7 @@ headless CLI accepts `chariox agent settings [set] <agent> [--session ROOM]`. It
 `GetAgentSettings {session_id?, agent}` to read settings by ID, reference or alias, including
 for a sub-agent. An ambiguous name requires a Room or agent ID.
 
-### Lasting instructions of one agent (local 1061)
+### Lasting instructions of one agent (local 1090)
 
 `UpdateAgentConfig.instructions` sets what one agent follows in every conversation, on every
 provider; an empty text removes it. It is sent alone, counts from the agent's next message and needs

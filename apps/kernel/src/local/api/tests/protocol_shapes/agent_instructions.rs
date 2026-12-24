@@ -1,15 +1,15 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Local 1061: an agent may carry lasting instructions, set at spawn or through its config.
+//! Local 1090: an agent may carry lasting instructions, set at spawn or through its config.
 use super::*;
 use sha2::{Digest, Sha256};
 
 #[test]
-fn agent_instructions_1061_snapshot_and_hash() {
-    let bytes = include_bytes!("agent-instructions-1061.json");
+fn agent_instructions_1090_snapshot_and_hash() {
+    let bytes = include_bytes!("agent-instructions-1090.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "d0ed46b825bdea0cb15ac5a75dea326376b467802178db49affc2adac85af956"
+        "67e72cd14555484e8cec4792d9969a9a18175885f422c14d7d410c8c87cbe944"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

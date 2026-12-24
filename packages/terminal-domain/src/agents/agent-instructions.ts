@@ -6,7 +6,7 @@ import { defineResource } from "../data/resource.js"
 import type { KernelId } from "../platform/kernel-link.js"
 import type { AgentRef } from "../prompt-target.js"
 
-export const agentInstructionsMinimumProtocolVersion = 1061
+export const agentInstructionsMinimumProtocolVersion = 1090
 /** The machine refuses a longer text; the editor counts the same bytes. */
 export const agentInstructionsMaxBytes = 8 * 1024
 
