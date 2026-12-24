@@ -1543,11 +1543,17 @@ fn row_1845_the_persons_player_closes_between_two_replies() {
 #[test]
 fn row_1803_the_end_tones_play_at_the_ear_or_on_the_speaker_and_leave_the_card_as_it_was() {
     let tones = super::end_tones::pcm();
-    for speaker in [false, true] {
+    // On the person's own call, and on one the agent talks on while the person listens.
+    for (audio_use, speaker) in [
+        (CallAudioUse::Person, false),
+        (CallAudioUse::Person, true),
+        (CallAudioUse::KernelVoice, false),
+        (CallAudioUse::KernelVoice, true),
+    ] {
         let phone = Phone::new("q6-end-tones", &card_with_person_output("on"), "b true\n");
         let before = phone.mixer();
         let bridge = agent_bridge(&phone);
-        bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+        bridge.start_bridge("7", audio_use).unwrap();
         bridge.set_audio_route("7", false, speaker).unwrap();
         assert!(bridge.plays_end_tones());
         bridge.play_end_tones("7");
