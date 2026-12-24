@@ -7205,7 +7205,7 @@ holds only the ids that replace `removed` entries from position `first` on in th
 Both sides remember a parent's last list from the `children` ops alone, in the order of the packets and by the same rules:
 a reset packet (`reset`) forgets all lists; a list of fewer than 64 children is not remembered; at most 64 lists are, and the
 one that no op named for longest goes first. The first op for a parent, and one whose list is new for the most part, names
-all children without `splice`. A viewer refuses a `splice` that does not fit the remembered list and subscribes again.
+all children without `splice`. A viewer refuses a `splice` that does not fit the remembered list and asks for a reset on the same subscription.
 Subscriptions without the capability get whole lists. Older kernels refuse the unknown field, so the web asks only kernels at
 1092 or later. `browser-mirror2-child-splice-1092.json` pins the shape (Rust hash test
 `browser_mirror2_child_splice_1092_shape_is_pinned`).
