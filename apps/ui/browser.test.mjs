@@ -92,7 +92,8 @@ test("the standalone directory contains the hosts, styles, fonts and lazy render
 test("the page names its first files, the phone's own only for a phone", { timeout: 60_000 }, async t => {
   const { readFile } = await import("node:fs/promises")
   const dist = join(import.meta.dirname, "dist"), page = await readFile(join(dist, "index.html"), "utf8")
-  const named = [...page.matchAll(/<link rel="modulepreload" href="\.\/([^"]+)"(?: media="([^"]+)")?>/g)].map(([, file, media]) => ({ file, media }))
+  const script = page.match(/<script data-chariox-document-script="first-files">(.*?)<\/script>/)[1]
+  const named = JSON.parse(script.match(/of (\[\[.*?\]\])\)/)[1]).map(([file, media]) => ({ file: file.replace("./", ""), media: media || undefined }))
   for (const { file } of named) assert.ok(existsSync(join(dist, file)), file)
   const holding = async text => { for (const { file, media } of named) if ((await readFile(join(dist, file), "utf8")).includes(text)) return media ?? "every page" }
   assert.equal(await holding("phone-shell"), "(max-width: 700px)")
@@ -101,12 +102,31 @@ test("the page names its first files, the phone's own only for a phone", { timeo
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
   const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
   t.after(() => browser.close())
+  // Named earlier, the files would hold back the plain background: while the style sheet is on its way no picture is drawn, and no file is named.
+  for (const width of [1280, 360]) {
+    const view = await browser.newPage({ viewport: { width, height: 760 } }), names = () => view.locator('link[rel="modulepreload"]').count()
+    let sendStyles, stylesAsked
+    const held = new Promise(resolve => { sendStyles = resolve }), asked = new Promise(resolve => { stylesAsked = resolve })
+    await view.route("**/*", async route => {
+      const file = new URL(route.request().url()).pathname.slice(1)
+      if (file === "terminal") return route.fulfill({ contentType: "text/html", body: page })
+      if (file.endsWith(".css")) { stylesAsked(); await held; return route.fulfill({ path: join(dist, file) }) }
+      return route.abort()
+    })
+    const opened = view.goto("http://127.0.0.1:4173/terminal", { waitUntil: "commit" })
+    await asked; await opened; await new Promise(resolve => setTimeout(resolve, 300))
+    assert.equal(await names(), 0, `${width} px, before the first picture`)
+    sendStyles()
+    await view.waitForFunction(() => document.querySelector('link[rel="modulepreload"]'))
+    assert.equal(await names(), named.filter(({ media }) => width === 360 || media === undefined).length, `${width} px`)
+    await view.close()
+  }
   // Only what the start itself asks for: a page without the names loads each of these files before it is ready.
   for (const width of [1280, 360]) {
     const origin = "http://127.0.0.1:4173", asked = new Set(), view = await browser.newPage({ viewport: { width, height: 760 } })
     await view.route("**/*", route => {
       const file = new URL(route.request().url()).pathname.slice(1)
-      if (file === "terminal") return route.fulfill({ contentType: "text/html", body: page.replace(/<link rel="modulepreload"[^>]*>/g, "") })
+      if (file === "terminal") return route.fulfill({ contentType: "text/html", body: page.replace(script, "") })
       asked.add(file)
       return existsSync(join(dist, file)) ? route.fulfill({ path: join(dist, file) }) : route.abort()
     })
