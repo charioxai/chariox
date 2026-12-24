@@ -34,6 +34,7 @@ pub use crate::session::{WorkflowPublicationSnapshot, WorkflowPublicationSourceS
 use crate::session_history_page::SessionHistoryPageEntry;
 mod types;
 
+pub use crate::boundary_helpers::call_card_copy;
 pub use types::*;
 
 /// Redacts kernel-owned relay credentials before a response crosses any client boundary.

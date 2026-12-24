@@ -17,60 +17,6 @@ pub struct CallCard {
     pub agent_unavailable: Option<CallAgentUnavailable>,
 }
 
-/// A call card's wording from its registered copy (docs/runtime-card-types.json), with its `{placeholders}` filled.
-pub fn call_card_copy(card_type: &str, key: &str, values: &[(&str, &str)]) -> String {
-    let mut rest = crate::session::runtime_card_copy(card_type, key)
-        .unwrap_or_else(|| panic!("card {card_type} has no registered copy `{key}`"));
-    // One pass: a value that itself reads like a placeholder (an App chooses some of them) stays as it is.
-    let mut text = String::with_capacity(rest.len());
-    while let Some(at) = rest.find('{') {
-        text.push_str(&rest[..at]);
-        let open = &rest[at + 1..];
-        let filled = values
-            .iter()
-            .find_map(|(name, value)| Some((value, open.strip_prefix(name)?.strip_prefix('}')?)));
-        match filled {
-            Some((value, after)) => {
-                text.push_str(value);
-                rest = after;
-            }
-            None => {
-                text.push('{');
-                rest = open;
-            }
-        }
-    }
-    text.push_str(rest);
-    text
-}
-
-impl CallCard {
-    pub fn new(call: &CallSnapshot, config: &crate::DaemonConfig) -> Self {
-        Self {
-            number: call.number.clone(),
-            contact_name: call
-                .contact_name
-                .clone()
-                .filter(|name| !name.trim().is_empty()),
-            machine_id: config.host_machine_id.clone(),
-            machine_name: config.machine_name(),
-            agent_unavailable: None,
-        }
-    }
-
-    pub fn title(&self, card_type: &str) -> String {
-        let caller = self
-            .contact_name
-            .as_deref()
-            .or(self.number.as_deref())
-            .unwrap_or_else(|| {
-                crate::session::runtime_card_copy(card_type, "unknown_caller")
-                    .expect("registered call card")
-            });
-        call_card_copy(card_type, "title", &[("caller", caller)])
-    }
-}
-
 /// Why the call agent cannot take a call, in plain words, and the settings page that helps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,7 +131,7 @@ pub enum CallCommand {
     },
     /// The person's call rules, including the agent that answers from the ringing card.
     SetPolicy {
-        policy: crate::device_shared::call_policy::CallPolicy,
+        policy: crate::calls::CallPolicy,
     },
     /// Asks this phone's call agent to call a number with a goal: any agent of the owner, on any of the owner's
     /// kernels. `requester` gets an agent message that says how the call ended, without what was said; the agent that
@@ -291,9 +237,8 @@ pub struct CallDefaultSystemPrompt {
 impl CallDefaultSystemPrompt {
     pub fn current() -> Self {
         Self {
-            version: crate::device_shared::call_prompt::CALL_AGENT_DEFAULT_PROMPT_VERSION
-                .to_owned(),
-            prompt: crate::device_shared::call_prompt::CALL_AGENT_DEFAULT_PROMPT.to_owned(),
+            version: crate::calls::CALL_AGENT_DEFAULT_PROMPT_VERSION.to_owned(),
+            prompt: crate::calls::CALL_AGENT_DEFAULT_PROMPT.to_owned(),
         }
     }
 }
@@ -302,7 +247,7 @@ impl CallDefaultSystemPrompt {
 #[serde(deny_unknown_fields)]
 pub struct CallServiceStatus {
     pub modem: CallModemState,
-    pub policy: crate::device_shared::call_policy::CallPolicy,
+    pub policy: crate::calls::CallPolicy,
     /// Present until the owner saves new rules after a load failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_warning: Option<String>,

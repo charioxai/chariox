@@ -126,7 +126,7 @@ impl KernelRuntimeOwnedState {
         &self,
         agent: &AgentInstance,
     ) -> Result<AgentSettings, DaemonError> {
-        Ok(AgentSettings::of(
+        Ok(chariox_kernel_base::boundary_helpers::agent_settings_of(
             agent,
             self.durable_state_store.agent_instructions(agent.id())?,
         ))

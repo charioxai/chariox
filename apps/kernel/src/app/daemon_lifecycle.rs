@@ -9,6 +9,8 @@ use crate::error::DaemonError;
 const REMOTE_EXECUTION_LEASE_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(5);
 
 pub trait DaemonAppLifecycleExt {
+    fn warm_device_caches(&self);
+
     fn run(self) -> impl std::future::Future<Output = Result<(), DaemonError>> + Send;
 
     fn run_on_boot_listener(
@@ -27,6 +29,10 @@ pub trait DaemonAppLifecycleExt {
 }
 
 impl DaemonAppLifecycleExt for DaemonApp {
+    fn warm_device_caches(&self) {
+        self.device_services().warm_camera_discovery();
+    }
+
     async fn run(self) -> Result<(), DaemonError> {
         run_inner(self, None, None, None::<std::future::Pending<()>>, |_| {}).await
     }

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use chariox_kernel::app::DaemonAppUpperExt as _;
 use chariox_kernel::{DaemonApp, DaemonAppLifecycleExt as _, DaemonConfig};
 use std::time::Instant;
 
@@ -399,7 +398,7 @@ async fn async_main(
         }),
     );
 
-    app.device_services().warm_camera_discovery();
+    app.warm_device_caches();
     chariox_kernel::logging::info("daemon.main", app.startup_message());
     let result = app.run_on_boot_listener(boot_listener, unix_listener).await;
     #[cfg(unix)]

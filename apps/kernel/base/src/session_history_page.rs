@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::history::SessionHistoryEntry;
 mod compact;
-pub use compact::coalesce_history_page_entries;
+pub(crate) use compact::coalesce_history_page_entries;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHistoryPageEntry {

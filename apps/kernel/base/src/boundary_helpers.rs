@@ -971,3 +971,86 @@ pub fn run_eligible_for_mid_turn_settings_swap(
         == crate::provider::canonical_provider_family(agent.provider()).unwrap_or(agent.provider());
     same_family && relaunchable_with_held_credential
 }
+
+pub fn coalesce_history_page_entries(
+    entries: Vec<crate::session_history_page::SessionHistoryPageEntry>,
+) -> Vec<crate::session_history_page::SessionHistoryPageEntry> {
+    crate::session_history_page::coalesce_history_page_entries(entries)
+}
+
+pub fn agent_settings_of(
+    agent: &crate::agent::AgentInstance,
+    instructions: Option<crate::agent::AgentInstructions>,
+) -> crate::local::AgentSettings {
+    crate::local::AgentSettings::of(agent, instructions)
+}
+
+impl crate::local::UpdateAgentConfigRequest {
+    /// Whether it changes a setting other than the instructions and the usage-limit stop.
+    pub fn changes_config(&self) -> bool {
+        self.execution_mode.is_some()
+            || self.clear_execution_mode
+            || self.permission_level.is_some()
+            || self.clear_permission_level
+            || self.max_context_tokens.is_some()
+            || self.clear_max_context_tokens
+            || self.workspace_id.is_some()
+            || self.clear_workspace_id
+            || self.worktree_id.is_some()
+            || self.clear_worktree_id
+    }
+}
+
+/// A call card's wording from its registered copy (docs/runtime-card-types.json), with its `{placeholders}` filled.
+pub fn call_card_copy(card_type: &str, key: &str, values: &[(&str, &str)]) -> String {
+    let mut rest = crate::session::runtime_card_copy(card_type, key)
+        .unwrap_or_else(|| panic!("card {card_type} has no registered copy `{key}`"));
+    // One pass: a value that itself reads like a placeholder (an App chooses some of them) stays as it is.
+    let mut text = String::with_capacity(rest.len());
+    while let Some(at) = rest.find('{') {
+        text.push_str(&rest[..at]);
+        let open = &rest[at + 1..];
+        let filled = values
+            .iter()
+            .find_map(|(name, value)| Some((value, open.strip_prefix(name)?.strip_prefix('}')?)));
+        match filled {
+            Some((value, after)) => {
+                text.push_str(value);
+                rest = after;
+            }
+            None => {
+                text.push('{');
+                rest = open;
+            }
+        }
+    }
+    text.push_str(rest);
+    text
+}
+
+impl crate::local::CallCard {
+    pub fn new(call: &crate::local::CallSnapshot, config: &crate::DaemonConfig) -> Self {
+        Self {
+            number: call.number.clone(),
+            contact_name: call
+                .contact_name
+                .clone()
+                .filter(|name| !name.trim().is_empty()),
+            machine_id: config.host_machine_id.clone(),
+            machine_name: config.machine_name(),
+            agent_unavailable: None,
+        }
+    }
+
+    pub fn title(&self, card_type: &str) -> String {
+        let caller = self
+            .contact_name
+            .as_deref()
+            .or(self.number.as_deref())
+            .unwrap_or_else(|| {
+                crate::session::runtime_card_copy(card_type, "unknown_caller")
+                    .expect("registered call card")
+            });
+        call_card_copy(card_type, "title", &[("caller", caller)])
+    }
+}

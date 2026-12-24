@@ -449,7 +449,7 @@ pub(super) fn outline_page_entry_from_event_group(
     let total_chars = text.chars().count();
     // MP-08 / MP-10: complete inline groups need every original replay identity too.
     if total_chars <= MAX_OUTLINE_INLINE_CHARS {
-        let rows = crate::session_history_page::coalesce_history_page_entries(
+        let rows = chariox_kernel_base::boundary_helpers::coalesce_history_page_entries(
             ordered_events
                 .iter()
                 .filter_map(|event| page_entry_from_event(event))

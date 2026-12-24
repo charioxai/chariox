@@ -145,10 +145,10 @@ pub struct AssistantMessageCompletionRecord {
 /// attachments. Archiving removes terminal runs from hot snapshots, so
 /// subscribers receive these drained updates explicitly instead of diffing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkflowRunUpdateRecord {
-    pub session_id: String,
-    pub pending_recipient_attachment_ids: Vec<String>,
-    pub workflow_run: crate::session::WorkflowRun,
+pub(super) struct WorkflowRunUpdateRecord {
+    pub(super) session_id: String,
+    pub(super) pending_recipient_attachment_ids: Vec<String>,
+    pub(super) workflow_run: crate::session::WorkflowRun,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -196,7 +196,7 @@ impl TerminalStreamHealthStore {
         )
     }
 
-    pub fn update(&self, snapshot: TerminalStreamHealthSnapshot) {
+    pub(super) fn update(&self, snapshot: TerminalStreamHealthSnapshot) {
         let Some(current) = self.snapshots.first() else {
             return;
         };
@@ -205,7 +205,7 @@ impl TerminalStreamHealthStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
     }
 
-    pub fn aggregate(stores: impl IntoIterator<Item = Self>) -> Self {
+    pub(super) fn aggregate(stores: impl IntoIterator<Item = Self>) -> Self {
         Self {
             snapshots: Arc::new(
                 stores

@@ -136,7 +136,7 @@ pub struct AgentSettings {
 }
 
 impl AgentSettings {
-    pub fn of(
+    pub(crate) fn of(
         agent: &crate::agent::AgentInstance,
         instructions: Option<crate::agent::AgentInstructions>,
     ) -> Self {
@@ -558,20 +558,4 @@ pub struct StopSessionProcessesRequest {
 pub struct StartSessionProcessNowRequest {
     pub session_id: String,
     pub process_id: String,
-}
-
-impl UpdateAgentConfigRequest {
-    /// Whether it changes a setting other than the instructions and the usage-limit stop.
-    pub fn changes_config(&self) -> bool {
-        self.execution_mode.is_some()
-            || self.clear_execution_mode
-            || self.permission_level.is_some()
-            || self.clear_permission_level
-            || self.max_context_tokens.is_some()
-            || self.clear_max_context_tokens
-            || self.workspace_id.is_some()
-            || self.clear_workspace_id
-            || self.worktree_id.is_some()
-            || self.clear_worktree_id
-    }
 }

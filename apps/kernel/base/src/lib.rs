@@ -16,6 +16,12 @@ pub mod boundary_constants;
 pub mod boundary_helpers;
 pub mod boundary_stores;
 pub mod boundary_types;
+pub(crate) mod calls {
+    pub use crate::device_shared::call_policy::CallPolicy;
+    pub use crate::device_shared::call_prompt::{
+        CALL_AGENT_DEFAULT_PROMPT, CALL_AGENT_DEFAULT_PROMPT_VERSION,
+    };
+}
 pub mod capability;
 pub mod config;
 pub mod connector;
