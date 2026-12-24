@@ -836,7 +836,10 @@ impl AgentConversation {
             let state = self.lock();
             !(state.hang_up_came_back || state.person_steered)
         };
-        let _given_up = GoodbyeEnds(self);
+        let _given_up = GoodbyeEnds {
+            conversation: self,
+            has_words: farewell.is_some(),
+        };
         if asks {
             if let Some(words) = self.caller_goes_on(farewell.is_some()).await {
                 return Some(words);
@@ -923,9 +926,7 @@ impl AgentConversation {
                         let mut words = std::mem::take(&mut state.open_words);
                         if let Some(goodbye) = state.goodbye.take() {
                             words = goodbye.words;
-                            state.speech.clear();
-                            state.speech_queued_at = None;
-                            state.goodbye_called_off = true;
+                            state.call_goodbye_off();
                         }
                         if let Some(partial) = state.partial.as_ref().filter(|_| talking) {
                             words.push(partial.text.clone());
@@ -935,7 +936,6 @@ impl AgentConversation {
                             !matches!(heard, Heard::Reply(_) | Heard::Interrupted(_))
                         });
                         state.reply = ReplyWindow::Ready;
-                        state.farewell = false;
                         state.hang_up_came_back = true;
                         return Some(words.join(" "));
                     }
@@ -1010,6 +1010,14 @@ impl ConversationState {
         }
     }
 
+    /// Nothing that waits to be said is said any more, and what the agent says next is no farewell.
+    fn call_goodbye_off(&mut self) {
+        self.speech.clear();
+        self.speech_queued_at = None;
+        self.farewell = false;
+        self.goodbye_called_off = true;
+    }
+
     /// The goodbye waits for the caller. The kernel's own words, once the agent cannot go on, do not.
     fn caller_first(&self) -> bool {
         self.agent_failed.is_none()
@@ -1019,12 +1027,31 @@ impl ConversationState {
     }
 }
 
-/// A `hang_up` that is cancelled in the middle leaves no goodbye behind: the agent's next words would wait for ever.
-struct GoodbyeEnds<'a>(&'a AgentConversation);
+/// A `hang_up` that is cancelled in the middle leaves no goodbye behind: the call goes on, the goodbye is not said later,
+/// and the agent's next words are ordinary ones. Without words of its own, what the agent said before still is.
+struct GoodbyeEnds<'a> {
+    conversation: &'a AgentConversation,
+    has_words: bool,
+}
 
 impl Drop for GoodbyeEnds<'_> {
     fn drop(&mut self) {
-        self.0.lock().goodbye = None;
+        let mut state = self.conversation.lock();
+        state.goodbye = None;
+        // The kernel's own last words, once the agent cannot go on, stay.
+        if !state.farewell
+            || state.goodbye_over
+            || state.ended.is_some()
+            || state.agent_failed.is_some()
+        {
+            return;
+        }
+        if self.has_words {
+            state.call_goodbye_off();
+        } else {
+            state.farewell = false;
+        }
+        self.conversation.speech_ready.notify_one();
     }
 }
 
