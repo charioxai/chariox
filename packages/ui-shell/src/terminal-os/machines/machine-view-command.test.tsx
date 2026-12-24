@@ -3,7 +3,7 @@
 import "../test-dom.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
-import { act, useRef, useState } from "react"
+import { act, useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { createDataStore, type KernelsState, type Navigator } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
@@ -24,27 +24,45 @@ function Table({ hidden = false, offline = true, more = [] }: { readonly hidden?
     offline={offline ? [{ machineId: "m-old", name: "Old laptop", lastSeenMs: 0 }] : []} kernels={{ order: [], byId: {} } as unknown as KernelsState}
     navigator={{} as Navigator} busy={new Set()} onAction={() => {}} onRemove={() => {}} onRemoveKernel={() => {}} notify={() => {}}/></div>
 }
+/** The table of a busy computer: its tab shows already, the table itself comes later. */
+function LateTable() {
+  const [there, setThere] = useState(false)
+  useEffect(() => { const timer = setTimeout(() => setThere(true), 120); return () => clearTimeout(timer) }, [])
+  return there ? <Table/> : null
+}
 /** A window with two tabs, whose table is there only on the Machines tab; `asks` keeps the tab as Rent's question does. */
-function Window({ asks = false, phone = false }: { readonly asks?: boolean; readonly phone?: boolean }) {
+function Window({ asks = false, phone = false, late = false }: { readonly asks?: boolean; readonly phone?: boolean; readonly late?: boolean }) {
   const root = useRef<HTMLDivElement>(null)
   const [tab, setTab] = useState<MachinesTab>("images")
   useMachineCommands(root, envelope => runMachinesTabCommand(envelope, root.current!.ownerDocument, { tabs: ["machines", "images"], shown: () => root.current!.dataset.tab as MachinesTab, select: next => { if (!asks) setTab(next) } }))
-  return <div ref={root} data-tab={tab}>{(phone || tab === "machines") && <Table hidden={tab !== "machines"}/>}</div>
+  return <div ref={root} data-tab={tab}>{late ? tab === "machines" && <LateTable/> : (phone || tab === "machines") && <Table hidden={tab !== "machines"}/>}</div>
+}
+
+/** `drawn` ends once React has drawn every change that was asked for before it, however busy the computer is. */
+function Drawn({ register }: { readonly register: (drawn: () => Promise<void>) => void }) {
+  const [turn, setTurn] = useState(0)
+  const waiting = useRef<(() => void)[]>([])
+  useEffect(() => { for (const done of waiting.current.splice(0)) done() }, [turn])
+  register(() => new Promise(done => { waiting.current.push(done); setTurn(before => before + 1) }))
+  return null
 }
 
 async function show(t: TestContext, view: React.ReactNode) {
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
-  const close = async () => { await act(async () => root.unmount()); host.remove() }
+  let drawn: (() => Promise<void>) | null = null
+  const close = async () => { drawn = null; await act(async () => root.unmount()); host.remove() }
   t.after(close)
-  await act(async () => root.render(<DataProvider store={createDataStore({ principal: "person", persistence: null })}>{view}</DataProvider>))
+  await act(async () => root.render(<DataProvider store={createDataStore({ principal: "person", persistence: null })}>{view}<Drawn register={next => { drawn = next }}/></DataProvider>))
   return {
     host,
     close,
     view: async (command: Omit<Extract<MachineCommand, { kind: "view" }>, "kind">) => {
       // Not inside act: the command itself waits until the tab it chose is on screen.
       const result = await sendMachineCommand(document, { kind: "view", ...command })
-      await new Promise(resolve => setTimeout(resolve, 20))
+      // Twice: what was drawn first may ask for one more change, as a row that opens a page does.
+      await drawn?.()
+      await drawn?.()
       return result
     },
     shown: () => [...host.querySelectorAll("tr[data-node-id]")].map(row => row.getAttribute("data-node-id")),
@@ -82,7 +100,7 @@ test("the Offline group and the disk order follow the same command", async t => 
   assert.ok(table.host.querySelector("[data-offline-machine='m-old']"))
   assert.equal(table.host.querySelector("th[aria-sort='descending']")?.textContent?.trim().startsWith("Disk"), true)
   await table.view({ sortByDisk: false })
-  assert.equal(table.host.querySelector("th[aria-sort='descending']"), null)
+  assert.ok(table.host.querySelector("th[aria-sort='descending']") === null, "the disk order is gone")
 })
 
 test("a row that is not there, is not alone or holds nothing is refused with the reason", async t => {
@@ -121,6 +139,12 @@ for (const phone of [false, true]) test(`a tab and a row in one command: the tab
   assert.equal(code(await machines.view({ tab: "machines", expand: "Nowhere" })), "node_not_found")
   assert.equal(code(await machines.view({ tab: "images", expand: "Studio" })), "invalid_input")
   assert.deepEqual(await machines.view({ tab: "images" }), { ok: true, detail: { tab: "images" } })
+})
+
+test("a table that comes later than its tab still gets the command, and only once", async t => {
+  const machines = await show(t, <Window late/>)
+  assert.deepEqual(await machines.view({ tab: "machines", toggle: "Studio" }), { ok: true, detail: { tab: "machines", toggle: "Studio" } })
+  assert.ok(machines.shown().includes("k-studio"), "a second toggle would have closed the row again")
 })
 
 test("on a phone a row opens as its own page, and the Images tab closes it", async t => {

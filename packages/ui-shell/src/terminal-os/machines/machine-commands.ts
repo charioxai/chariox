@@ -151,7 +151,12 @@ export function runMachinesTabCommand(envelope: MachineCommandEnvelope, doc: Doc
     if (window.shown() !== tab) return failMachineEnvelope(envelope, "tab_not_shown", "The tab has not changed: another window is open and asks a question first. The tab opens once it is answered.")
     mergeMachineDetail(envelope, { tab })
     if (!forTable) return
-    const result = await sendMachineCommand(doc, rest)
+    // The tab is drawn a moment before its table listens. A command nobody took changed nothing, so it can be sent again.
+    let result = await sendMachineCommand(doc, rest)
+    for (let turn = 0; turn < 20 && !result.ok && result.code === "not_applicable"; turn++) {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      result = await sendMachineCommand(doc, rest)
+    }
     if (result.ok) mergeMachineDetail(envelope, result.detail ?? {})
     else failMachineEnvelope(envelope, result.code, result.message)
   })())
