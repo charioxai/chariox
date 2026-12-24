@@ -550,7 +550,15 @@ pub async fn run_live_voice(
                 conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
                 if voiced {
                     caller_voiced_at = Some(Instant::now());
-                    reply.caller_voiced += 1;
+                    // Not every service stops a finished reply when the caller speaks again, so it is over here: an
+                    // unmute from now on must not play the answer to what they said before.
+                    if reply.outdated_by_the_caller(response_active, conversation.is_muted()) {
+                        outbound.truncate(reply.earlier);
+                        if let Some(resampler) = downlink_resampler.as_mut() {
+                            resampler.reset();
+                        }
+                        outbound_hpf.reset();
+                    }
                     // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
                     // folded in: the voice says it on its own turn once the caller stops, before the call ends.
                     if let Some(text) = held.take_if(|_| !conversation.farewell_queued()) {
@@ -727,14 +735,7 @@ pub async fn run_live_voice(
                             // An answer means the caller's turn is over, also for a service that never marks its end.
                             caller_turn_open = false;
                             response_active = true;
-                            let kept = reply.started(outbound.len(), conversation.is_muted());
-                            if kept < outbound.len() {
-                                outbound.truncate(kept);
-                                if let Some(resampler) = downlink_resampler.as_mut() {
-                                    resampler.reset();
-                                }
-                                outbound_hpf.reset();
-                            }
+                            reply.started(outbound.len());
                             if outbound.is_empty() {
                                 pacer.reset_burst();
                             }
@@ -841,7 +842,7 @@ struct ReplyProgress {
     waited: bool,
     /// The caller spoke before anybody heard it.
     dropped: bool,
-    /// The caller's voice since it started, in 20 ms frames.
+    /// The caller's voice since it was finished and waits, in 20 ms frames.
     caller_voiced: usize,
     /// Its words, for the transcript once it begins.
     words: Vec<String>,
@@ -855,24 +856,29 @@ impl ReplyProgress {
         muted && !self.begun && self.earlier == 0
     }
 
-    /// The service starts a reply while `queued` bytes still wait to be played; returns how many of them stay. It joins
-    /// a reply that nobody heard yet. One that a mute held is replaced once the caller has spoken: not every service
-    /// stops a finished reply when the caller speaks again.
-    fn started(&mut self, queued: usize, muted: bool) -> usize {
-        let outdated = muted && !self.begun && self.caller_voiced >= CALLER_SPOKE_FRAMES;
-        let kept = if outdated {
-            self.earlier.min(queued)
-        } else {
-            queued
-        };
-        self.dropped = false;
-        if self.begun || outdated || queued == 0 {
+    /// Another frame of the caller's voice. Whether it makes a finished reply that a mute holds the answer to old words:
+    /// then only what still plays of the reply before it stays, and its words are gone. A reply that is still coming
+    /// is the service's to stop.
+    fn outdated_by_the_caller(&mut self, still_coming: bool, muted: bool) -> bool {
+        if !muted || still_coming || self.begun || self.dropped {
+            return false;
+        }
+        self.caller_voiced += 1;
+        self.dropped = self.caller_voiced >= CALLER_SPOKE_FRAMES;
+        if self.dropped {
+            self.words.clear();
+        }
+        self.dropped
+    }
+
+    /// The service starts a reply while `queued` bytes still wait to be played: it joins a reply that nobody heard yet.
+    fn started(&mut self, queued: usize) {
+        if self.begun || self.dropped || queued == 0 {
             *self = Self {
-                earlier: kept,
+                earlier: queued,
                 ..Self::default()
             };
         }
-        kept
     }
 
     fn interrupted(&mut self, muted: bool) {

@@ -2280,6 +2280,47 @@ async fn row_1845_the_answer_to_new_words_replaces_a_waiting_one_without_a_stop_
     assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
 }
 
+/// The person unmutes after the caller spoke and before the new answer starts: the answer to the old words is not played,
+/// neither then nor before the new one (row 1845).
+#[tokio::test]
+async fn row_1845_an_unmute_before_the_new_answer_does_not_play_the_old_one() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let (phone, call_id, conversation, ear) =
+        talking_with_an_ear("row1845-live-gemini-early", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+    let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+    phone.mute(&call_id, true).await;
+    phone.caller_speaks();
+    pause().await;
+    voice.says("Yes, it is hot.", 300);
+    pause().await;
+    phone.caller_speaks();
+    pause().await;
+    phone.mute(&call_id, false).await;
+    pause().await;
+    assert_eq!(line.total_bytes_written(), sent, "nothing for the caller");
+    assert_eq!(ear.total_bytes_written(), heard, "nothing for the person");
+
+    voice.says("Yes, with cheese.", 300);
+    until("the caller hears the new answer", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        about(line.total_bytes_written() - sent, 300),
+        "only the new answer: {}",
+        line.total_bytes_written() - sent
+    );
+    let lines = phone.agent_lines(&call_id);
+    assert!(
+        lines.ends_with(&["Yes, with cheese.".to_owned()]),
+        "{lines:?}"
+    );
+    assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
+}
+
 /// The service starts its next reply while the one before still plays, as after a look at something: the mute lets the
 /// first go on for the person and holds the second for both (row 1845).
 #[tokio::test]
