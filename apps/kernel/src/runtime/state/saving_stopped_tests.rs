@@ -1,7 +1,6 @@
 //! Row 2135: a kernel whose durable writer stopped says so once for the machine, in the Inbox,
 //! although it can store nothing any more.
 use super::local_prompt_dispatch_runtime::tests::runtime_with_active_prompt_and_config;
-use super::*;
 use crate::config::DaemonConfig;
 use crate::local::{
     InboxCardChange, LocalDaemonResponse, PersonInboxCard, PersonInboxCardBody,
