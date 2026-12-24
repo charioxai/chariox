@@ -143,3 +143,15 @@ test('MP-10/MP-11 Row 1449: seedFrameTree seeds an already-loaded document witho
  assert.equal(await c.read(w1,'https://site.example/late.css'),null,'stale top seed must not restore D1');
  assert.equal(await c.read(w2,'https://site.example/late.css'),null,'D2 must remain isolated from D1 child frames');
 });
+
+test('a download that is still running tells its end, however it leaves the list',async()=>{
+ const start=c=>c.observe({sessionId:'S',method:'Network.requestWillBeSent',params:{requestId:'r',frameId:'F',loaderId:'D',request:{url:address,method:'GET'}}}),world={sessionId:'S'};
+ const ends={finished:c=>c.observe({sessionId:'S',method:'Network.loadingFinished',params:{requestId:'r'}}),failed:c=>c.observe({sessionId:'S',method:'Network.loadingFailed',params:{requestId:'r'}}),session:c=>c.drop('S'),browser:c=>c.clear(),
+  bound:c=>{for(let i=0;i<4096;i++)c.observe({sessionId:'S',method:'Network.requestWillBeSent',params:{requestId:`n${i}`,request:{url:`${address}?n=${i}`}}});}};
+ for(const [name,end] of Object.entries(ends)){
+  const c=new BrowserResponseBodies();assert.equal(c.underway(world,address),null,name);start(c);
+  assert.equal(c.underway({sessionId:'other'},address),null,name);
+  let over=false;const download=c.underway(world,'https://site.example/other',address).then(()=>{over=true;});
+  await Promise.resolve();assert.equal(over,false,name);end(c);await download;assert.equal(c.underway(world,address),null,name);
+ }
+});
