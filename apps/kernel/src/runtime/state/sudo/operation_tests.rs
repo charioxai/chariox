@@ -853,6 +853,22 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
         "nothing sent without /sudo or standing grant"
     );
 
+    // A text to another kernel's phone still leaves this machine without /sudo, under the agent's
+    // own identity: the kernel with the phone decides there by the person's switch.
+    let reach = format!(
+        "{}{}",
+        crate::runtime::state::reach::REACH_PREFIX,
+        f.run.id()
+    );
+    let text = LocalDaemonRequest::Messages(crate::local::MessagesRequest {
+        command: crate::local::MessagesCommand::Send {
+            to: "+15550000424".into(),
+            body: "Through another kernel".into(),
+        },
+    });
+    assert_eq!(f.state.forwarding_grant_id(&reach, &text), reach);
+    f.state.authorize_gateway_request(&reach, &text).unwrap();
+
     // Inside a live /sudo turn, chariox.messages.send skips sms_reply_approval and sends at once.
     let turn = running(&f);
     let sent = f
@@ -871,17 +887,6 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
 
     // A text to another kernel's phone leaves under the window, so that kernel knows the person
     // approved it; any other request keeps the agent's own identity.
-    let reach = format!(
-        "{}{}",
-        crate::runtime::state::reach::REACH_PREFIX,
-        f.run.id()
-    );
-    let text = LocalDaemonRequest::Messages(crate::local::MessagesRequest {
-        command: crate::local::MessagesCommand::Send {
-            to: "+15550000424".into(),
-            body: "Through another kernel".into(),
-        },
-    });
     let list = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
     assert_eq!(f.state.forwarding_grant_id(&reach, &text), turn.entry_id);
     assert_eq!(f.state.forwarding_grant_id(&reach, &list), reach);
@@ -918,8 +923,6 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
         "post-sudo send must not bypass approval"
     );
     assert_eq!(f.state.forwarding_grant_id(&reach, &text), reach);
-    // It still leaves this machine: the one with the phone decides by the person's switch there.
-    f.state.authorize_gateway_request(&reach, &text).unwrap();
     assert_eq!(f.state.forwarding_grant_id(&reach, &photo), reach);
     assert!(!f.state.sudo_covers_call(&call, &here.agent_id).await);
 }
