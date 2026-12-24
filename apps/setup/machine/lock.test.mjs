@@ -30,6 +30,7 @@ function contender(t, lock) {
   const line = async n => { while (said.split("\n").length <= n) await once(child.stdout, "data"); return said.split("\n")[n - 1] }
   return { child, ready: line(1), take: () => { child.stdin.write("go\n"); return line(2) } }
 }
+/** A lock as a Setup leaves it that is killed hard. */
 async function deadLock(t, lock) {
   const owner = contender(t, lock); await owner.ready
   assert.equal(await owner.take(), "taken")
@@ -59,6 +60,28 @@ test("of many Setups that find the same dead lock at once, exactly one takes it"
     for (const one of all) one.child.kill("SIGKILL")
   }
 })
+test("a takeover that was killed itself is taken over too, and a running one is not", linux, async t => {
+  const dir = await folder(t), mark = async name => { await deadLock(t, join(dir, name)); return await readFile(join(dir, name, "owner.json"), "utf8") }
+  const [first, second] = [await mark("first"), await mark("second")], id = value => JSON.parse(value).id
+  for (const [name, owner, claims] of [
+    ["once", first, { [`after-${id(first)}`]: second }],
+    ["unmarked", null, { "after-unmarked": first, [`after-${id(first)}`]: second }],
+  ]) {
+    const lock = join(dir, `.${name}.lock`), runs = join(dir, `.${name}-runs.lock`), other = contender(t, join(dir, `${name}-other`))
+    await other.ready; assert.equal(await other.take(), "taken")
+    for (const path of [lock, runs]) {
+      await mkdir(path); if (owner) await writeFile(join(path, "owner.json"), owner)
+      for (const [claim, by] of Object.entries(claims)) await writeFile(join(path, claim), by)
+    }
+    await writeFile(join(runs, `after-${id(second)}`), await readFile(join(dir, `${name}-other`, "owner.json")))
+    await assert.rejects(takeLock(runs), { exitCode: 75 }); await assert.rejects(requireUnlocked(runs), { exitCode: 75 })
+    await requireUnlocked(lock)
+    const all = Array.from({ length: 6 }, () => contender(t, lock)); await Promise.all(all.map(one => one.ready))
+    const said = await Promise.all(all.map(one => one.take()))
+    assert.equal(said.filter(line => line === "taken").length, 1, said.join("\n"))
+    assert.deepEqual((await readdir(lock)).filter(file => file.endsWith(".new")), [])
+  }
+})
 test("a number the system uses again, and a restart, do not keep a lock alive", linux, async t => {
   const dir = await folder(t)
   for (const [name, change] of [["start", { start: "1" }], ["boot", { boot: "0b6e0b3c-0000-4000-8000-000000000000" }]]) {
@@ -77,25 +100,26 @@ test("a number the system uses again, and a restart, do not keep a lock alive", 
 })
 test("an unmarked lock is free once no Setup or kernel that is older than it runs, and after an hour at the latest", linux, async t => {
   const dir = await folder(t), young = join(dir, ".young.lock"), left = join(dir, ".left.lock"), old = join(dir, ".old.lock")
+  await contender(t, young).ready
   await mkdir(young)
-  await assert.rejects(takeLock(young), { exitCode: 75 }, "this process is older than the lock and could be its owner")
+  await assert.rejects(takeLock(young), { exitCode: 75 }, "another node process is older than the lock and could be its owner")
   assert.deepEqual(await readdir(young), [])
   // A Setup of an unusual name stands for "no such process runs": the test runner itself is a node process.
   await mkdir(left)
-  const alone = spawn("/bin/sh", ["-c", 'cp "$1" "$2/only-setup" && exec "$2/only-setup" --input-type=module -e "$3"', "sh", process.execPath, dir,
+  const alone = spawn("/bin/sh", ["-c", 'cp "$1" "$2/only-$$" && exec "$2/only-$$" --input-type=module -e "$3"', "sh", process.execPath, dir,
     `import { takeLock } from ${module("./lock.mjs")}; await new Promise(r => setTimeout(r, 1500)); await takeLock(${JSON.stringify(left)})`], { stdio: "inherit" })
   assert.equal((await once(alone, "close"))[0], await kernelOfThisUserRuns() ? 1 : 0)
   await mkdir(old); const hours = new Date(Date.now() - 2 * 3600_000); await utimes(old, hours, hours)
   await takeLock(old)
 })
 test("the kernel that waits for the sign-in outlives a killed Setup and is not taken for the owner", linux, async t => {
-  const dir = await folder(t), program = join(dir, "lock-kernel")
+  const dir = await folder(t), name = `kernel-${process.pid}`, program = join(dir, name)
   await writeFile(program, "#!/bin/sh\necho up\nread -r line\n", { mode: 0o755 })
   for (const [args, possible] of [[["--owner-managed-device-enroll-stdin"], false], [[], true]]) {
     const kernel = spawn(program, args, { stdio: ["pipe", "pipe", "inherit"] })
     await once(kernel.stdout, "data")
-    assert.equal(await unmarkedOwnerPossible(Date.now(), ["lock-kernel"]), possible, args[0] ?? "a running kernel may be updating itself")
-    assert.equal(await unmarkedOwnerPossible(Date.now() - 60_000, ["lock-kernel"]), false, "started after the lock")
+    assert.equal(await unmarkedOwnerPossible(Date.now(), [name]), possible, args[0] ?? "a running kernel may be updating itself")
+    assert.equal(await unmarkedOwnerPossible(Date.now() - 60_000, [name]), false, "started after the lock")
     kernel.stdin.end("end\n"); await once(kernel, "close")
   }
 })
@@ -119,9 +143,12 @@ esac
   const f = await setupFixture(dir, { kernel }), files = new Map([[".manifest.json", f.manifest], [".manifest.sig", f.signature], [".tar.gz", await readFile(f.archive)]])
   const server = createServer((req, res) => res.end(files.get([...files.keys()].find(end => req.url.endsWith(end)))))
   await new Promise(done => server.listen(0, "127.0.0.1", done)); t.after(() => server.close())
+  // Not Setup's own port: Chariox may be installed on the computer that runs this test.
+  const free = createServer(); await new Promise(done => free.listen(0, "127.0.0.1", done))
+  const { port } = free.address(); await new Promise(done => free.close(done))
   for (const signal of ["SIGINT", "SIGHUP", "SIGTERM"]) {
     const home = join(dir, signal); await mkdir(home)
-    const options = { home, platform: f.platform, version: f.version, publicKeyHex: f.publicKeyHex, releaseBase: `http://127.0.0.1:${server.address().port}`, apiUrl: "http://127.0.0.1:1" }
+    const options = { home, port, platform: f.platform, version: f.version, publicKeyHex: f.publicKeyHex, releaseBase: `http://127.0.0.1:${server.address().port}`, apiUrl: "http://127.0.0.1:1" }
     const setup = spawn(process.execPath, ["--input-type=module", "-e", `
       import { readFile } from "node:fs/promises"
       import { installLocal } from ${module("../installer.mjs")}

@@ -1,5 +1,7 @@
 // MP-07 / MP-08 / MP-11: installer security/lifecycle regressions, not acceptance.
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { createServer } from "node:net"
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile, copyFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -293,6 +295,9 @@ test("MP-11 a missing unit without proven removal intent cannot be adopted", asy
 test("MP-07 / MP-11 an unmarked lock made just now is refused with its path and stays as it is", async t => {
   const h = await harness(t)
   const lock = join(h.home, ".local/share/chariox/machines/.byom-test.lock")
+  // Another node process that is older than the lock could be its owner.
+  const other = spawn(process.execPath, ["-e", "console.log(1); setInterval(() => {}, 1000)"], { stdio: ["ignore", "pipe", "inherit"] })
+  t.after(() => other.kill()); await once(other.stdout, "data")
   await mkdir(lock, {recursive: true, mode: 0o700})
   await assert.rejects(runMachine(h.request, h.options), error => {
     assert.match(error.message, /another install operation owns this install ID/)

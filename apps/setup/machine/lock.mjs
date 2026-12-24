@@ -1,6 +1,6 @@
 // MP-07 / MP-08 / MP-11: one operation per install. A lock whose owner no longer runs is taken over by itself.
 import { randomUUID } from "node:crypto"
-import { lstat, mkdir, readFile, readdir, readlink, rename, rm, writeFile } from "node:fs/promises"
+import { link, lstat, mkdir, readFile, readdir, readlink, rename, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
 import { command, regular } from "./remote.mjs"
@@ -9,7 +9,9 @@ const OWNER = "owner.json", CLAIM = "after-"
 // Longer than any operation can hold it: a download, the approval (11 minutes) and the service start together.
 const FORGOTTEN_MS = 60 * 60_000
 const metadata = path => lstat(path).catch(error => error.code === "ENOENT" ? null : Promise.reject(error))
-const ownerOf = lock => regular(join(lock, OWNER), 4096).then(JSON.parse, () => null)
+/** Who made this owner's mark or claim; null when there is none that can be read. */
+const holderOf = path => regular(path, 4096).then(JSON.parse).then(
+  holder => Number.isSafeInteger(holder?.pid) && holder.pid > 1 && /^[a-f0-9-]{36}$/.test(holder.id) ? holder : null, () => null)
 const text = path => readFile(path, "utf8").then(value => value.trim(), () => null)
 
 function refuse(lock) {
@@ -47,7 +49,7 @@ export async function unmarkedOwnerPossible(madeAt, names) {
   if (!Number.isFinite(uptime)) return true
   const bootedAt = Date.now() - uptime * 1000
   for (const pid of (await readdir("/proc")).filter(name => /^\d+$/.test(name))) {
-    if (!names.includes(await text(`/proc/${pid}/comm`))) continue
+    if (Number(pid) === process.pid || !names.includes(await text(`/proc/${pid}/comm`))) continue
     // The kernel's own files in /proc belong to root, so the user is read from its status.
     if (Number(/^Uid:\s+(\d+)/m.exec(await text(`/proc/${pid}/status`) ?? "")?.[1]) !== process.getuid()) continue
     // The kernel that Setup starts for the sign-in never holds the lock, and may outlive a killed Setup.
@@ -57,19 +59,20 @@ export async function unmarkedOwnerPossible(madeAt, names) {
   }
   return false
 }
-/** The name of a claim on a lock that nobody holds any more; null while somebody does or may. */
+/** The claim to make on a lock that nobody holds any more, and its dead owner; null while somebody holds it or may. */
 async function abandoned(lock, m) {
   const old = Date.now() - m.mtimeMs > FORGOTTEN_MS
-  const owner = await ownerOf(lock)
-  if (Number.isSafeInteger(owner?.pid) && owner.pid > 1 && /^[a-f0-9-]{36}$/.test(owner.id)) {
-    const running = await runs(owner)
-    return running === false || (running === null && old) ? `${CLAIM}${owner.id}` : null
+  const gone = async holder => { const running = await runs(holder); return running === false || (running === null && old) }
+  const owner = await holderOf(join(lock, OWNER)), exists = name => metadata(join(lock, name))
+  let claim = `${CLAIM}${owner?.id ?? "unmarked"}`
+  if (owner ? !await gone(owner) : !old && !await exists(claim) && await unmarkedOwnerPossible(m.mtimeMs)) return null
+  // A Setup that claimed the lock may have ended before it was the owner: then its claim is what the next one claims.
+  while (await exists(claim)) {
+    const claimant = await holderOf(join(lock, claim))
+    if (claimant ? !await gone(claimant) : !old) return null
+    claim = claimant ? `${CLAIM}${claimant.id}` : `${claim}+`
   }
-  const claim = `${CLAIM}unmarked-${Math.trunc(m.mtimeMs)}`
-  if (old) return claim
-  // A claim without an owner: another Setup is taking this lock over right now.
-  if ((await readdir(lock)).some(name => name.startsWith(CLAIM)) || await unmarkedOwnerPossible(m.mtimeMs)) return null
-  return claim
+  return { claim, owner: owner?.id }
 }
 /** Refuses while another operation holds the lock; changes nothing. */
 export async function requireUnlocked(lock) {
@@ -79,19 +82,17 @@ export async function requireUnlocked(lock) {
 /** Takes the lock, also from an owner that no longer runs. The caller removes the directory when it is done. */
 export async function takeLock(lock) {
   const made = await mkdir(lock, { mode: 0o700 }).then(() => true, error => error.code === "EEXIST" ? false : Promise.reject(error))
+  const m = await metadata(lock), free = made || (m && await abandoned(lock, m))
+  if (!free) refuse(lock)
+  const me = await identity(), pending = join(lock, `${me.id}.new`)
+  await writeFile(pending, JSON.stringify(me), { mode: 0o600 }).catch(error => error.code === "ENOENT" ? refuse(lock) : Promise.reject(error))
   if (!made) {
-    const m = await metadata(lock), claim = m && await abandoned(lock, m)
-    if (!claim) refuse(lock)
+    const claim = join(lock, free.claim), giveUp = async (...files) => { for (const file of files) await rm(file, { force: true }); refuse(lock) }
     // The lock never disappears during a takeover. Of several Setups that find the same dead owner, one can make this file.
-    await writeFile(join(lock, claim), "", { mode: 0o600, flag: "wx" }).catch(() => refuse(lock))
+    await link(pending, claim).catch(() => giveUp(pending))
     // Between the look and the claim the first of them may have finished, and a new operation made a new lock.
-    const same = await metadata(lock), owner = await ownerOf(lock)
-    if (same?.ino !== m.ino || same.birthtimeMs !== m.birthtimeMs || (owner && claim !== `${CLAIM}${owner.id}`)) {
-      await rm(join(lock, claim), { force: true })
-      refuse(lock)
-    }
+    const same = await metadata(lock), owner = await holderOf(join(lock, OWNER))
+    if (same?.ino !== m.ino || same.birthtimeMs !== m.birthtimeMs || owner?.id !== free.owner) await giveUp(claim, pending)
   }
-  const pending = join(lock, `${OWNER}.new`)
-  await writeFile(pending, JSON.stringify(await identity()), { mode: 0o600 })
   await rename(pending, join(lock, OWNER))
 }
