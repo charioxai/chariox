@@ -28,6 +28,7 @@ const currentSnapshots = [
   "apps/kernel/src/local/api/tests/protocol_shapes/browser-mirror2-page-wheel-1014.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/browser-mirror2-media-playing-1015.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/browser-mirror2-continued-build-1051.json",
+  "apps/kernel/src/local/api/tests/protocol_shapes/browser-mirror2-child-splice-1092.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/browser-mirror2-layout-delta-1015.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/browser-display-resize-rebind-1015.json",
   "apps/kernel/src/local/api/tests/protocol_shapes/agent-finished-cleanup-1040.json",

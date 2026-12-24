@@ -926,4 +926,6 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;
+/// Local 1092 (row 2007, relay peer unchanged): the opt-in `child_splice` on `mirror_subscribe`: a changed long list of children
+/// travels as the changed stretch (`splice` on the mirror v2 `children` op) instead of whole.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1092;
