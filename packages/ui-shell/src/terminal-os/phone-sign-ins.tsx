@@ -191,7 +191,12 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
             ) : step.at === "code" ? (
               <CodeStep state={state} unread={unread} phoneName={phoneName} busy={busy} problem={problem} onOpenLock={onOpenLock}
                 onAllow={() => go({ at: "pin", waiting: null })}
-                onCode={code => void ask(async () => ({ at: "compare", waiting: await phone.showCode(code) }))} />
+                onCode={code => void ask(async () => {
+                  const waiting = await phone.showCode(code)
+                  if (!waiting.approved) return { at: "compare", waiting }
+                  setProblem("You already approved this code. To sign in again, get a new code on the device.")
+                  return { at: "code" }
+                })} />
             ) : <>
               <h3>{stepTitle(step)}</h3>
               <p role="status">{step.at === "said" ? step.text

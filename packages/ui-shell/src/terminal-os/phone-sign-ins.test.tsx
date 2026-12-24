@@ -117,6 +117,17 @@ test("refusing asks for no PIN and says that nobody was signed in", async t => {
   assert.match(page.text(), /Refused\. The device was not signed in\./)
 })
 
+test("a code that this phone already approved is not offered for approval again", async t => {
+  const page = await open(t)
+  page.phone.approved = true
+  await page.press("Sign in another device")
+  await page.type(code)
+  await page.press("Continue")
+  assert.equal(document.querySelector('[role="alert"]')?.textContent, "You already approved this code. To sign in again, get a new code on the device.")
+  assert.ok(document.querySelector('[aria-label="Code on the new device"]'), "another code can be typed")
+  assert.equal(page.button("Approve"), undefined)
+})
+
 test("a wrong code and a wrong PIN are said where they were typed", async t => {
   const page = await open(t)
   await page.press("Sign in another device")
@@ -208,6 +219,7 @@ test("a device that never fetches its sign-in is not called signed in, and one t
   assert.match(page.text(), /Firefox on Windows did not answer in time\. It was not signed in\./)
   await page.press("Close")
   page.phone.codeEnds = 9
+  page.phone.approved = false
   await approve()
   await page.press("Close")
   page.phone.devices = [firefox]
