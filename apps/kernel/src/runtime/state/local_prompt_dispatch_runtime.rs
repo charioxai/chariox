@@ -2363,7 +2363,9 @@ impl KernelRuntimeState {
                 refresh_projection: true,
             };
             let giver = self.delegated_prompt_parent().unwrap_or_default();
-            let mut submission = match self.as_kernel().submit_prepared_prompt(prepared()).await {
+            // Sent by the kernel too: the send checks once more who gives it.
+            let kernel = self.as_kernel();
+            let mut submission = match kernel.submit_prepared_prompt(prepared()).await {
                 Ok(submission) => {
                     self.reconcile_delegated_prompt(giver, &prepared());
                     submission
@@ -2393,10 +2395,10 @@ impl KernelRuntimeState {
                 );
             }
             if let Some(dispatch) = submission.dispatch.take() {
-                self.spawn_prompt_dispatch(dispatch, self.provider_runtime_lanes.clone());
+                kernel.spawn_prompt_dispatch(dispatch, self.provider_runtime_lanes.clone());
             }
             if let Some(dispatch) = submission.remote_dispatch.take() {
-                self.spawn_remote_prompt_dispatch(dispatch);
+                kernel.spawn_remote_prompt_dispatch(dispatch);
             }
         })
     }
