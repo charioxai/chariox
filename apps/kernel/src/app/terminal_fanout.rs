@@ -662,6 +662,56 @@ mod tests {
         assert_eq!(event.prompt_id.as_deref(), Some("prompt-app-fanout-turn"));
     }
 
+    /// Row 1802: the rows of the interactive Claude program come from its transcript file straight to this way out. What
+    /// a call holds stays out of the Room's history here too.
+    #[test]
+    fn row_1802_a_read_call_leaves_no_words_in_the_history_on_the_transcripts_way() {
+        let worktree = crate::test_support::TestWorktree::new("terminal-fanout-call-words");
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should create");
+        let run = app
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "claude-code",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent.id()),
+            )
+            .expect("provider run should launch");
+        for (key, tool, output) in [
+            (
+                "read",
+                "mcp__chariox__chariox_call_read",
+                r#"{"call":{"call_id":"call-1"},"said":[{"text":"CALLWORDS"}]}"#,
+            ),
+            ("other", "WebSearch", "OTHERWORDS"),
+        ] {
+            let row = serde_json::json!({
+                "id": key, "tool": tool, "status": "completed", "input": {}, "output": output,
+            });
+            app.fan_out_output(
+                session.id(),
+                run.id(),
+                TerminalOutputKind::ProviderTool,
+                Some(key.to_string()),
+                Vec::new(),
+                row.to_string().as_bytes(),
+            );
+        }
+        let kept = app
+            .operational_history_store()
+            .load_session_events(session.id(), Some(agent.id()))
+            .expect("operational history should load");
+        let kept = serde_json::to_string(&kept).unwrap();
+        assert!(kept.contains("chariox_call_read"), "the tool stays visible");
+        assert!(kept.contains("OTHERWORDS") && !kept.contains("CALLWORDS"));
+    }
+
     #[test]
     fn direct_history_append_uses_active_turn_trace_id() {
         let worktree = crate::test_support::TestWorktree::new("terminal-fanout-direct-history");

@@ -219,6 +219,9 @@ pub trait AgentToolInvoker: Send + Sync {
 pub enum DuplexMark {
     CallerSpeechStarted,
     CallerSpeechStopped,
+    /// The service recognised a piece of the caller's words. Their whole line comes later: with Gemini only once the
+    /// answer to it starts.
+    CallerWords,
     ResponseStarted,
     ResponseFinished,
 }
