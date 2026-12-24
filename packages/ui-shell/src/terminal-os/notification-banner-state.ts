@@ -69,9 +69,21 @@ export interface BannerQueueState {
  * again. Each new event gets a new `createdAtMs` (a needs-you card a new `requestedAtMs`), while read, dismiss, snooze and rewording keep it.
  */
 function arrivalOf(entry: InboxEntry): string {
-  const raisedAtMs = entry.card.kind === "notice" ? entry.card.notice.createdAtMs : entry.card.interaction.requestedAtMs
-  return `${entry.key}\u0000${raisedAtMs}`
+  return `${entry.key}\u0000${raisedAtMs(entry)}`
 }
+
+const raisedAtMs = (entry: InboxEntry) => entry.card.kind === "notice" ? entry.card.notice.createdAtMs : entry.card.interaction.requestedAtMs
+
+/** The entry raised last; of two raised in the same moment, the one that stands later. */
+export const newestBanner = (entries: readonly InboxEntry[]): InboxEntry | undefined =>
+  entries.reduce<InboxEntry | undefined>((newest, entry) => newest && raisedAtMs(newest) > raisedAtMs(entry) ? newest : entry, undefined)
+
+/**
+ * A banner that waits for nothing, not even for an open approval card on a phone: the machine is about to run out of power. A ringing call
+ * has its own surface (`IncomingCallSurface`) and never comes here; an alarm or a timer that rings belongs here once there is one.
+ */
+export const isUrgentBanner = (entry: InboxEntry): boolean =>
+  entry.card.kind === "notice" && entry.card.notice.origin === "kernel" && entry.card.notice.agentId === "device:battery_low"
 
 /**
  * Whether this terminal has seen this arrival. A folded notice (`folded > 0`) is the kernel's rate limit at work: past five notices a minute an

@@ -1,30 +1,38 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// The request whose approval card this page shows, so that nothing else announces it again (Row 1912). The card and the banner are two
-// chunks that load on their own; this is all they share.
+// The approval card this page shows and the requests that wait in it, so that on a phone no banner lies over what the person has to read
+// before Approve (Row 1912). The card and the banner are two chunks that load on their own; this is all they share.
 import { useLayoutEffect } from "react"
 import { createStore, type PasskeyPopupEntry } from "@chariox/terminal-domain"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 
-/** How long a phone's banner waits for its request's card whose code still loads; a slower one gets its banner until the card stands. */
+/** How long a phone's banners wait for a card whose code still loads; with a slower one they come, and leave when the card stands. */
 export const CARD_OPENING_WAIT_MS = 1_000
 
-/** `open`: the card stands; false while its code still loads. */
-export interface CardOnScreen { readonly key: string; readonly origin?: string; readonly sessionId: string; readonly interactionId: string; readonly open: boolean }
+export interface CardOnScreen {
+  /** The request the card shows. */
+  readonly key: string
+  /** That request and the others the card leads to ("Request 1 of 2"). */
+  readonly requests: readonly { readonly origin?: string; readonly sessionId: string; readonly interactionId: string }[]
+  /** The card stands; false while its code still loads. */
+  readonly open: boolean
+}
 
 export const cardOnScreen = createStore<CardOnScreen | null>(null)
 
-/** Says that the calling component shows this request's card (or is about to, `open: false`), until it shows another, none, or is gone. */
-export function useCardOnScreen(entry: PasskeyPopupEntry | undefined, open: boolean): void {
+/** Says that the calling component shows the card of `shown` (or is about to, `open: false`) with `waiting` in it, until that changes or it is gone. */
+export function useCardOnScreen(shown: PasskeyPopupEntry | undefined, waiting: readonly PasskeyPopupEntry[], open: boolean): void {
   useLayoutEffect(() => {
-    if (!entry) return
-    const mine: CardOnScreen = { key: entry.key, origin: entry.origin, sessionId: entry.prompt.sessionId, interactionId: entry.prompt.interactionId, open }
+    if (!shown) return
+    const mine: CardOnScreen = { key: shown.key, open, requests: waiting.map(({ origin, prompt }) => ({ origin, sessionId: prompt.sessionId, interactionId: prompt.interactionId })) }
     cardOnScreen.update(() => mine)
     return () => cardOnScreen.update(now => now === mine ? null : now)
-  }, [entry?.key, open])
+  }, [shown?.key, waiting.map(entry => entry.key).join("\n"), open])
 }
 
-/** Whether this Inbox entry is the request that card shows. */
-export const isCardOf = (card: CardOnScreen, entry: InboxEntry): boolean =>
-  entry.card.kind === "needs_you" && entry.card.interaction.id === card.interactionId && entry.card.roomId === card.sessionId
-  && (card.origin === undefined || entry.kernel.id === card.origin)
+/** Whether this Inbox entry is a request that card shows or leads to. */
+export const isInCard = (card: CardOnScreen, entry: InboxEntry): boolean => {
+  if (entry.card.kind !== "needs_you") return false
+  const { interaction, roomId } = entry.card
+  return card.requests.some(request => request.interactionId === interaction.id && request.sessionId === roomId && (request.origin === undefined || request.origin === entry.kernel.id))
+}

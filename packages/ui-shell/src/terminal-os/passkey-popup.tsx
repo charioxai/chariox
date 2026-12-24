@@ -73,7 +73,7 @@ export const PasskeyPopup = memo(function PasskeyPopup({ state, machineName }: {
   const entries = state.entries.filter(entry => entry.key !== settled)
   const open = entries.filter(entry => !hidden.has(entry.key))
   const entry = open.find(item => item.key === shown) ?? open[0]
-  useCardOnScreen(entry, true)
+  useCardOnScreen(entry, open, true)
   if (!entry) {
     const failure = installFailures[0]
     if (!failure) return null

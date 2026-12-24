@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
-import { createStore, type PasskeyPopupEntry, type PasskeyPopupState } from "@chariox/terminal-domain"
+import { createStore, type PasskeyPopupState } from "@chariox/terminal-domain"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { withWindowDecoders } from "./data/window-decoders.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
@@ -62,8 +62,8 @@ export const ChunkedPasskeyPopup = memo(function ChunkedPasskeyPopup({ state, ma
 })
 
 /** Shows nothing; names the request whose card opens as soon as its code is here. */
-function CardOpening({ entry }: { readonly entry: PasskeyPopupEntry | undefined }) {
-  useCardOnScreen(entry, false)
+function CardOpening({ state: { entries, focus } }: { readonly state: PasskeyPopupState }) {
+  useCardOnScreen(entries.find(entry => entry.key === focus?.key) ?? entries[0], entries, false)
   return null
 }
 
@@ -75,7 +75,7 @@ const LoadedPasskeyPopup = memo(function LoadedPasskeyPopup({ state, asking, ins
   const chunk = useDeferredChunk(popup)
   const [dismissed, setDismissed] = useState<string | null>(null)
   useEffect(() => { if (popup.state() === "failed") void popup.load().catch(() => {}) }, [asking])
-  if (chunk === "loading") return <CardOpening entry={state.entries.find(entry => entry.key === state.focus?.key) ?? state.entries[0]} />
+  if (chunk === "loading") return <CardOpening state={state} />
   if (chunk === "failed" && dismissed === asking) return null
   if (chunk === "failed") return <Overlay label="Approval" className="app-popup passkey-popup" layer="app-popup-layer passkey-popup-layer" dismissible={!install} onClose={install ? () => undefined : () => setDismissed(asking)}>
     <ChunkLoadFailed message="This approval did not load." autoFocus />

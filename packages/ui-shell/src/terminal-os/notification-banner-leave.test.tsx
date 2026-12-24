@@ -165,6 +165,7 @@ async function cardAndBanners(t: { after(run: () => unknown): void }, compact = 
       for (let turn = 0; requests.length > 0 && !document.querySelector("[data-passkey-prompt]") && turn < 400; turn += 1) await act(async () => { await new Promise(done => setTimeout(done, 25)) })
     },
     card: () => document.querySelector("[data-passkey-prompt]"),
+    close: () => act(async () => page.querySelector<HTMLElement>("[data-action='close-notification-banner']")!.click()),
     escape: () => act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) }),
     sounds: () => sounds,
   }
@@ -188,22 +189,58 @@ test("row 1912: a banner that already stands leaves as soon as its card opens, a
   assert.deepEqual([page.titles(), page.sounds()], [[], 1])
 })
 
-test("row 1912: over an open card the banner of anything else still comes, also of the same request on another machine", async t => {
-  const page = await cardAndBanners(t)
+/** A notice, raised `atMs` after the first; `agentId` says what of the machine raised it. */
+const notice = (id: string, atMs: number, agentId = `app-notify:${id}`) => ({
+  key: `k1:${id}`, kernel: { id: "k1", name: "studio" }, answerable: true,
+  card: {
+    kind: "notice", id, cardId: id, snoozedUntilMs: null, roomId: "",
+    origin: { kind: "chariox", label: "Chariox", appId: null, appName: null, agentId: null, agentName: null, roomTitle: null, itemTarget: null },
+    notice: { agentId, agentName: null, title: `Notice ${id}`, body: null, link: null, priority: "high", origin: "kernel", action: null, createdAtMs: 1_700_000_000_000 + atMs, read: false, seenAtMs: null, folded: 0 },
+  },
+}) as unknown as InboxEntry
+
+test("row 1912: a second request that waits in the open card has its sound and no banner, also when its own card comes forward and is closed", async t => {
+  const page = await cardAndBanners(t), requests = [request("one"), request("two")], entries = [entry("one"), entry("two")]
   await page.show([request("one")], [entry("one")])
-  await page.show([request("one")], [entry("one"), entry("two")])
-  assert.ok(page.card())
-  assert.deepEqual([page.titles(), page.sounds()], [["Question two"], 2])
-  await page.show([request("three", "k2")], [entry("three")])
-  assert.deepEqual(page.titles(), ["Question three"], "the card is of the machine k2, the banner of k1")
+  await page.show(requests, entries)
+  assert.match(page.card()?.parentElement?.textContent ?? "", /Request 1 of 2/, "the card says it")
+  assert.deepEqual([page.seen, page.sounds()], [[], 2])
+  await page.show(requests, entries, { key: "k1:two", nonce: 1 })
+  await page.escape()
+  await page.escape()
+  assert.equal(page.card(), null)
+  assert.deepEqual([page.seen, page.sounds()], [[], 2])
 })
 
-test("row 1912: two requests at once: only the one behind the card is announced, until its own card comes forward", async t => {
-  const page = await cardAndBanners(t), requests = [request("one"), request("two")], entries = [entry("one"), entry("two")]
-  await page.show(requests, entries)
-  assert.deepEqual([page.titles(), page.sounds()], [["Question two"], 1])
-  await page.show(requests, entries, { key: "k1:two", nonce: 1 })
-  assert.deepEqual([page.titles(), page.seen.includes("Question one")], [[], false])
+test("row 1912: another banner sounds at once over an open card and comes when the card is closed, of several only the newest", async t => {
+  const page = await cardAndBanners(t), one = [request("one")]
+  await page.show(one, [entry("one")])
+  await page.show(one, [entry("one"), notice("late", 20)])
+  assert.equal(page.sounds(), 2)
+  await page.show(one, [entry("one"), notice("late", 20), notice("early", 10)])
+  assert.deepEqual([page.seen, page.sounds()], [[], 3])
+  await page.escape()
+  assert.deepEqual([page.titles(), page.seen, page.sounds()], [["Notice late"], ["Notice late"], 3])
+  await page.close()
+  assert.deepEqual(page.titles(), [], "the other one stays in Notifications")
+})
+
+test("row 1912: a banner that stands when a card opens makes room and comes back after it, and so does the same request on another machine", async t => {
+  const page = await cardAndBanners(t), entries = [entry("one")]
+  await page.show([], entries)
+  assert.deepEqual(page.titles(), ["Question one"])
+  await page.show([request("one", "k2")], entries)
+  assert.deepEqual(page.titles(), [], "the card is of the machine k2, the banner of k1")
+  await page.escape()
+  assert.deepEqual([page.titles(), page.sounds()], [["Question one"], 1])
+})
+
+test("row 1912: the warning that the machine runs out of power waits for no card", async t => {
+  const page = await cardAndBanners(t)
+  await page.show([request("one")], [entry("one")])
+  await page.show([request("one")], [entry("one"), notice("mail", 10), notice("battery", 5, "device:battery_low")])
+  assert.ok(page.card())
+  assert.deepEqual([page.titles(), page.seen], [["Notice battery"], ["Notice battery"]])
 })
 
 test("row 1912: on the desktop a request keeps its banner beside its card", async t => {
@@ -214,7 +251,7 @@ test("row 1912: on the desktop a request keeps its banner beside its card", asyn
 })
 
 test("row 1912: a card whose code takes long does not leave the person without a word", async t => {
-  const Opening = () => { useCardOnScreen(request("one"), false); return null }
+  const Opening = () => { useCardOnScreen(request("one"), [request("one")], false); return null }
   const page = await cardAndBanners(t)
   await page.draw(<Opening />, [entry("one")])
   assert.deepEqual([page.titles(), page.sounds()], [[], 1], "it waits for its card, its sound does not")
