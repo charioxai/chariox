@@ -13,7 +13,7 @@ const matrixEntry = platform => workflow.match(new RegExp(`- platform: ${platfor
 test('the Linux release kernel is built with native-display and pinned LGPL FFmpeg libraries', () => {
   assert.match(matrixEntry('linux-x64'), /kernel_features: --features chariox-kernel\/native-display\n/);
   assert.match(workflow, /cargo build --release --locked \$\{\{ matrix\.kernel_features \}\} -p chariox-kernel /);
-  const install = workflow.match(/- name: Install native display build dependencies\n\s+if: startsWith\(matrix\.platform, 'linux-'\)\n\s+run: \|\n\s+sudo apt-get update\n\s+sudo apt-get install -y (.+)\n/);
+  const install = workflow.match(/- name: Install native display build dependencies\n\s+run: \|\n\s+sudo apt-get update\n\s+sudo apt-get install -y (.+)\n/);
   assert.ok(install, 'the Linux build job installs the native display build libraries');
   const ciPackages = ci.match(/run: sudo apt-get install -y xvfb (libx11-dev .+)\n/)?.[1];
   assert.equal(install[1], ciPackages, 'release and CI compile native-display against the same libraries');
@@ -65,15 +65,19 @@ test('the Linux release kernel is built with native-display and pinned LGPL FFmp
 test('the linux-arm64 release kernel is built with native-display and ships the display codecs', async () => {
   assert.match(matrixEntry('linux-arm64'), /kernel_features: --features chariox-kernel\/native-display\n/);
   assert.match(matrixEntry('linux-arm64'), /glibc_floor: "2\.39"\n/);
-  assert.match(workflow, /- name: Build pinned LGPL FFmpeg display codec libraries\n\s+if: startsWith\(matrix\.platform, 'linux-'\)\n\s+run: \|\n\s+CHARIOX_GLIBC_FLOOR=\$\{\{ matrix\.glibc_floor \}\} bash /);
-  assert.match(workflow, /if \[\[ "\$\{\{ matrix\.platform \}\}" == linux-\* \]\]; then\n\s+mkdir -p unsigned\/lib\/chariox\/display-codecs/);
+  assert.match(workflow, /- name: Build pinned LGPL FFmpeg display codec libraries\n\s+run: \|\n\s+CHARIOX_GLIBC_FLOOR=\$\{\{ matrix\.glibc_floor \}\} bash /);
+  assert.match(workflow, /mkdir -p unsigned\/bin unsigned\/lib\/chariox\/display-codecs/);
   const { PLATFORMS } = await import('./release-bundle.mjs');
   assert.deepEqual(PLATFORMS['linux-arm64'].lib, PLATFORMS['linux-x64'].lib);
   assert.ok(PLATFORMS['linux-arm64'].lib.includes('chariox/display-codecs/libavcodec.so.61'));
 });
 
-test('macOS release kernels stay featureless', () => {
-  assert.doesNotMatch(matrixEntry('darwin-arm64'), /kernel_features/);
+test('macOS release kernels are built on the Mac and stay featureless', () => {
+  assert.equal(matrixEntry('darwin-arm64'), '', 'GitHub build matrix builds Linux only; macOS builds on the Mac');
+  const macBuilder = readFileSync(new URL('./build-macos-release.mjs', import.meta.url), 'utf8');
+  const cargoArgs = macBuilder.match(/const cargoArgs = \[[\s\S]*?\];/)?.[0] ?? '';
+  assert.ok(cargoArgs.includes("'chariox-kernel'"), 'build-macos-release.mjs compiles chariox-kernel');
+  assert.doesNotMatch(cargoArgs, /native-display|--features/);
 });
 
 // MP-08/MP-10: exercise the actual ELF on a base image with no display stack.

@@ -80,8 +80,6 @@ jobs:
             glibc_floor: "2.39"
             kernel_features: --features chariox-kernel/native-display
             minimal_image: ubuntu:24.04
-          - platform: darwin-arm64
-            runner: macos-15
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
@@ -104,23 +102,19 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - name: Install native display build dependencies
-        if: startsWith(matrix.platform, 'linux-')
         run: |
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libwebp-dev nasm pkg-config xz-utils
       - name: Build pinned LGPL FFmpeg display codec libraries
-        if: startsWith(matrix.platform, 'linux-')
         run: |
           CHARIOX_GLIBC_FLOOR=${{ matrix.glibc_floor }} bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
           echo "CHARIOX_NATIVE_DISPLAY_INCLUDE=$RUNNER_TEMP/display-codecs/include" >> "$GITHUB_ENV"
       - name: Build pinned libyuv static library
-        if: startsWith(matrix.platform, 'linux-')
         run: |
           bash apps/kernel/slice-linux-docker/display-codecs/build-libyuv.sh --output "$RUNNER_TEMP/display-codecs"
           echo "CHARIOX_NATIVE_DISPLAY_LIB=$RUNNER_TEMP/display-codecs/lib" >> "$GITHUB_ENV"
       # Compiling the kernel for release needs more than the runner's 16 GB of memory.
       - name: Free disk space and add swap for the kernel build
-        if: startsWith(matrix.platform, 'linux-')
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           sudo fallocate -l 16G /chariox-swap
@@ -130,34 +124,30 @@ jobs:
       - name: Build the kernel, relay and helpers
         env:
           CHARIOX_RELEASE_VERSION: ${{ env.VERSION }}
-          CHARIOX_SOURCE_COMMIT: ${{ github.sha }}
+          CHARIOX_SOURCE_COMMIT: ${{ needs.prepare.outputs.commit }}
         run: |
           # The kernel opens its App workers only beside itself. One cargo invocation builds them with the
           # kernel, so they share the profile, the feature set and the dependency features (the workers'
           # seccomp filters are tested against the tokio the kernel enables).
           bins=(chariox-kernel chariox-relay chariox-app-package chariox-app-wasm-worker chariox-app-node-worker)
           cargo build --release --locked ${{ matrix.kernel_features }} -p chariox-kernel -p chariox-relay -p chariox-app-package -p chariox-app-wasm-worker -p chariox-app-node-worker "${bins[@]/#/--bin=}"
-          mkdir -p unsigned/bin
+          mkdir -p unsigned/bin unsigned/lib/chariox/display-codecs
           cp target/release/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker} unsigned/bin/
-          if [[ "${{ matrix.platform }}" == linux-* ]]; then
-            mkdir -p unsigned/lib/chariox/display-codecs
-            cp \
-              "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" \
-              "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" \
-              "$RUNNER_TEMP/display-codecs/lib/libva.so.2" \
-              "$RUNNER_TEMP/display-codecs/lib/libva-drm.so.2" \
-              "$RUNNER_TEMP/display-codecs/lib/libdrm.so.2" \
-              "$RUNNER_TEMP/display-codecs/lib/COPYING.LGPLv2.1" \
-              "$RUNNER_TEMP/display-codecs/lib/COPYING.VAAPI-MIT" \
-              "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" \
-              unsigned/lib/chariox/display-codecs/
-          fi
+          cp \
+            "$RUNNER_TEMP/display-codecs/lib/libavcodec.so.61" \
+            "$RUNNER_TEMP/display-codecs/lib/libavutil.so.59" \
+            "$RUNNER_TEMP/display-codecs/lib/libva.so.2" \
+            "$RUNNER_TEMP/display-codecs/lib/libva-drm.so.2" \
+            "$RUNNER_TEMP/display-codecs/lib/libdrm.so.2" \
+            "$RUNNER_TEMP/display-codecs/lib/COPYING.LGPLv2.1" \
+            "$RUNNER_TEMP/display-codecs/lib/COPYING.VAAPI-MIT" \
+            "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" \
+            unsigned/lib/chariox/display-codecs/
       - name: Check the WASM App worker starts
         run: unsigned/bin/chariox-app-wasm-worker identity | grep -q "\"workerBuild\""
       - name: Check the Node App worker starts
         run: unsigned/bin/chariox-app-node-worker identity --node "$(which node)" | grep -q "\"worker_build\""
       - name: Check Linux kernel startup without display libraries
-        if: startsWith(matrix.platform, 'linux-')
         run: |
           label_lines="$(node scripts/lib/drill-docker-owner.mjs labels release-bundle "$$")"
           mapfile -t labels <<< "$label_lines"
@@ -179,7 +169,6 @@ jobs:
           node scripts/build-chariox-setup.mjs --version "$VERSION" --public-key "$SETUP_PUBLIC_KEY" --target ${{ matrix.platform }} --output "$RUNNER_TEMP/setup"
           cp "$RUNNER_TEMP/setup/chariox-setup" unsigned/bin/
       - name: Check Linux release ELF portability across distros
-        if: startsWith(matrix.platform, 'linux-')
         run: |
           node scripts/lib/linux-elf-portability.mjs \
             --platform "${{ matrix.platform }}" \
@@ -458,12 +447,14 @@ jobs:
           retention-days: 30
 
   macos:
-    needs: [prepare, build, slice-image]
+    needs: [prepare, slice-image]
     runs-on: macos-15
     environment: release
     timeout-minutes: 60
     permissions:
-      contents: read
+      # GitHub hides draft releases from contents: read; this job only reads the private
+      # draft handoff release macos-unsigned-v<version> uploaded by the owner's Mac.
+      contents: write
       actions: read
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -482,9 +473,29 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: unsigned-darwin-arm64
+      - name: Download and verify the Mac-built unsigned executables
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/macos-handoff"
+          if ! gh release download "macos-unsigned-v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir "$RUNNER_TEMP/macos-handoff" \
+            --pattern "unsigned-darwin-arm64.tar.gz" \
+            --pattern "unsigned-darwin-arm64.manifest.json"; then
+            echo "::error::Mac unsigned handoff draft release macos-unsigned-v$VERSION for commit $COMMIT is missing. Run scripts/build-macos-release.mjs on the Mac and upload unsigned-darwin-arm64.tar.gz and unsigned-darwin-arm64.manifest.json to draft release macos-unsigned-v$VERSION before dispatching release-bundle.yml." >&2
+            exit 1
+          fi
+          node scripts/verify-macos-unsigned-handoff.mjs \
+            --dir "$RUNNER_TEMP/macos-handoff" \
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --extract "$RUNNER_TEMP/executables"
+          actual_commit="$("$RUNNER_TEMP/executables/bin/chariox-kernel" --source-commit)"
+          if [[ "$actual_commit" != "$COMMIT" ]]; then
+            echo "::error::Mac chariox-kernel --source-commit ($actual_commit) does not match release commit $COMMIT" >&2
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with:
           name: slice-image-arm64
@@ -509,7 +520,6 @@ jobs:
       # inventory is then signed over the codesigned bytes, never before.
       - name: Codesign and notarize the executables
         run: |
-          mkdir "$RUNNER_TEMP/executables" && tar -xzf unsigned-darwin-arm64.tar.gz -C "$RUNNER_TEMP/executables"
           node scripts/sign-macos-release.mjs --input "$RUNNER_TEMP/executables" --output "$RUNNER_TEMP/signed" \
             > "$RUNNER_TEMP/macos-signing-receipt.json"
           # Bun's JIT must still run under the hardened runtime.
