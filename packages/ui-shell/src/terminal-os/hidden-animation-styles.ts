@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Areas a person cannot see or reach. An animation that never ends would keep using the CPU there. What still leaves the screen keeps moving. */
-export const hiddenAreas = `.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], :is([hidden], [inert]):not(.ap-leave, [data-leaving]), .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock))`
+export const hiddenAreas = `.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], :is([hidden], [inert]):not(.ap-leave, [data-leaving]), [data-under-sheet], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock))`
 
 /**
- * Every animation of the shell that never ends, by the element that carries it. They are named one by one: with `*` the browser
- * tests this rule against every element, and styles everything in an area again each time the area is hidden or shown.
+ * Every animation of the shell that never ends, by the element that carries it. They are named one by one, each by a
+ * class: with `*` the browser styles everything in an area again each time the area is hidden or shown, and with `svg` every icon.
  */
 export const endlessAnimations = [
   ".agent-dot.working",
   ".room-card-state.working",
   ".loading-mark-icon",
   ".kernel-status-dot:is(.connecting, .reconnecting):empty",
-  ".kernel-status-dot svg",
+  ".kernel-status-dot .kernel-status-spin",
   ".ap-skeleton",
   ".ap-step.live > .ap-step-row .ap-what",
   ".ap-image-loading",
@@ -20,13 +20,13 @@ export const endlessAnimations = [
   ".app-view-progress-bar",
   ".files-transfer-spinner",
   ".store-progress-ring",
-  ".react-flow__edge.animated path",
+  ".react-flow__edge.animated .react-flow__edge-path",
   ".react-flow__connection .animated",
   ".kernel-browser-tab-loading-bar",
   ".kernel-browser-tab-loading-spinner",
   ".ds-badge::before",
   ".ds-skeleton",
-  ".extension-row-main strong::after",
+  ".extension-row-main .extension-row-name::after",
   ".workspace-panel-button-spinner",
   ".session-working-meter::before",
   ".freeform-blob-title",

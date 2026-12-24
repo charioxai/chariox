@@ -13,7 +13,7 @@ warmHeadStyle("phone-work-sheet", phoneWorkSheetStyles)
 
 const controls = "button:not(:disabled), input:not(:disabled):not([type=hidden]), textarea:not(:disabled), select:not(:disabled), [href], [tabindex='0']"
 const sheets: HTMLElement[] = []
-const covered = new Set<HTMLElement>()
+const covered = new Map<HTMLElement, () => void>()
 
 function coverBackground() {
   const next = new Set<HTMLElement>()
@@ -43,17 +43,31 @@ function coverBackground() {
       }
     }
   }
-  for (const element of covered) {
+  for (const [element, uncover] of covered) {
     if (!next.has(element)) {
-      element.inert = false
+      uncover()
       covered.delete(element)
     }
   }
-  for (const element of next) {
-    if (!covered.has(element) && !element.inert) {
-      element.inert = true
-      covered.add(element)
-    }
+  for (const element of next) if (!covered.has(element) && !element.inert) covered.set(element, cover(element, Boolean(top?.closest(".shell-overlay"))))
+}
+
+/**
+ * Keeps what lies under a sheet out of reach, until the returned function is called. An overlay's layer takes every touch on the screen, and
+ * any sheet lies over the whole Desk: a mark is enough there. `inert` would restyle every element under the sheet at each opening and closing.
+ */
+function cover(element: HTMLElement, overlaid: boolean): () => void {
+  if (!overlaid && !element.matches(".desktop")) {
+    element.inert = true
+    return () => { element.inert = false }
+  }
+  element.dataset.underSheet = ""
+  const exposed = !element.hasAttribute("aria-hidden")
+  if (exposed) element.setAttribute("aria-hidden", "true")
+  return () => {
+    delete element.dataset.underSheet
+    // A Desk that was left meanwhile stays hidden from assistive technology.
+    if (exposed && element.dataset.deskActive !== "false") element.removeAttribute("aria-hidden")
   }
 }
 
