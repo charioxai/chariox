@@ -18,14 +18,14 @@ export const phoneTypeStyles = `
     --ap-chrome: ${s.small}; --ap-chrome-small: ${s.small}; --ap-kind: ${s.caption};
   }
   /* Phone font floor: keep readable >= 16px main / >= 14px sub text even when a smaller desktop override is painted on .terminal-os, while honoring larger user font sizes. */
-  .terminal-os > :is(.shell, .device-lock-screen) {
+  .terminal-os > :is(.shell, .device-lock-screen, .call-layer) {
     --ui-text: max(var(--ui-text-user, ${s.text}), ${s.text});
     --ui-text-small: max(var(--ui-text-small-user, ${s.small}), ${s.small});
   }
   .terminal-os .prompt-composer[data-composer-collapsed="true"]::placeholder,
   .terminal-os .quick-tile.ds-button, .terminal-os dialog.phone-quick { font-size: var(--ui-text); }
   .terminal-os .quick-tile small, .terminal-os .phone-status-bar { font-size: var(--ui-text-small); }
-  .terminal-os :is(.shell, .device-lock-screen), .terminal-os .shell .agent-terminal.ap { line-height: ${s.lineHeight}; }
+  .terminal-os :is(.shell, .device-lock-screen, .call-layer), .terminal-os .shell .agent-terminal.ap { line-height: ${s.lineHeight}; }
   .terminal-os .shell .prompt-bar textarea { font-size: ${s.prompt} !important; }
   .terminal-os .shell :is(.app-tile-badge[data-tile-badge], .dock-start .dock-totals, .bar-button .phone-working-count, .nav-row-action .nav-row-count) { font-size: ${s.caption} !important; }
   .terminal-os .shell .phone-window-title strong { font-size: ${s.title} !important; line-height: 1.2; }

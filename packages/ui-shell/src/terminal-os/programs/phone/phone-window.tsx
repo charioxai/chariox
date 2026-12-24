@@ -78,6 +78,14 @@ export interface PhoneWindowProps {
   readonly now?: () => number
 }
 
+/** How long a failed in-call action line stays on the call screen before clearing (row 2241). */
+export const callActionErrorDismissMs = 5_000
+
+/** `calls_audio_not_restored` can mean the other side cannot hear the person, so it stays visible until acted on. */
+export function isStickyCallAudioWarning(message: string): boolean {
+  return /could not restore the previous audio settings/i.test(message)
+}
+
 /** No settings page opens over the lock screen, so only the sentence stays. */
 function withoutPage(unavailable: CallAgentUnavailable | null | undefined): CallAgentUnavailable | null | undefined {
   return unavailable ? { reason: unavailable.reason } : unavailable
@@ -85,6 +93,19 @@ function withoutPage(unavailable: CallAgentUnavailable | null | undefined): Call
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+export function audioRouteFailureMessage(
+  error: unknown,
+  control: "mute" | "speaker",
+  actual: Pick<CallSnapshot, "muted" | "speaker"> | null,
+): string {
+  const raw = errorMessage(error)
+  if (!/could not confirm the microphone or speaker change/i.test(raw)) return raw
+  if (control === "speaker") {
+    return actual ? (actual.speaker ? "Speaker didn’t switch. Still on." : "Speaker didn’t switch. Still off.") : "Speaker didn’t switch."
+  }
+  return actual ? (actual.muted ? "Microphone didn’t switch. Still muted." : "Microphone didn’t switch. Still live.") : "Microphone didn’t switch."
 }
 
 function connectionFailure(call: CallSnapshot | undefined): string | null {
@@ -130,6 +151,7 @@ export const PhoneWindow = memo(function PhoneWindow({
     applyOutcome,
     forgetCall,
     resync,
+    refreshStatusOnly,
     clearReadError,
     syncCount,
   } = usePhoneData(navigator, initial, kernels, injectedClient, liveCallId)
@@ -189,7 +211,8 @@ export const PhoneWindow = memo(function PhoneWindow({
   const [attempt, setAttempt] = useState<{ client: KernelPhoneClient; id: string; draft?: typeof dial } | null>(null)
   const [contactSearchOpen, setContactSearchOpen] = useState(false)
   const [seenMissedAfterMs, setSeenMissedAfterMs] = useState(0)
-  const [actionError, setActionError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<{ readonly message: string; readonly nonce: number } | null>(null)
+  const showActionError = (message: string) => setActionError(current => ({ message, nonce: (current?.nonce ?? 0) + 1 }))
   const [sourceMicMuted, setSourceMicMuted] = useState(false)
   const [unmutingMic, setUnmutingMic] = useState(false)
   const [clockMs, setClockMs] = useState(now)
@@ -233,6 +256,12 @@ export const PhoneWindow = memo(function PhoneWindow({
     setActionError(null)
   }, [activeCallId, syncCount])
 
+  useEffect(() => {
+    if (!actionError || !activeCallId || isStickyCallAudioWarning(actionError.message)) return
+    const timer = setTimeout(() => setActionError(null), callActionErrorDismissMs)
+    return () => clearTimeout(timer)
+  }, [actionError, activeCallId])
+
   const personCallOpen = Boolean(
     activeCall
     && (activeCall.state === "active" || activeCall.state === "dialing" || activeCall.state === "ringing_out")
@@ -258,9 +287,9 @@ export const PhoneWindow = memo(function PhoneWindow({
     try {
       const ok = await unmuteDefaultInput((id, req) => navigator.requestKernel!(id, req), activeKernelId)
       if (ok) setSourceMicMuted(false)
-      else setActionError("Could not unmute microphone. Check Sound settings and try again.")
+      else showActionError("Could not unmute microphone. Check Sound settings and try again.")
     } catch {
-      setActionError("Could not unmute microphone. Check Sound settings and try again.")
+      showActionError("Could not unmute microphone. Check Sound settings and try again.")
     } finally {
       setUnmutingMic(false)
     }
@@ -272,7 +301,7 @@ export const PhoneWindow = memo(function PhoneWindow({
       const outcome = await action()
       if (!stillShown()) return await resync()
       const notice = applyOutcome(outcome)
-      if (notice) setActionError(notice)
+      if (notice) showActionError(notice)
     } catch (err) {
       // The call was answered elsewhere, ended, or is no longer active: the window was behind, so it reads the call again.
       if (isCallMovedOn(err) || !stillShown()) {
@@ -283,7 +312,7 @@ export const PhoneWindow = memo(function PhoneWindow({
         setSourceMicMuted(true)
         return
       }
-      setActionError(errorMessage(err))
+      showActionError(errorMessage(err))
       throw err
     }
   }
@@ -295,7 +324,7 @@ export const PhoneWindow = memo(function PhoneWindow({
   const ended = attempt && client === attempt.client && !activeCall
     ? history.find(item => item.call_id === attempt.id)
     : undefined
-  const error = actionError ?? connectionFailure(ended) ?? readError
+  const error = actionError?.message ?? connectionFailure(ended) ?? readError
 
   const unseenMissed = useMemo(() => {
     const computed = missedCallsCount(history, seenMissedAfterMs)
@@ -447,7 +476,7 @@ export const PhoneWindow = memo(function PhoneWindow({
         </div>
       ) : null}
 
-      {error ? (
+      {!activeCall && error ? (
         <div className="phone-error" role="alert" data-phone-error>
           <span className="phone-error-text">{error}</span>
           <button
@@ -475,8 +504,28 @@ export const PhoneWindow = memo(function PhoneWindow({
             lines={transcript}
             nowMs={clockMs}
             busy={busy}
-            onToggleMute={() => void runAction(() => client.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker))}
-            onToggleSpeaker={() => void runAction(() => client.setAudioRoute(activeCall.call_id, activeCall.muted, !activeCall.speaker))}
+            actionError={actionError?.message ?? null}
+            onClearError={() => setActionError(null)}
+            onToggleMute={() => void runAction(async () => {
+              try {
+                return await client.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker)
+              } catch (err) {
+                if (isCallMovedOn(err) || /code=calls_mic_muted\b/.test(errorMessage(err))) throw err
+                const fresh = await refreshStatusOnly()
+                const actual = fresh?.open_calls.find(call => call.call_id === activeCall.call_id) ?? activeCall
+                throw new Error(audioRouteFailureMessage(err, "mute", actual))
+              }
+            })}
+            onToggleSpeaker={() => void runAction(async () => {
+              try {
+                return await client.setAudioRoute(activeCall.call_id, activeCall.muted, !activeCall.speaker)
+              } catch (err) {
+                if (isCallMovedOn(err) || /code=calls_mic_muted\b/.test(errorMessage(err))) throw err
+                const fresh = await refreshStatusOnly()
+                const actual = fresh?.open_calls.find(call => call.call_id === activeCall.call_id) ?? activeCall
+                throw new Error(audioRouteFailureMessage(err, "speaker", actual))
+              }
+            })}
             onSendDtmf={tone => void runAction(() => client.sendDtmf(activeCall.call_id, tone))}
             onAnswer={() => runClaimedAction(activeCall.call_id, () => client.answer(activeCall.call_id, { kind: "person" }))}
             onDecline={() => {
