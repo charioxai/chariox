@@ -412,7 +412,11 @@ async fn row1788_an_agents_instruction_sent_as_the_turn_closes_starts_a_turn() {
     let mut window = window().await;
     let dispatches = instruct(&window, "closing-command", "LATE_CLOSING");
     window.close_turn().await;
-    window.runtime.spawn_workflow_prompt_dispatches(dispatches);
+    // The agent that gave it has ended its own run in the meantime.
+    let mut giver = window.runtime.clone();
+    giver.room_provider_origin = Some((window.agent.clone(), "ended-run".into()));
+    assert!(giver.authorize_current_external_command().is_err());
+    giver.spawn_workflow_prompt_dispatches(dispatches);
     window.assert_runs_as_its_own_turn("LATE_CLOSING").await;
     assert_shown_once(&window, "LATE_CLOSING");
     window.stop();
