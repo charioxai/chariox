@@ -364,6 +364,8 @@ impl CallService {
                         contact_lookup_attempted: false,
                         screen_drawn: false,
                         answer: AnswerStep::None,
+                        context: None,
+                        hand_over_prepared: false,
                     },
                 );
             }
