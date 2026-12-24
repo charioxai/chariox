@@ -356,8 +356,10 @@ export class BrowserMirror2Renderer {
   private selectionFailure = false
   private leavesPage = pageKeyExit()
   private pointerDown = false // a held viewer gesture owns its range, even between input receipts
+  /** Where a primary press that is still down began in this page, for the view that replaces it before the button comes up. */
+  pressedAt: { x: number; y: number } | undefined
   private releasePointer = (): void => {
-    this.pointerDown = false
+    this.pointerDown = false; this.pressedAt = undefined
     for (const [id, hold] of [...this.pickedHold]) if (hold.pending === 0) this.schedulePickedHoldReconcile(id)
     this.settleFocus()
   }
@@ -2233,6 +2235,7 @@ export class BrowserMirror2Renderer {
       pressed = hit ? { el: hit.el, box: hit.el.getBoundingClientRect(), interactive: interactiveOf(hit.el) } : null
       const wantsDrag = hit && (e.pointerType === 'touch' ? touchDrags(hit.el) : forwardsDrag(doc, hit.el, e.clientX, e.clientY))
       nativePress = wantsDrag ? pageDragPoint(doc, this.frame, e.clientX, e.clientY) : null
+      this.pressedAt = e.pointerType === 'touch' ? undefined : { x: e.clientX, y: e.clientY }
       if (nativePress) {
         e.preventDefault()
         this.arrestLocalScroll()
@@ -4101,7 +4104,7 @@ function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   const key = action.key === 'k' ? 'Ctrl+K' : action.key === 'Enter' ? 'Ctrl+Enter' : action.modifiers & 8 ? 'Ctrl+Shift+Z' : 'Ctrl+Z'
   return { kind: 'key', key }
 }
-type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
+type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then
 // shows protected video and retries later); shorter streaks back off.
 const FAILING_MS = 15_000

@@ -9,7 +9,7 @@ const { build } = await import(process.env.ESBUILD_MODULE ?? 'esbuild')
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? 'playwright-core')
 const src = relative => fileURLToPath(new URL(relative, import.meta.url))
 const bundle = await build({
-  stdin: { contents: `export {startBrowserPage} from './kernel-browser/page-runtime.ts';export {bindBrowserCanvasInput} from './kernel-browser/canvas-text-input.ts';export {BrowserNavigationTransition} from './kernel-browser/page-navigation.ts'`, resolveDir: src('../src'), loader: 'ts' },
+  stdin: { contents: `export {startBrowserPage} from './kernel-browser/page-runtime.ts';export {bindBrowserCanvasInput} from './kernel-browser/canvas-text-input.ts';export {bindPageGestures} from './kernel-browser/page-gestures.ts';export {BrowserNavigationTransition} from './kernel-browser/page-navigation.ts'`, resolveDir: src('../src'), loader: 'ts' },
   bundle: true, format: 'iife', globalName: 'View', write: false, external: ['node:*'],
   plugins: [{ name: 'workspace', setup(b) {
     b.onResolve({ filter: /^@chariox\/kernel-transport\// }, args => ({ path: src(`../../kernel-transport/src/${args.path.split('/').slice(2).join('/')}.ts`) }))
@@ -134,6 +134,75 @@ for (const outcome of ['the video comes', 'the video fails', 'the video dies bef
     assert.deepEqual(out.typed.filter(action => action.kind === 'click').map(action => [Math.round(action.x), Math.round(action.y)]), [[110 - box[0] - 100, 60 - box[1] - 50]])
     assert.deepEqual(out.sent, []); assert.deepEqual(out.errors.filter(message => /not delivered|dropped/.test(message)), [])
   }
+  await page.evaluate(() => window.state.runtime.close())
+})
+
+// The view changes under a pressed button: the browser gives no click when the button came down on one surface and up on another.
+// The press began on what the person saw, so it is a click there, once.
+for (const swap of ['held copy to video', 'held copy to the next copy', 'copy to held copy', 'copy to video', 'video to copy']) test(`MP-08/MP-10 a button held while the view changes from ${swap} is one click`, async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 800, height: 600 } })
+  await page.setContent('<!doctype html><style>iframe{position:absolute;inset:0;width:600px;height:400px;border:0}</style><div id="root" style="position:relative;width:600px;height:400px"><div id="wrap" style="position:absolute;inset:0"></div><canvas id="video" tabindex="0" hidden style="position:absolute;inset:0;width:600px;height:400px"></canvas></div>')
+  await page.addScriptTag({ content: bundle.outputFiles[0].text })
+  const fails = swap === 'held copy to the next copy'
+  await page.evaluate(({ fails }) => {
+    crypto.randomUUID ??= () => `id-${Math.random()}` // this blank page is no secure context
+    const container = document.getElementById('wrap'), canvas = document.getElementById('video'), body = '<body style="margin:0"><button id="go" style="position:absolute;left:100px;top:50px;width:80px;height:30px">Go</button></body>'
+    const state = window.state = { sent: [], typed: [], live: 0, errors: [], copies: 0 }
+    state.runtime = View.startBrowserPage({
+      client: { localDaemonProtocolVersion: 1040, send: async request => { const command = request.KernelBrowser?.command; if (command?.op === 'mirror_input') state.typed.push(command.action); return {} } }, binding: { tab_id: 't', generation: 1, device_scale_factor: 1 },
+      container, canvas, onMode: mode => { state.mode = mode }, onError: message => { if (message) state.errors.push(message) }, onMirror() {}, transientFallbackRetryMs: 600, mirrorRetryMs: 20,
+    }, {
+      mirror: async () => { throw Error('v2 required') },
+      mirror2: async (_t, _c, _b, handlers) => {
+        const frame = document.createElement('iframe'); container.append(frame); frame.contentDocument.write(body); frame.contentDocument.close()
+        state.copies++; state.handlers = handlers; state.frame = frame
+        let pressedAt
+        frame.contentDocument.addEventListener('pointerdown', event => { pressedAt = { x: event.clientX, y: event.clientY } })
+        frame.contentDocument.addEventListener('pointerup', () => { pressedAt = undefined })
+        frame.contentDocument.addEventListener('click', () => { if (!frame.inert) state.live++ })
+        const node = locator => frame.contentDocument.getElementById(locator.id)
+        return { renderer: { frame, painted: true, documentId: 'd1', get pressedAt() { return frame.isConnected ? pressedAt : undefined }, resolve: locator => node(locator) ? 'node-' + locator.id : null, setInteractive() {} }, close: async options => { if (options?.preserveFrame) frame.inert = true; else frame.remove() }, input: async () => {}, synchronize: async () => {}, wake() {} }
+      },
+      display: async () => {
+        if (!state.comes) await new Promise(resolve => { state.come = () => { state.comes = true; resolve() } })
+        if (fails) throw Object.assign(Error('no video'), { code: 'local_transport_error' })
+        let closed = false
+        return { tabDisplay: true, viewport: { width: 1200, height: 800 }, documentId: 'd1', park: async () => {},
+          next: () => closed ? Promise.reject(Error('closed')) : new Promise(resolve => setTimeout(() => resolve(true), 20)), input: async value => { state.sent.push(value) }, close: async () => { closed = true } }
+      },
+    })
+    View.bindBrowserCanvasInput(canvas, value => state.runtime.input(value), 1051, true)
+    View.bindPageGestures(canvas, value => state.runtime.input(value), () => state.runtime.viewport ?? null, true)
+  }, { fails })
+  await page.waitForFunction(() => window.state.handlers)
+  const packet = () => page.evaluate(() => window.state.handlers.packet({ wire: 2, sequence: 1, tab_id: 't', generation: 1, subscription_id: `s${window.state.copies}`, document_id: 'd1', reset: true, snapshot_complete: true, css_width: 600, css_height: 400, scroll: [0, 0] }))
+  const held = async () => { await page.evaluate(() => window.state.handlers.packet({ wire: 2, sequence: 2, fallback: 'byte_budget' })); await page.waitForFunction(() => window.state.come && window.state.frame.inert) }
+  const video = async () => { await page.evaluate(() => window.state.come()); await page.waitForFunction(() => window.state.mode === 'video' && !document.getElementById('video').hidden) }
+  const nextCopy = async () => { await page.waitForFunction(() => window.state.copies > 1, undefined, { timeout: 5000 }); await packet(); await page.waitForFunction(() => window.state.mode === 'mirror' && document.getElementById('video').hidden) }
+  await packet()
+  if (swap.startsWith('held')) await held()
+  if (swap.startsWith('video')) { await held(); await video() }
+  const box = await page.evaluate(() => { const r = document.getElementById('root').getBoundingClientRect(); return [r.left, r.top] })
+  await page.mouse.move(130, 70); await page.mouse.down()
+  if (swap.startsWith('copy')) await held()
+  if (swap.endsWith('to video')) await video()
+  if (swap === 'held copy to the next copy') { await page.evaluate(() => window.state.come()); await nextCopy() }
+  if (swap === 'video to copy') await nextCopy()
+  await page.mouse.up()
+  if (swap === 'copy to held copy') { await page.waitForTimeout(50); await video() }
+  await page.waitForTimeout(700)
+  const out = await page.evaluate(() => ({ sent: window.state.sent, typed: window.state.typed, live: window.state.live, errors: window.state.errors.filter(message => /not delivered|dropped/.test(message)) }))
+  const x = 130 - box[0], y = 70 - box[1]
+  if (swap.endsWith('to video') || swap === 'copy to held copy') assert.deepEqual(out, { sent: [{ kind: 'click', x: x * 2, y: y * 2 }], typed: [], live: 0, errors: [] })
+  else {
+    assert.deepEqual(out.typed.map(action => [action.kind, action.node_id, Math.round(action.x), Math.round(action.y)]), [['click', 'node-go', x - 100, y - 50]], JSON.stringify(out))
+    assert.deepEqual({ ...out, typed: [] }, { sent: [], typed: [], live: 0, errors: [] })
+  }
+  // The next press is an ordinary one again.
+  const before = out.sent.length
+  if (swap.endsWith('to video')) { await page.mouse.click(130, 70); await page.waitForTimeout(100); assert.equal(await page.evaluate(() => window.state.sent.length), before + 1) }
   await page.evaluate(() => window.state.runtime.close())
 })
 

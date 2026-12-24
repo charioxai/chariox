@@ -18,7 +18,7 @@ import { mirrorRequiresVideo, supportsBrowserLiveResize, supportsBrowserMirror, 
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
-import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type PagePoint, type TypingAction, type VideoAction } from "../kernel/mirror-typing-hold.js"
+import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type FocusAction, type PagePoint, type Pin, type TypingAction, type VideoAction } from "../kernel/mirror-typing-hold.js"
 import { captureRecoveryTyping, pinPagePoint, type RecoveryCapture } from "./recovery-typing.js"
 import { staysOnSite, type ShownPage } from "../kernel/mirror-input-page.js"
 import { LinkProbe } from "@chariox/kernel-transport/link-probe"
@@ -289,10 +289,17 @@ export function startBrowserPage(options: {
   // visited before or the previous page stays until the next one paints.
   const seenDocument=(renderer:Mirror2['renderer'])=>
     (options.canvas.hidden===false||heldMirror&&heldMirror.renderer!==renderer?undefined:renderer.shownDocument)??shownPage.document_id
+  // A press that began on the view before this one ended here. Holding it starts the link's check anew, and a view that just
+  // painted has answered that check already.
+  const pressEnded=(click:FocusAction,page:string|undefined,pin?:Pin,at?:PagePoint)=>{
+    if(!active||options.inputAllowed?.()===false)return
+    typing.hold(click,page,pin,at)
+    if(!captureOff){probe.noteAnswer();typing.poke()}
+  }
   const captureKeys=(renderer:Mirror2['renderer'])=>{
     const frame=renderer.frame
     if(captureOff){captureOff.refocus();return}
-    captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin,at)=>typing.hold(action,seenDocument(renderer),pin,at)):undefined
+    captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin,at,page)=>captureOff&&page===undefined?typing.hold(action,seenDocument(renderer),pin,at):pressEnded(action as FocusAction,page,pin,at),{page:()=>seenDocument(renderer),pressedAt:()=>renderer.pressedAt}):undefined
   }
   function restoreChromeFocus(includeBand=false) {
     if(!active||!watched.value||options.inputAllowed?.()===false)return
@@ -934,6 +941,9 @@ export function startBrowserPage(options: {
     },AREA_SETTLE_MS)
   }
   /** A click's place as shares of the page, so that it can be made on a view of another size or kind. */
+  let videoPress:{page:string|undefined;view:BrowserViewport|null|undefined}|undefined
+  const notePress=()=>{videoPress=options.canvas.hidden?undefined:{page:shownPage.document_id,view:videoViewport()}}
+  options.canvas.addEventListener?.("pointerdown",notePress,true)
   const spotOf=(value:KernelBrowserInput,view:BrowserViewport|null|undefined):PagePoint|undefined=>
     value.kind==="click"&&!value.button&&view&&view.width>0&&view.height>0?{x:(value.x+0.5)/view.width,y:(value.y+0.5)/view.height}:undefined
   const videoViewport=()=>(transition?.showing?transition.viewport:display?.viewport)??(videoView?shownViewport:null)
@@ -1059,6 +1069,13 @@ export function startBrowserPage(options: {
     input(value: KernelBrowserInput) {
       if(!active||options.inputAllowed?.()===false)return
       const typed=value.kind==="text"||value.kind==="key"
+      // The button came down on the video and up when the copy was the view again: a click on the page the video showed.
+      const pressed=videoPress
+      if(value.kind==="click"&&pressed&&options.canvas.hidden){
+        const spot=spotOf(value,pressed.view)
+        videoPress=undefined
+        if(spot){pressEnded({kind:"click",node_id:"",x:0,y:0},pressed.page,pinPagePoint(spot),spot);return}
+      }
       if(value.kind!=="scroll"){
         const page=shownPage.document_id,spot=spotOf(value,videoViewport())
         // What was typed before the video took over and still waits for its answer goes first.
@@ -1073,6 +1090,6 @@ export function startBrowserPage(options: {
       if(!videoTakesInput()){options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)
     },
-    async close() {active=false;closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
+    async close() {active=false;options.canvas.removeEventListener?.("pointerdown",notePress,true);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
   }
 }
