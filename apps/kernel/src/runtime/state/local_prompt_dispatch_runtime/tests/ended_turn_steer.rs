@@ -318,22 +318,22 @@ async fn row1788_send_now_after_claudes_end_starts_the_next_turn() {
         )
         .await
         .unwrap();
-    let refused = window
-        .runtime
-        .steer_queued_prompt_with_external_authority(
-            &window.room,
-            &window.agent,
-            &window.attachment,
-            "send-now",
-            None,
-        )
-        .await
-        .err()
-        .expect("the ended turn takes no message");
-    assert!(
-        matches!(refused, DaemonError::ProviderPromptSteerRejected { .. }),
-        "{refused:?}"
+    let press = |id: &'static str| {
+        let (runtime, room) = (window.runtime.clone(), window.room.clone());
+        let (agent, attachment) = (window.agent.clone(), window.attachment.clone());
+        async move {
+            runtime
+                .send_queued_prompt_now(&room, &agent, &attachment, id, None)
+                .await
+        }
+    };
+    // The person asked for it now and it runs next: a success, not a refusal.
+    let sent = press("send-now").await.unwrap().prompt;
+    assert_eq!(
+        (sent.id(), sent.status()),
+        ("send-now", PromptStatus::Queued)
     );
+    assert!(press("no-such-message").await.is_err());
     window.assert_not_in_the_ended_turn("LATE_SEND_NOW");
     let session = window
         .runtime
@@ -351,6 +351,28 @@ async fn row1788_send_now_after_claudes_end_starts_the_next_turn() {
 
     window.close_turn().await;
     window.assert_runs_as_its_own_turn("LATE_SEND_NOW").await;
+    // Pressed once more before the page saw the message start: it runs.
+    let again = window
+        .runtime
+        .send_queued_prompt_now(
+            &window.room,
+            &window.agent,
+            &window.attachment,
+            "send-now",
+            None,
+        )
+        .await
+        .unwrap()
+        .prompt;
+    assert_eq!(
+        (again.id(), again.status()),
+        ("send-now", PromptStatus::Running)
+    );
+    assert_eq!(
+        window.times_read("LATE_SEND_NOW"),
+        1,
+        "it is not sent twice"
+    );
     window.stop();
 }
 

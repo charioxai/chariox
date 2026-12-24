@@ -178,7 +178,7 @@ impl AgentPromptCommandService {
         prompt_id: &str,
     ) -> Result<KernelQueuedPromptSteer, DaemonError> {
         self.state
-            .steer_queued_prompt_with_external_authority(
+            .send_queued_prompt_now(
                 session_id,
                 target_agent_id,
                 attachment_id,

@@ -49,10 +49,9 @@ pub fn submit_codex_prompt(
     // original turn is cancelled or completes. Never reinterpret it as a new
     // turn once that target has gone away.
     if envelope.steering && state.active_turn_id.is_none() {
-        return Err(DaemonError::ProviderProtocol {
+        return Err(DaemonError::SteeredTurnEnded {
             provider_run_id: run.id().to_string(),
-            operation: "turn/steer",
-            message: "active Codex turn settled before steering delivery".to_string(),
+            provider: "Codex",
         }
         .steer_not_submitted(true));
     }

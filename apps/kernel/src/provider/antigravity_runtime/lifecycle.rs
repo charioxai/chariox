@@ -1301,10 +1301,9 @@ fn submit_antigravity_steer(
     }
 
     let Some(active_req_id) = state.active_prompt_request_id else {
-        return Err(DaemonError::ProviderProtocol {
+        return Err(DaemonError::SteeredTurnEnded {
             provider_run_id: run.id().to_string(),
-            operation: "antigravity_steer",
-            message: "active Antigravity turn settled before steering delivery".to_string(),
+            provider: "Antigravity",
         }
         .steer_not_submitted(true));
     };
@@ -1321,10 +1320,9 @@ fn submit_antigravity_steer(
         msg.get("id").and_then(Value::as_u64) == Some(active_req_id) && msg.get("method").is_none()
     });
     if already_settled {
-        return Err(DaemonError::ProviderProtocol {
+        return Err(DaemonError::SteeredTurnEnded {
             provider_run_id: run.id().to_string(),
-            operation: "antigravity_steer",
-            message: "active Antigravity turn settled before steering delivery".to_string(),
+            provider: "Antigravity",
         }
         .steer_not_submitted(true));
     }
