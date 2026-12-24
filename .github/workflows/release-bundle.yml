@@ -105,12 +105,17 @@ jobs:
         if: startsWith(matrix.platform, 'linux-')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libyuv-dev libwebp-dev nasm pkg-config xz-utils
+          sudo apt-get install -y libx11-dev libxext-dev libxdamage-dev libxcomposite-dev libxtst-dev libx264-dev libwebp-dev nasm pkg-config xz-utils
       - name: Build pinned LGPL FFmpeg display codec libraries
         if: startsWith(matrix.platform, 'linux-')
         run: |
           CHARIOX_GLIBC_FLOOR=${{ matrix.glibc_floor }} bash apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh --output "$RUNNER_TEMP/display-codecs"
           echo "CHARIOX_NATIVE_DISPLAY_INCLUDE=$RUNNER_TEMP/display-codecs/include" >> "$GITHUB_ENV"
+      - name: Build pinned libyuv static library
+        if: startsWith(matrix.platform, 'linux-')
+        run: |
+          bash apps/kernel/slice-linux-docker/display-codecs/build-libyuv.sh --output "$RUNNER_TEMP/display-codecs"
+          echo "CHARIOX_NATIVE_DISPLAY_LIB=$RUNNER_TEMP/display-codecs/lib" >> "$GITHUB_ENV"
       # Compiling the kernel for release needs more than the runner's 16 GB of memory.
       - name: Free disk space and add swap for the kernel build
         if: startsWith(matrix.platform, 'linux-')

@@ -16,8 +16,14 @@ test('the Linux release kernel is built with native-display and pinned LGPL FFmp
   const ciPackages = ci.match(/run: sudo apt-get install -y xvfb (libx11-dev .+)\n/)?.[1];
   assert.equal(install[1], ciPackages, 'release and CI compile native-display against the same libraries');
   assert.doesNotMatch(install[1], /libavcodec-dev|libavutil-dev/, 'release and CI must not build against host distro FFmpeg headers');
+  assert.doesNotMatch(install[1], /\blibyuv-dev\b/, 'release and CI must not build against host distro libyuv');
   assert.match(workflow, /build-ffmpeg\.sh --output/);
   assert.match(ci, /build-ffmpeg\.sh --output/);
+  assert.match(workflow, /build-libyuv\.sh --output "\$RUNNER_TEMP\/display-codecs"/);
+  assert.match(workflow, /CHARIOX_NATIVE_DISPLAY_LIB=\$RUNNER_TEMP\/display-codecs\/lib/);
+  assert.match(ci, /build-libyuv\.sh --output "\$RUNNER_TEMP\/display-codecs"/);
+  assert.match(ci, /CHARIOX_NATIVE_DISPLAY_LIB=\$RUNNER_TEMP\/display-codecs\/lib/);
+  assert.doesNotMatch(ci, /CHARIOX_NATIVE_DISPLAY_LIB:\s*\/usr\/lib\/x86_64-linux-gnu\b/, 'CI steps must keep the pinned libyuv path ahead of system libs');
   assert.match(workflow, /unsigned\/lib\/chariox\/display-codecs/);
   assert.match(workflow, /libva\.so\.2/);
   assert.match(workflow, /libva-drm\.so\.2/);

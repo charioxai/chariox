@@ -892,7 +892,7 @@ OpenH264, downloaded from Cisco on first use 2.6.0 · BSD-2-Clause, with Cisco's
 Rust standard library of the pinned toolchain · MIT OR Apache-2.0 · https://github.com/rust-lang/rust [489]
 Selkies, in the Linux desktop image commit 3f87241fcd6abc44e205b22f6596e78ef4946670 · MPL-2.0 · https://github.com/selkies-project/selkies [490]
 libwebp of the build system · BSD-3-Clause · https://github.com/webmproject/libwebp [491]
-libyuv of the build system · BSD-3-Clause · https://chromium.googlesource.com/libyuv/libyuv [492]
+libyuv 1883, commit af6ac8265bbd07bcf977526458b60305c4304288 · BSD-3-Clause · https://chromium.googlesource.com/libyuv/libyuv [492]
 pcmflux, in the Linux desktop image 2.1.0, commit a8fac8d8ea89117a1c2480bdbefbb3b8b717d956 · MPL-2.0 · https://github.com/selkies-project/pcmflux [490]
 pixelflux, in the Linux desktop image 2.1.0, commit 6974a8c16a14dc0040d5ed937d633a6ceb4c926d · MPL-2.0 · https://github.com/selkies-project/pixelflux [490]
 x264 (libx264-164), Debian's build in the Linux desktop image 2:0.164.3095+gitbaee400-3 · GPL-2.0-or-later · https://tracker.debian.org/pkg/x264 [485]

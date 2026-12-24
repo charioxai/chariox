@@ -56,6 +56,7 @@ const pins = [...Object.entries(dependencies), ...Array.from(requirements.matchA
 for (const [name, version] of pins) {
   if (!inventory.has(`${name} ${version}`)) throw new Error(`Rebuild the Linux desktop image and update scripts/licensing/native/slice-packages.md for ${name} ${version}`)
 }
+const libyuv = JSON.parse(readFileSync(join(root, 'apps/kernel/slice-linux-docker/display-codecs/libyuv.lock.json'), 'utf8'))
 const native = [
   { name: 'x86-64 Linux desktop image packages', version: 'by installed version', licence: 'see package list', source: 'apps/kernel/slice-linux-docker/docker/Dockerfile', file: 'slice-packages.md' },
   ...desktop,
@@ -65,7 +66,7 @@ const native = [
   { name: 'LobeHub icons, the Antigravity mark', version: '1.106.0', licence: 'MIT', source: 'https://github.com/lobehub/lobe-icons', file: 'lobe-icons.txt' },
   { name: 'Rust standard library', version: 'of the pinned toolchain', licence: 'MIT OR Apache-2.0', source: 'https://github.com/rust-lang/rust', file: 'rust-std.txt' },
   { name: 'libwebp', version: 'of the build system', licence: 'BSD-3-Clause', source: 'https://github.com/webmproject/libwebp', file: 'libwebp.txt' },
-  { name: 'libyuv', version: 'of the build system', licence: 'BSD-3-Clause', source: 'https://chromium.googlesource.com/libyuv/libyuv', file: 'libyuv.txt' },
+  { name: 'libyuv', version: `${libyuv.version}, commit ${libyuv.revision}`, licence: libyuv.license, source: 'https://chromium.googlesource.com/libyuv/libyuv', file: 'libyuv.txt' },
 ].map(({ file, ...entry }) => ({ ...entry, authors: [], texts: [storedText(file)] }))
 
 function rustPackages() {
