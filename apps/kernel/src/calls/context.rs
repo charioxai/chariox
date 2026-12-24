@@ -580,10 +580,9 @@ mod tests {
             "{agent_block}"
         );
         assert!(agent_block.contains("+358 40 111 2222"), "{agent_block}");
-        assert!(
-            agent_block.contains("Dr. Weber (Dental Clinic)"),
-            "{agent_block}"
-        );
+        // Row 2217: a list written once grows old; the phone looks a named person up at the call.
+        assert!(!agent_block.contains("Dr. Weber"), "{agent_block}");
+        assert!(agent_block.contains("chariox.call.place"), "{agent_block}");
     }
 
     #[test]
