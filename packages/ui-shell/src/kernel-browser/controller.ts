@@ -4,6 +4,7 @@ import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure } from "@ch
 import { claimForeground } from "./foreground-claim.js"
 import type { KernelBrowserAgentActivity, KernelBrowserDialog } from "@chariox/kernel-client/kernel-browser"
 import { browserDialogMinimumProtocol, browserRoomOwnershipMinimumProtocol, kernelSpeaksRoomBrowserDownloads, browserHeaderMinimumProtocol, browserShowTabMinimumProtocol, browserStateWaitMinimumProtocol, multidomainMinimumProtocol } from "@chariox/kernel-transport/multidomain-protocol"
+import { browserChildSpliceProtocolVersion } from "@chariox/kernel-transport/web-feature-protocol"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import { Mirror2Retention } from "../kernel/browser-mirror2-retention.js"
 import type { BrowserResizeCache } from "./browser-resize.js"
@@ -1254,7 +1255,7 @@ export class KernelBrowserController {
       // the subscription and initial snapshot in one round trip (narrow mobile panes still negotiate layout).
       const mobileLayout = typeof window !== "undefined" && window.innerWidth < 1280
       const inlineMirror = op === "open" && v2 && !mobileLayout && (client.localDaemonProtocolVersion ?? 0) >= 1024
-        ? { device_scale_factor: deviceScaleFactor, wire: 2 as const, navigation_preview: true as const, font_requirements: true as const, font_absent: true as const, viewport_first: true as const, visited_links: true as const, layout_delta: true as const, inline_initial_packet: true as const }
+        ? { device_scale_factor: deviceScaleFactor, wire: 2 as const, navigation_preview: true as const, font_requirements: true as const, font_absent: true as const, viewport_first: true as const, visited_links: true as const, layout_delta: true as const, ...((client.localDaemonProtocolVersion ?? 0) >= browserChildSpliceProtocolVersion ? { child_splice: true as const } : {}), inline_initial_packet: true as const }
         : undefined
       let response = await guarded.send<{ KernelBrowser: { result: Result } }>({ KernelBrowser: { command: {
         op, ...(op === "open" ? {} : { tab_id: target!.tab_id, generation: op === "close" ? this.generation : old!.generation }), ...(url !== undefined ? { url: op === "open" && mirror && !v2 ? "about:blank" : url } : {}), ...(inlineMirror ? { mirror_subscribe: inlineMirror } : {}),
