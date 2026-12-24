@@ -4,7 +4,7 @@
 // re-open or move the prompt bar mid-press; tapping into the text opens the bar with the keyboard,
 // and desktop keyboard users keep textarea focus across window switches.
 import assert from "node:assert/strict"
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import http from "node:http"
@@ -13,6 +13,13 @@ import { join } from "node:path"
 import test from "node:test"
 import { build } from "esbuild"
 import { chromium } from "playwright-core"
+import {
+  ownedProcessGroupHandles,
+  ownedProcessHandles,
+  signalOwnedProcess,
+  signalOwnedProcessGroup,
+  spawnOwned,
+} from "../kernel/slice-linux-docker/owned-process-signals.mjs"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 const hasTool = name => {
@@ -270,16 +277,63 @@ const getBundle = () => bundlePromise ??= build({
   define: { "import.meta.url": JSON.stringify("http://127.0.0.1:4173/client.js"), "process.env.NODE_ENV": '"production"' },
 }).then(result => result.outputFiles[0].text)
 
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+const ownedSpawnOptions = extra => (
+  process.platform === "win32"
+    ? { stdio: "ignore", ...extra }
+    : { stdio: "ignore", detached: true, retainLeader: true, ...extra }
+)
+
 const stopChild = async child => {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return
-  const exited = new Promise(resolve => {
-    child.once("exit", resolve)
-    child.once("close", resolve)
-  })
-  try { child.kill("SIGTERM") } catch {}
-  const escalate = setTimeout(() => { try { child.kill("SIGKILL") } catch {} }, 3000)
-  await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 5000))])
-  clearTimeout(escalate)
+  if (!child) return
+  const exited = child.exitCode !== null || child.signalCode !== null
+    ? Promise.resolve()
+    : new Promise(resolve => {
+        child.once("exit", resolve)
+        child.once("close", resolve)
+      })
+
+  const signalTree = signal => {
+    try {
+      for (const handle of ownedProcessHandles(child)) {
+        if (handle.pid !== child.pid) signalOwnedProcess(handle, signal)
+      }
+      for (const subgroupHandle of ownedProcessGroupHandles(child)) {
+        if (subgroupHandle.pid !== child.pid) signalOwnedProcessGroup(subgroupHandle, signal)
+      }
+    } catch {}
+    if (signal === "SIGKILL") {
+      try { signalOwnedProcessGroup(child, "SIGKILL") } catch {}
+      try { child.kill("SIGKILL") } catch {}
+    } else if (process.platform === "win32") {
+      try { child.kill(signal) } catch {}
+    }
+  }
+
+  const descendantsAlive = () => {
+    try {
+      return ownedProcessHandles(child).some(handle => handle.pid !== child.pid)
+    } catch {
+      return false
+    }
+  }
+
+  const waitTreeExit = async timeoutMs => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (!descendantsAlive() && (child.exitCode !== null || child.signalCode !== null)) return true
+      await pause(50)
+    }
+    return !descendantsAlive() && (child.exitCode !== null || child.signalCode !== null)
+  }
+
+  signalTree("SIGTERM")
+  if (!(await waitTreeExit(3000))) {
+    signalTree("SIGKILL")
+    await waitTreeExit(3000)
+  }
+  await Promise.race([exited, pause(1000)])
 }
 
 let nextDisplayNum = 50 + (process.pid % 50)
@@ -299,19 +353,27 @@ async function startX11Session() {
   if (process.env.DISPLAY) return { display: process.env.DISPLAY, stop: async () => {} }
   const displayNum = allocateDisplayNum()
   const display = `:${displayNum}`
-  const xvfb = spawn("Xvfb", [display, "-screen", "0", "1920x1080x24"], { stdio: "ignore" })
+  const xvfb = spawnOwned("Xvfb", [display, "-screen", "0", "1920x1080x24"], ownedSpawnOptions())
   let openbox
-  for (let i = 0; i < 40; i++) {
-    if (existsSync(`/tmp/.X11-unix/X${displayNum}`)) break
-    await new Promise(resolve => setTimeout(resolve, 50))
+  try {
+    for (let i = 0; i < 40; i++) {
+      if (existsSync(`/tmp/.X11-unix/X${displayNum}`)) break
+      await pause(50)
+    }
+    openbox = spawnOwned("openbox", [], ownedSpawnOptions({ env: { ...process.env, DISPLAY: display } }))
+    await pause(400)
+  } catch (error) {
+    try { await stopChild(openbox) } finally { await stopChild(xvfb) }
+    throw error
   }
-  openbox = spawn("openbox", [], { env: { ...process.env, DISPLAY: display }, stdio: "ignore" })
-  await new Promise(resolve => setTimeout(resolve, 400))
   return {
     display,
     stop: async () => {
-      await stopChild(openbox)
-      await stopChild(xvfb)
+      try {
+        await stopChild(openbox)
+      } finally {
+        await stopChild(xvfb)
+      }
     },
   }
 }
@@ -320,12 +382,20 @@ async function openTwoWindows(t, { width, height, theme = "dark", ownKeyboard = 
   const { display, stop: stopX11 } = await startX11Session()
   let ws, pA, pB, srv, dirA, dirB
   t.after(async () => {
-    try { ws?.close() } catch {}
-    await Promise.all([stopChild(pA), stopChild(pB)])
-    if (srv) await new Promise(resolve => srv.close(() => resolve()))
-    if (dirA) rmSync(dirA, { recursive: true, force: true })
-    if (dirB) rmSync(dirB, { recursive: true, force: true })
-    await stopX11()
+    let cleanupError
+    try {
+      try { ws?.close() } catch {}
+      await Promise.all([stopChild(pA), stopChild(pB)])
+      if (srv) await new Promise(resolve => srv.close(() => resolve()))
+      for (const dir of [dirA, dirB]) {
+        if (!dir) continue
+        try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) }
+        catch (error) { cleanupError ??= error }
+      }
+    } finally {
+      await stopX11()
+    }
+    if (cleanupError) throw cleanupError
   })
   const env = { ...process.env, DISPLAY: display }
   const xdo = (...args) => execFileSync("xdotool", args, { env }).toString().trim()
@@ -396,21 +466,21 @@ async function openTwoWindows(t, { width, height, theme = "dark", ownKeyboard = 
   dirB = mkdtempSync(join(tmpdir(), "chariox-r2275-b-"))
   const winBX = Math.min(width + 60, 1500)
 
-  pA = spawn(executablePath, [
+  pA = spawnOwned(executablePath, [
     "--no-sandbox", "--no-first-run", "--disable-dev-shm-usage",
     `--remote-debugging-port=${debugPort}`,
     `--user-data-dir=${dirA}`,
     `--app=http://127.0.0.1:${port}/a`,
     `--window-size=${width},${height}`, "--window-position=0,0",
     ...(touch ? ["--touch-events=enabled"] : []),
-  ], { env: { ...env, TMPDIR: dirA }, stdio: "ignore" })
-  pB = spawn(executablePath, [
+  ], ownedSpawnOptions({ env: { ...env, TMPDIR: dirA } }))
+  pB = spawnOwned(executablePath, [
     "--no-sandbox", "--no-first-run", "--disable-dev-shm-usage",
     "--remote-debugging-port=0",
     `--user-data-dir=${dirB}`,
     `--app=http://127.0.0.1:${port}/b`,
     "--window-size=360,360", `--window-position=${winBX},0`,
-  ], { env: { ...env, TMPDIR: dirB }, stdio: "ignore" })
+  ], ownedSpawnOptions({ env: { ...env, TMPDIR: dirB } }))
 
   let target
   for (let i = 0; i < 60; i++) {
