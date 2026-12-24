@@ -75,9 +75,8 @@ const CANONICAL_PAGE_WIDTH=1280
 const LAYOUT_SETTLE_MS=400
 // Typing waiting for the video's first document: how many keys, and how long, before it is dropped with a notice.
 const HELD_TYPING_LIMIT=256,HELD_TYPING_MS=15_000
-/** Input that waits for a video. `spot`: a click's place as shares of the page; `placed: false`: known by that place only.
- *  `view`: the size of the view a click's pixels were taken from. */
-type HeldInput={value:KernelBrowserInput;page:string|undefined;spot?:PagePoint;placed?:false;view?:BrowserViewport|null}
+/** Input that waits for a video. `spot`: a click's place as shares of the page; `placed: false`: known by that place only. */
+type HeldInput={value:KernelBrowserInput;page:string|undefined;spot?:PagePoint;placed?:false}
 /** A key for the video as the page copy names it; null for a chord the copy has no name for. */
 const copyTyping=(value:KernelBrowserInput):TypingAction|null=>{
   if(value.kind==="text")return {kind:"text",text:value.text}
@@ -893,7 +892,7 @@ export function startBrowserPage(options: {
     displayInputs.add(pending)
     void pending.then(()=>cadence.wake()).catch(error=>{
       if(!active||options.inputAllowed?.()===false)return
-      if(!again&&area&&isRetiredDisplayReference(error)){keepRefused(area,{value,page,spot:spotOf(value,area.viewport),view:area.viewport});return}
+      if(!again&&area&&isRetiredDisplayReference(error)){keepRefused(area,{value,page,spot:spotOf(value,area.viewport)});return}
       options.onError(browserInputRefused(browserFailureReason(error)))
     }).finally(()=>displayInputs.delete(pending))
   }
@@ -938,14 +937,13 @@ export function startBrowserPage(options: {
   const spotOf=(value:KernelBrowserInput,view:BrowserViewport|null|undefined):PagePoint|undefined=>
     value.kind==="click"&&!value.button&&view&&view.width>0&&view.height>0?{x:(value.x+0.5)/view.width,y:(value.y+0.5)/view.height}:undefined
   const videoViewport=()=>(transition?.showing?transition.viewport:display?.viewport)??(videoView?shownViewport:null)
-  /** What a waiting input is on the view shown now. A click's pixels count only on a view of the size they were taken from. */
-  const inputForView=({value,spot,placed,view:from}:HeldInput):KernelBrowserInput|undefined=>{
+  /** What a waiting input is on the view shown now. A resize lays the page out anew and does not scale it, so a click made on a
+   *  video keeps its pixels; one that would fall outside the view is not made. */
+  const inputForView=({value,spot,placed}:HeldInput):KernelBrowserInput|undefined=>{
     if(value.kind!=="click")return value
     const view=videoViewport()
-    if(placed!==false&&(!from||!view||from.width===view.width&&from.height===view.height))return value
-    if(!view||placed===false&&!spot)return undefined
-    const x=placed===false?spot!.x*view.width:(value.x+0.5)*view.width/from!.width,y=placed===false?spot!.y*view.height:(value.y+0.5)*view.height/from!.height
-    return {...value,x:Math.min(view.width-1,Math.floor(x)),y:Math.min(view.height-1,Math.floor(y))}
+    if(placed!==false)return view&&(value.x>=view.width||value.y>=view.height)?undefined:value
+    return spot&&view?{kind:"click",x:Math.min(view.width-1,Math.floor(spot.x*view.width)),y:Math.min(view.height-1,Math.floor(spot.y*view.height))}:undefined
   }
   const holdForVideo=(entry:HeldInput)=>{
     if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
@@ -1062,7 +1060,7 @@ export function startBrowserPage(options: {
       if(!active||options.inputAllowed?.()===false)return
       const typed=value.kind==="text"||value.kind==="key"
       if(value.kind!=="scroll"){
-        const page=shownPage.document_id,view=videoViewport(),spot=spotOf(value,view)
+        const page=shownPage.document_id,spot=spotOf(value,videoViewport())
         // What was typed before the video took over and still waits for its answer goes first.
         if(videoView&&typing.waiting&&(typed||spot)){
           if(value.kind==="text"||value.kind==="key")typing.hold(value,page)
@@ -1070,7 +1068,7 @@ export function startBrowserPage(options: {
           return
         }
         if(!heldTyping.length&&!refusedInputs.length)clickLost=false
-        if(heldTyping.length||refusedInputs.length||(typed?!videoShowsDocument():!videoTakesInput())){holdForVideo({value,page,spot,view});return}
+        if(heldTyping.length||refusedInputs.length||(typed?!videoShowsDocument():!videoTakesInput())){holdForVideo({value,page,spot});return}
       }
       if(!videoTakesInput()){options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)

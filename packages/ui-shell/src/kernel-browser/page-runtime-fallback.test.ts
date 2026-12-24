@@ -556,17 +556,21 @@ test("row 2099: a stream that breaks off soon after a video was replaced keeps i
   await view.runtime.close()
 })
 
-test("row 2099: a click that waited is made at its place on a next video of another size", async () => {
-  const view = videoView(() => false, [], [], 1, 150, [{ width: 910, height: 460 }, { width: 455, height: 920 }])
-  await view.start()
-  // The first meets the stream that is gone, the others the video that is being closed.
-  view.areas[0]!.fail()
-  view.runtime.input({ kind: "click", x: 100, y: 20 } as any)
-  await new Promise(resolve => setTimeout(resolve, 40))
-  view.runtime.input({ kind: "click", x: 300, y: 40 } as any); view.runtime.input({ kind: "click", x: 500, y: 60, button: "right" } as any)
-  await view.until(() => view.sent.length >= 3)
-  assert.deepEqual(view.sent, [{ area: 1, value: { kind: "click", x: 50, y: 41 } }, { area: 1, value: { kind: "click", x: 150, y: 81 } }, { area: 1, value: { kind: "click", x: 250, y: 121, button: "right" } }], JSON.stringify(view.errors))
-  await view.runtime.close()
+test("row 2099: after a resize a click that waited keeps its place from the top, and one below the new edge is not made", async () => {
+  for (const height of [700, 50]) {
+    const view = videoView(() => false, [], [], 1, 150, [{ width: 910, height: 460 }, { width: 910, height }])
+    await view.start()
+    // The first meets the stream that is gone, the others the video that is being closed.
+    view.areas[0]!.fail()
+    view.runtime.input({ kind: "click", x: 100, y: 20 } as any)
+    await new Promise(resolve => setTimeout(resolve, 40))
+    view.runtime.input({ kind: "click", x: 500, y: 30, button: "right" } as any); view.runtime.input({ kind: "click", x: 300, y: 300 } as any)
+    await view.until(() => view.sent.length >= 3 || view.errors.some(message => message.startsWith("Another page")))
+    const kept = [{ area: 1, value: { kind: "click", x: 100, y: 20 } }, { area: 1, value: { kind: "click", x: 500, y: 30, button: "right" } }]
+    assert.deepEqual(view.sent, height === 700 ? [...kept, { area: 1, value: { kind: "click", x: 300, y: 300 } }] : kept, JSON.stringify(view.errors))
+    assert.equal(view.errors.some(message => message.startsWith("Another page")), height === 50, "the person is told")
+    await view.runtime.close()
+  }
 })
 
 test("row 2099: a press for the page before is not repeated on the next page, and a video that keeps refusing is not replaced over and over", async () => {
