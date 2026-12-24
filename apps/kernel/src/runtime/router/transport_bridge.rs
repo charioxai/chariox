@@ -331,6 +331,11 @@ impl CommandRouter {
         self.remote_relay_inventory_projection.watched()
     }
 
+    /// Whether the machine list shows a machine that is not back yet.
+    pub(crate) fn remote_machines_reconnecting(&self) -> bool {
+        self.remote_relay_inventory_projection.reconnecting()
+    }
+
     pub(crate) fn kernel_resource_changes(
         &self,
     ) -> &crate::transport::kernel_resource_feed::KernelResourceChanges {

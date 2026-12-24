@@ -131,6 +131,7 @@ pub(crate) use peer_requests::send_authenticated_peer_request_for_test;
 use remote_inventory::{
     abort_inventory_refresh_task, inventory_refresh_wanted, remote_inventory_refresh_due,
     retain_remembered_remote_machines, spawn_remote_inventory_projection_refresh,
+    ReconnectingReads,
 };
 pub(crate) use remote_inventory::{
     refresh_remote_inventory_projection, retain_remembered_machines,

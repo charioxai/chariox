@@ -1357,6 +1357,7 @@ async fn run_daemon_relay_connector_inner(
                 let mut token_refresh_task = None;
                 let mut leased_projection_pump_task = None;
                 let mut heartbeat_tick: u64 = 0;
+                let mut reconnecting_reads = ReconnectingReads::default();
                 let mut clients_were_attached = false;
                 let mut payload_tasks = IncomingEnvelopeTasks::default();
                 let reconnect_reason = loop {
@@ -1670,7 +1671,9 @@ async fn run_daemon_relay_connector_inner(
                                 let due = remote_inventory_refresh_due(
                                     heartbeat_tick,
                                     &mut inventory_refresh_task,
-                                );
+                                ) || (attached
+                                    && inventory_refresh_task.is_none()
+                                    && reconnecting_reads.due(router.remote_machines_reconnecting()));
                                 if inventory_refresh_wanted(
                                     attached,
                                     clients_were_attached,

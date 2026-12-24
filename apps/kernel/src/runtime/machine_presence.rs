@@ -7,6 +7,7 @@
 //! | trigger | owner | transition | test |
 //! |---|---|---|---|
 //! | client follows the list (local socket or relay) | connector refresh gate: projection watch + relay subscriptions | live passes keep running | relay_client: a_machine_list_followed_only_by_a_local_client_stays_fresh |
+//! | the list shows a machine Reconnecting while a client follows it | connector heartbeat: `ReconnectingReads` | read again after 1, 3, 7, 15, 31 and 63 heartbeats | relay_client: row_2131_a_machine_that_links_after_this_kernel_is_soon_online_again |
 //! | live pass lists it | `reconcile` | -> Online; approval read from the registry now; sighting written at most once a minute | a_connected_machine_is_written_at_most_once_a_minute, a_live_machine_has_the_approval_the_registry_holds_now |
 //! | live pass or disconnect misses it | `reconcile` | Online -> Reconnecting; the clock starts at the first miss, however old the written sighting | a_machine_gone_for_less_than_ten_minutes_is_reconnecting, a_machine_shown_online_starts_its_clock_when_first_missed, relay_client: a_machine_shown_online_is_reconnecting_after_a_disconnect_however_old_its_written_sighting |
 //! | missed again soon after | `reconcile` | stays Reconnecting, clock kept | two_misses_close_together_keep_the_first_clock |
