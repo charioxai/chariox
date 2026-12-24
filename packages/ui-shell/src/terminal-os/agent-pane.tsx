@@ -295,7 +295,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
     return queued.length > 0 ? queued : EMPTY_QUEUED_BANNERS
   }, [agent.banners])
   const pendingSeen = useRef(new Map<string, PendingSeen>())
-  const placed = placePendingPrompts(agentPending, shownTurns, queuedBanners, agent.status === "working" || latestTurn?.lifecycle === "open", pendingSeen.current, Date.now())
+  const placed = placePendingPrompts(agentPending, shownTurns, queuedBanners, (agent.status === "working" && !agent.starting) || latestTurn?.lifecycle === "open", pendingSeen.current, Date.now())
   const handedOff = placed.shown.join()
   // A held hand-off happens on its own once the hold is over.
   const [, release] = useState(0)
@@ -431,7 +431,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
         {creation?.progress ? <p className="pane-transcript-progress" role="status">{creation.progress}</p> : null}
         {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={liveness} hideClock={!stopping && inlineConfirmOnly} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.agents[0]?.id ? room.roomNotices : undefined} session={session} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
         {subAgent?.reason && !(shownTranscript?.turns.at(-1)?.outcome && turnOutcomeFailed(shownTranscript.turns.at(-1)!.outcome!)) ? <div className="ap-error-final" role="alert" data-sub-agent-failure-reason><p>{subAgent.reason}</p></div> : null}
-        <PendingPrompts rows={placed.turn} stopping={stopping} />
+        <PendingPrompts rows={placed.turn} starting={agent.starting === true} stopping={stopping} />
         <PromptFailures prompts={navigator.prompts} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} />
         <SettingRefusal navigator={navigator} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} />
         <div className="ap-reserve" aria-hidden="true" />

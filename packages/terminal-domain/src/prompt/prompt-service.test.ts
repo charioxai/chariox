@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { startPromptService, StopScopeChanged, StopUnconfirmed, turnOnlyStop } from "./prompt-service.js"
+import { promptStarting, startPromptService, StopScopeChanged, StopUnconfirmed, turnOnlyStop } from "./prompt-service.js"
 import { KernelRefusal } from "../platform/kernel-link.js"
 import type { KernelEventRecord, KernelEventSource, KernelId, KernelLink, KernelLinkStatus, KernelRequest } from "../platform/kernel-link.js"
 import { shareKernelLinks } from "../platform/shared-kernel-links.js"
@@ -28,6 +28,7 @@ function harness(shared = false) {
   let stateFailures = 0
   const submitErrors: Error[] = []
   let cancelError: Error | null = null
+  const cancelAnswers: unknown[] = []
   const expectedSubmits: ((message: string, code?: string | null) => boolean)[] = []
   const timeouts: (number | undefined)[] = []
   let reply: unknown = { PromptSubmitted: { session_id: "r", outcome: { Started: { prompt: { id: "p" } } } } }
@@ -62,7 +63,7 @@ function harness(shared = false) {
       if (("SteerQueuedPrompt" in request || "CancelQueuedPrompt" in request || "UpdateQueuedPrompt" in request) && hold.queue) await hold.queue
       if ("SteerQueuedPrompt" in request && queueErrors.length) throw queueErrors.shift()!
       if ("CreateAgentTrigger" in request || "SteerQueuedPrompt" in request || "CancelQueuedPrompt" in request) return reply as T
-      if ("CancelActivePrompt" in request) { if (cancelError) throw cancelError; return reply as T }
+      if ("CancelActivePrompt" in request) { if (cancelError) throw cancelError; return (cancelAnswers.length ? cancelAnswers.shift() : reply) as T }
       if ("SubmitPrompt" in request && /^\/sudo\b/.test((request.SubmitPrompt as { prompt: string }).prompt) && !passkeyFeed) throw new Error("Machine access is not available on this connection yet. Wait for the passkey feed after connecting.")
       if ("SubmitPrompt" in request) { if (options?.expectedFailure) expectedSubmits.push(options.expectedFailure); if (hold.submit) await hold.submit; if (submitErrors.length) throw submitErrors.shift()!; return reply as T }
       if ("RelayStatus" in request) return { RelayStatus: { status: { capabilities: skillsRuntime ? ["skills_v2_runtime"] : [] } } } as T
@@ -71,7 +72,7 @@ function harness(shared = false) {
     },
   }
   const open = shared ? shareKernelLinks(() => link) : () => link
-  return { open, skillsRuntime: (value: boolean) => { skillsRuntime = value }, answerMove: (answer: typeof moveAnswer) => { moveAnswer = answer }, answerAbort: (answer: typeof abortAnswer) => { abortAnswer = answer }, held: (value: Record<string, unknown> | null) => { held = value }, refuseCancel: (error: Error) => { cancelError = error }, timeouts, passkeyFeed: () => { passkeyFeed = true; for (const listener of eventListeners) listener({ event: "passkey_prompts_changed" }) }, emitEvent: (event: KernelEventRecord, source?: KernelEventSource) => { for (const listener of eventListeners) listener(event, source) }, service: startPromptService(open, { held: () => held ? { state: held, attachmentId: "view-attachment", stateReadOrder: 0 } : null, onChange: listener => { roomListeners.add(listener); return () => { roomListeners.delete(listener) } } }), expectedSubmits, requests, lifecycle, hold, roomChanged: (value: Record<string, unknown>) => { held = value; for (const listener of roomListeners) listener("k" as KernelId, "r") }, failNextQueue: (error: Error) => queueErrors.push(error), emitStatus: (status: KernelLinkStatus) => { currentStatus = status; for (const listener of statusListeners) listener(status) }, closed: () => closed, refuse: () => { reply = {} }, failNextSubmit: (error: Error) => submitErrors.push(error), answer: (value: unknown) => { reply = value }, snapshot: (value: unknown) => { snapshot = value }, workflows: (items: unknown[]) => { listedWorkflows = { WorkflowsListed: { workflows: items } } }, workflowsReply: (value: unknown) => { listedWorkflows = value }, failStateReads: (count: number) => { stateFailures = count } }
+  return { open, skillsRuntime: (value: boolean) => { skillsRuntime = value }, answerMove: (answer: typeof moveAnswer) => { moveAnswer = answer }, answerAbort: (answer: typeof abortAnswer) => { abortAnswer = answer }, held: (value: Record<string, unknown> | null) => { held = value }, refuseCancel: (error: Error) => { cancelError = error }, cancelAnswers, timeouts, passkeyFeed: () => { passkeyFeed = true; for (const listener of eventListeners) listener({ event: "passkey_prompts_changed" }) }, emitEvent: (event: KernelEventRecord, source?: KernelEventSource) => { for (const listener of eventListeners) listener(event, source) }, service: startPromptService(open, { held: () => held ? { state: held, attachmentId: "view-attachment", stateReadOrder: 0 } : null, onChange: listener => { roomListeners.add(listener); return () => { roomListeners.delete(listener) } } }), expectedSubmits, requests, lifecycle, hold, roomChanged: (value: Record<string, unknown>) => { held = value; for (const listener of roomListeners) listener("k" as KernelId, "r") }, failNextQueue: (error: Error) => queueErrors.push(error), emitStatus: (status: KernelLinkStatus) => { currentStatus = status; for (const listener of statusListeners) listener(status) }, closed: () => closed, refuse: () => { reply = {} }, failNextSubmit: (error: Error) => submitErrors.push(error), answer: (value: unknown) => { reply = value }, snapshot: (value: unknown) => { snapshot = value }, workflows: (items: unknown[]) => { listedWorkflows = { WorkflowsListed: { workflows: items } } }, workflowsReply: (value: unknown) => { listedWorkflows = value }, failStateReads: (count: number) => { stateFailures = count } }
 }
 const agent = { kernelId: "k" as KernelId, sessionId: "r", agentId: "a" }
 
@@ -862,6 +863,102 @@ test("UX-STOP-TURN stopping sends the machine's cancel for exactly this agent th
   h.refuseCancel(new KernelRefusal("This agent has no running turn (code=no_active_prompt retryable=false)"))
   await assert.rejects(h.service.stop(agent, turnOnlyStop), error => error instanceof KernelRefusal && !(error instanceof StopUnconfirmed) && /no running turn/.test(error.message))
   await h.service.close()
+})
+
+const idleRoom = { session: { id: "r", agents: [{ id: "a" }], prompt_states: { a: { active_prompt: null, queued_prompts: [] } } } }
+const target = { kind: "agent", source: "explicit", agent } as const
+/** A prompt whose agent is still starting: the machine has it and holds its answer. */
+async function startingPrompt() {
+  const h = harness()
+  let release = () => {}
+  h.snapshot(idleRoom)
+  h.hold.submit = new Promise<void>(resolve => { release = resolve })
+  const sent = h.service.submit(target, "Add up the list", []).then(() => "sent", (error: Error) => error.message)
+  await settle()
+  return { h, sent, release }
+}
+const cancels = (h: ReturnType<typeof harness>) => h.requests.filter(request => "CancelActivePrompt" in request).map(request => (request.CancelActivePrompt as { expected_prompt_id?: string }).expected_prompt_id ?? null)
+
+test("row 2067 an agent counts as starting from the moment its prompt left until the machine answers; a command starts none", async () => {
+  const { h, sent, release } = await startingPrompt()
+  assert.equal(promptStarting(h.service.pending.get(), agent), true)
+  assert.equal(promptStarting(h.service.pending.get(), { ...agent, agentId: "other" }), false)
+  release()
+  assert.equal(await sent, "sent")
+  assert.equal(promptStarting(h.service.pending.get(), agent), false, "the machine's answer ends the start")
+  h.hold.submit = new Promise<void>(() => {})
+  void h.service.submit(target, "/goal pause g 1", []).catch(() => {})
+  await settle()
+  assert.equal(promptStarting(h.service.pending.get(), agent), false)
+})
+
+test("row 2067 a Stop during the start is sent without a prompt id; the turn that is over when the machine answers the prompt is not stopped again", async () => {
+  const { h, sent, release } = await startingPrompt()
+  h.cancelAnswers.push({ AgentWorkUpdated: { session_id: "r", agent_id: "a" } })
+  const stopped = h.service.stop(agent, { turn: true, ends: [] })
+  await settle()
+  assert.deepEqual(cancels(h), [null])
+  assert.equal(promptStarting(h.service.pending.get(), agent), true, "the machine's answer to the Stop alone does not say that the start is over")
+  release()
+  assert.equal(await sent, "sent")
+  assert.deepEqual(await stopped, { startedNext: false, cancelledPromptId: "p" })
+  assert.deepEqual(cancels(h), [null])
+  await h.service.close()
+})
+
+test("row 2067 a Stop the machine had nothing to stop for yet ends the turn as soon as the machine names it", async () => {
+  const { h, sent, release } = await startingPrompt()
+  h.cancelAnswers.push({ NothingToStop: { session_id: "r", agent_id: "a" } }, { PromptCancelled: { cancellation: { prompt: { id: "p", target_agent_id: "a", status: "Cancelling" }, started_next: null } } })
+  const stopped = h.service.stop(agent, { turn: true, ends: [] })
+  await settle()
+  h.snapshot(runningPrompt)
+  release()
+  assert.equal(await sent, "sent")
+  assert.deepEqual(await stopped, { startedNext: false, cancelledPromptId: "p" })
+  assert.deepEqual(cancels(h), [null, "p"], "first without an id, then exactly the turn that started")
+  await h.service.close()
+})
+
+test("row 2067 a Stop with no answer in time holds until the start is over", async () => {
+  const { h, sent, release } = await startingPrompt()
+  h.refuseCancel(new Error("The machine did not answer in time."))
+  const stopped = h.service.stop(agent, { turn: true, ends: [] })
+  await settle()
+  release()
+  assert.equal(await sent, "sent")
+  assert.deepEqual(await stopped, { startedNext: false, cancelledPromptId: "p" })
+  assert.deepEqual(cancels(h), [null])
+  await h.service.close()
+})
+
+test("row 2067 a stopped prompt that the machine put in the queue is taken out of it", async () => {
+  const { h, sent, release } = await startingPrompt()
+  h.cancelAnswers.push({ NothingToStop: { session_id: "r", agent_id: "a" } })
+  const stopped = h.service.stop(agent, { turn: true, ends: [] })
+  await settle()
+  h.answer({ PromptSubmitted: { session_id: "r", outcome: { Queued: { prompt: { id: "q" } } } }, QueuedPromptCancelled: { session_id: "r", prompt: { id: "q" } } })
+  release()
+  assert.equal(await sent, "sent")
+  assert.deepEqual(await stopped, { startedNext: false, cancelledPromptId: null })
+  assert.deepEqual(h.requests.filter(request => "CancelQueuedPrompt" in request), [{ CancelQueuedPrompt: { session_id: "r", attachment_id: "view", target_agent_id: "a", prompt_id: "q" } }])
+  assert.deepEqual(cancels(h), [null], "the turn that runs before it is left alone")
+  await h.service.close()
+})
+
+test("row 2067 a refused Stop, and a start that fails by itself after a Stop, are still said", async () => {
+  const refused = await startingPrompt()
+  refused.h.refuseCancel(new KernelRefusal("Not allowed (code=forbidden retryable=false)"))
+  await assert.rejects(refused.h.service.stop(agent, { turn: true, ends: [] }), /Not allowed/)
+
+  const { h, sent, release } = await startingPrompt()
+  h.cancelAnswers.push({ NothingToStop: { session_id: "r", agent_id: "a" } })
+  const stopped = h.service.stop(agent, { turn: true, ends: [] })
+  await settle()
+  h.failNextSubmit(new KernelRefusal("The provider is signed out (code=signed_out retryable=false)"))
+  release()
+  assert.match(await sent, /signed out/)
+  assert.deepEqual(await stopped, { startedNext: false, cancelledPromptId: null })
+  assert.deepEqual(h.service.pending.get(), [])
 })
 
 test("UX-STOP-TURN a Stop with no answer names the prompt it targeted", async () => {

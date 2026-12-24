@@ -16,7 +16,7 @@ import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react"
 import { RoomViewRegistryContext } from "./room-view-registry-context.js"
-import { agentsOfRoom, kernelConnectivity, kernelSpeaksRoomBrowserDownloads, plainFailureText, type AgentSummary, type AppWindowMode, type ClientStorage, pendingRoom, paneDecisions, roomsOf, changeWorkflow, type FilesRegistryApi, type KernelId, type RoomChange, type Navigator, type RoomAgent, type RoomBanner, type RoomSession } from "@chariox/terminal-domain"
+import { agentsOfRoom, promptStarting, kernelConnectivity, kernelSpeaksRoomBrowserDownloads, plainFailureText, type AgentSummary, type AppWindowMode, type ClientStorage, pendingRoom, paneDecisions, roomsOf, changeWorkflow, type FilesRegistryApi, type KernelId, type RoomChange, type Navigator, type RoomAgent, type RoomBanner, type RoomSession } from "@chariox/terminal-domain"
 import { filesSplitOf, widthFromDrag, shouldCollapseInnerPanel, stripPanes, subAgentsView, rememberedSubAgents, sameRememberedSubAgents, creatingRoomOf, roomCatalogViews, roomLayoutOf, roomOpenViews, loadRoomPaneFocus, saveRoomPaneFocus, type DropOptions, type RoomBrowserPage, type RoomCatalogView, type RememberedSubAgent, type WindowTab } from "@chariox/terminal-os-model"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { useCompletionAnnouncement } from "./completion-announcement.js"
@@ -445,14 +445,20 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   const subAgentDecisions = (agentId: string) => state.decisions.filter(decision => decision.agentId === agentId)
   // One presence value decides it: while the kernel is down, nothing it last said an agent was doing is shown as happening.
   const kernelOffline = useKernelUnreachable(navigator, kernelId)
+  const sent = useFilteredStore(
+    navigator.prompts.pending,
+    `${kernelId}\0${roomId}`,
+    row => row.agent.kernelId === kernelId && row.agent.sessionId === roomId,
+  )
   const displayAgents = useMemo(() => roomAgents.map(agent => {
     if (kernelOffline) return shownOnKernel(agent, true)
+    if (agent.status !== "working" && promptStarting(sent, { kernelId, sessionId: roomId, agentId: agent.id })) return { ...agent, status: "working" as const, starting: true as const }
     if (agent.status !== "unread") return agent
     const transcript = state.transcripts[agent.id]
     // Completion can reach the state before its history: finish drawing that turn before exposing its unread mark.
     if (focused && state.refreshing && transcript?.turns.at(-1)?.lifecycle === "open") return { ...agent, status: "working" as const }
     return state.presentedOutput?.[agent.id] === transcript?.revision ? { ...agent, status: "idle" as const } : agent
-  }), [roomAgents, kernelOffline, state.transcripts, focused, state.refreshing, state.presentedOutput])
+  }), [roomAgents, sent, kernelId, roomId, kernelOffline, state.transcripts, focused, state.refreshing, state.presentedOutput])
   const agentAwaitingDecision = useCallback((agent: RoomAgent) => (agent.interactions?.length ?? 0) > 0 || (decisions[agent.id]?.length ?? 0) > 0 || state.interactions.some(interaction => interaction.shownInAgentId === agent.id), [decisions, state.interactions])
   const orderedDisplayAgents = useMemo(() => orderAgentsByActivity(displayAgents, agent => listed.get(agent.id)?.createdAtMs, agentAwaitingDecision), [displayAgents, listed, agentAwaitingDecision])
   const shownDisplay = useMemo(() => displayAgents.filter(agent => !isHidden(agent)), [displayAgents, isHidden])

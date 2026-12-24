@@ -17,7 +17,7 @@ import { startKernelToolLoading, type KernelToolLoading } from "../tool-loading/
 import { startKernelDictation, type KernelDictation } from "../dictation/kernel-dictation.js"
 import type { AgentRef } from "../prompt-target.js"
 import { whenKernelReady } from "./kernel-action.js"
-import { deleteUndoMs, startPromptService, StopScopeChanged, StopUnconfirmed, type HeldRoom, type PromptService, type PromptAgentConfiguration } from "../prompt/prompt-service.js"
+import { deleteUndoMs, promptStarting, startPromptService, StopScopeChanged, StopUnconfirmed, type HeldRoom, type PromptService, type PromptAgentConfiguration } from "../prompt/prompt-service.js"
 import { readStopEnds, startStopTurns, type StopEnds, type StopTurns } from "../prompt/stop-turns.js"
 import { promptFailureCause, promptFailureEndsWithConnection, type PromptFailure } from "../prompt/prompt-failure.js"
 import type { SkillCatalogEvent } from "../requests/skills-v2-requests.js"
@@ -318,14 +318,19 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   const assistants = createStore<AssistantsState>(remembered.reduce((state, entry) => entry.snapshot ? applyAssistants(state, entry.kernel.kernelId, entry.snapshot) : state, noAssistants))
   /** What every view reads: an agent of a kernel that is down is offline, never working. The kernel's own report stays in `agents`. */
   const visibleAgents = createStore<AgentsState>(agents.get())
-  let shownAgents: { readonly from: AgentsState; readonly down: string; readonly state: AgentsState } | null = null
+  let shownAgents: { readonly from: AgentsState; readonly down: string; readonly starting: string; readonly state: AgentsState } | null = null
+  /** Agents whose program the kernel starts for a prompt of this client: its list calls them idle until a turn runs. */
+  let startingAgents: ReadonlySet<string> = new Set()
   const publishAgents = () => {
     const state = agents.get()
     const down = kernels.get().order.filter(id => state[id] && kernelPresenceValue(kernels.get().byId[id]!).state === "offline")
     const key = down.join("\n")
-    if (shownAgents?.from !== state || shownAgents.down !== key) {
-      shownAgents = { from: state, down: key, state: down.length === 0 ? state : {
-        ...state,
+    const starting = [...startingAgents].join("\n")
+    if (shownAgents?.from !== state || shownAgents.down !== key || shownAgents.starting !== starting) {
+      const started = startingAgents.size === 0 ? state : Object.fromEntries(Object.entries(state).map(([id, byRoom]) => [id, Object.fromEntries(Object.entries(byRoom).map(([roomId, list]) =>
+        [roomId, list.some(agent => !agent.working && startingAgents.has(JSON.stringify([id, roomId, agent.id]))) ? list.map(agent => agent.working || !startingAgents.has(JSON.stringify([id, roomId, agent.id])) ? agent : { ...agent, status: "working" as const, working: true, waitingOn: null }) : list]))]))
+      shownAgents = { from: state, down: key, starting, state: down.length === 0 ? started : {
+        ...started,
         ...Object.fromEntries(down.map(id => [id, Object.fromEntries(Object.entries(state[id]!).map(([roomId, list]) => [roomId, list.map(agent => ({ ...agent, status: agentStatusOnKernel(agent.status, true), working: false }))]))])),
       } }
     }
@@ -1195,6 +1200,12 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     }
   })
 
+  const stopStartingAgents = prompts.pending.subscribe(() => {
+    const next = new Set(prompts.pending.get().filter(row => promptStarting([row], row.agent)).map(row => JSON.stringify([row.agent.kernelId, row.agent.sessionId, row.agent.agentId])))
+    if (next.size === startingAgents.size && [...next].every(key => startingAgents.has(key))) return
+    startingAgents = next
+    publishAgents()
+  })
   const stops = startStopTurns({ request: (agent, scope) => navigator.prompts.stop(agent, scope), prompts, agents, kernels, schedule, ends: stopEnds })
 
   const requestKernel: Navigator["requestKernel"] = async (kernelId, request) => {
@@ -1615,6 +1626,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       stopWatchingDirectory()
       stopWatchingVisibility?.()
       stopPublishingKernels()
+      stopStartingAgents()
       for (const stop of stopPublishingAgents) stop()
       removals.clear()
       stopOwnerRetirement?.(); stopOwnerSettlement?.(); stopDataLaunch?.()
