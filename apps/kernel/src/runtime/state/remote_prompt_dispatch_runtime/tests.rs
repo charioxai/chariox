@@ -7686,7 +7686,17 @@ mod dispatch_settlement {
             .operational_history_store
             .load_session_history_entries(&session_id, Some(&agent_id))
             .unwrap();
-        assert_eq!(after_history.len(), before_history.len() + 1);
+        // The provider error, and the line a person reads in the open turn.
+        assert_eq!(after_history.len(), before_history.len() + 2);
+        let shown = after_history
+            .iter()
+            .filter(|entry| entry.kind == crate::history::SessionHistoryEntryKind::Notice)
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shown,
+            [crate::runtime::state::remote_prompt_receipt_reconciliation_runtime::REMOTE_PROMPT_UNCONFIRMED_CONNECTION_REPLACED]
+        );
         let warning = after_history
             .iter()
             .find(|entry| {
