@@ -9,7 +9,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -38,11 +38,6 @@ const WRITER_QUEUE_CAPACITY: usize = 48;
 const DRAIN_LIMIT: Duration = Duration::from_millis(1_000);
 /// Poll cadence while draining so caller barge-in interrupts `aplay` within <= 10 ms.
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
-/// A player that ends by itself sooner than this did not play what it was given.
-const PLAYER_PLAYED: Duration = Duration::from_secs(1);
-/// The rests before a player that ended by itself is started again. After one more such end in a row the output has
-/// failed: its writes are refused, so nothing more counts as said.
-const PLAYER_RESTS: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(500)];
 
 /// The streams of one call: the PCMs and format of its [`BridgeHandle`] and the ALSA tools that move the audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,19 +53,6 @@ pub struct AlsaCallConfig {
     pub playback_start_delay_us: u32,
     pub arecord_binary: String,
     pub aplay_binary: String,
-    pub player: CallPlayer,
-}
-
-/// Who takes the sound of a call from the kernel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CallPlayer {
-    /// `aplay` on a PCM of the card that nothing else plays on.
-    Card,
-    /// The sound server, on the sink `playback_device` names: it alone holds the card's PCM behind that sink.
-    SoundServer {
-        pacat_binary: String,
-        pactl_binary: String,
-    },
 }
 
 impl AlsaCallConfig {
@@ -145,7 +127,6 @@ impl CallAudioCapture for SliceCallAudioCapture {
 pub struct AlsaCallBridge {
     arecord_binary: String,
     aplay_binary: String,
-    pacat_binary: String,
     capture_period_us: u32,
     capture_buffer_us: u32,
     playback_period_us: u32,
@@ -168,36 +149,12 @@ impl AlsaCallBridge {
         Self {
             arecord_binary: arecord.into(),
             aplay_binary: aplay.into(),
-            pacat_binary: "pacat".to_string(),
             capture_period_us: DEFAULT_ALSA_PERIOD_US,
             capture_buffer_us: DEFAULT_ALSA_CAPTURE_BUFFER_US,
             playback_period_us: DEFAULT_ALSA_PERIOD_US,
             playback_buffer_us: DEFAULT_ALSA_PLAYBACK_BUFFER_US,
             playback_start_delay_us: DEFAULT_ALSA_PLAYBACK_START_DELAY_US,
         }
-    }
-
-    /// Plays into the sound server with this program instead of `pacat`.
-    pub fn with_sound_server_player(mut self, pacat: impl Into<String>) -> Self {
-        self.pacat_binary = pacat.into();
-        self
-    }
-
-    /// The same streams with their sound going to `sink` of the sound server.
-    pub(super) fn streams_into_sink(
-        &self,
-        handle: &BridgeHandle,
-        sink: String,
-        pactl_binary: &str,
-    ) -> Result<AlsaCallConfig, DaemonError> {
-        let mut config = self.streams(handle)?;
-        config.playback_device = sink;
-        config.player = CallPlayer::SoundServer {
-            pacat_binary: self.pacat_binary.clone(),
-            pactl_binary: pactl_binary.to_string(),
-        };
-        config.validate()?;
-        Ok(config)
     }
 
     pub(super) fn streams(&self, handle: &BridgeHandle) -> Result<AlsaCallConfig, DaemonError> {
@@ -213,7 +170,6 @@ impl AlsaCallBridge {
             playback_start_delay_us: self.playback_start_delay_us,
             arecord_binary: self.arecord_binary.clone(),
             aplay_binary: self.aplay_binary.clone(),
-            player: CallPlayer::Card,
         };
         config.validate()?;
         Ok(config)
@@ -323,31 +279,9 @@ impl Drop for AlsaCallCapture {
 
 struct ActivePlayback {
     child: Child,
-    started: Instant,
-    /// When it closed its error output, which it does by ending. The kernel may look at it only much later.
-    ended: Arc<OnceLock<Instant>>,
-    /// When it was last seen running.
-    seen: Instant,
     stdin: ChildStdin,
     stderr_reader: Option<JoinHandle<()>>,
     written: bool,
-}
-
-impl ActivePlayback {
-    /// Whether the player ended without being told to.
-    fn ended_by_itself(&mut self) -> bool {
-        let ended = self.child.try_wait().ok().flatten().is_some();
-        if !ended {
-            self.seen = Instant::now();
-        }
-        ended
-    }
-
-    /// How long it ran, as far as that was seen.
-    fn lived(&self) -> Duration {
-        let last = self.ended.get().copied().unwrap_or(self.seen);
-        last.saturating_duration_since(self.started)
-    }
 }
 
 /// A write that follows this much silence resumes playback after a normal pause (an idle caller
@@ -419,41 +353,12 @@ enum WriterCommand {
     Shutdown,
 }
 
-/// The program that plays, and its command: raw PCM from its standard input until that closes.
-fn player_command(config: &AlsaCallConfig) -> (&str, std::process::Command) {
-    if let CallPlayer::SoundServer {
-        pacat_binary,
-        pactl_binary,
-    } = &config.player
-    {
-        let mut command = crate::process_spawn::command(pacat_binary);
-        command
-            .arg("--playback")
-            .arg("--raw")
-            .arg("--format=s16le")
-            .arg(format!("--rate={}", config.sample_rate_hz))
-            .arg(format!("--channels={}", config.channels))
-            .arg(format!(
-                "--latency-msec={}",
-                config.playback_start_delay_us / 1_000
-            ))
-            .arg("--client-name=Chariox")
-            .arg("--stream-name=Agent in a phone call")
-            .arg(format!("--device={}", config.playback_device));
-        // The phone sets a call's volume twice: at the codec, for the caller too, and as the sink's own volume, which
-        // only streams of the sound server pass. The second one is taken out here, else the agent is far quieter than
-        // the caller. The server would limit that to 20 dB, and remember it for later streams.
-        if let Some(volume) = super::speaker_profile::volume_that_undoes_the_sinks(
-            pactl_binary,
-            &config.playback_device,
-        ) {
-            command
-                .arg(format!("--volume={volume}"))
-                .arg("--property=channelmix.max-volume=1000")
-                .arg("--property=state.restore-props=false");
-        }
-        return (pacat_binary, command);
-    }
+fn spawn_aplay_process(
+    config: &AlsaCallConfig,
+    underruns: &Arc<AtomicU64>,
+    pauses: &Arc<PlaybackPauses>,
+    epoch: Instant,
+) -> Result<ActivePlayback, DaemonError> {
     let mut command = crate::process_spawn::command(&config.aplay_binary);
     command
         .arg("-D")
@@ -469,18 +374,7 @@ fn player_command(config: &AlsaCallConfig) -> (&str, std::process::Command) {
         .arg(format!("--period-time={}", config.playback_period_us))
         .arg(format!("--buffer-time={}", config.playback_buffer_us))
         .arg(format!("--start-delay={}", config.playback_start_delay_us))
-        .arg("-");
-    (&config.aplay_binary, command)
-}
-
-fn spawn_aplay_process(
-    config: &AlsaCallConfig,
-    underruns: &Arc<AtomicU64>,
-    pauses: &Arc<PlaybackPauses>,
-    epoch: Instant,
-) -> Result<ActivePlayback, DaemonError> {
-    let (player, mut command) = player_command(config);
-    command
+        .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -488,8 +382,8 @@ fn spawn_aplay_process(
         super::refuse(
             "calls_audio_playback_failed",
             format!(
-                "Cannot start call audio playback `{player}` on `{}`: {error}.",
-                config.playback_device
+                "Cannot start call audio playback `{}` on `{}`: {error}.",
+                config.aplay_binary, config.playback_device
             ),
             true,
         )
@@ -502,10 +396,7 @@ fn spawn_aplay_process(
             true,
         ));
     };
-    let started = Instant::now();
-    let ended = Arc::new(OnceLock::new());
     let stderr_reader = child.stderr.take().and_then(|stderr| {
-        let ended = Arc::clone(&ended);
         let underruns = Arc::clone(underruns);
         let pauses = Arc::clone(pauses);
         std::thread::Builder::new()
@@ -521,87 +412,15 @@ fn spawn_aplay_process(
                     }
                     line.clear();
                 }
-                let _ = ended.set(Instant::now());
             })
             .ok()
     });
     Ok(ActivePlayback {
         child,
-        started,
-        ended,
-        seen: started,
         stdin,
         stderr_reader,
         written: false,
     })
-}
-
-/// Players that ended by themselves, one after the other.
-#[derive(Default)]
-struct PlayerLosses {
-    in_a_row: usize,
-    rest_until: Option<Instant>,
-}
-
-impl PlayerLosses {
-    /// The output works: a player ran on it, or played its words to their end.
-    fn played(&mut self) {
-        self.in_a_row = 0;
-    }
-
-    /// Takes a player that ended by itself, or no longer takes sound, out of `active`.
-    fn lose(&mut self, active: &mut Option<ActivePlayback>, output: &str) {
-        let Some(player) = active.take() else {
-            return;
-        };
-        let lived = player.lived();
-        kill_active_playback(Some(player));
-        self.count(lived, output);
-    }
-
-    fn count(&mut self, lived: Duration, output: &str) {
-        self.note(lived);
-        if self.failed() {
-            crate::logging::warn_with_fields(
-                "calls.audio",
-                "a sound output of the call stopped working",
-                serde_json::json!({ "output": output }),
-            );
-        }
-    }
-
-    /// Looks at the player before anything is done with it, so that its own end is never taken for one we asked for.
-    fn look(&mut self, active: &mut Option<ActivePlayback>, output: &str) {
-        let Some(player) = active.as_mut() else {
-            return;
-        };
-        if player.ended_by_itself() {
-            self.lose(active, output);
-        } else if player.lived() >= PLAYER_PLAYED {
-            self.played();
-        }
-    }
-
-    fn message(output: &str) -> String {
-        format!("The phone's sound output `{output}` stopped working.")
-    }
-
-    fn note(&mut self, lived: Duration) {
-        if lived >= PLAYER_PLAYED {
-            self.played();
-        }
-        let rest = PLAYER_RESTS.get(self.in_a_row);
-        self.rest_until = rest.map(|rest| Instant::now() + *rest);
-        self.in_a_row += 1;
-    }
-
-    fn failed(&self) -> bool {
-        self.in_a_row > PLAYER_RESTS.len()
-    }
-
-    fn resting(&self) -> bool {
-        self.rest_until.is_some_and(|until| Instant::now() < until)
-    }
 }
 
 fn kill_active_playback(active: Option<ActivePlayback>) {
@@ -614,22 +433,11 @@ fn kill_active_playback(active: Option<ActivePlayback>) {
     }
 }
 
-/// How a player ended that was let finish.
-enum Drained {
-    /// It played its words to their end.
-    Played,
-    /// It gave up by itself after this long.
-    GaveUp(Duration),
-    /// It was stopped, or had nothing to play.
-    Stopped,
-}
-
 fn drain_active_playback(
     active: Option<ActivePlayback>,
     generation: &AtomicU64,
     expected_gen: u64,
-) -> Drained {
-    let mut end = Drained::Stopped;
+) {
     if let Some(mut active) = active {
         // Close stdin gracefully so `aplay` finishes playing its buffered tail into the DSP
         // and exits cleanly instead of sitting open to suffer idle-gap ALSA DMA XRUNs.
@@ -641,14 +449,7 @@ fn drain_active_playback(
                 break false;
             }
             match active.child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        end = Drained::GaveUp(active.started.elapsed());
-                    } else if active.written {
-                        end = Drained::Played;
-                    }
-                    break true;
-                }
+                Ok(Some(_)) => break true,
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         terminate_and_reap(&mut active.child);
@@ -670,7 +471,6 @@ fn drain_active_playback(
             drop(active.stderr_reader.take());
         }
     }
-    end
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -686,30 +486,23 @@ fn run_aplay_writer(
     last_error: Arc<Mutex<Option<String>>>,
 ) {
     let mut active: Option<ActivePlayback> = None;
-    let mut losses = PlayerLosses::default();
-    // `Ok` without a player: it ended by itself a moment ago and rests, so what comes now is not played.
-    let ensure_ready =
-        |active: &mut Option<ActivePlayback>, losses: &mut PlayerLosses| -> Result<(), String> {
-            losses.look(active, &config.playback_device);
-            if losses.failed() {
-                return Err(PlayerLosses::message(&config.playback_device));
+    let ensure_ready = |active: &mut Option<ActivePlayback>| -> Result<(), String> {
+        if let Some(proc) = active.as_mut() {
+            if proc.child.try_wait().ok().flatten().is_some() {
+                kill_active_playback(active.take());
             }
-            if active.is_none() && !losses.resting() {
-                pauses.reset();
-                match spawn_aplay_process(&config, &underruns, &pauses, epoch) {
-                    Ok(proc) => {
-                        *active = Some(proc);
-                        spawns.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(error) => return Err(error.to_string()),
+        }
+        if active.is_none() {
+            pauses.reset();
+            match spawn_aplay_process(&config, &underruns, &pauses, epoch) {
+                Ok(proc) => {
+                    *active = Some(proc);
+                    spawns.fetch_add(1, Ordering::Relaxed);
                 }
+                Err(error) => return Err(error.to_string()),
             }
-            Ok(())
-        };
-    let refuse_writes = |message: String| {
-        *last_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
+        }
+        Ok(())
     };
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -720,7 +513,7 @@ fn run_aplay_writer(
                 let res = if cmd_gen != generation.load(Ordering::Acquire) {
                     Ok(())
                 } else {
-                    ensure_ready(&mut active, &mut losses)
+                    ensure_ready(&mut active)
                 };
                 let _ = ack.send(res);
             }
@@ -731,7 +524,6 @@ fn run_aplay_writer(
                 if cmd_gen == generation.load(Ordering::Acquire)
                     && active.as_ref().is_some_and(|proc| proc.written)
                 {
-                    losses.look(&mut active, &config.playback_device);
                     kill_active_playback(active.take());
                 }
                 let _ = ack.send(());
@@ -744,8 +536,10 @@ fn run_aplay_writer(
                 if cmd_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
-                if let Err(message) = ensure_ready(&mut active, &mut losses) {
-                    refuse_writes(message);
+                if let Err(message) = ensure_ready(&mut active) {
+                    *last_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
                     continue;
                 }
                 pauses.note_write(epoch);
@@ -754,12 +548,12 @@ fn run_aplay_writer(
                         proc.written = true;
                     })
                 });
-                // The pipe breaks when the player ends just now: that is one lost player, not yet a lost output.
-                if write_result.is_err() {
-                    losses.lose(&mut active, &config.playback_device);
-                    if losses.failed() {
-                        refuse_writes(PlayerLosses::message(&config.playback_device));
-                    }
+                if let Err(error) = write_result {
+                    kill_active_playback(active.take());
+                    *last_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(format!("Call audio playback write failed: {error}."));
                 }
             }
             WriterCommand::FinishTurn {
@@ -768,18 +562,9 @@ fn run_aplay_writer(
                 if cmd_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
-                losses.look(&mut active, &config.playback_device);
-                match drain_active_playback(active.take(), &generation, cmd_gen) {
-                    Drained::Played => losses.played(),
-                    Drained::GaveUp(lived) => losses.count(lived, &config.playback_device),
-                    Drained::Stopped => {}
-                }
-                if losses.failed() {
-                    refuse_writes(PlayerLosses::message(&config.playback_device));
-                }
+                drain_active_playback(active.take(), &generation, cmd_gen);
             }
             WriterCommand::StopImmediate { ack } => {
-                losses.look(&mut active, &config.playback_device);
                 kill_active_playback(active.take());
                 let _ = ack.send(());
             }

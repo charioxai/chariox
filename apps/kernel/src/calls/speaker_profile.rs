@@ -8,23 +8,15 @@
 //! `true` without changing the card profile or sink. Switching the card profile directly via
 //! `pactl` needs a settled output and microphone on the same card before reporting success.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::error::DaemonError;
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 
 const PACTL_TIMEOUT: Duration = Duration::from_secs(5);
-/// A stream the sound server closes for a new route can hold it for the sound driver's own 5 s, and a route closes two
-/// (row 2238).
-pub(super) const ROUTE_TIMEOUT: Duration = Duration::from_secs(12);
-/// The agent's words wait for this answer.
-const VOLUME_TIMEOUT: Duration = Duration::from_secs(1);
 const VERIFY_ATTEMPTS: usize = 20;
 const SOURCE_MUTE_RESTORE_ATTEMPTS: usize = 10;
 const VERIFY_STEP: Duration = Duration::from_millis(50);
-const SINK_ATTEMPTS: usize = 10;
-/// As many looks as fit into [`ROUTE_TIMEOUT`], should every answer come at once.
-const CLOSED_ATTEMPTS: u128 = ROUTE_TIMEOUT.as_millis() / VERIFY_STEP.as_millis();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioCard {
@@ -75,10 +67,6 @@ impl SpeakerProfileSwitcher {
         }
     }
 
-    pub(super) fn pactl(&self) -> &str {
-        &self.pactl
-    }
-
     /// Uses the device's own profile names instead of looking for them.
     pub fn with_profiles(mut self, names: VoiceCallProfiles) -> Self {
         self.names = Some(names);
@@ -98,8 +86,7 @@ impl SpeakerProfileSwitcher {
                 true,
             )
         })?;
-        self.run_pactl_within(
-            ROUTE_TIMEOUT,
+        self.run_pactl(
             &["set-card-profile", &route.card_name, route.profile(speaker)],
             route_label(speaker),
             "calls_audio_speaker_refused",
@@ -136,86 +123,8 @@ impl SpeakerProfileSwitcher {
         ))
     }
 
-    /// The sound server's sink of the call. It is one sink for both outputs, and its name need not follow the switch
-    /// from the ear to the loudspeaker. The phone's sound service may still be making it when the call has just begun.
-    pub fn call_sink(&self) -> Result<String, DaemonError> {
-        for attempt in 0..SINK_ATTEMPTS {
-            let found = self.endpoints("sinks")?.into_iter().find(|name| {
-                name.starts_with("alsa_output.")
-                    && name.contains(".Voice_Call__")
-                    && name.ends_with("__sink")
-            });
-            if let Some(sink) = found {
-                return Ok(sink);
-            }
-            if attempt + 1 < SINK_ATTEMPTS {
-                std::thread::sleep(VERIFY_STEP);
-            }
-        }
-        Err(super::refuse(
-            "calls_audio_sink_missing",
-            "The phone has no call sound.",
-            true,
-        ))
-    }
-
-    /// Runs `change` while the sound server has let go of the card behind `sink`, and gives the card back to it. Never
-    /// runs it while the card is still in use.
-    pub fn with_sink_closed(
-        &self,
-        sink: &str,
-        change: impl FnOnce() -> Result<(), DaemonError>,
-    ) -> Result<(), DaemonError> {
-        let suspend = |on: &str| {
-            self.run_pactl_within(
-                ROUTE_TIMEOUT,
-                &["suspend-sink", sink, on],
-                "pausing the call sound",
-                "calls_audio_sink_busy",
-            )
-            .map(drop)
-        };
-        let until = Instant::now() + ROUTE_TIMEOUT;
-        let changed = suspend("1")
-            .and_then(|()| self.wait_until_closed(sink, until))
-            .and_then(|()| change());
-        let given_back = suspend("0");
-        changed.and(given_back)
-    }
-
-    /// The server answers for its streams while the sound driver still holds one of them, so an answer that says "open" is
-    /// asked again until `until`.
-    fn wait_until_closed(&self, sink: &str, until: Instant) -> Result<(), DaemonError> {
-        for _ in 0..CLOSED_ATTEMPTS {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            let sinks = self.run_pactl_within(
-                left,
-                &["list", "sinks", "short"],
-                "audio route inspection",
-                "calls_audio_sink_busy",
-            )?;
-            let closed = sinks.lines().any(|line| {
-                line.split_whitespace().nth(1) == Some(sink)
-                    && line.split_whitespace().last() == Some("SUSPENDED")
-            });
-            if closed {
-                return Ok(());
-            }
-            std::thread::sleep(VERIFY_STEP.min(left));
-        }
-        Err(super::refuse(
-            "calls_audio_sink_busy",
-            "The phone's call sound did not let go of the sound card.",
-            true,
-        ))
-    }
-
     fn list_cards(&self) -> Result<Vec<AudioCard>, DaemonError> {
-        let stdout = self.run_pactl_within(
-            ROUTE_TIMEOUT,
+        let stdout = self.run_pactl(
             &["list", "cards"],
             "card profile inspection",
             "calls_audio_speaker_refused",
@@ -224,8 +133,7 @@ impl SpeakerProfileSwitcher {
     }
 
     fn endpoints(&self, kind: &str) -> Result<Vec<String>, DaemonError> {
-        let stdout = self.run_pactl_within(
-            ROUTE_TIMEOUT,
+        let stdout = self.run_pactl(
             &["list", kind, "short"],
             "audio route inspection",
             "calls_audio_speaker_refused",
@@ -346,25 +254,17 @@ impl SpeakerProfileSwitcher {
         describe: &str,
         code: &'static str,
     ) -> Result<String, DaemonError> {
-        self.run_pactl_within(PACTL_TIMEOUT, args, describe, code)
-    }
-
-    fn run_pactl_within(
-        &self,
-        limit: Duration,
-        args: &[&str],
-        describe: &str,
-        code: &'static str,
-    ) -> Result<String, DaemonError> {
         let mut command = crate::process_spawn::command(&self.pactl);
         command.args(args).env("LC_ALL", "C");
-        let output = command.output_with_deadline(limit).map_err(|error| {
-            super::refuse(
-                code,
-                format!("pactl could not perform {describe}: {error}."),
-                true,
-            )
-        })?;
+        let output = command
+            .output_with_deadline(PACTL_TIMEOUT)
+            .map_err(|error| {
+                super::refuse(
+                    code,
+                    format!("pactl could not perform {describe}: {error}."),
+                    true,
+                )
+            })?;
         if !output.status.success() {
             return Err(super::refuse(
                 code,
@@ -516,42 +416,6 @@ pub fn preferred_hifi_speech_source(default_source: &str, sources: &[String]) ->
         .then_some(candidate)
 }
 
-/// 100 % in the sound server's volumes, which are cubic: a stream's volume times its sink's is what is heard.
-const FULL_VOLUME: u64 = 65_536;
-/// The most a stream makes up for its sink: a sink at 10 %, 60 dB.
-const MOST_VOLUME: u64 = 10 * FULL_VOLUME;
-
-/// The stream volume that makes sound on `sink` as loud as if the sink stood at 100 %. `None` when the sink is silent, is
-/// at 100 % or more, or did not say.
-pub(super) fn volume_that_undoes_the_sinks(pactl: &str, sink: &str) -> Option<u64> {
-    let mut command = crate::process_spawn::command(pactl);
-    command.args(["get-sink-volume", sink]).env("LC_ALL", "C");
-    let output = command.output_with_deadline(VOLUME_TIMEOUT).ok()?;
-    let sinks = parse_sink_volume(&String::from_utf8_lossy(&output.stdout))?;
-    (1..FULL_VOLUME)
-        .contains(&sinks)
-        .then(|| (FULL_VOLUME * FULL_VOLUME / sinks).min(MOST_VOLUME))
-}
-
-/// Parses `pactl get-sink-volume <sink>` output (`Volume: front-left: 19661 /  30% / -31.37 dB, ...`): the loudest channel.
-pub fn parse_sink_volume(output: &str) -> Option<u64> {
-    output
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Volume:"))?
-        .split(',')
-        .filter_map(|channel| {
-            channel
-                .split('/')
-                .next()?
-                .rsplit(':')
-                .next()?
-                .trim()
-                .parse()
-                .ok()
-        })
-        .max()
-}
-
 /// Parses `pactl get-source-mute <source>` output (`Mute: yes` / `Mute: no`).
 pub fn parse_source_mute(output: &str) -> Option<bool> {
     let value = output
@@ -600,18 +464,6 @@ Card #42
 \t\toff: Off (sinks: 0, sources: 0, priority: 0, available: yes)
 \tActive Profile: Voice Call (Earpiece, Mic)
 ";
-
-    #[test]
-    fn row_2237_reads_the_volume_of_a_sink() {
-        // The OnePlus 6 in a call, 24 December 2026.
-        let phone = "Volume: front-left: 19661 /  30% / -31.37 dB,   front-right: 19661 /  30% / -31.37 dB\n        balance 0.00\n";
-        assert_eq!(parse_sink_volume(phone), Some(19_661));
-        assert_eq!(
-            parse_sink_volume("Volume: mono: 0 /   0% / -inf dB"),
-            Some(0)
-        );
-        assert_eq!(parse_sink_volume("Failure: No such entity"), None);
-    }
 
     #[test]
     fn parses_oneplus6_voice_call_profiles_and_sinks() {
