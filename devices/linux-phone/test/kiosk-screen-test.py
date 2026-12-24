@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Chariox contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 """Unit tests for kiosk_screen.py (Rows 1385 & 1387): power key, lock/blank, wake-on-touch, idle auto-off, Wayland output power."""
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -941,6 +943,149 @@ class KioskScreenTests(unittest.TestCase):
         ):
             watcher._handles = dict(enumerate(map(title, titles)))
             self.assertEqual(watcher.glass_report(), want, titles)
+
+    def _told(self, **kwargs):
+        """A controller of a page that reports, and the list of its words to the ring program."""
+        told = []
+        ctrl, events, _scheduled, releases = self._make_controller(ring_screen_shown=lambda: told.append(True), **kwargs)
+        ctrl.on_page_shows((False, False), 0.0)
+        return ctrl, events, releases, told
+
+    def test_row_1546_a_dark_locked_phone_uncovers_the_drawn_call_without_the_slow_title_and_only_then_rings(self):
+        ctrl, events, releases, told = self._told()
+        ctrl.on_lock_changed(True, True, 1.0)
+        self.assertTrue(ctrl.display_off)
+        self.assertEqual(ctrl.on_call_ringing(True, 20.0), "wake_call")
+        self.assertEqual(ctrl.on_ring_screen_drawn(True, 20.4), "drawn")
+        self.assertEqual(told, [], "drawn under the black cover is not visible")
+        self.assertEqual(ctrl.on_cover_release_timeout(20.4 + releases[-1][1]), "hide_cover")
+        self.assertEqual((events[-1], told), ("hide_cover", [True]))
+        # The title, 200 ms late, first still with what was drawn before.
+        for report in ((True, False), (True, True)):
+            self.assertIsNone(ctrl.on_page_shows(report, 20.6))
+        self.assertFalse(ctrl.cover_visible)
+        self.assertEqual(told, [True], "once for each call")
+
+    def test_row_1546_an_open_phone_rings_with_the_page(self):
+        for dark in (True, False):
+            with self.subTest(dark=dark):
+                ctrl, _events, _releases, told = self._told()
+                if dark:
+                    ctrl._request_blank(1.0)
+                    self.assertTrue(ctrl.display_off)
+                ctrl.on_call_ringing(True, 20.0)
+                self.assertEqual(told, [])
+                ctrl.on_ring_screen_drawn(True, 20.2)
+                self.assertEqual(told, [True])
+
+    def test_row_1546_each_call_waits_for_its_own_screen(self):
+        ctrl, _events, _releases, told = self._told()
+        for start, rings in ((20.0, 1), (30.0, 2)):
+            ctrl.on_call_ringing(True, start)
+            ctrl.on_page_shows((False, True), start + 0.1)
+            self.assertEqual(len(told), rings - 1, "a call screen of another call is not this one")
+            ctrl.on_ring_screen_drawn(True, start + 0.2)
+            self.assertEqual(len(told), rings)
+            ctrl.on_call_ringing(False, start + 5)
+            ctrl.on_ring_screen_drawn(False, start + 5)
+
+    def test_row_1546_a_panel_that_did_not_go_on_shows_nothing(self):
+        ctrl, _events, _releases, told = self._told()
+        ctrl._request_blank(1.0)
+        ctrl._set_display_power = lambda _on: False
+        ctrl.on_call_ringing(True, 20.0)
+        ctrl.on_ring_screen_drawn(True, 20.2)
+        self.assertEqual(told, [])
+
+    def test_row_1546_the_neutral_picture_has_no_answer_button(self):
+        ctrl, _events, releases, told = self._told()
+        ctrl.on_lock_changed(True, True, 1.0)
+        ctrl.on_call_ringing(True, 20.0)
+        self.assertEqual(ctrl.on_cover_release_timeout(20.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertEqual(told, [])
+        self.assertEqual(ctrl.on_ring_screen_drawn(True, 22.0), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(22.0 + releases[-1][1]), "hide_cover")
+        self.assertEqual(told, [True])
+
+    def test_row_1546_the_kernels_word_uncovers_the_call_and_the_ring_program_gets_its_id(self):
+        class Call:
+            def __init__(self, state):
+                self.state = state
+
+            def get_cached_property(self, name):
+                return self if name == "State" else None
+
+            def unpack(self):
+                return self.state
+
+        class GLibNow:
+            """Runs what the kiosk's main loop would run, without waiting."""
+            IOCondition = type("IOCondition", (), {"IN": 1})
+
+            @staticmethod
+            def io_add_watch(_fd, _condition, run):
+                GLibNow.ready = run
+                return 1
+
+        base = "/org/freedesktop/ModemManager1/Call/"
+        with tempfile.TemporaryDirectory() as runtime:
+            runtime = pathlib.Path(runtime)
+            guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+            guard._GLib = GLibNow
+            guard._calls = {}
+            guard.ring_socket_path = runtime / ks.RING_SOCKET_NAME
+            guard.controller, _events, _releases, _told = self._told()
+            guard.controller._ring_screen_shown = guard._ring_screen_shown
+            (runtime / ks.KIOSK_SOCKET_NAME).touch()  # left by an earlier run
+            guard._listen_for_ring_screen(runtime / ks.KIOSK_SOCKET_NAME)
+            self.addCleanup(guard._kiosk_socket.close)
+            ring_program = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK)
+            self.addCleanup(ring_program.close)
+
+            def kernel_says(call):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as kernel:
+                    kernel.sendto(call, str(runtime / ks.KIOSK_SOCKET_NAME))
+                self.assertTrue(GLibNow.ready(None, None))
+
+            def heard():
+                try:
+                    return ring_program.recv(64)
+                except BlockingIOError:
+                    return None
+
+            def calls(**states):
+                guard._calls = {base + name[1:]: state and Call(state) for name, state in states.items()}
+                guard._update_calls()
+
+            calls(c12=3)
+            kernel_says(b"12")  # no ring program: nothing happens
+            calls(c12=7)
+            ring_program.bind(str(guard.ring_socket_path))
+            calls(c12=7, c13=3, c14=None)
+            for other in (b"12", b"1", b"", b"\xff"):
+                kernel_says(other)
+            self.assertIsNone(heard())
+            kernel_says(b"13")
+            kernel_says(b"13")
+            self.assertEqual((heard(), heard()), (b"13", None), "once for each call")
+            calls()
+            # The kernel can be quicker than this program's own look at the modem.
+            kernel_says(b"14")
+            self.assertIsNone(heard())
+            calls(c14=3)
+            self.assertEqual(heard(), b"14")
+            # ModemManager started again and uses the id once more.
+            calls()
+            calls(c14=3)
+            self.assertIsNone(heard())
+            # Nobody reads any more: the display does not wait.
+            kernel_says(b"14")
+            started = time.monotonic()
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                for _ in range(2000):
+                    guard._ring_screen_shown()
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertIn("was not told", said.getvalue())
 
     def test_row_1617_a_lost_compositor_connection_is_watched_anew(self):
         watched, later, reports = [], [], []
