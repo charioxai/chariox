@@ -641,8 +641,8 @@ pub(super) fn exhaust_provider_account(
         source: "test.fixture".to_string(),
         observed_at_ms: now_ms,
     };
-    // Codex draws credits once its allowance is gone, so it is blocked only
-    // when its credits are used up too.
+    // Codex and Claude draw credits once the allowance is gone, so an account is
+    // blocked only when its credits are used up too.
     let credits = ProviderAccountUsageMeter {
         meter_id: "credits".to_string(),
         label: "Credits".to_string(),
@@ -652,11 +652,7 @@ pub(super) fn exhaust_provider_account(
         resets_at_ms: None,
         ..weekly.clone()
     };
-    let meters = if provider == "codex" {
-        vec![weekly, credits]
-    } else {
-        vec![weekly]
-    };
+    let meters = vec![weekly, credits];
     registry.update_usage(
         owner_user_id,
         provider,

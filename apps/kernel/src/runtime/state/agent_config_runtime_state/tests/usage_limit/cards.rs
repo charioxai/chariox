@@ -420,17 +420,6 @@ async fn row777_a_parent_that_cannot_start_does_not_cut_short_the_workers_settle
         .await
         .unwrap();
     assert!(!team.has_turn(0), "the parent is idle");
-    // A program that still runs takes a prompt; only a new start asks for a usable account.
-    let mut ended = team
-        .rt()
-        .owned
-        .provider_store
-        .get_run(&team.lanes[0].run_id)
-        .unwrap();
-    ended.mark_ended();
-    team.rt()
-        .with_app_side_effect(move |app| app.providers_mut().insert_run_for_test(ended))
-        .await;
     let task_id = owe_work(&team, 1);
     let registry = &team.rt().owned.provider_account_profiles;
     let account = registry
@@ -458,12 +447,14 @@ async fn row777_a_parent_that_cannot_start_does_not_cut_short_the_workers_settle
         .collect();
     assert_eq!(told.len(), 1, "{told:?}");
     assert_eq!(told[0].kind, "child_blocked");
+    let refused = store
+        .agent_start_failure(told[0].sequence)
+        .unwrap()
+        .expect("the parent's start is refused");
     assert!(
-        store
-            .agent_start_failure(told[0].sequence)
-            .unwrap()
-            .is_some(),
-        "the used-up account refused the parent's start"
+        refused.error.contains("usage allowance is exhausted"),
+        "by the used-up account: {}",
+        refused.error
     );
     assert!(!team.has_turn(0));
     assert_eq!(task_of(&team, &task_id).state, ExecutionState::Blocked);
