@@ -67,7 +67,7 @@ export interface BannerQueueState {
   /** Each arrival this terminal has seen (`arrivalOf`), and the key of each card it has seen; the queue holds card keys. */
   readonly seenArrivals: ReadonlySet<string>
   readonly queue: readonly string[]
-  /** The queued cards that waited while a call rang: they come once the call is over, without a sound. */
+  /** The queued cards that waited while a call rang: they come once the call is over, without a sound. Never a card that is not queued. */
   readonly waited: ReadonlySet<string>
 }
 
@@ -381,6 +381,7 @@ export function reconcileBannerQueue(
   }
 
   const queuedSet = new Set(queue)
+  const arrived = new Set<string>()
   const additions: string[] = []
   for (const entry of entries) {
     if (!baselinedKernels.has(entry.kernel.id)) continue
@@ -393,6 +394,7 @@ export function reconcileBannerQueue(
     if (!isBannerWorthyEntry(entry, options.appModes, options.preferences)) continue
     markSeen(entry)
     changed = true
+    arrived.add(entry.key)
     if (!queuedSet.has(entry.key)) {
       queuedSet.add(entry.key)
       additions.push(entry.key)
@@ -400,7 +402,7 @@ export function reconcileBannerQueue(
   }
 
   if (additions.length > 0) queue = [...queue, ...additions]
-  const waited = new Set(options.call === "rings" ? queue : queue.filter(key => state.waited.has(key)))
+  const waited = new Set(options.call === "rings" ? queue : queue.filter(key => state.waited.has(key) && !arrived.has(key)))
   if (!changed && waited.size === state.waited.size) return state
   return { baselinedKernels, seenArrivals, queue, waited }
 }
@@ -461,10 +463,12 @@ export function recordBannerArrival(entry: InboxEntry, seen: Set<string>): void 
 /** Hides a banner locally on this terminal without removing or marking the card in the center. */
 export function dismissBannerKey(state: BannerQueueState, key: string): BannerQueueState {
   if (!state.queue.includes(key)) return state
+  const waited = new Set(state.waited)
+  waited.delete(key)
   return {
     baselinedKernels: state.baselinedKernels,
     seenArrivals: state.seenArrivals,
     queue: state.queue.filter(item => item !== key),
-    waited: state.waited,
+    waited,
   }
 }

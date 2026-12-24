@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test"
 import { act } from "react"
 import type { KernelEntry, KernelEventRecord } from "@chariox/terminal-domain"
 import { BANNER_AUTO_HIDE_MS } from "./notification-banner-state.js"
+import { setNotificationBannerImportForTests } from "./use-notification-banners.js"
 import { FakeKernel, id, mount } from "./shell-test-support.js"
 
 const callCard = {
@@ -101,6 +102,31 @@ async function phone(t: TestContext, startsLocked = false) {
   }
 }
 
+// First in this file: a process loads the banner code only once.
+test("row 1546 an unlock and a call that come before the banner code is loaded count as well", async t => {
+  let loaded = () => {}
+  const gate = new Promise<void>(resolve => { loaded = resolve })
+  setNotificationBannerImportForTests(() => gate.then(() => import("./notification-banner.js")))
+  t.after(() => setNotificationBannerImportForTests(null))
+  const p = await phone(t, true)
+  const old = ["Anna", "Ben"].map(from => missed(from, Date.now() - 60_000))
+  await p.notices(...old)
+  await p.lock(false)
+  await p.calls("ringing_in")
+  await p.rings(true)
+  const finn = missed("Finn")
+  await p.notices(...old, finn)
+  await p.rings(false)
+  await p.calls("active")
+  await act(async () => { loaded(); await new Promise(resolve => setTimeout(resolve, 50)) })
+  assert.deepEqual([p.banner(), p.chimes()], [null, 0], "in the call")
+  await p.calls(null)
+  assert.deepEqual([p.banner(), p.chimes()], ["Finn", 0], "what waited comes after the call, the old notices never")
+  await p.beat()
+  await p.notices(...old, finn, missed("Gina"))
+  assert.deepEqual([p.banner(), p.chimes()], ["Gina", 1])
+})
+
 test("row 1546 what came while the phone was locked raises no banner and no chime after the unlock, so a call is the first thing seen and heard", async t => {
   const p = await phone(t)
   const waiting = [missed("Anna"), missed("Ben"), missed("Carla")]
@@ -161,8 +187,8 @@ test("row 1546 while a call rings no banner shows and no chime sounds; what wait
   const after = []
   for (let n = 0; n < 4; n += 1) { after.push(p.banner()); await p.beat() }
   assert.deepEqual([after, p.chimes()], [["Anna", "Ben", "Carla", null], 1])
-  await p.notices(missed("Emil"))
-  assert.deepEqual([p.banner(), p.chimes()], ["Emil", 2], "and the next one sounds again")
+  await p.notices(missed("Anna"), ben, carla)
+  assert.deepEqual([p.banner(), p.chimes()], ["Anna", 2], "the next one sounds again, also from a caller who waited before")
 })
 
 test("row 1546 a new notice of another machine whose clock is behind this phone's raises its banner right after the unlock", async t => {

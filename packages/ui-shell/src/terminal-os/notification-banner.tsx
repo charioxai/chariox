@@ -186,7 +186,7 @@ export function playNotificationChime(closeFallbackMs = 600): void {
   }
 }
 
-export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, call, lockedBy, hidden, compact, targets }: {
+export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, call, unlocked, hidden, compact, targets }: {
   readonly waiting: readonly InboxSnapshot[]
   readonly entries: readonly InboxEntry[]
   readonly loadedKernels: ReadonlySet<KernelId>
@@ -194,23 +194,18 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   readonly quietKernels: ReadonlySet<KernelId>
   readonly preferences?: NotificationDeliveryPreferences
   readonly call: BannerCall
-  /** The machine whose lock screen covers this shell. */
-  readonly lockedBy: KernelId | null
+  readonly unlocked: { readonly current: BannerUnlock | null }
   readonly hidden: boolean
   readonly compact: boolean
   readonly targets: BannerTargets
 }) {
   const [queue, setQueue] = useState(() => waiting.reduce(
-    (state, change) => reconcileBannerQueue(state, change.entries, change.loadedKernels, { doNotDisturb: change.doNotDisturb, quietKernels: change.quietKernels, preferences: change.preferences }),
+    (state, change) => reconcileBannerQueue(state, change.entries, change.loadedKernels, { doNotDisturb: change.doNotDisturb, quietKernels: change.quietKernels, preferences: change.preferences, call: change.call, hidden: change.hidden, unlocked: change.unlocked }),
     emptyBannerQueueState(),
   ))
-  const unlocked = useRef<BannerUnlock | null>(null)
-  useEffect(() => {
-    if (lockedBy) return () => { unlocked.current = { kernel: lockedBy, atMs: Date.now() } }
-  }, [lockedBy])
   useEffect(() => {
     setQueue(previous => reconcileBannerQueue(previous, entries, loadedKernels, { doNotDisturb, quietKernels, preferences, call, hidden, unlocked: unlocked.current }))
-  }, [entries, loadedKernels, doNotDisturb, quietKernels, preferences, call, hidden])
+  }, [entries, loadedKernels, doNotDisturb, quietKernels, preferences, call, unlocked, hidden])
   const dismiss = useCallback((key: string) => { setQueue(previous => dismissBannerKey(previous, key)) }, [])
   const entry = entries.find(item => item.key === bannerKeyNow(queue, call))
   const quiet = !entry || isQuietEntry(entry, { doNotDisturb, quietKernels })
