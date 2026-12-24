@@ -112,6 +112,15 @@ impl ProcessIdentity {
 }
 
 pub(crate) fn ancestry(peer: &ProcessIdentity) -> io::Result<Vec<ProcessIdentity>> {
+    ancestry_up_to(peer, None)
+}
+
+/// The chain from `peer` up to `last` when it is above it. What is above `last` is not read: a
+/// kernel that hides itself from its own user is above every process it starts.
+pub(crate) fn ancestry_up_to(
+    peer: &ProcessIdentity,
+    last: Option<&ProcessIdentity>,
+) -> io::Result<Vec<ProcessIdentity>> {
     let mut chain = Vec::new();
     let mut current = peer.clone();
     let mut stopped_parent = None;
@@ -121,7 +130,10 @@ pub(crate) fn ancestry(peer: &ProcessIdentity) -> io::Result<Vec<ProcessIdentity
             return Err(invalid());
         }
         chain.push(current.clone());
-        if parent <= 1 || parent == current.pid {
+        if parent <= 1
+            || parent == current.pid
+            || last.is_some_and(|last| current.same_process(last))
+        {
             break;
         }
         match inspect_parent(parent)? {
@@ -924,6 +936,26 @@ mod tests {
         assert!(
             ancestry(&child).is_err(),
             "a non-dumpable process with an inspectable user ancestor above it must fail closed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ancestry_up_to_a_known_process_does_not_need_what_is_above_it() {
+        // As a user's kernel started from a shell: it hides itself, and its provider's launcher
+        // and server are below it.
+        let tree = NonDumpableTree::start("known-ancestor");
+        let _exe_guard = tree.ensure_unreadable_exe();
+        let launcher = inspect(tree.shell).unwrap().0;
+        let server = inspect(tree.child).unwrap().0;
+        assert!(ancestry(&server).is_err());
+        assert_eq!(
+            ancestry_up_to(&server, Some(&launcher)).unwrap(),
+            [server.clone(), launcher.clone()]
+        );
+        assert!(
+            ancestry_up_to(&launcher, Some(&server)).is_err(),
+            "a process that is not above it does not end the walk"
         );
     }
 
