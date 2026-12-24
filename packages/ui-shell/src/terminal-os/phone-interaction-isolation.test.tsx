@@ -905,7 +905,7 @@ test("1365 Wave 17: RoomTerminalList.pause stops background polling and start re
   })
   try {
     list.start()
-    await new Promise(resolve => setTimeout(resolve, 65))
+    await runUntil(() => reads >= 2)
     assert.ok(reads >= 2, `expected active RoomTerminalList to poll, got ${reads} reads`)
 
     list.pause()
@@ -914,7 +914,7 @@ test("1365 Wave 17: RoomTerminalList.pause stops background polling and start re
     assert.equal(reads, countAtPause, "paused RoomTerminalList sends zero background list RPCs")
 
     list.start()
-    await new Promise(resolve => setTimeout(resolve, 65))
+    await runUntil(() => reads > countAtPause)
     assert.ok(reads > countAtPause, "resumed RoomTerminalList immediately polls again")
   } finally {
     list.stop()
@@ -3102,6 +3102,8 @@ test("1394 Wave 46: NotificationCenterWindow paces 5-card batches and SettingsWi
     },
   })) as unknown as Parameters<typeof NotificationCenterWindow>[0]["entries"]
   const store = createDataStore({ principal: "person-1", persistence: null })
+  // The clock moves only when the test moves it, so a slow machine cannot run ahead to the next batch.
+  t.mock.timers.enable({ apis: ["setTimeout"] })
   await act(async () => root.render(
     <DataProvider store={store}>
       <NotificationCenterWindow
@@ -3119,11 +3121,13 @@ test("1394 Wave 46: NotificationCenterWindow paces 5-card batches and SettingsWi
     </DataProvider>,
   ))
   assert.equal(host.querySelectorAll(".center-card").length, 6, "initial paint renders 6 cards")
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 360)) })
+  await act(async () => { t.mock.timers.tick(360) })
   assert.equal(rafs.length, 1, "first progressive batch schedules one rAF after settle delay")
   await act(async () => { rafs.shift()!(16) })
   assert.equal(host.querySelectorAll(".center-card").length, 11, "first progressive batch adds 5 cards (6 -> 11)")
   assert.equal(rafs.length, 0, "second progressive batch must wait for pacing interval instead of firing immediately")
+  await act(async () => { t.mock.timers.tick(24) })
+  assert.equal(rafs.length, 1, "second progressive batch follows after the pacing interval")
 
   // 2) SettingsWindowSlot keeps programs referentially stable and skips SettingsWindow re-renders on unrelated parent renders.
   let renders = 0
@@ -4156,6 +4160,8 @@ test("1394 Wave 55: ScrollableMessage batches ResizeObserver reads before writes
     },
   })) as unknown as Parameters<typeof NotificationCenterWindow>[0]["entries"]
   const store = createDataStore({ principal: "person-1", persistence: null })
+  // The clock moves only when the test moves it, so a slow machine cannot run ahead to the next batch.
+  t.mock.timers.enable({ apis: ["setTimeout"] })
   await act(async () => root.render(
     <DataProvider store={store}>
       <NotificationCenterWindow
@@ -4173,7 +4179,7 @@ test("1394 Wave 55: ScrollableMessage batches ResizeObserver reads before writes
     </DataProvider>,
   ))
   assert.equal(host.querySelectorAll(".center-card").length, 6)
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 210)) })
+  await act(async () => { t.mock.timers.tick(210) })
   assert.equal(host.querySelectorAll(".center-card").length, 6, "off-screen cards must not mount at 210ms while open animation settles")
   await act(async () => { host.dispatchEvent(new window.Event("touchmove", { bubbles: true })) })
   assert.equal(host.querySelectorAll(".center-card").length, 18, "early touchmove on .window-body must flush remaining cards immediately")

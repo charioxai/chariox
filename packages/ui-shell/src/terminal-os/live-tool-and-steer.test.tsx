@@ -14,6 +14,8 @@ import { RoomTranscript } from "./room-transcript.js"
 const connected = { state: "ready", protocol: 1041 } as const
 
 test("row 1477: live running tool during an open turn shows inside transcript with elapsed time and NOT below the goal stripe", async t => {
+  // The time stands still, so a slow machine cannot make the silence longer than the test says.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
   const since = Date.now() - 33_000
   const shell = await mount(t, {
     beforeStart: ({ kernel }) => {
