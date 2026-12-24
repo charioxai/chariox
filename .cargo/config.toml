@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The speech library (whisper.cpp with ggml) compiles for the processor of the build computer unless it is told not to; such a kernel
+# ends with "invalid opcode" on every other computer at its first dictation (tracker 1136). Its build script hands these values on.
+# The plain library uses nothing beyond the common x86-64; the faster variants come from speech-processors.cmake and are chosen at
+# run time. Every value is written out: the library's own defaults change with SOURCE_DATE_EPOCH and with cross-compiling.
+[env]
+GGML_NATIVE = { value = "OFF", force = true }
+GGML_SSE42 = { value = "OFF", force = true }
+GGML_AVX = { value = "OFF", force = true }
+GGML_AVX2 = { value = "OFF", force = true }
+GGML_BMI2 = { value = "OFF", force = true }
+GGML_FMA = { value = "OFF", force = true }
+GGML_F16C = { value = "OFF", force = true }
+CMAKE_PROJECT_ggml_INCLUDE = { value = "apps/kernel/speech/speech-processors.cmake", relative = true, force = true }
