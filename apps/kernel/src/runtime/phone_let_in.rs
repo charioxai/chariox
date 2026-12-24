@@ -20,9 +20,15 @@ const ADD: &str = "To add a machine or a terminal, sign in the normal way in thi
 const CHANGE: &str = "To change this, sign in the normal way.";
 
 impl KernelCaller {
+    /// The name the connection was admitted with decides: `caller_id` can carry the name of the
+    /// agent a gateway forwards for, which that agent's machine chooses.
     pub(crate) fn let_in_by_phone(&self) -> bool {
         self.caller_kind == KernelCallerKind::RemoteClient
-            && self.caller_id.starts_with(LET_IN_BY_PHONE)
+            && self
+                .client_id
+                .as_deref()
+                .unwrap_or(&self.caller_id)
+                .starts_with(LET_IN_BY_PHONE)
     }
 }
 

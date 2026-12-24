@@ -122,3 +122,14 @@ fn only_a_browser_carries_the_mark() {
     assert!(!machine.let_in_by_phone());
     assert!(!browser("browser:phone-browser:0123").let_in_by_phone());
 }
+
+/// A gateway passes on the name of the agent it speaks for, which that agent's machine chooses.
+#[test]
+fn a_forwarded_name_neither_gives_nor_takes_the_mark() {
+    let mut gateway = browser("gateway-1");
+    gateway.caller_id = "phone-browser:notes/planner".into();
+    assert!(!gateway.let_in_by_phone());
+    let mut phones = browser("phone-browser:sam:0123");
+    phones.caller_id = "Garden/planner".into();
+    assert!(phones.let_in_by_phone());
+}

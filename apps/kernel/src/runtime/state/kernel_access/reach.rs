@@ -376,7 +376,8 @@ impl KernelRuntimeState {
                 .ok()?;
             self.agent_harness_name(agent.session_id(), agent.id())?
         };
-        Some(name.trim_end_matches(" (Chariox agent)").to_owned())
+        let name = name.trim_end_matches(" (Chariox agent)").trim();
+        (!name.is_empty()).then(|| name.to_owned())
     }
 
     /// Who owns an event inbox: the access grant or the live reach caller that subscribed.
