@@ -55,14 +55,7 @@ fn refusal(code: &str, message: impl Into<String>) -> DaemonError {
 }
 
 fn is_agent_caller(caller: &KernelCommand) -> bool {
-    matches!(
-        caller.caller.connection_class,
-        Some(KernelConnectionClass::KernelAgent | KernelConnectionClass::ExternalAgent)
-    ) || caller
-        .caller
-        .metaagent_id
-        .as_deref()
-        .is_some_and(|id| !id.trim().is_empty())
+    caller.is_from_an_agent()
 }
 
 fn connectivity_actor_label(caller: &KernelCommand) -> String {

@@ -24,6 +24,11 @@ pub enum KernelConnectionClass {
 }
 
 impl KernelConnectionClass {
+    /// An agent, inside or outside a Room, not a person's terminal.
+    pub(crate) fn is_agent(self) -> bool {
+        matches!(self, Self::KernelAgent | Self::ExternalAgent)
+    }
+
     /// Whether a `passkey` from this class may reach verification. Only
     /// terminals may submit one.
     pub fn may_submit_passkey(self) -> bool {

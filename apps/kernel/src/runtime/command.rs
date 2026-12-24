@@ -50,6 +50,18 @@ pub struct KernelCommand {
 }
 
 impl KernelCommand {
+    /// Whether an agent, inside or outside a Room, asked for this, not a person's terminal.
+    pub(crate) fn is_from_an_agent(&self) -> bool {
+        self.caller
+            .connection_class
+            .is_some_and(crate::local::KernelConnectionClass::is_agent)
+            || self
+                .caller
+                .metaagent_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+    }
+
     pub(crate) fn external_grant_id(&self) -> Option<String> {
         // A request a gateway forwards for an external agent names no grant of this kernel.
         ((self.caller.connection_class == Some(crate::local::KernelConnectionClass::ExternalAgent)

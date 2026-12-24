@@ -217,19 +217,37 @@ impl KernelRuntimeState {
             if retry_at > crate::session::unix_epoch_ms() {
                 continue;
             }
-            if let Err(error) = self
+            match self
                 .start_agent_trigger_gateway(&session_id, &trigger)
                 .await
             {
-                let _ = self.owned.session_store.write().mark_agent_trigger_failed(
-                    &session_id,
-                    trigger.id(),
-                    crate::session::unix_epoch_ms(),
-                    error.to_string(),
-                );
-                let _ = self
-                    .owned
-                    .persist_agent_trigger_session(&session_id, "agent_trigger_gateway_failed");
+                Ok(()) => {
+                    // Asked of the copy first: nearly always there is nothing to write.
+                    if trigger.clone().mark_gateway_started()
+                        && self
+                            .owned
+                            .session_store
+                            .write()
+                            .mark_agent_gateway_started(&session_id, trigger.id())
+                            .unwrap_or(false)
+                    {
+                        let _ = self.owned.persist_agent_trigger_session(
+                            &session_id,
+                            "agent_trigger_gateway_started",
+                        );
+                    }
+                }
+                Err(error) => {
+                    let _ = self.owned.session_store.write().mark_agent_gateway_failed(
+                        &session_id,
+                        trigger.id(),
+                        crate::session::unix_epoch_ms(),
+                        error.to_string(),
+                    );
+                    let _ = self
+                        .owned
+                        .persist_agent_trigger_session(&session_id, "agent_trigger_gateway_failed");
+                }
             }
         }
     }

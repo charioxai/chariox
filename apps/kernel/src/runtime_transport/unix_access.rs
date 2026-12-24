@@ -1246,7 +1246,8 @@ pub(super) async fn serve_gateway_subscription(
             if !send(KernelOutgoingFrame::Event {
                 event_id,
                 kernel: Some(kernel.clone()),
-                event: Box::new(event),
+                // The other kernel takes this gateway for a terminal of the owner.
+                event: Box::new(event.for_agent()),
             }) {
                 return;
             }

@@ -327,6 +327,16 @@ pub(crate) enum KernelEvent {
     },
 }
 
+impl KernelEvent {
+    /// Row 2000: the event as an agent's connection gets it, without the key of any address.
+    pub(crate) fn for_agent(mut self) -> Self {
+        if let Self::SessionSnapshot { session, .. } = &mut self {
+            session.forget_address_keys();
+        }
+        self
+    }
+}
+
 /// The session metadata a `session_metadata_changed` event carries; a change of anything else
 /// (last use, last prompt time) sends no event of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

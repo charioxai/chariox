@@ -107,7 +107,12 @@ impl CommandRouter {
         .await
         {
             return self
-                .redact_result_for_user(response, view_user_id, caller_user_id)
+                .redact_result_for_user(
+                    response,
+                    view_user_id,
+                    caller_user_id,
+                    command.is_from_an_agent(),
+                )
                 .map(Some);
         }
         let event_user_id = crate::event_connection::event_connection_user_id(
@@ -234,7 +239,12 @@ impl CommandRouter {
                 .dispatch_prompt_complete(command, request.clone())
                 .await?;
             return self
-                .redact_result_for_user(Ok(response), view_user_id, caller_user_id)
+                .redact_result_for_user(
+                    Ok(response),
+                    view_user_id,
+                    caller_user_id,
+                    command.is_from_an_agent(),
+                )
                 .map(Some);
         }
         if is_workflow_command(request) {
@@ -248,6 +258,7 @@ impl CommandRouter {
                     Ok(response),
                     view_user_id,
                     caller_user_id,
+                    command.is_from_an_agent(),
                     request,
                 )
                 .map(Some);

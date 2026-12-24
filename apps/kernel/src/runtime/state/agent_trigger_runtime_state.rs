@@ -205,8 +205,11 @@ impl KernelRuntimeState {
             .owned
             .persist_agent_trigger_session(&request.session_id, "agent_trigger_updated")?;
         if request.new_key {
-            self.restart_agent_trigger_gateway(&request.session_id, &trigger)
-                .await?;
+            // The new key is saved whatever happens here: a gateway that does not start is
+            // started again, and reported at the trigger, by the regular check.
+            let _ = self
+                .restart_agent_trigger_gateway(&request.session_id, &trigger)
+                .await;
         }
         Ok(crate::local::LocalDaemonResponse::AgentTriggerUpdated { trigger, session })
     }

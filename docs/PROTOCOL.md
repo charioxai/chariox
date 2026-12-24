@@ -6411,10 +6411,11 @@ The `schedule`, `http` and `notification` prompt origins also travel in
 `SubmitLeasedPrompt.git_context.prompt_origin`: the home refuses a worker below peer 381 instead of sending one. `local_daemon_protocol_http_agent_trigger_shape_is_versioned` pins the shapes.
 
 Allocated 1087 (relay peer unchanged, row 2000) adds `new_key` to `UpdateAgentTrigger`: true gives the address of an HTTP trigger a
-new key at once. `ingress_id` is that key: 256 random bits, sent to the Room's owner only, masked in the Room's history and in the
-answers agents get. The local gateway answers 401 on every path without it. An address of an earlier kernel, whose key was the
+new key at once. `ingress_id` is that key: 256 random bits, sent to the owner of the trigger's agent only. Other members of the Room
+and every agent, whichever Room or kernel it asks about, get the trigger with an empty `ingress_id`, and the key is masked in the
+Room's history. The local gateway answers 401 on every path without it. An address of an earlier kernel, whose key was the
 trigger's `id`, gets a new one when this kernel starts. After each new key the trigger's `last_error` says that the address must be
-copied again, until a request arrives. Whoever calls the address from a command line shows the key to the computer's other users
+copied again, until a request arrives; a gateway that does not start is reported beside it and started again. Whoever calls the address from a command line shows the key to the computer's other users
 while that command runs. An agent that sets the address up elsewhere calls `chariox.vault.generate` with `trigger_id`: the address gets
 a new key and is stored in the Vault for the one use named there, and the agent gets the entry's id only.
 

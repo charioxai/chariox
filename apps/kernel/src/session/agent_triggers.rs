@@ -405,6 +405,36 @@ impl AgentTrigger {
         true
     }
 
+    /// Leaves the key out, for whoever gets the trigger without being its agent's owner: without
+    /// a key there is no address to copy.
+    pub(crate) fn forget_address_key(&mut self) {
+        if let AgentTriggerSource::Http { ingress_id, .. } = &mut self.source {
+            ingress_id.clear();
+        }
+    }
+
+    /// The gateway did not start. That the address is new stays said beside it: the owner may
+    /// not have read it yet.
+    pub(crate) fn mark_gateway_failed(&mut self, now_ms: u64, error: String) {
+        let error = match self.last_error.as_deref() {
+            Some(said) if said.starts_with(ADDRESS_IS_NEW) => format!("{ADDRESS_IS_NEW} {error}"),
+            _ => error,
+        };
+        self.mark_failed(now_ms, error);
+    }
+
+    /// The gateway runs again: of a new address only that it is new stays said. True when
+    /// something changed.
+    pub(crate) fn mark_gateway_started(&mut self) -> bool {
+        let failed = self.last_error.as_deref().is_some_and(|said| {
+            said.len() > ADDRESS_IS_NEW.len() && said.starts_with(ADDRESS_IS_NEW)
+        });
+        if failed {
+            self.last_error = Some(ADDRESS_IS_NEW.into());
+        }
+        failed
+    }
+
     #[cfg(test)]
     pub(crate) fn with_guessable_address(mut self) -> Self {
         if let AgentTriggerSource::Http { ingress_id, .. } = &mut self.source {
@@ -687,7 +717,7 @@ pub(crate) const ADDRESS_IS_NEW: &str =
     "This address is new. Copy it again: programs that still use the old one are refused.";
 
 /// The key in the address of an HTTP trigger: 256 random bits, safe in a URL. Whoever has the
-/// address may use it; the kernel hands it to the Room's owner only.
+/// address may use it; the kernel hands it to the owner of the trigger's agent only.
 fn new_address_key() -> String {
     use base64::Engine as _;
     use rand::RngCore as _;

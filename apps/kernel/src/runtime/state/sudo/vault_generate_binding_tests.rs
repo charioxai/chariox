@@ -312,6 +312,29 @@ async fn row2000_a_triggers_new_address_is_stored_for_one_use_and_not_shown() {
     assert_eq!(again["credential_id"], handle.as_str());
     assert_eq!(address(), second, "a retry leaves the stored address valid");
 
+    // The same request_id for another trigger never answers with the first one's entry.
+    let other = f
+        .state
+        .owned
+        .session_store
+        .write()
+        .create_agent_http_trigger(
+            &turn.session_id,
+            &turn.agent_id,
+            "local",
+            std::num::NonZeroU16::new(32127).unwrap(),
+            crate::session::AgentHttpOptions::from_request(Default::default()).unwrap(),
+            crate::session::AgentTriggerBusyPolicy::Queue,
+            None,
+        )
+        .unwrap();
+    let other = json!({"trigger_id": other.id(), "use_binding": env_binding("HOOK_URL")});
+    let other = generate(&f, "address", other).await.unwrap();
+    let other = other["credential_id"].as_str().unwrap();
+    assert_ne!(other, handle);
+    assert!(stored(&f, other).as_str().contains(":32127/"));
+    assert_eq!(address(), second);
+
     let unknown = json!({"trigger_id": "no-such", "use_binding": env_binding("HOOK_URL")});
     assert!(generate(&f, "unknown", unknown).await.is_err());
     assert_eq!(address(), second);

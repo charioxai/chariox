@@ -55,6 +55,7 @@ pub(super) async fn run_subscription_loop(
         .await;
         return;
     }
+    let for_agent = subscription.connection_class.is_agent();
     let (mut passkey_prompts, mut component_updates) =
         local_owner_feeds(subscription.connection_class, &router);
     let mut previous_catalog_revision = None;
@@ -191,6 +192,7 @@ pub(super) async fn run_subscription_loop(
                     })
                     .unwrap_or_default();
                 for event in projection_events {
+                    let event = if for_agent { event.for_agent() } else { event };
                     if !emit_kernel_event(
                         &runtime,
                         &outgoing_tx,
@@ -927,6 +929,10 @@ fn compact_replay_events(events: Vec<LoggedEvent<KernelEvent>>) -> Vec<LoggedEve
         .collect()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The connection's parts, the attachment and who is connected"
+)]
 pub(super) async fn emit_replay_gap_snapshot(
     router: &Arc<CommandRouter>,
     runtime: &Arc<KernelTransportRuntime>,
@@ -935,6 +941,7 @@ pub(super) async fn emit_replay_gap_snapshot(
     close_requested: &Arc<AtomicBool>,
     session_id: &str,
     attachment_id: &str,
+    connection_class: crate::local::KernelConnectionClass,
 ) {
     let event_stream_id = subscription_event_stream_id(session_id, attachment_id);
     let snapshot = router.session_snapshot_projection_for_attachment(
@@ -944,21 +951,26 @@ pub(super) async fn emit_replay_gap_snapshot(
     );
     match snapshot {
         Ok(projection) => {
+            let event = KernelEvent::SessionSnapshot {
+                room_workflows: projection.room_workflows,
+                session: Box::new(projection.session.without_room_workflow_details()),
+                provider_run: Box::new(
+                    projection
+                        .provider_run
+                        .map(crate::provider::PublicProviderRun::from),
+                ),
+                agent_activity: Box::new(projection.agent_activity),
+                agent_activity_revision: projection.metadata.last_event_id,
+            };
             let _ = emit_kernel_event(
                 runtime,
                 outgoing_tx,
                 close_tx,
                 close_requested,
-                KernelEvent::SessionSnapshot {
-                    room_workflows: projection.room_workflows,
-                    session: Box::new(projection.session.without_room_workflow_details()),
-                    provider_run: Box::new(
-                        projection
-                            .provider_run
-                            .map(crate::provider::PublicProviderRun::from),
-                    ),
-                    agent_activity: Box::new(projection.agent_activity),
-                    agent_activity_revision: projection.metadata.last_event_id,
+                if connection_class.is_agent() {
+                    event.for_agent()
+                } else {
+                    event
                 },
                 Some(&event_stream_id),
                 Some(session_id),

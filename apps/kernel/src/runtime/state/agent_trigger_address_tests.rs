@@ -170,3 +170,68 @@ async fn row2000_the_key_is_masked_in_the_history_until_the_address_has_another(
     runtime.reconcile_agent_trigger_gateways().await;
     assert!(shown(&address(&second)).contains(&second));
 }
+
+/// The gateway cannot start here: there is no `chariox-cli` beside the test program.
+#[tokio::test]
+async fn row2000_a_new_key_is_given_and_said_even_when_the_gateway_does_not_start() {
+    let (_root, runtime, room, agent, _, _, _) = runtime_with_active_prompt().await;
+    let made = create(&runtime, &room, &agent);
+    let stored = || {
+        let session = runtime.owned.session_snapshot(&room).unwrap();
+        session.agent_triggers()[0].clone()
+    };
+    let answer = runtime
+        .update_agent_trigger(update(&room, &made, true), "local")
+        .await
+        .expect("the key is saved: that is the answer");
+    let crate::local::LocalDaemonResponse::AgentTriggerUpdated { trigger, .. } = answer else {
+        panic!("an updated trigger");
+    };
+    assert_ne!(key(&trigger), key(&made));
+    assert_eq!(key(&stored()), key(&trigger));
+
+    let new = crate::session::ADDRESS_IS_NEW;
+    for _ in 0..2 {
+        runtime
+            .owned
+            .session_store
+            .write()
+            .mark_agent_gateway_failed(&room, made.id(), 1, "no gateway".into())
+            .unwrap();
+        assert_eq!(
+            stored().last_error(),
+            Some(format!("{new} no gateway").as_str())
+        );
+    }
+    let started = || {
+        let mut sessions = runtime.owned.session_store.write();
+        sessions
+            .mark_agent_gateway_started(&room, made.id())
+            .unwrap()
+    };
+    assert!(started());
+    assert_eq!(stored().last_error(), Some(new), "still to be read");
+    assert!(!started(), "nothing to write the second time");
+}
+
+#[tokio::test]
+async fn row2000_the_key_in_a_visitors_page_is_for_this_kernels_own_gateway() {
+    let (_root, runtime, room, agent, _, _, _) = runtime_with_active_prompt().await;
+    let made = create(&runtime, &room, &agent);
+    let answer = runtime
+        .read_agent_trigger_transcript(
+            crate::local::ReadAgentTriggerTranscriptRequest {
+                session_id: room.clone(),
+                trigger_id: made.id().into(),
+                visitor: None,
+                before: None,
+            },
+            "local",
+        )
+        .await
+        .unwrap();
+    let crate::local::LocalDaemonResponse::AgentTriggerTranscript { page } = answer else {
+        panic!("a visitor's page");
+    };
+    assert_eq!(page.ingress_id, key(&made));
+}

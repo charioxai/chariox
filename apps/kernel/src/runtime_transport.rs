@@ -2529,6 +2529,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                             close_requested,
                             &session_id,
                             &attachment_id,
+                            connection_class,
                         )
                         .await;
                         Some(gap)

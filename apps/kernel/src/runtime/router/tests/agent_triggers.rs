@@ -1231,3 +1231,95 @@ async fn a_steered_firing_stays_queued_until_the_provider_acknowledges_it() {
         Some(AgentTriggerOutcome::Steered)
     );
 }
+
+/// Row 2000: an agent acts with its owner's authority in every Room of the owner. The key in the
+/// address of an HTTP trigger still does not come back to it, from its own Room or another.
+#[test]
+fn row2000_an_agent_that_asks_about_another_room_gets_no_key_of_an_address() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(address_keys_of_another_room())
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+async fn address_keys_of_another_room() {
+    let home = crate::test_support::TestWorktree::new("agent-address-keys");
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let room = |app: &mut DaemonApp, name: &str| {
+        let folder = home.path().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.to_string_lossy().into_owned();
+        crate::app::KernelSessionService::new(app)
+            .create_session(CreateSessionRequest::new(folder.clone(), folder))
+            .unwrap()
+    };
+    let (own, asks) = room(&mut app, "own");
+    let (other, works) = room(&mut app, "other");
+    let token = launch_test_provider(&mut app, own.id(), asks.id(), "dev-stub", "dev-stub", "m")
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_string();
+    let trigger = app
+        .session_state_store()
+        .write()
+        .create_agent_http_trigger(
+            other.id(),
+            works.id(),
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            std::num::NonZeroU16::new(32128).unwrap(),
+            crate::session::AgentHttpOptions::from_request(Default::default()).unwrap(),
+            crate::session::AgentTriggerBusyPolicy::Queue,
+            None,
+        )
+        .unwrap();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+    let state = serde_json::json!({ "GetSessionState": { "session_id": other.id() } });
+    let renew = serde_json::json!({ "UpdateAgentTrigger": {
+        "session_id": other.id(), "trigger_id": trigger.id(), "new_key": true,
+    } });
+    let page = serde_json::json!({ "ReadAgentTriggerTranscript": {
+        "session_id": other.id(), "trigger_id": trigger.id(),
+    } });
+    let mut answers = Vec::new();
+    for request in [&renew, &state, &page] {
+        let answer = router
+            .dispatch_authenticated_runtime_tool_call(
+                &token,
+                "chariox_kernel_request",
+                serde_json::json!({ "request": request }),
+            )
+            .await
+            .unwrap();
+        assert!(answer.ok, "{}", answer.payload);
+        answers.push(answer.payload.to_string());
+    }
+    assert!(answers[0].contains(trigger.id()), "it may renew the key");
+
+    let request: LocalDaemonRequest = serde_json::from_value(state).unwrap();
+    let mut command = KernelCommand::from_local_request("owner-reads", None, None, &request);
+    command.caller = router
+        .local_terminal_caller(KernelCommandSource::LocalIpc, "owner-reads")
+        .await;
+    let LocalDaemonResponse::SessionState { session, .. } =
+        router.dispatch(command, request).await.unwrap()
+    else {
+        panic!("the other Room")
+    };
+    let key = session.agent_triggers()[0].address_key().unwrap();
+    assert_ne!(Some(key), trigger.address_key(), "the agent renewed it");
+    assert_eq!(key.len(), 43, "the owner's terminal gets the new key");
+    for answer in &answers {
+        assert!(!answer.contains(key), "{answer}");
+        assert!(!answer.contains(trigger.address_key().unwrap()), "{answer}");
+    }
+}

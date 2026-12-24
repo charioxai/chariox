@@ -454,6 +454,13 @@ impl RuntimeSession {
         &mut self.agent_triggers.0
     }
 
+    /// Row 2000: an agent gets no key of any address, whichever Room it asks about.
+    pub(crate) fn forget_address_keys(&mut self) {
+        for trigger in self.agent_triggers_mut() {
+            trigger.forget_address_key();
+        }
+    }
+
     pub(crate) fn add_agent_trigger(&mut self, trigger: AgentTrigger) -> AgentTrigger {
         self.agent_triggers.0.push(trigger.clone());
         trigger

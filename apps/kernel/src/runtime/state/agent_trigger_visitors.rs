@@ -405,7 +405,12 @@ impl KernelRuntimeState {
         };
         Ok(LocalDaemonResponse::AgentTriggerTranscript {
             page: AgentTriggerVisitorPage {
-                ingress_id: ingress_id.clone(),
+                // For the gateway, which this kernel runs as its owner.
+                ingress_id: if self.is_gateway_owner(caller) {
+                    ingress_id.clone()
+                } else {
+                    String::new()
+                },
                 agent_id: trigger.agent_id().into(),
                 agent_alias: agent.alias().unwrap_or(agent.id()).into(),
                 enabled: trigger.enabled(),

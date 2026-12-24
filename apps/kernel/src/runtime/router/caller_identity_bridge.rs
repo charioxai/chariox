@@ -3,7 +3,7 @@ use crate::error::DaemonError;
 use crate::local::LocalDaemonRequest;
 use crate::local::{KernelConnectionClass, LocalDaemonResponse};
 use crate::runtime::command::{KernelCaller, KernelCommandSource};
-use crate::runtime::response_redaction::redact_response_for_user;
+use crate::runtime::response_redaction::redact_response_for_caller;
 
 impl CommandRouter {
     pub(crate) fn active_agent_cli_run(
@@ -52,12 +52,14 @@ impl CommandRouter {
         result: Result<LocalDaemonResponse, DaemonError>,
         caller_user_id: &str,
         authenticated_user_id: &str,
+        for_agent: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         result.and_then(|response| {
-            redact_response_for_user(
+            redact_response_for_caller(
                 response,
                 caller_user_id,
                 authenticated_user_id,
+                for_agent,
                 &self.provider_run_projection,
                 None,
                 Some(self.runtime_state.durable_state_store()),
@@ -70,6 +72,7 @@ impl CommandRouter {
         result: Result<LocalDaemonResponse, DaemonError>,
         caller_user_id: &str,
         authenticated_user_id: &str,
+        for_agent: bool,
         request: &LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let session_id = match request {
@@ -80,10 +83,11 @@ impl CommandRouter {
         let workflow_run_context =
             session_id.and_then(|session_id| self.session_projection.get_shared(session_id));
         result.and_then(|response| {
-            redact_response_for_user(
+            redact_response_for_caller(
                 response,
                 caller_user_id,
                 authenticated_user_id,
+                for_agent,
                 &self.provider_run_projection,
                 workflow_run_context.as_deref(),
                 Some(self.runtime_state.durable_state_store()),

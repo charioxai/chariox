@@ -390,6 +390,39 @@ impl SessionService {
         Ok(Some(trigger.clone()))
     }
 
+    pub(crate) fn mark_agent_gateway_failed(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+        now_ms: u64,
+        error: String,
+    ) -> Result<(), DaemonError> {
+        for trigger in self
+            .agent_trigger_session_mut(session_id)?
+            .agent_triggers_mut()
+        {
+            if trigger.id() == trigger_id {
+                trigger.mark_gateway_failed(now_ms, error);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// True when the trigger said that its gateway had failed.
+    pub(crate) fn mark_agent_gateway_started(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+    ) -> Result<bool, DaemonError> {
+        Ok(self
+            .agent_trigger_session_mut(session_id)?
+            .agent_triggers_mut()
+            .iter_mut()
+            .find(|trigger| trigger.id() == trigger_id)
+            .is_some_and(AgentTrigger::mark_gateway_started))
+    }
+
     /// Releases a claim whose agent could not take the firing; a one-shot
     /// trigger stays pending.
     pub(crate) fn defer_agent_trigger(

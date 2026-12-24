@@ -227,7 +227,7 @@ pub enum LocalDaemonResponse {
         room_workflows: crate::runtime::projection::RoomWorkflowInventory,
         session: RuntimeSession,
         /// Whether the caller this reply is for owns the Room, set for each caller by
-        /// `redact_response_for_user`. Clients offer the owner's views (Browser, Terminal, Files,
+        /// `redact_response_for_caller`. Clients offer the owner's views (Browser, Terminal, Files,
         /// Extensions) by this alone; they never compare user ids themselves.
         #[serde(default)]
         viewer_owns_room: bool,

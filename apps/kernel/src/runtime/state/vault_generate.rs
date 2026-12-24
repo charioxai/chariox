@@ -53,6 +53,15 @@ enum Destination {
 }
 
 impl GenerateArgs {
+    /// What the entry's handle is made from: another trigger's address is another entry, never
+    /// the first trigger's under the same request_id.
+    fn request_name(&self) -> String {
+        self.trigger_id.as_ref().map_or_else(
+            || self.request_id.clone(),
+            |trigger| format!("{}\ntrigger {trigger}", self.request_id.trim()),
+        )
+    }
+
     fn destination(&self) -> Result<Destination, DaemonError> {
         match (&self.origin, &self.use_binding) {
             (Some(origin), None) => Ok(Destination::Site(generation_origin(origin)?)),
@@ -96,7 +105,7 @@ impl GenerateArgs {
 pub(crate) fn vault_generate_spec() -> RuntimeToolSpec {
     RuntimeToolSpec {
         name: VAULT_GENERATE.into(),
-        description: "Generate a random value, stored only in the owner's Vault; returns an opaque credential_id, never the value. Give exactly one of origin (a site password for chariox.kernel_browser_paste_secret) or use_binding (a secret for one command environment variable, stdin or file, used there with chariox.vault.use_env or write_file). The same request_id returns the same credential.".into(),
+        description: "Generate a random value, stored only in the owner's Vault; returns an opaque credential_id, never the value. Give exactly one of origin (a site password for chariox.kernel_browser_paste_secret) or use_binding (a secret for one command environment variable, stdin or file, used there with chariox.vault.use_env or write_file). The same request_id returns the same credential; with another trigger_id, another one.".into(),
         input_schema: serde_json::json!({"type":"object","required":["request_id"],"properties":{
             "request_id":{"type":"string","minLength":1,"maxLength":128},
             "origin":{"type":"string"},
@@ -164,7 +173,7 @@ impl KernelRuntimeState {
             &actor.owner_user_id,
             &actor.session_id,
             &actor.agent_id,
-            &args.request_id,
+            &args.request_name(),
         );
         let registry = crate::credential::CharioxCredentialRegistry::user()?;
         if let Some(existing) = registry.get(&handle)? {

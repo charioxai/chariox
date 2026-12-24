@@ -8,14 +8,30 @@ use crate::session::RuntimeSession;
 /// `caller_user_id` is the identity the room stores for the caller (what the caller may see);
 /// `authenticated_user_id` is who the caller authenticated as. They differ only for the enrolled
 /// owner in a room that predates enrollment, and each owns the resources stored under it.
-pub(crate) fn redact_response_for_user(
+///
+/// `for_agent`: an agent asked. It has its owner's sight, but the key in the address of an HTTP
+/// trigger does not go into a model's context (row 2000); `chariox.vault.generate` stores the
+/// address for it instead.
+pub(crate) fn redact_response_for_caller(
     response: LocalDaemonResponse,
     caller_user_id: &str,
     authenticated_user_id: &str,
+    for_agent: bool,
     provider_run_projection: &ProviderRunProjectionStore,
     workflow_run_context: Option<&RuntimeSession>,
     workflow_history: Option<&crate::durable_state::DurableKernelStateStore>,
 ) -> Result<LocalDaemonResponse, DaemonError> {
+    // The session tells whose agent the trigger prompts; an agent that is gone has no owner here.
+    let redact_trigger = |mut trigger: crate::session::AgentTrigger, session: &RuntimeSession| {
+        if for_agent
+            || !session.agents().iter().any(|agent| {
+                agent.id() == trigger.agent_id() && agent.owner_user_id() == caller_user_id
+            })
+        {
+            trigger.forget_address_key();
+        }
+        trigger
+    };
     let redact_session = |session: RuntimeSession| -> Result<RuntimeSession, DaemonError> {
         let mut session = match workflow_history {
             Some(history) => {
@@ -33,26 +49,33 @@ pub(crate) fn redact_response_for_user(
         }) {
             session.set_active_provider_run(None);
         }
+        if for_agent {
+            session.forget_address_keys();
+        }
         Ok(session)
     };
     Ok(match response {
         LocalDaemonResponse::AgentTriggerCreated { trigger, session } => {
             LocalDaemonResponse::AgentTriggerCreated {
-                trigger,
+                trigger: redact_trigger(trigger, &session),
                 session: redact_session(session)?,
             }
         }
         LocalDaemonResponse::AgentTriggerUpdated { trigger, session } => {
             LocalDaemonResponse::AgentTriggerUpdated {
-                trigger,
+                trigger: redact_trigger(trigger, &session),
                 session: redact_session(session)?,
             }
         }
         LocalDaemonResponse::AgentTriggerDeleted { trigger, session } => {
             LocalDaemonResponse::AgentTriggerDeleted {
-                trigger,
+                trigger: redact_trigger(trigger, &session),
                 session: redact_session(session)?,
             }
+        }
+        LocalDaemonResponse::AgentTriggerTranscript { mut page } if for_agent => {
+            page.ingress_id.clear();
+            LocalDaemonResponse::AgentTriggerTranscript { page }
         }
         LocalDaemonResponse::TriggerDeliveryResent { session } => {
             LocalDaemonResponse::TriggerDeliveryResent {
@@ -645,6 +668,26 @@ pub(crate) fn redact_response_for_user(
 }
 
 #[cfg(test)]
+fn redact_response_for_user(
+    response: LocalDaemonResponse,
+    caller_user_id: &str,
+    authenticated_user_id: &str,
+    provider_run_projection: &ProviderRunProjectionStore,
+    workflow_run_context: Option<&RuntimeSession>,
+    workflow_history: Option<&crate::durable_state::DurableKernelStateStore>,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    redact_response_for_caller(
+        response,
+        caller_user_id,
+        authenticated_user_id,
+        false,
+        provider_run_projection,
+        workflow_run_context,
+        workflow_history,
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::{
@@ -996,6 +1039,72 @@ mod tests {
                 panic!("unexpected response")
             };
             assert_no_private_trigger_state(&session);
+        }
+    }
+
+    fn http_trigger(id: &str) -> crate::session::AgentTrigger {
+        crate::session::AgentTrigger::http(
+            id.into(),
+            "agent",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            std::num::NonZeroU16::new(32125).unwrap(),
+            crate::session::AgentHttpOptions::from_request(Default::default()).unwrap(),
+            crate::session::AgentTriggerBusyPolicy::Queue,
+            "prompt".into(),
+            1,
+        )
+    }
+
+    /// Row 2000: whoever has the address may prompt the agent through it.
+    #[test]
+    fn row2000_only_the_agents_owner_gets_the_key_of_an_address_and_no_agent_does() {
+        use crate::session::CollaborationLevel::{Full, Transparent};
+        let mut session = session_with_a_private_trigger_firing();
+        session.add_member("watches", None, Transparent);
+        session.add_member("works", None, Full);
+        let trigger = http_trigger("hook");
+        let key = trigger.address_key().unwrap().to_owned();
+        assert!(!key.is_empty());
+        session.add_agent_trigger(trigger.clone());
+        let answers = [
+            LocalDaemonResponse::AgentTriggerCreated {
+                trigger: trigger.clone(),
+                session: session.clone(),
+            },
+            LocalDaemonResponse::AgentTriggerUpdated {
+                trigger: trigger.clone(),
+                session: session.clone(),
+            },
+            LocalDaemonResponse::AgentTriggerDeleted {
+                trigger,
+                session: session.clone(),
+            },
+            LocalDaemonResponse::TriggerDeliveryResent {
+                session: session.clone(),
+            },
+        ];
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+        for (user, for_agent, gets_it) in [
+            (owner, false, true),
+            (owner, true, false),
+            ("watches", false, false),
+            ("works", false, false),
+        ] {
+            for answer in answers.clone() {
+                let seen = redact_response_for_caller(
+                    answer,
+                    user,
+                    user,
+                    for_agent,
+                    &ProviderRunProjectionStore::default(),
+                    None,
+                    None,
+                )
+                .expect("the answer should redact");
+                let seen = serde_json::to_string(&seen).unwrap();
+                assert!(seen.contains("\"hook\""), "{user} sees the trigger");
+                assert_eq!(seen.contains(&key), gets_it, "{user}, agent {for_agent}");
+            }
         }
     }
 
