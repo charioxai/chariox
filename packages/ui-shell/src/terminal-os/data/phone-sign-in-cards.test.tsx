@@ -60,3 +60,36 @@ test("Sign out is sent to every machine that shows the card, and the card stays 
   assert.deepEqual(cards(), [0, 0])
   await act(async () => { root.unmount() })
 })
+
+async function signOutWith(answers: Readonly<Record<string, "signed out" | "off">>) {
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  const machines = Object.keys(answers) as readonly string[] as readonly KernelId[]
+  for (const id of machines) store.put(personInboxResource, id, undefined, inbox(cardId))
+  const navigator = {
+    requestKernel: async (id: string) => {
+      if (answers[id] === "off") throw new Error(`${id} cannot be reached.`)
+      return { PersonInbox: { cards: [], mutes: [] } }
+    },
+  } as unknown as Navigator
+  const told: string[] = []
+  let change!: ReturnType<typeof useInboxCardState>["change"]
+  const Holder = () => { change = useInboxCardState(navigator, message => { told.push(message) }).change; return null }
+  const root = createRoot(document.createElement("div"))
+  await act(async () => { root.render(<DataProvider store={store}><Holder /></DataProvider>) })
+  const [entry] = inboxEntries(machines.map(id => kernel(id)), on(...machines), 5_000)
+  let signedOut = false
+  await act(async () => { signedOut = await change.run([entry!], { signOut: true }) })
+  await act(async () => { root.unmount() })
+  return { signedOut, told }
+}
+
+test("Sign out has worked when one machine confirms it, even if another cannot be reached", async () => {
+  assert.deepEqual(await signOutWith({ laptop: "off", server: "signed out" }), { signedOut: true, told: [] })
+})
+
+test("Sign out that no machine could do is told once, with the reason", async () => {
+  const { signedOut, told } = await signOutWith({ laptop: "off", server: "off" })
+  assert.equal(signedOut, false)
+  assert.equal(told.length, 1)
+  assert.match(told[0]!, /Couldn’t sign the device out.*cannot be reached/)
+})

@@ -20,7 +20,7 @@ export interface PhoneSignInsState {
 export interface PhoneSignIns {
   status(): Promise<PhoneSignInsState>
   showCode(code: string): Promise<WaitingDevice>
-  /** Answers the device that is signed in now. */
+  /** Answers the device that may collect its sign-in now. */
   approve(code: string, pin: string): Promise<string>
   refuse(code: string): Promise<void>
   allow(pin: string): Promise<void>
@@ -51,8 +51,11 @@ export function startPhoneSignIns(send: (request: Record<string, unknown>) => Pr
   }
 }
 
-/** Why a request did not work. `unsure`: it was sent and no answer came, so it may have worked. */
-export function phoneSignInsRefusal(error: unknown): { readonly unsure: boolean; readonly text: string } {
+/**
+ * Why a request did not work. `unsure`: it was sent and no answer came, so it may have worked.
+ * `noAnswer`: nobody said yes or no, so asking again can help.
+ */
+export function phoneSignInsRefusal(error: unknown): { readonly unsure: boolean; readonly noAnswer: boolean; readonly text: string } {
   const { code, text } = deviceRefusal(error, "This phone did not answer. Nothing was approved.")
-  return { unsure: code === "sign_ins_unsure", text }
+  return { unsure: code === "sign_ins_unsure", noAnswer: code === null || ["sign_ins_unsure", "sign_ins_offline", "sign_ins_server_down"].includes(code), text }
 }

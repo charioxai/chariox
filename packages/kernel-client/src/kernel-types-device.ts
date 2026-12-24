@@ -308,6 +308,8 @@ export interface WaitingDevice {
   readonly requested_at: string
   readonly expires_at: string
   readonly signed_in_for_days: number
+  /** This phone approved it already; the device collects the sign-in by itself. */
+  readonly approved: boolean
 }
 
 export type SignInsResult =

@@ -17,6 +17,7 @@ import { SettingsRow } from "./settings-row.js"
 
 const phoneSignInsStyles = `
 .terminal-os .phone-sign-ins { display: grid; gap: var(--density-gap); }
+.terminal-os .phone-sign-ins .kernel-choice-name > :is(span, small) { white-space: normal; overflow-wrap: anywhere; }
 .terminal-os .phone-sign-ins-sheet { display: grid; gap: calc(var(--density-gap) * 1.5); }
 .terminal-os .phone-sign-ins-sheet :is(p, h3, ol, dl, dd) { margin: 0; overflow-wrap: anywhere; }
 .terminal-os .phone-sign-ins-sheet ol { display: grid; gap: var(--density-gap); padding-left: calc(var(--px) * 20); }
@@ -32,7 +33,7 @@ const phoneSignInsStyles = `
 `
 warmHeadStyle("phone-sign-ins", phoneSignInsStyles)
 
-/** How often the open page looks whether the person turned the permission on, or whether an unanswered approval worked. */
+/** How often the page looks while something is on its way: the permission, an unanswered approval, the approved device. */
 const LOOK_AGAIN_MS = 2_000
 const PIN_LENGTHS = { min: 4, max: 12 } as const
 
@@ -40,8 +41,13 @@ type Step =
   | { readonly at: "code" }
   | { readonly at: "compare"; readonly waiting: WaitingDevice }
   | { readonly at: "pin"; readonly waiting: WaitingDevice | null }
-  | { readonly at: "unsure"; readonly before: readonly string[] | null }
+  | { readonly at: "unsure"; readonly waiting: WaitingDevice }
+  | { readonly at: "approved"; readonly waiting: WaitingDevice }
   | { readonly at: "said"; readonly text: string }
+
+/** A sign-in under the device's name since it asked for the code. */
+const isIn = (state: PhoneSignInsState, waiting: WaitingDevice): boolean =>
+  state.devices.some(device => device.device === waiting.device && Date.parse(device.signed_in_at) >= Date.parse(waiting.requested_at))
 
 export const PhoneSignIns = memo(function PhoneSignIns({ navigator, kernels, onOpenLock }: {
   readonly navigator: Navigator
@@ -63,6 +69,7 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
   const phone = useMemo(() => startPhoneSignIns(request => navigator.requestKernel(kernelId, request)), [navigator, kernelId])
   const [state, setState] = useState<PhoneSignInsState | null>(null)
   const [step, setStep] = useState<Step | null>(null)
+  const [unread, setUnread] = useState<string | null>(null)
   const [problem, setProblem] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const shown = useRef(true)
@@ -71,32 +78,58 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
   const look = useCallback(async (): Promise<PhoneSignInsState | null> => {
     try {
       const next = await phone.status()
-      if (shown.current) setState(next)
+      if (shown.current) { setState(next); setUnread(null) }
       return next
-    } catch { return null }
+    } catch (error) {
+      if (shown.current) setUnread(phoneSignInsRefusal(error).text)
+      return null
+    }
   }, [phone])
   useEffect(() => { void look() }, [look])
 
+  /** Asks for the code itself: the list has the device only once it fetched its sign-in. */
+  const settle = useCallback(async (waiting: WaitingDevice): Promise<Step | null> => {
+    try {
+      const now = await phone.showCode(waiting.code)
+      return now.approved ? { at: "approved", waiting } : { at: "said", text: "It did not work. Nothing was approved. You can type the same code again." }
+    } catch (error) {
+      const refusal = phoneSignInsRefusal(error)
+      return refusal.noAnswer ? null : { at: "said", text: refusal.text }
+    }
+  }, [phone])
+
+  // An approved device is on its way, also when the person has closed the sheet.
+  const [expected, setExpected] = useState<WaitingDevice | null>(null)
+  useEffect(() => { if (step?.at === "approved") setExpected(step.waiting) }, [step])
+  const unsure = step?.at === "unsure" ? step.waiting : null
   const screenBlanked = useScreenBlanked()
-  const waits = !screenBlanked && (step?.at === "unsure" || (step?.at === "code" && state?.permission !== "on"))
+  const waits = !screenBlanked && (unsure !== null || expected !== null || (step?.at === "code" && state?.permission !== "on"))
   useEffect(() => {
     if (!waits) return
     let timer: number | undefined, ended = false
     const again = () => {
       timer = window.setTimeout(async () => {
-        const next = await look()
-        if (ended) return
-        if (next && step?.at === "unsure") {
-          const added = step.before && next.devices.find(device => !step.before!.includes(device.id))
-          setStep({ at: "said", text: added ? `${added.device} is signed in.` : "It did not work. Nothing was approved. Get a new code on the new device." })
-          return
+        if (unsure) {
+          const next = await settle(unsure)
+          if (!ended && next) return setStep(next)
+        } else {
+          const next = await look()
+          if (ended) return
+          const said = !expected ? null
+            : next && isIn(next, expected) ? `${expected.device} is signed in.`
+              : Date.now() > Date.parse(expected.expires_at) ? `${expected.device} did not answer in time. It was not signed in. Get a new code there.` : null
+          if (said) {
+            setExpected(null)
+            setStep(current => current?.at === "approved" ? { at: "said", text: said } : current)
+            return
+          }
         }
-        again()
+        if (!ended) again()
       }, LOOK_AGAIN_MS)
     }
     again()
     return () => { ended = true; window.clearTimeout(timer) }
-  }, [waits, step, look])
+  }, [waits, unsure, expected, look, settle])
 
   /** One request at a time. What it could not do is said where the person is. */
   const ask = async (request: () => Promise<Step | null>, unsure?: () => Step) => {
@@ -118,8 +151,8 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
   const go = (next: Step | null) => { setProblem(null); setStep(next) }
 
   const approve = (waiting: WaitingDevice, pin: string) => ask(
-    async () => ({ at: "said", text: `${await phone.approve(waiting.code, pin)} is signed in.` }),
-    () => ({ at: "unsure", before: state?.devices.map(device => device.id) ?? null }),
+    async () => { await phone.approve(waiting.code, pin); return { at: "approved", waiting } },
+    () => ({ at: "unsure", waiting }),
   )
   const allow = (pin: string) => ask(async () => {
     await phone.allow(pin)
@@ -156,12 +189,14 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
                 onApprove={() => go({ at: "pin", waiting: step.waiting })}
                 onRefuse={() => void ask(async () => { await phone.refuse(step.waiting.code); return { at: "said", text: "Refused. The device was not signed in." } })} />
             ) : step.at === "code" ? (
-              <CodeStep state={state} phoneName={phoneName} busy={busy} problem={problem} onOpenLock={onOpenLock}
+              <CodeStep state={state} unread={unread} phoneName={phoneName} busy={busy} problem={problem} onOpenLock={onOpenLock}
                 onAllow={() => go({ at: "pin", waiting: null })}
                 onCode={code => void ask(async () => ({ at: "compare", waiting: await phone.showCode(code) }))} />
             ) : <>
               <h3>{stepTitle(step)}</h3>
-              <p role="status">{step.at === "said" ? step.text : "We don’t know yet if it worked. This page checks again when you are back online."}</p>
+              <p role="status">{step.at === "said" ? step.text
+                : step.at === "approved" ? `Approved. ${step.waiting.device} signs in now.`
+                  : "We don’t know yet if it worked. This page checks again by itself."}</p>
               <div className="dialog-actions"><button type="button" className="button-inverted" onClick={() => go(null)}>Close</button></div>
             </>}
           </div>
@@ -187,8 +222,10 @@ function deviceFacts(device: SignedInDevice): string {
 
 const Problem = ({ text }: { readonly text: string | null }) => text ? <p className="phone-sign-ins-problem" role="alert">{text}</p> : null
 
-const CodeStep = memo(function CodeStep({ state, phoneName, busy, problem, onOpenLock, onAllow, onCode }: {
+const CodeStep = memo(function CodeStep({ state, unread, phoneName, busy, problem, onOpenLock, onAllow, onCode }: {
   readonly state: PhoneSignInsState | null
+  /** Why the state could not be read. */
+  readonly unread: string | null
   readonly phoneName: string
   readonly busy: boolean
   readonly problem: string | null
@@ -198,7 +235,7 @@ const CodeStep = memo(function CodeStep({ state, phoneName, busy, problem, onOpe
 }) {
   const [code, setCode] = useState("")
   const title = <h3>Sign in another device</h3>
-  if (!state) return <>{title}<p role="status">No answer from our server yet. This page looks again by itself.</p></>
+  if (!state) return <>{title}<p role="status">{unread ?? "No answer from our server yet."} This page looks again by itself.</p></>
   if (!state.pinConfigured) return <>
     {title}
     <p>Set a PIN for the lock screen first.</p>
@@ -215,8 +252,8 @@ const CodeStep = memo(function CodeStep({ state, phoneName, busy, problem, onOpe
     <p>This phone may not sign in other devices yet.</p>
     <ol>
       <li>Open Chariox in a browser where you signed in the normal way.</li>
-      <li>Go to Settings, Machines, {phoneName}.</li>
-      <li>Turn on “This phone may sign in other devices”.</li>
+      <li>Go to Settings, Machines, Signed in with your phone.</li>
+      <li>Next to “{phoneName} may not sign in other devices”, press Allow.</li>
     </ol>
   </>
   const submit = (event: FormEvent) => { event.preventDefault(); if (code.trim()) onCode(code.trim()) }

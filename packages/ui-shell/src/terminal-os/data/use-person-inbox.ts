@@ -18,7 +18,7 @@ import {
   type PersonInboxCard,
 } from "@chariox/terminal-domain"
 
-import type { ActionFailureNotifier } from "./data-context.js"
+import { useActionFailureNotice, type ActionFailureNotifier } from "./data-context.js"
 import { useOptimisticMultiResourceAction } from "./use-action.js"
 import { useOptionalHolders } from "./use-resource.js"
 import { useMinuteNow } from "../minute-tick.js"
@@ -332,9 +332,9 @@ const inboxChangeFailure = (update: InboxCardChange): string =>
       : "snoozeUntilMs" in update ? "Couldn’t snooze notification"
         : update.read ? "Couldn’t mark notification read" : "Couldn’t mark notification unread"
 
-/** Read, seen, snooze and dismiss apply optimistically on each card's machine and roll back visibly on refusal. */
-export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNotifier) {
-  const changeKernel = useOptimisticMultiResourceAction<PersonInbox, undefined, [KernelId, readonly string[], InboxCardChange]>("inbox.change", {
+/** One change on one machine's cards: applied optimistically, rolled back visibly on refusal. */
+function useInboxChange(navigator: Navigator, notify?: ActionFailureNotifier) {
+  return useOptimisticMultiResourceAction<PersonInbox, undefined, [KernelId, readonly string[], InboxCardChange]>("inbox.change", {
     resource: personInboxResource,
     target: kernelId => ({ kernel: kernelId, params: undefined }),
     itemKey: (_kernelId, cardIds) => `cards:${[...cardIds].sort().join(",")}`,
@@ -369,8 +369,18 @@ export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNo
     failureDetails: (_previous, kernelId) => ({ machineName: navigator.kernels?.get().byId[kernelId]?.name }),
     ...(notify ? { notify } : {}),
   })
-  const runKernelRef = useRef(changeKernel.run)
-  runKernelRef.current = changeKernel.run
+}
+
+/** Read, seen, snooze, dismiss and sign out, on every machine that shows the card. */
+export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNotifier) {
+  const changeOn = useInboxChange(navigator, notify)
+  // Any one machine signs a device out for all of them, so a machine that cannot is told only when none could.
+  const notSignedOut = useRef<string[]>([])
+  const signOutOn = useInboxChange(navigator, message => { notSignedOut.current.push(message) })
+  const shellNotify = useActionFailureNotice()
+  const actions = { changeOn: changeOn.run, signOutOn: signOutOn.run, notify: notify ?? shellNotify }
+  const actionsRef = useRef(actions)
+  actionsRef.current = actions
   const change = useMemo(() => ({
     run: async (entries: readonly InboxEntry[], update: InboxCardChange): Promise<boolean> => {
       const byKernel = new Map<KernelId, string[]>()
@@ -378,8 +388,14 @@ export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNo
         const ids = [entry.card.cardId, ...(entry.duplicateCardIds ?? [])]
         for (const kernelId of [entry.kernel.id, ...(entry.alsoOn ?? [])]) byKernel.set(kernelId, [...(byKernel.get(kernelId) ?? []), ...ids])
       }
-      const results = await Promise.all([...byKernel].map(([kernelId, cardIds]) => runKernelRef.current(kernelId, cardIds, update)))
-      return results.every(Boolean)
+      const signOut = "signOut" in update
+      const results = await Promise.all([...byKernel].map(([kernelId, cardIds]) =>
+        actionsRef.current[signOut ? "signOutOn" : "changeOn"](kernelId, cardIds, update)))
+      if (!signOut) return results.every(Boolean)
+      const [reason] = notSignedOut.current.splice(0)
+      if (results.some(Boolean)) return true
+      if (reason) actionsRef.current.notify?.(reason)
+      return false
     },
   }), [])
   return { change }

@@ -14,25 +14,27 @@ import { PhoneSignIns } from "./phone-sign-ins.js"
 
 const kernelId = "phone-1" as KernelId
 const code = "KTRW-4H7M"
+const minutes = (from: number) => new Date(Date.now() + from * 60_000).toISOString()
 const firefox: SignedInDevice = {
   id: "s1", device: "Firefox on Windows", place: "Ghent, Belgium", phone_name: "Sam's phone",
-  signed_in_at: "2026-12-23T19:21:00.000Z", expires_at: "2027-01-22T19:21:00.000Z",
+  signed_in_at: minutes(0), expires_at: minutes(30 * 24 * 60),
 }
+const earlier: SignedInDevice = { ...firefox, id: "s0", signed_in_at: minutes(-60) }
 const refused = (reason: string, message: string) => Object.assign(new Error(message), { code: reason })
 const settle = (ms = 0) => act(async () => { await new Promise(done => setTimeout(done, ms)) })
 
 /** The page on a phone whose machine answers as `phone` says; `asked` keeps every request but the regular look. */
-async function open(t: TestContext, options: { readonly ownScreen?: boolean; readonly permission?: SignInsPermission; readonly pin?: boolean; readonly devices?: SignedInDevice[] } = {}) {
-  const phone = { permission: options.permission ?? "on", pin: options.pin ?? true, devices: options.devices ?? [], fails: null as Error | null }
+async function open(t: TestContext, options: { readonly ownScreen?: boolean; readonly permission?: SignInsPermission; readonly pin?: boolean; readonly devices?: SignedInDevice[]; readonly unread?: Error } = {}) {
+  const phone = { permission: options.permission ?? "on", pin: options.pin ?? true, devices: options.devices ?? [], approved: false, codeEnds: 9, fails: null as Error | null, unread: options.unread ?? null }
   const asked: Record<string, unknown>[] = []
   let looks = 0, lockOpened = 0
   const answer = (command: Record<string, unknown>) => {
-    if (command.action === "status") { looks++; return { kind: "state", permission: phone.permission, pin_configured: phone.pin, devices: phone.devices } }
+    if (command.action === "status") { looks++; if (phone.unread) throw phone.unread; return { kind: "state", permission: phone.permission, pin_configured: phone.pin, devices: phone.devices } }
     asked.push(command)
     if (phone.fails) throw phone.fails
     switch (command.action) {
-      case "show_code": return { kind: "waiting", waiting: { code, device: firefox.device, requested_at: "2026-12-23T19:20:00.000Z", expires_at: "2026-12-23T19:30:00.000Z", signed_in_for_days: 30 } }
-      case "approve": phone.devices = [firefox]; return { kind: "approved", device: firefox.device }
+      case "show_code": return { kind: "waiting", waiting: { code, device: firefox.device, requested_at: minutes(-1), expires_at: minutes(phone.codeEnds), signed_in_for_days: 30, approved: phone.approved } }
+      case "approve": phone.approved = true; return { kind: "approved", device: firefox.device }
       case "refuse": return { kind: "refused", device: firefox.device }
       case "allow": phone.permission = "on"; return { kind: "done" }
       case "disallow": phone.permission = "off"; return { kind: "done" }
@@ -89,8 +91,16 @@ test("the person compares the device, approves it with the PIN, and can sign it 
   assert.deepEqual(page.asked.map(command => command.action), ["show_code"], "nothing is approved before the PIN")
   await page.pin("2580")
   assert.deepEqual(page.asked.at(-1), { action: "approve", code, pin: "2580" })
+  assert.match(page.text(), /Approved\. Firefox on Windows signs in now\./, "the device has not fetched it yet")
+  await settle(2_200)
+  assert.doesNotMatch(page.text(), /is signed in\./)
+  page.phone.devices = [firefox]
+  await settle(2_200)
   assert.match(page.text(), /Firefox on Windows is signed in\./)
+  const looks = page.looks()
   await page.press("Close")
+  await settle(2_200)
+  assert.equal(page.looks(), looks, "it stops looking")
   assert.match(page.text(), /Signed in with your phone.*Firefox on Windows.*Near Ghent, Belgium/)
   await page.press("Sign out Firefox on Windows")
   assert.deepEqual(page.asked.at(-1), { action: "sign_out", id: "s1" })
@@ -127,7 +137,7 @@ test("a wrong code and a wrong PIN are said where they were typed", async t => {
 test("without the permission the page says what to do, and goes on by itself when it was given", async t => {
   const page = await open(t, { permission: "off" })
   await page.press("Sign in another device")
-  assert.match(page.text(), /This phone may not sign in other devices yet\..*Go to Settings, Machines, Sam's phone\./)
+  assert.match(page.text(), /This phone may not sign in other devices yet\..*Next to “Sam's phone may not sign in other devices”, press Allow\./)
   assert.ok(!document.querySelector("input"), "there is no field for a code")
   assert.doesNotMatch(page.text(), /PIN/)
   page.phone.permission = "waiting"
@@ -150,8 +160,9 @@ test("without a PIN the page leads to the lock screen's settings", async t => {
   assert.equal(page.lockOpened(), 1)
 })
 
-test("an approval without an answer is not called done or failed before the phone knows", async t => {
-  const page = await open(t)
+/** Up to the approval whose answer is lost. */
+async function unanswered(t: TestContext, devices: SignedInDevice[] = []) {
+  const page = await open(t, { devices })
   await page.press("Sign in another device")
   await page.type(code)
   await page.press("Continue")
@@ -159,9 +170,58 @@ test("an approval without an answer is not called done or failed before the phon
   page.phone.fails = refused("sign_ins_unsure", "We don't know yet if it worked.")
   await page.pin("2580")
   assert.match(page.text(), /We don’t know yet if it worked\./)
-  page.phone.devices = [firefox]
+  return page
+}
+
+test("an approval without an answer is not called done or failed before the phone knows", async t => {
+  const page = await unanswered(t, [earlier])
+  await settle(2_200)
+  assert.match(page.text(), /We don’t know yet if it worked\./, "still no answer")
+  page.phone.fails = null
+  page.phone.approved = true
+  await settle(2_200)
+  assert.match(page.text(), /Approved\. Firefox on Windows signs in now\./, "a slow browser is not a failure")
+  page.phone.devices = [earlier, firefox]
   await settle(2_200)
   assert.match(page.text(), /Firefox on Windows is signed in\./)
+})
+
+test("an approval that never arrived is said to have failed", async t => {
+  const page = await unanswered(t)
+  page.phone.fails = null
+  await settle(2_200)
+  assert.match(page.text(), /It did not work\. Nothing was approved\./)
+})
+
+test("a device that never fetches its sign-in is not called signed in, and one that is late appears after Close", async t => {
+  const page = await open(t)
+  const approve = async () => {
+    await page.press("Sign in another device")
+    await page.type(code)
+    await page.press("Continue")
+    await page.press("Approve")
+    await page.pin("2580")
+  }
+  page.phone.codeEnds = 0
+  await approve()
+  await settle(2_200)
+  assert.match(page.text(), /Firefox on Windows did not answer in time\. It was not signed in\./)
+  await page.press("Close")
+  page.phone.codeEnds = 9
+  await approve()
+  await page.press("Close")
+  page.phone.devices = [firefox]
+  await settle(2_200)
+  assert.ok(page.button("Sign out Firefox on Windows"))
+})
+
+test("a phone that cannot read its state says why, and goes on when it can", async t => {
+  const page = await open(t, { unread: refused("sign_ins_not_linked", "This phone is not linked to your account. Link it in Settings, Machines.") })
+  await page.press("Sign in another device")
+  assert.match(page.text(), /This phone is not linked to your account\. Link it in Settings, Machines\./)
+  page.phone.unread = null
+  await settle(2_200)
+  assert.ok(document.querySelector('[aria-label="Code on the new device"]'))
 })
 
 test("a browser elsewhere never shows it and asks nothing", async t => {
