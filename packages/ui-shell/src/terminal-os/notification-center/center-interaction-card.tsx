@@ -11,6 +11,8 @@ import { cardText, ChooseFilesButton, InlineReply, replyWord, type InteractionCa
 import { formatLocaleDateTime } from "../locale-format.js"
 import { formatRecentTimestamp } from "../recent-timestamp.js"
 import { compactCardActionLabel, splitCardActions, type CardActionItem } from "./card-actions.js"
+import { asksForCommand, parseCommandApproval } from "./command-approval.js"
+import { PaneCode } from "../pane-content.js"
 import { ScrollableMessage } from "./scrollable-message.js"
 
 interface CenterCardButton extends CardActionItem {
@@ -45,7 +47,7 @@ const kindHeading = (interaction: RoomInteraction) =>
           : "Question"
 
 const joined = (title: string, message: string) => `${title}${/[?.!]$/.test(title) ? " " : ": "}${message}`
-const requestedCommand = (message: string) => /(?:^|\n)Command:\s*\n+([^\n]+)/.exec(message)?.[1]?.trim()
+
 const leadingChoice = (interaction: RoomInteraction) =>
   (interaction.choices.find(choice => choice.style === "primary")
     ?? (interaction.kind === "permission" || interaction.payment ? interaction.choices.find(choice => choice.style !== "danger") : undefined))?.id
@@ -66,7 +68,8 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
   const trimmedTitle = (interaction.title ?? "").trim()
   const trimmedMessage = (interaction.message ?? "").trim()
   const label = confirming ? confirmTitle : appInstallNotice ? appInstallNotice.heading : interaction.payment ? `${asker} wants to pay` : sudo ? sudo.title : (trimmedTitle || kindHeading(interaction))
-  const command = !confirming && !appInstallNotice && !interaction.payment && trimmedTitle ? requestedCommand(trimmedMessage) : undefined
+  const forCommand = interaction.kind === "permission" && !confirming && !appInstallNotice && !interaction.payment && !sudo && asksForCommand(trimmedMessage)
+  const commandApproval = forCommand ? parseCommandApproval(trimmedMessage) : null
   const cardHeading = confirming
     ? confirmTitle
     : appInstallNotice
@@ -80,7 +83,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       ? (appInstallNotice.summary && appInstallNotice.summary !== appInstallNotice.heading ? appInstallNotice.summary : null)
       : interaction.payment
         ? `At ${interaction.payment.origin.replace(/^https:\/\//, "")}`
-        : command
+        : commandApproval
           ? null
           : trimmedTitle
             ? (trimmedMessage && trimmedMessage !== trimmedTitle ? trimmedMessage : null)
@@ -162,7 +165,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
   const hasChooseFiles = Boolean(interaction.filePick && actions.grantFiles)
   const hasFooter = hasInlineReply || hasChooseFiles || row.length > 0 || Boolean(footer)
   return (
-    <article key={interaction.id} className="center-card" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending}>
+    <article key={interaction.id} className="center-card" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} data-command-approval-card={forCommand ? true : undefined} data-has-inline-reply={hasInlineReply ? true : undefined} aria-label={label} aria-busy={pending}>
       {summary ?? <>
         <div className="center-card-head">
           <div className="center-card-top" data-has-origin-badge={origin ? "true" : undefined}>
@@ -192,13 +195,22 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
             ) : null}
           </ScrollableMessage>
         </> : <>
-          <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${cardMessage ? joined(cardHeading, cardMessage) : command ? joined(cardHeading, command) : cardHeading}. Read it`} onClick={ctx.onRead}>
+          <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${cardMessage ? joined(cardHeading, cardMessage) : commandApproval ? joined(cardHeading, commandApproval.command) : cardHeading}. Read it`} onClick={ctx.onRead}>
             <span>{cardHeading}</span>
           </button></ActionControl>
-          <ScrollableMessage contentKey={failed ?? (confirming ? interaction.id : (command ?? cardMessage))}>
+          <ScrollableMessage contentKey={failed ?? (confirming ? interaction.id : commandApproval ? `${commandApproval.command}|${commandApproval.folder ?? ""}|${commandApproval.reason ?? ""}|${commandApproval.extra ?? ""}` : cardMessage)}>
             {failed ? <span role="alert" className="center-card-note">{failed}</span>
               : confirming ? <AppConfirmationSummary confirmation={confirming} className="center-card-preview" />
-                : command ? <span className="center-card-note has-inline-code"><code className="inline">{command}</code></span>
+                : commandApproval ? (
+                  <div className="center-card-command-approval" data-command-approval="true">
+                    <div className="center-card-command" data-approval-command>
+                      <PaneCode text={commandApproval.command} language="sh" limit={Number.POSITIVE_INFINITY} bare />
+                    </div>
+                    {commandApproval.folder ? <div className="center-card-approval-meta" data-approval-folder><span className="center-card-approval-label">Folder</span><span className="center-card-approval-value">{commandApproval.folder}</span></div> : null}
+                    {commandApproval.reason ? <div className="center-card-approval-meta" data-approval-reason><span className="center-card-approval-label">Reason</span><span className="center-card-approval-value">{commandApproval.reason}</span></div> : null}
+                    {commandApproval.extra ? <span className="center-card-note">{commandApproval.extra}</span> : null}
+                  </div>
+                )
                   : cardMessage ? <span className="center-card-note">{cardMessage}</span>
                     : null}
           </ScrollableMessage>
