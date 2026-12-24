@@ -358,8 +358,10 @@ export class BrowserMirror2Renderer {
   private pointerDown = false // a held viewer gesture owns its range, even between input receipts
   /** Where a primary press that is still down began in this page, for the view that replaces it before the button comes up. */
   pressedAt: { x: number; y: number; screenX: number; screenY: number; view: Window | null } | undefined
-  private releasePointer = (): void => {
-    this.pointerDown = false; this.pressedAt = undefined
+  private releasePointer = (event?: Event): void => {
+    this.pointerDown = false
+    // The press itself takes the focus from the viewer's window into the copy: that blur does not end it.
+    if (event?.type !== 'blur') this.pressedAt = undefined
     for (const [id, hold] of [...this.pickedHold]) if (hold.pending === 0) this.schedulePickedHoldReconcile(id)
     this.settleFocus()
   }

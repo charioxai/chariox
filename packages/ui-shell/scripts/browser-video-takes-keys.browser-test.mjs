@@ -9,7 +9,7 @@ const { build } = await import(process.env.ESBUILD_MODULE ?? 'esbuild')
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? 'playwright-core')
 const src = relative => fileURLToPath(new URL(relative, import.meta.url))
 const bundle = await build({
-  stdin: { contents: `export {startBrowserPage} from './kernel-browser/page-runtime.ts';export {bindBrowserCanvasInput} from './kernel-browser/canvas-text-input.ts';export {bindPageGestures} from './kernel-browser/page-gestures.ts';export {pageDragPoint} from './kernel/browser-mirror2-drag.ts';export {BrowserNavigationTransition} from './kernel-browser/page-navigation.ts'`, resolveDir: src('../src'), loader: 'ts' },
+  stdin: { contents: `export {startBrowserPage} from './kernel-browser/page-runtime.ts';export {bindBrowserCanvasInput} from './kernel-browser/canvas-text-input.ts';export {bindPageGestures} from './kernel-browser/page-gestures.ts';export {pageDragPoint} from './kernel/browser-mirror2-drag.ts';export {BrowserMirror2Renderer} from './kernel/browser-mirror2.ts';export {captureRecoveryTyping} from './kernel-browser/recovery-typing.ts';export {BrowserNavigationTransition} from './kernel-browser/page-navigation.ts'`, resolveDir: src('../src'), loader: 'ts' },
   bundle: true, format: 'iife', globalName: 'View', write: false, external: ['node:*'],
   plugins: [{ name: 'workspace', setup(b) {
     b.onResolve({ filter: /^@chariox\/kernel-transport\// }, args => ({ path: src(`../../kernel-transport/src/${args.path.split('/').slice(2).join('/')}.ts`) }))
@@ -197,7 +197,7 @@ for (const end of ['click', 'drag', 'embedded']) for (const swap of ['held copy 
   if (toVideo) await video()
   if (swap === 'held copy to the next copy') { await page.evaluate(() => window.state.come()); await nextCopy() }
   if (swap === 'video to copy') await nextCopy()
-  if (end === 'drag') await page.mouse.move(170, 75)
+  if (end === 'drag') await page.mouse.move(330, 90, { steps: 4 })
   await page.mouse.up()
   if (swap === 'copy to held copy') { await page.waitForTimeout(50); await video() }
   await page.waitForTimeout(700)
@@ -213,6 +213,50 @@ for (const end of ['click', 'drag', 'embedded']) for (const swap of ['held copy 
   const before = out.sent.length
   if (toVideo) { await page.mouse.click(130, 70); await page.waitForTimeout(100); assert.equal(await page.evaluate(() => window.state.sent.length), before + 1) }
   await page.evaluate(() => window.state.runtime.close())
+})
+
+// The same with the page copy's own renderer: a button in an embedded frame at 300,400, and a link where its place counted from
+// the frame's corner would fall on the page.
+for (const covered of [false, true]) for (const inside of [true, false]) for (const end of ['click', 'drag']) test(`MP-08/MP-10 a button held ${inside ? 'in an embedded frame of' : 'on'} the page copy ${end === 'drag' ? 'and dragged is no click' : 'is one click on it'}, ${covered ? 'under the video' : 'on the held copy'}`, async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 800, height: 600 } })
+  await page.setContent('<!doctype html><style>body{margin:0}#pane,#pane iframe,#cover{position:absolute;left:0;top:0;width:800px;height:600px;border:0}</style><div id="root"><div id="pane" style="--mirror-frame-width:800px;--mirror-frame-height:600px"></div><canvas id="cover" hidden></canvas></div>')
+  await page.addScriptTag({ content: bundle.outputFiles[0].text })
+  await page.evaluate(async () => {
+    const pane = document.getElementById('pane'), state = window.state = { held: [], live: [] }
+    const renderer = state.renderer = new View.BrowserMirror2Renderer(pane, async action => { state.live.push(action.kind); return { accepted: true } })
+    await renderer.ready()
+    const element = (id, tag, parent, style) => ({ id, kind: 'element', tag, parent, ...(style ? { attrs: { style } } : {}) })
+    await renderer.apply({ wire: 2, subscription_id: 's', tab_id: 't', generation: 1, document_id: 'd1', css_width: 800, css_height: 600, device_scale_factor: 1, scroll: [0, 0], focused: null, selection: null, resources: [], tiles: [],
+      base_sequence: null, sequence: 1, reset: true, snapshot_complete: true, root: 'n1', page_wheel: false, nodes: [
+        { id: 'n1', kind: 'document', parent: null }, element('n2', 'html', 'n1'), element('n3', 'head', 'n2'), element('n4', 'body', 'n2', 'margin:0'),
+        element('n5', 'button', 'n4', 'position:absolute;left:0;top:0;width:200px;height:100px'),
+        { id: 'n6', kind: 'frame', tag: 'iframe', parent: 'n4', attrs: { style: 'position:absolute;left:300px;top:400px;width:300px;height:150px;border:0' } },
+        { id: 'n7', kind: 'document', parent: 'n6' }, element('n8', 'html', 'n7'), element('n9', 'head', 'n8'), element('n10', 'body', 'n8', 'margin:0'),
+        element('n11', 'button', 'n10', 'position:absolute;left:0;top:0;width:100px;height:40px'),
+      ] })
+    renderer.setInteractive(true)
+  })
+  await page.waitForFunction(() => window.state.renderer.frame.contentDocument.querySelector('iframe')?.contentDocument.querySelector('button'))
+  await page.waitForTimeout(100)
+  const [x, y] = inside ? [320, 410] : [40, 30]
+  await page.mouse.move(x, y); await page.mouse.down()
+  await page.evaluate(covered => {
+    const { renderer, held } = window.state, off = View.captureRecoveryTyping(renderer.frame, document.getElementById('pane'), (action, pin, at, page) => {
+      const place = pin?.(locator => JSON.stringify(locator))
+      held.push({ kind: action.kind, at: at && [Math.round(at.x * 800), Math.round(at.y * 600)], id: place?.node_id })
+    }, { page: () => 'd1', pressedAt: () => renderer.pressedAt })
+    window.state.live.length = 0
+    renderer.close({ preserveFrame: true }); renderer.frame.inert = true
+    if (covered) { document.getElementById('cover').hidden = false; off() }
+  }, covered)
+  if (end === 'drag') await page.mouse.move(x + 200, y, { steps: 5 })
+  await page.mouse.up(); await page.waitForTimeout(100)
+  const { held, live } = await page.evaluate(() => ({ held: window.state.held, live: window.state.live }))
+  assert.deepEqual(live, [])
+  assert.deepEqual(held.map(({ kind, at }) => [kind, at]), end === 'drag' ? [] : [['click', [x, y]]], JSON.stringify(held))
+  if (end === 'click') assert.equal(/"scope":"frame"/.test(held[0].id), inside, 'the button that was pressed: ' + held[0].id)
 })
 
 // After a navigation the video shows first and the copy takes over. A person who typed or scrolled with the keyboard on the
