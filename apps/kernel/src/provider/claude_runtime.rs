@@ -753,6 +753,7 @@ fn retry_stalled_claude_turn(
 }
 
 fn clear_active_claude_turn(state: &mut ClaudeRuntimeState) {
+    state.adopted_turn = None;
     state.tool_transcript.clear();
     state.active_turn_id = None;
     state.active_prompt_message = None;

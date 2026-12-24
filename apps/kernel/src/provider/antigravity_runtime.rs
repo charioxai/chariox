@@ -383,6 +383,25 @@ for line in sys.stdin:
         panic!("turn for {prompt:?} did not end: {output}");
     }
 
+    /// A Stop can meet a turn that a hot reload handed over and that no prompt has continued yet.
+    #[test]
+    fn the_prompt_after_a_stop_does_not_continue_a_handed_over_turn() {
+        let script = write_mock_acp_script("stopped-after-swap");
+        let run = mock_run(&script, "gemini-3.8-flash", Some("low"));
+        let mut binding =
+            initialize_antigravity_runtime(&run).expect("mock antigravity runtime should init");
+        let first = PromptEnvelope::new("first", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &first).expect("submit");
+        binding.state.adopted_turn = true;
+
+        abort_antigravity_turn(&run, &mut binding.state).expect("abort");
+        let (output, _) = run_turn(&run, &mut binding.state, "second");
+        drop(binding);
+        let _ = fs::remove_file(&script);
+
+        assert!(output.contains("second"), "unexpected output: {output}");
+    }
+
     #[test]
     fn an_agy_error_banner_fails_the_turn_instead_of_completing_it() {
         use crate::provider::{TurnOutcome, TurnOutcomeKind};

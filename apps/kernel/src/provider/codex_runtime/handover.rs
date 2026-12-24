@@ -246,6 +246,52 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// A Stop can arrive before the turn's prompt is submitted here. It must reach the turn, and
+    /// the next prompt must not be taken for its continuation.
+    #[test]
+    fn a_stop_before_the_turn_continues_here_interrupts_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = accept(stream).unwrap();
+            let mut asked = Vec::new();
+            while let Ok(message) = socket.read() {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+                asked.push((
+                    request["method"].as_str().unwrap_or_default().to_string(),
+                    request["params"]["turnId"].as_str().map(str::to_string),
+                ));
+                let answer = serde_json::json!({ "id": request["id"], "result": {} });
+                socket.send(Message::text(answer.to_string())).unwrap();
+            }
+            asked
+        });
+        let (socket, ()) = test_codex_connect(&endpoint).unwrap();
+        let ProviderRuntimeBinding::Codex(binding) =
+            CodexRuntimeState::active_turn_binding_fixture(endpoint, socket)
+        else {
+            unreachable!("a Codex fixture")
+        };
+        let mut adopted = adopt(
+            hand_over_codex_turn(binding.state)
+                .unwrap_or_else(|_| panic!("a running turn is handed over")),
+        );
+
+        super::super::interrupt::abort_codex_turn("stopped-after-swap", &mut adopted).unwrap();
+
+        assert!(adopted.adopted_turn.is_none());
+        assert_eq!(adopted.active_turn_id, None);
+        drop(adopted);
+        assert!(server
+            .join()
+            .unwrap()
+            .contains(&("turn/interrupt".into(), Some("notification-turn".into()))));
+    }
+
     /// A hot reload from L12 hands over no usage baseline: the turn is still adopted.
     #[test]
     fn a_predecessor_handover_without_a_usage_baseline_is_adopted() {

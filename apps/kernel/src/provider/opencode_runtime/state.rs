@@ -248,6 +248,8 @@ impl OpenCodeRuntimeState {
     }
 
     pub(in crate::provider) fn settle_aborted_turn(&mut self, messages: &[OpenCodeMessage]) {
+        self.adopted_turn = false;
+        self.adopted_reconcile_pending = false;
         self.pending_event = None;
         self.session_errors_require_prompt_match = true;
         self.live_text_from_start = false;

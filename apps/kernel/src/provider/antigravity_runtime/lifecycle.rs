@@ -335,6 +335,11 @@ pub(crate) fn abort_antigravity_turn(
         return Ok(());
     };
     state.cancel_requested_at = Some(Instant::now());
+    if std::mem::take(&mut state.adopted_turn) {
+        // Stopped before its prompt continued it here: its answer to the cancel must be read.
+        #[cfg(unix)]
+        state.output.release();
+    }
     if let Some(channel) = state.steer_channel.as_ref() {
         channel.clear_pending();
         channel.clear_continuation_paused();

@@ -155,6 +155,22 @@ mod tests {
         assert!(hand_over_opencode_turn(state).is_err());
     }
 
+    /// The next prompt after a Stop is sent, not taken for the continuation of the stopped turn.
+    #[test]
+    fn a_stopped_turn_is_no_longer_adopted() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut state = OpenCodeRuntimeState::new(
+            "http://127.0.0.1:1".into(),
+            "sess-stopped".into(),
+            OpenCodeEventSubscription::for_tests(rx),
+        );
+        state.restore_adopted_prompt(Some("user-1".into()), Default::default());
+
+        state.settle_aborted_turn(&[]);
+
+        assert!(!state.take_adopted_turn());
+    }
+
     #[test]
     fn opencode_mid_turn_handover_reconciles_swap_output_without_abort_or_duplicate_prompt() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock opencode");
