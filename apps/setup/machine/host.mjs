@@ -41,9 +41,11 @@ say() { printf '%s\\n' "$*" >&2; }
 log=$(mktemp) || exit 45
 trap 'rm -f "$log"' EXIT
 waited=0
+# What a failed step said, without the lines the root installer writes for its own log, unless there is nothing else.
+plain() { grep -v "^[[]chariox-install]" "$log" || sed "s/^[[]chariox-install] //; s/^error: //" "$log"; }
 run() {
   while ! "$@" >"$log" 2>&1; do
-    if ! grep -Eq 'Could not get lock|Unable to (lock|acquire)' "$log"; then tail -n 5 "$log" >&2; return 1; fi
+    if ! grep -Eq 'Could not get lock|Unable to (lock|acquire)' "$log"; then plain | tail -n 5 >&2; return 1; fi
     [ "$waited" -lt "$limit" ] || return 40
     [ "$waited" -gt 0 ] || say "This system is busy with its own updates. Setup waits for them, at most $((limit / 60)) minutes."
     sleep 5
@@ -276,5 +278,8 @@ export async function withdrawHost(home, overrides = {}) {
   if (await administrator(host, WITHDRAW, [profile ? file : "-", profile ? text.trimEnd() : "", ...(browser ? [host.browser.files[BROWSER_FILES[0]]] : [])]) === 0) return
   const sudo = await sudoPrefix(host)
   if (profile) host.notice(`Chariox is removed, but that permission is still there. An administrator can remove it${sudo ? "" : " as root"}:\n${sudo}apparmor_parser -R ${file}\n${sudo}rm ${file}`)
-  if (browser) host.notice("Chariox is removed, but the Browser's Chrome is still there. An administrator can remove it:\nsudo rm -r /usr/lib/chariox/browser")
+  if (!browser) return
+  const allowed = join(host.profiles, "chariox-app-bwrap")
+  const loaded = await lstat(allowed).then(() => `\n${sudo}apparmor_parser -R ${allowed}\n${sudo}rm ${allowed}`, () => "")
+  host.notice(`Chariox is removed, but the Browser's Chrome is still there. An administrator can remove it${sudo ? "" : " as root"}:\n${sudo}rm -r /usr/lib/chariox/browser ${host.browserMark}${loaded}`)
 }

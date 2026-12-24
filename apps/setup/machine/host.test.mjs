@@ -254,10 +254,11 @@ test("the administrator's step runs the root installer's own files, last, and sh
   assert.equal(good.status, 0, good.stderr)
   assert.deepEqual((await s.calls()).slice(-3), ["loginctl enable-linger kim", "packages", "root install-browser 4"])
   assert.equal(good.stderr, "System packages for the Browser (about 110 MB on a new system)\nChrome for the Browser: 99 of 198 MB\nThe Browser has what it needs.\n")
-  for (const change of [{ "install-browser-dependencies.sh": "echo no package >&2; exit 1" }, { "install-root.sh": "echo no download >&2; exit 1" }]) {
+  for (const change of [{ "install-browser-dependencies.sh": "echo no package >&2; echo '[chariox-install] error: inner' >&2; exit 1" }, { "install-root.sh": "echo '[chariox-install] error: no download' >&2; exit 1" }]) {
     const bad = s.run(PREPARE, [...args, ...given(change)])
     assert.equal(bad.status, 46)
     assert.match(bad.stderr, /no (package|download)/)
+    assert.doesNotMatch(bad.stderr, /chariox-install/, "the installer's own log stays out")
     assert.doesNotMatch(bad.stderr, /has what it needs/)
   }
 })
@@ -273,6 +274,10 @@ test("an uninstall takes the Browser out only where Setup brought it", async t =
   assert.deepEqual(notices, ["Setup needs administrator rights once, to remove the Browser's Chrome."])
   assert.deepEqual(await s.calls(), ["root uninstall-browser"])
   own["install-root.sh"] = "echo no such thing; exit 1"
-  await withdrawHost(home, host)
-  assert.match(notices.at(-1), /Chrome is still there\. An administrator can remove it:\nsudo rm -r \/usr\/lib\/chariox\/browser$/)
+  await withdrawHost(home, { ...host, path: s.bin })
+  assert.match(notices.at(-1), /Chrome is still there\. An administrator can remove it as root:\nrm -r \/usr\/lib\/chariox\/browser \S*\/setup-browser$/)
+  const loaded = join(s.profiles, "chariox-app-bwrap")
+  await writeFile(loaded, "")
+  await withdrawHost(home, { ...host, path: s.bin })
+  assert.ok(notices.at(-1).endsWith(`\napparmor_parser -R ${loaded}\nrm ${loaded}`), "its permission is named too")
 })

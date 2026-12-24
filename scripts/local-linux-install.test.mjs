@@ -399,6 +399,7 @@ test("install-browser brings only the Browser, --check sees it without root, and
     const offline = h.run(["install-browser"])
     assert.equal(offline.status, 1)
     assert.match(offline.out, /Chrome could not be loaded from /)
+    assert.doesNotMatch(offline.out, /Errno/)
     assert.doesNotMatch(offline.out, /Traceback|File "/)
     await rename(join(h.base, "away.zip"), join(h.base, "chrome-linux64.zip"))
     const done = h.run(["install-browser"])

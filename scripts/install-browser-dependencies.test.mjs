@@ -3,7 +3,7 @@
 // MP-08/MP-10/MP-11: the installer must give the pinned kernel Chromium its shared libraries.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -48,6 +48,22 @@ test('--check only looks: it says what is missing by its exit code and calls no 
     try {
       assert.equal(run(f, '--check').status, status, JSON.stringify(state))
       assert(!existsSync(f.calls))
+    } finally { await rm(f.root, { recursive: true, force: true }) }
+  }
+})
+
+// Debian gives an ordinary user a PATH without /usr/sbin and /sbin, where ldconfig is.
+test('--check finds ldconfig for a user whose PATH has no sbin folder', async () => {
+  for (const folder of ['usr/sbin', 'sbin']) {
+    const f = await fixture({ desktop: true, libraries: true })
+    try {
+      await mkdir(join(f.root, folder), { recursive: true })
+      await rename(f.ldconfig, join(f.root, folder, 'ldconfig'))
+      // nothing else named ldconfig may answer in its place
+      await mkdir(join(f.root, 'path'))
+      for (const name of ['bash', 'grep', 'cat']) await symlink(`/usr/bin/${name}`, join(f.root, 'path', name))
+      const look = spawnSync('/usr/bin/bash', [script, '--check'], { encoding: 'utf8', env: { PATH: join(f.root, 'path'), CHARIOX_LOCAL_INSTALL_ROOT: f.root } })
+      assert.equal(look.status, 0, look.stderr)
     } finally { await rm(f.root, { recursive: true, force: true }) }
   }
 })

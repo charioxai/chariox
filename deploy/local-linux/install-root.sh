@@ -146,7 +146,8 @@ if not archive:
                     shown = done * 10 // total
                     show.write(f"Chrome for the Browser: {done // 1000000} of {total // 1000000} MB\n"); show.flush()
     except OSError as error:
-        sys.exit(f"Chrome could not be loaded from {url.split('/')[2] or url}: {getattr(error, 'reason', None) or error}")
+        reason = getattr(error, "reason", None) or error
+        sys.exit(f"Chrome could not be loaded from {url.split('/')[2] or url}: {getattr(reason, 'strerror', None) or reason}")
 digest, size = hashlib.sha256(), 0
 with open(archive, "rb") as source:
     for chunk in iter(lambda: source.read(1 << 20), b""):

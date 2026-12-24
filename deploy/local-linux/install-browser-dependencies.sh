@@ -10,7 +10,10 @@ root=${CHARIOX_LOCAL_INSTALL_ROOT:-}
 python=$root/usr/bin/python3
 apt=$root/usr/bin/apt-get
 aptcache=$root/usr/bin/apt-cache
-ldconfig=${CHARIOX_LOCAL_INSTALL_LDCONFIG:-ldconfig}
+# An ordinary user on Debian has no sbin folder in PATH.
+ldconfig=ldconfig
+for name in "$root/usr/sbin/ldconfig" "$root/sbin/ldconfig"; do [[ ! -x $name ]] || { ldconfig=$name; break; }; done
+ldconfig=${CHARIOX_LOCAL_INSTALL_LDCONFIG:-$ldconfig}
 require_system_browser=${CHARIOX_LOCAL_INSTALL_REQUIRE_SYSTEM_BROWSER:-0}
 desktop=(Xvfb openbox bwrap dbus-daemon setxkbmap)
 # Chrome for Testing's runtime libraries (the Playwright/Puppeteer Debian set). Ubuntu 24.04+
