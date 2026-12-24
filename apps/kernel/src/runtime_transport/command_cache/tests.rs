@@ -1262,3 +1262,87 @@ fn location_current_is_cached_in_memory_only_and_never_persisted() {
         assert!(!should_persist_completed_result(&fingerprint));
     }
 }
+
+#[tokio::test]
+async fn row_1575_answers_with_a_relay_token_or_the_account_never_reach_the_disk() {
+    let path = temp_cache_path("row-1575-cloud-answers");
+    let cache = CommandResultCache::new_with_persistent_path(path.clone()).unwrap();
+    let answer = |id: &str| KernelOutgoingFrame::Response {
+        kernel: None,
+        request_id: id.into(),
+        response: Box::new(Some(serde_json::json!({"held": "synthetic-relay-token"}))),
+        error: None,
+    };
+    for (id, command_type, request) in [
+        (
+            "poll",
+            "cloud_relay.login.poll",
+            serde_json::json!({"PollCloudRelayLogin": {"api_url": "https://cloud.example.test", "device_code": "synthetic-device"}}),
+        ),
+        (
+            "connect",
+            "cloud_relay.connect",
+            serde_json::json!({"ConnectCloudRelay": null}),
+        ),
+        (
+            "client-token",
+            "cloud_relay.client_token.issue",
+            serde_json::json!({"IssueCloudRelayClientToken": {"target_daemon_alias": "home", "client_id": "client-1"}}),
+        ),
+        (
+            "connection",
+            "kernel.client_connection.resolve",
+            serde_json::json!({"ResolveKernelClientConnection": {"kernel_ref": "home"}}),
+        ),
+        (
+            "issuer-token",
+            "relay_issuer.client_token.issue",
+            serde_json::json!({"IssueRelayClientToken": {"client_id": "client-1", "public_key_thumbprint": "e".repeat(64), "scope": "metadata"}}),
+        ),
+    ] {
+        let request: LocalDaemonRequest = serde_json::from_value(request).unwrap();
+        assert!(
+            request_is_cacheable(&request),
+            "{id} keeps its retry answer"
+        );
+        let fingerprint = CommandResultCache::fingerprint_for_test(&request);
+        assert_eq!(fingerprint.command_type, command_type);
+        assert!(matches!(
+            cache.reserve(id, &fingerprint).await,
+            CommandReservation::Dispatch
+        ));
+        cache
+            .complete(id.into(), fingerprint.clone(), &answer(id))
+            .await;
+        assert!(matches!(
+            cache.reserve(id, &fingerprint).await,
+            CommandReservation::Wait(_)
+        ));
+        assert!(!fs::read_to_string(&path)
+            .unwrap_or_default()
+            .contains("synthetic-relay-token"));
+    }
+
+    // A file written before this rule loses the answer when the kernel starts.
+    let other = CommandResultCache::fingerprint_for_test(&LocalDaemonRequest::ListSessions(
+        ListSessionsRequest,
+    ));
+    assert!(matches!(
+        cache.reserve("older", &other).await,
+        CommandReservation::Dispatch
+    ));
+    cache
+        .complete("older".into(), other.clone(), &answer("older"))
+        .await;
+    let written = fs::read_to_string(&path).unwrap();
+    assert!(written.contains("synthetic-relay-token"));
+    drop(cache);
+    let older = written.replace(&other.command_type, "cloud_relay.client_token.issue");
+    assert_ne!(older, written);
+    fs::write(&path, older).unwrap();
+    CommandResultCache::new_with_persistent_path(path.clone()).unwrap();
+    assert!(!fs::read_to_string(&path)
+        .unwrap()
+        .contains("synthetic-relay-token"));
+    let _ = fs::remove_file(path);
+}

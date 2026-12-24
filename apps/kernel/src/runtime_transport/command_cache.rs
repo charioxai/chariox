@@ -1214,6 +1214,13 @@ fn should_persist_completed_result(fingerprint: &CommandFingerprint) -> bool {
             | "native_provider.interaction.request"
             // The one-time enrollment code is written nowhere, not even to this owner-only file.
             | "machine.enroll"
+            // These answers carry a relay token or the Cloud account's identity, which must not
+            // outlive a sign-out on disk (row 1575). A replay after a restart asks again.
+            | "cloud_relay.login.poll"
+            | "cloud_relay.connect"
+            | "cloud_relay.client_token.issue"
+            | "kernel.client_connection.resolve"
+            | "relay_issuer.client_token.issue"
     )
 }
 
