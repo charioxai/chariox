@@ -572,7 +572,12 @@ test("row 2300: any other addition to the service is refused by name, before any
 test("row 2300: a removal that was cut off still clears the kernel's MemoryMin", async t => {
   const h = await runningKernel(t)
   await assert.rejects(installLocal({ ...h.options, action: "remove", serviceManager: async args => { if (args[0] === "daemon-reload") throw new Error("cut off"); return h.serviceManager(args) } }), /cut off/)
-  await h.kernelRaises()
-  assert.equal((await installLocal({ ...h.options, action: "remove" })).status, "removed")
+  let remembers = true // systemd names the deleted file until it reloads
+  const serviceManager = async args => {
+    if (args[0] === "daemon-reload") remembers = false
+    const answer = await h.serviceManager(args)
+    return remembers ? answer.replace(/^DropInPaths=.*$/m, `DropInPaths=${h.file}`) : answer
+  }
+  assert.equal((await installLocal({ ...h.options, action: "remove", serviceManager })).status, "removed")
   assert.deepEqual(await readdir(h.control), [])
 })

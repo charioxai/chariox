@@ -249,8 +249,13 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
   })
   let scratch
   try {
-    const info = await serviceManager(["show", service, "--property=LoadState", "--property=FragmentPath", "--property=DropInPaths"], true)
-    const fields = Object.fromEntries(info.trim().split("\n").map(line => line.split(/=(.*)/s).slice(0, 2)))
+    const show = async () => Object.fromEntries((await serviceManager(["show", service, "--property=LoadState", "--property=FragmentPath", "--property=DropInPaths"], true)).trim().split("\n").map(line => line.split(/=(.*)/s).slice(0, 2)))
+    let fields = await show()
+    // A removal cut off before systemd's reload leaves it a setting whose file is already gone.
+    if (fields.DropInPaths === ownMemoryMin(control, service) && !await metadata(fields.DropInPaths)) {
+      await serviceManager(["daemon-reload"])
+      fields = await show()
+    }
     if (!["not-found", "loaded"].includes(fields.LoadState) || !Object.hasOwn(fields, "FragmentPath") || !Object.hasOwn(fields, "DropInPaths")) fail("a working systemd --user is required")
     await onlyOwnMemoryMin(fields.DropInPaths, control, service)
     const rootMeta = await metadata(root)
