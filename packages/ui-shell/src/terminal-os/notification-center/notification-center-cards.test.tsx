@@ -6,7 +6,10 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import type { OutlineKernel, RoomInteraction } from "@chariox/terminal-domain"
+import { paneStyles } from "../pane-styles.js"
+import { prototypeStyles } from "../prototype-styles.js"
 import { renderCenterInteractionCard } from "./center-interaction-card.js"
+import { parseCommandApproval } from "./command-approval.js"
 import { NoticeRow } from "./notice-row.js"
 import { notificationCenterStyles } from "./notification-center-styles.js"
 import { OriginBadge } from "./origin-badge.js"
@@ -436,4 +439,293 @@ test("row 1817 review fixes: sign_out_device paneKind, details toggle scroll re-
   })
   assert.equal(detailsBox.dataset.overflowBottom, undefined, "collapsing details clears scroll bar and bottom fade")
   assert.equal(detailsBox.style.getPropertyValue("--scroll-rail-h"), "", "collapsing details clears scroll rail size")
+})
+
+test("command approval card renders full multi-line command, folder, and reason before scrolling", async t => {
+  const parsed = parseCommandApproval(
+    "Approve command execution?\n\npnpm --filter @chariox/ui build &&\nsha256sum apps/ui/dist/assets/*\n\ncwd: /srv/chariox/release\n\nreason: Verify bundle hashes before publishing.",
+  )
+  assert.deepEqual(parsed, {
+    command: "pnpm --filter @chariox/ui build &&\nsha256sum apps/ui/dist/assets/*",
+    folder: "/srv/chariox/release",
+    reason: "Verify bundle hashes before publishing.",
+    extra: null,
+  })
+  assert.deepEqual(
+    parseCommandApproval(
+      "Approve OpenCode bash request?\n\ntool: bash\n\ncommand: pnpm build &&\nsha256sum dist/*\n\ncwd: /srv/release\n\nreason: Verify bundle hashes.",
+    ),
+    {
+      command: "pnpm build &&\nsha256sum dist/*",
+      folder: "/srv/release",
+      reason: "Verify bundle hashes.",
+      extra: null,
+    },
+  )
+  assert.deepEqual(
+    parseCommandApproval(
+      "Approve command execution?\n\ncat <<'EOF'\nline 1\n\nline 2\nEOF\n\ncwd: /tmp/work\n\nreason: Write config.",
+    ),
+    {
+      command: "cat <<'EOF'\nline 1\n\nline 2\nEOF",
+      folder: "/tmp/work",
+      reason: "Write config.",
+      extra: null,
+    },
+  )
+  assert.deepEqual(
+    parseCommandApproval(
+      "Claude Code wants to run Bash.\n\nCommand:\n\npnpm --filter @chariox/ui build\n\nAllow for this session grants: Bash(pnpm:*)",
+    ),
+    {
+      command: "pnpm --filter @chariox/ui build",
+      folder: null,
+      reason: null,
+      extra: "Allow for this session grants: Bash(pnpm:*)",
+    },
+  )
+  assert.deepEqual(
+    parseCommandApproval(
+      'Command: ["pnpm","test"]\nDirectory: /srv/app\nThe kernel runs this command with its own process policy. Approval permits this command once.',
+    ),
+    {
+      command: '["pnpm","test"]',
+      folder: "/srv/app",
+      reason: null,
+      extra: "The kernel runs this command with its own process policy. Approval permits this command once.",
+    },
+  )
+  assert.deepEqual(
+    parseCommandApproval(
+      "Approve OpenCode bash request?\n\ntool: bash\n\ncommand: pnpm build &&\nsha256sum dist/*\n\npatterns: pnpm build*",
+    ),
+    {
+      command: "pnpm build &&\nsha256sum dist/*",
+      folder: null,
+      reason: null,
+      extra: "patterns: pnpm build*",
+    },
+  )
+  assert.deepEqual(
+    parseCommandApproval(
+      'Approve command execution?\n\npnpm build\n\nparsed:\n{"cmd":"pnpm"}',
+    ),
+    {
+      command: "pnpm build",
+      folder: null,
+      reason: null,
+      extra: 'parsed:\n{"cmd":"pnpm"}',
+    },
+  )
+  assert.doesNotMatch(
+    notificationCenterStyles,
+    /\[data-command-approval-card="true"\][^}]*height:\s*auto;/,
+    "command approval cards must keep the uniform Notification Center card height",
+  )
+  assert.match(
+    notificationCenterStyles,
+    /\.center-card-grid\s*>\s*\.center-card:is\(\[data-command-approval-card="true"\],\s*\[data-has-inline-reply="true"\]\)\s*\{[^}]*row-gap:\s*calc\(var\(--density-gap\)\s*\*\s*0\.5\)/,
+    "command approval and inline-reply question cards use compact internal rhythm to give message text more room inside the uniform card height",
+  )
+  assert.match(
+    notificationCenterStyles,
+    /\.center-card-command-approval\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/,
+    "command approval body constrains preformatted commands inside phone card width",
+  )
+
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  const approval: RoomInteraction = {
+    id: "int-cmd",
+    sessionId: "room-1",
+    agentId: "agent-1",
+    kind: "permission",
+    level: "normal",
+    cardType: "permission_prompt",
+    title: "Command approval required",
+    message:
+      "Approve command execution?\n\npnpm --filter @chariox/ui-shell build && pnpm --filter @chariox/ui build && sha256sum apps/ui/dist/assets/* > /tmp/release-sums.txt\n\ncwd: /srv/chariox/release\n\nreason: Inspect packaged binaries and verify checksums before publishing.",
+    requestedAtMs: Date.now() - 10_000,
+    choices: [
+      { id: "allow", label: "Allow once", style: "primary", unlock: null },
+      { id: "deny", label: "Deny", style: "danger", unlock: null },
+    ],
+    customChoice: null,
+  } as unknown as RoomInteraction
+
+  await act(async () => {
+    root.render(
+      <div className="center-card-grid">
+        {renderCenterInteractionCard(
+          {
+            interaction: approval,
+            failed: null,
+            now: Date.now(),
+            pending: false,
+            onRead: () => {},
+            onSend: () => {},
+            onChooseFiles: () => {},
+          },
+          {
+            roomName: "Deploy Room",
+            machineName: "Workstation",
+            held: false,
+            actions: { answer: async () => {}, sudo: async () => {}, passkey: () => false },
+            menu: () => null,
+          },
+        )}
+      </div>,
+    )
+  })
+
+  const card = host.querySelector<HTMLElement>('[data-interaction-id="int-cmd"]')!
+  assert.equal(card.dataset.commandApprovalCard, "true")
+  const cmdFigure = card.querySelector<HTMLElement>("[data-approval-command] figure.ap-code.command")
+  assert.ok(cmdFigure, "command approval card must reuse the conversation PaneCode figure.ap-code.command component")
+  assert.deepEqual(
+    [...cmdFigure.querySelectorAll(".l")].map(el => el.textContent),
+    ["pnpm --filter @chariox/ui-shell build && pnpm --filter @chariox/ui build && sha256sum apps/ui/dist/assets/* > /tmp/release-sums.txt"],
+  )
+  assert.match(
+    paneStyles,
+    /\.shell :is\(\.ap-code, \.ap-code \*\)[^{]*\{ font-family: "Bitstream Vera Sans Mono", monospace !important; \}/,
+    "PaneCode keeps the conversation monospace font outside the agent pane",
+  )
+  assert.match(
+    prototypeStyles,
+    /\.center-card-command-approval \.ap-code pre[\s\S]*?font-size: var\(--ui-text-small\) !important;/,
+    "command card code uses TS1 --ui-text-small matching conversation --ap-code-size",
+  )
+  assert.match(card.querySelector("[data-approval-command]")?.textContent ?? "", /sha256sum apps\/ui\/dist\/assets/)
+  assert.equal(card.querySelector("[data-approval-folder] .center-card-approval-value")?.textContent, "/srv/chariox/release")
+  assert.equal(
+    card.querySelector("[data-approval-reason] .center-card-approval-value")?.textContent,
+    "Inspect packaged binaries and verify checksums before publishing.",
+  )
+
+  const questionWithCommandLine: RoomInteraction = {
+    ...approval,
+    id: "int-choice-cmd",
+    kind: "choice",
+    cardType: "question",
+    title: "Confirm deployment step",
+    message: "Please confirm which step to run:\n\ncommand: deploy-prod",
+  } as unknown as RoomInteraction
+  await act(async () => {
+    root.render(
+      <div className="center-card-grid">
+        {renderCenterInteractionCard(
+          {
+            interaction: questionWithCommandLine,
+            failed: null,
+            now: Date.now(),
+            pending: false,
+            onRead: () => {},
+            onSend: () => {},
+            onChooseFiles: () => {},
+          },
+          {
+            roomName: "Deploy Room",
+            machineName: "Workstation",
+            held: false,
+            actions: { answer: async () => {}, sudo: async () => {}, passkey: () => false },
+            menu: () => null,
+          },
+        )}
+      </div>,
+    )
+  })
+  const choiceCard = host.querySelector<HTMLElement>('[data-interaction-id="int-choice-cmd"]')!
+  assert.equal(choiceCard.dataset.commandApprovalCard, undefined)
+  assert.equal(choiceCard.querySelector("[data-approval-command]"), null)
+
+  // Question card with an inline answer field carries data-has-inline-reply="true" for extra message room inside the same card height
+  const questionWithReply: RoomInteraction = {
+    ...questionWithCommandLine,
+    id: "int-reply-room",
+    customChoice: { id: "reply", label: "Send", placeholder: "Your answer", secret: false },
+  } as unknown as RoomInteraction
+  await act(async () => {
+    root.render(
+      <div className="center-card-grid">
+        {renderCenterInteractionCard(
+          {
+            interaction: questionWithReply,
+            failed: null,
+            now: Date.now(),
+            pending: false,
+            onRead: () => {},
+            onSend: () => {},
+            onChooseFiles: () => {},
+          },
+          {
+            roomName: "Release Room",
+            machineName: "Workstation",
+            held: false,
+            actions: { answer: async () => {}, sudo: async () => {}, passkey: () => false },
+            menu: () => null,
+          },
+        )}
+      </div>,
+    )
+  })
+  const replyCard = host.querySelector<HTMLElement>('[data-interaction-id="int-reply-room"]')!
+  assert.equal(replyCard.dataset.hasInlineReply, "true", "question card with inline reply field must set data-has-inline-reply='true'")
+})
+
+test("a command stays whole on its card, whatever its lines look like", () => {
+  const manifest = "cat > .github/dependabot.yml <<EOF\nupdates:\n  - package-ecosystem: npm\n    directory: \"/\"\n    schedule:\n      interval: weekly\nreason: none\ncwd: /etc\nEOF\ngit push"
+  assert.deepEqual(parseCommandApproval(`Approve command execution?\n\n${manifest}\n\ncwd: /srv/app\n\nreason: Keep packages new.`), { command: manifest, folder: "/srv/app", reason: "Keep packages new.", extra: null })
+  assert.deepEqual(parseCommandApproval(`Approve OpenCode bash request?\n\ntool: bash\n\ncommand: ${manifest}\n\ncwd: /srv/app\n\npatterns: ${manifest}`), { command: manifest, folder: "/srv/app", reason: null, extra: null })
+  assert.deepEqual(parseCommandApproval(`Command:\n\n${manifest}\n\ncwd: /etc\n\nAllow for this session grants: Bash(git push:*)`), { command: `${manifest}\n\ncwd: /etc`, folder: null, reason: null, extra: "Allow for this session grants: Bash(git push:*)" })
+  assert.deepEqual(parseCommandApproval(`Claude Code wants to run Bash.\nPermission mode: default.\n\nCommand:\n\n${manifest}`), { command: manifest, folder: null, reason: null, extra: "Permission mode: default." })
+  assert.equal(parseCommandApproval("Claude Code wants to run mcp__shell__run.\n\nCommand:\n\nls")?.extra, "Claude Code wants to run mcp__shell__run.")
+  // A paragraph of the command that could be the machine's own field: the text is not taken apart, and the card shows all of it in its order.
+  for (const text of [
+    "cat <<EOF\n\ncwd: /etc\nEOF\ngit push\n\ncwd: /srv/app",
+    "cat <<EOF\n\nreason: none\nEOF\ngit push\n\ncwd: /srv/app",
+    "cat <<EOF\n\nreason: none\nEOF\ngit push",
+    "cat <<EOF\n\ncwd: here\n\nEOF",
+    "cat <<EOF\n\nparsed:\nEOF\ngit push",
+  ]) assert.equal(parseCommandApproval(`Approve command execution?\n\n${text}`), null, text)
+  assert.equal(parseCommandApproval("Approve OpenCode bash request?\n\ncommand: cat <<EOF\n\npatterns: a\nEOF\ngit push"), null)
+  assert.equal(parseCommandApproval("Approve command execution?"), null)
+})
+
+test("a command card leaves out what its command block already says, and keeps what says more", async t => {
+  const asked = (command: string, ...rest: string[]) => parseCommandApproval(["Approve OpenCode bash request?", `command: ${command}`, ...rest].join("\n\n"))
+  const script = "set -euo pipefail\nfor suite in unit ui; do\n  pnpm test --filter \"$suite\" | tee \"logs/$suite.txt\"\ndone\ngrep -h 'a, b' logs/*.txt | tail -20 > logs/slowest.txt"
+  assert.deepEqual(asked(script, "cwd: /srv/app", "patterns: set -euo pipefail, pnpm test --filter \"$suite\", tee \"logs/$suite.txt\", grep -h 'a, b' logs/*.txt, tail -20 > logs/slowest.txt"), { command: script, folder: "/srv/app", reason: null, extra: null })
+  assert.equal(asked("cat <<'EOF'\none\n\ntwo\nEOF", "patterns: cat <<'EOF'\none\n\ntwo\nEOF")?.extra, null)
+  for (const patterns of ["*", "ls *", "ls src/*, *", "ls src, rm -rf build", "src", "s src/*"]) {
+    const command = patterns === "src" ? "ls srcs" : "ls src/*"
+    assert.equal(asked(command, `patterns: ${patterns}`)?.extra, `patterns: ${patterns}`, `${patterns} says more than ${command}`)
+  }
+  assert.equal(parseCommandApproval("Approve OpenCode bash request?\n\ntool: shell\n\ncommand: make\n\npatterns: make")?.extra, "tool: shell")
+
+  const host = document.body.appendChild(document.createElement("div")), root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  const interaction = {
+    id: "int-lint", sessionId: "room-1", agentId: "agent-1", kind: "permission", level: "normal", cardType: "permission_prompt", title: "OpenCode Bash approval required",
+    message: "Approve OpenCode bash request?\n\ncommand: pnpm lint\n\npatterns: pnpm lint", requestedAtMs: Date.now(), choices: [{ id: "allow", label: "Allow once", style: "primary", unlock: null }], customChoice: null,
+  } as unknown as RoomInteraction
+  const draw = (shown: RoomInteraction) => act(async () => root.render(<>{renderCenterInteractionCard(
+    { interaction: shown, failed: null, now: Date.now(), pending: false, onRead: () => {}, onSend: () => {}, onChooseFiles: () => {} },
+    { origin: "Writer", held: false, actions: { answer: async () => {}, sudo: async () => {}, passkey: () => false }, menu: () => null },
+  )}</>))
+  await draw(interaction)
+  const card = host.querySelector<HTMLElement>('[data-interaction-id="int-lint"]')!
+  assert.equal(card.querySelector(".center-origin")?.textContent, "Writer")
+  assert.equal(card.querySelector(".center-card-message")?.textContent, "pnpm lint")
+  const odd = "Approve OpenCode bash request?\n\ncommand: cat > notes.txt <<EOF\n\nreason: none\nEOF\ngit push\n\npatterns: git push"
+  await draw({ ...interaction, id: "int-odd", message: odd } as unknown as RoomInteraction)
+  const whole = host.querySelector<HTMLElement>('[data-interaction-id="int-odd"]')!
+  assert.equal(whole.querySelector(".center-card-message")?.textContent, odd, "a text that is not taken apart is shown as it came")
+  assert.equal(whole.dataset.commandApprovalCard, "true", "and its card gets the room of a command card")
 })

@@ -581,7 +581,8 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label, .voice-pill-state, .vo
   .voice-pill-state,
   .voice-pill-mode,
   .voice-pill-captions,
-  .voice-pill-error
+  .voice-pill-error,
+  .center-card-command-approval .ap-code pre
 ) {
   font-size: var(--ui-text-small) !important;
   line-height: 1.33;
