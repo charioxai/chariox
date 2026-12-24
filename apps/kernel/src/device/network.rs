@@ -664,8 +664,11 @@ impl<'a> Wifi<'a> {
         if let Some(hook) = &self.self_disconnect_hook {
             return hook();
         }
-        if let Some(bssid) = watch.drain_self_disconnect() {
-            return Some(bssid);
+        // Only consult link-health.json when /dev/kmsg cannot be opened (e.g. dmesg_restrict=1);
+        // otherwise an attempt-1 self-disconnect already drained from /dev/kmsg would be read a
+        // second time from link-health.json and mask a real wrong password on attempt 2.
+        if watch.is_available() {
+            return watch.drain_self_disconnect();
         }
         if let Some((at_ms, bssid)) = link_health_self_disconnect(&self.link_health_path, *since_ms)
         {
@@ -674,7 +677,7 @@ impl<'a> Wifi<'a> {
         }
         // Under kernel.dmesg_restrict=1, chariox-link-watch (root) publishes kernel self-disconnects
         // into link-health.json on the same D-Bus signal; wait briefly for its atomic replace.
-        if !watch.is_available() && self.link_health_path.exists() {
+        if self.link_health_path.exists() {
             for _ in 0..LINK_HEALTH_SELF_DISCONNECT_POLLS {
                 tokio::time::sleep(LINK_HEALTH_SELF_DISCONNECT_STEP).await;
                 if let Some((at_ms, bssid)) =

@@ -122,6 +122,7 @@ struct World {
     deleted: Vec<String>,
     deactivated: Vec<String>,
     scans: usize,
+    on_activate: Option<Arc<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl World {
@@ -244,15 +245,22 @@ impl Manager {
         #[zbus(object_server)] server: &zbus::ObjectServer,
     ) -> Result<OwnedObjectPath, NmError> {
         self.refuse_when_denied()?;
-        let ap = {
+        let (ap, count, hook) = {
             let mut world = self.world.get();
             world.activated.push((
                 connection.to_string(),
                 device.to_string(),
                 specific_object.to_string(),
             ));
-            world.strongest_ap(&world.ssid_of(connection.as_str()))
+            (
+                world.strongest_ap(&world.ssid_of(connection.as_str())),
+                world.activated.len(),
+                world.on_activate.clone(),
+            )
         };
+        if let Some(hook) = hook {
+            hook(count);
+        }
         self.world.start_join(server, ap).await;
         Ok(path(NEW_ACTIVE))
     }
@@ -646,6 +654,7 @@ async fn phone(setup: Setup) -> Phone {
         deleted: Vec::new(),
         deactivated: Vec::new(),
         scans: 0,
+        on_activate: None,
     })));
     // The profile a first join creates is served from the start; it is listed once created.
     for index in [1, 2, 3, 4, 5, 9] {
@@ -1551,6 +1560,15 @@ fn parse_kernel_self_disconnect_recognizes_corrupt_beacon_and_mode_change() {
     );
 }
 
+async fn timed_bus(phone: &Phone) -> zbus::Connection {
+    zbus::connection::Builder::address(phone._bus.address.as_str())
+        .unwrap()
+        .method_timeout(Duration::from_secs(10))
+        .build()
+        .await
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kernel_self_disconnect_tries_other_ap_first_and_never_says_wrong_password() {
     let phone = phone(Setup::default()).await;
@@ -1564,7 +1582,7 @@ async fn kernel_self_disconnect_tries_other_ap_first_and_never_says_wrong_passwo
             None
         }
     });
-    let bus = phone._bus.connect().await;
+    let bus = timed_bus(&phone).await;
     let wifi = super::network::Wifi::new(&bus, Duration::from_secs(2))
         .with_test_hooks(PathBuf::from("/nonexistent/link-health.json"), Some(hook));
     let state = wifi
@@ -1599,7 +1617,7 @@ async fn kernel_self_disconnect_on_every_ap_returns_join_failed_never_wrong_pass
     })
     .await;
     let hook = Arc::new(|| Some(Some("02:00:00:00:00:00".to_owned())));
-    let bus = phone._bus.connect().await;
+    let bus = timed_bus(&phone).await;
     let wifi = super::network::Wifi::new(&bus, Duration::from_secs(2))
         .with_test_hooks(PathBuf::from("/nonexistent/link-health.json"), Some(hook));
     let err = wifi
@@ -1630,7 +1648,7 @@ async fn saved_network_changed_router_key_retries_three_times_then_asks_and_hono
     })
     .await;
     let no_self_disc = Arc::new(|| None);
-    let bus = phone._bus.connect().await;
+    let bus = timed_bus(&phone).await;
     let wifi = super::network::Wifi::new(&bus, Duration::from_secs(2)).with_test_hooks(
         PathBuf::from("/nonexistent/link-health.json"),
         Some(no_self_disc.clone()),
@@ -1690,7 +1708,7 @@ async fn never_used_saved_network_with_wrong_key_asks_immediately() {
             }
         }
     }
-    let bus = phone._bus.connect().await;
+    let bus = timed_bus(&phone).await;
     let wifi = super::network::Wifi::new(&bus, Duration::from_secs(2)).with_test_hooks(
         PathBuf::from("/nonexistent/link-health.json"),
         Some(Arc::new(|| None)),
@@ -1729,7 +1747,7 @@ async fn unreadable_kmsg_falls_back_to_link_health_self_disconnect_without_reusi
         .to_string(),
     )
     .unwrap();
-    let bus = phone._bus.connect().await;
+    let bus = timed_bus(&phone).await;
     let wifi = super::network::Wifi::new(&bus, Duration::from_secs(2))
         .with_kmsg_path(phone._temp.path().join("no-kmsg"))
         .with_test_hooks(health_file.clone(), None);
@@ -1794,7 +1812,7 @@ async fn trailing_failed_signal_from_first_attempt_does_not_abort_retry_attempt(
             None
         }
     });
-    let bus = phone._bus.connect().await;
+    let bus = timed_bus(&phone).await;
     let wifi = super::network::Wifi::new(&bus, Duration::from_secs(2))
         .with_test_hooks(PathBuf::from("/nonexistent/link-health.json"), Some(hook));
     let state = wifi
@@ -1831,7 +1849,7 @@ async fn link_health_auth_ask_scoped_to_another_network_does_not_suppress_retrie
     )
     .unwrap();
     let no_self_disc = Arc::new(|| None);
-    let bus = phone._bus.connect().await;
+    let bus = timed_bus(&phone).await;
     let wifi = super::network::Wifi::new(&bus, Duration::from_secs(2))
         .with_test_hooks(health_file.clone(), Some(no_self_disc.clone()));
     let err = wifi
@@ -1873,4 +1891,65 @@ async fn link_health_auth_ask_scoped_to_another_network_does_not_suppress_retrie
         .unwrap_err();
     assert_eq!(code(err2).0, "wifi_password_wrong");
     assert_eq!(phone.world().activated.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readable_kmsg_does_not_double_consume_link_health_and_reports_wrong_password_on_try_2() {
+    let phone = phone(Setup::default()).await;
+    phone.world().join_sequence = VecDeque::from([Joins::FindNobodyToAsk, Joins::FindNobodyToAsk]);
+    let kmsg_file = phone._temp.path().join("kmsg");
+    std::fs::write(&kmsg_file, b"").unwrap();
+    let health_file = phone._temp.path().join("link-health.json");
+    let kmsg_writer = kmsg_file.clone();
+    let health_writer = health_file.clone();
+    phone.world().on_activate = Some(Arc::new(move |attempt| {
+        if attempt == 1 {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&kmsg_writer)
+                .unwrap();
+            writeln!(
+                f,
+                "6,1,1000,-;wlan0: associating to AP 02:00:00:00:00:00 AP appears to change mode (expected VHT, found HT), disconnect"
+            )
+            .unwrap();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            std::fs::write(
+                &health_writer,
+                serde_json::json!({
+                    "wifi_self_disconnect_at_ms": now_ms + 5_000,
+                    "wifi_self_disconnect_bssid": "02:00:00:00:00:00",
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+    }));
+    let bus = timed_bus(&phone).await;
+    let wifi = super::network::Wifi::new(&bus, Duration::from_secs(2))
+        .with_kmsg_path(kmsg_file)
+        .with_test_hooks(health_file, None);
+    let err = wifi
+        .run(
+            WifiCommand::Connect {
+                ssid: "Home".into(),
+                selection_id: None,
+                password_ref: Some("test-wifi".into()),
+                request_password: false,
+            },
+            |_, _| async { Ok(Some(zeroize::Zeroizing::new("wrong-password".into()))) },
+        )
+        .await
+        .unwrap_err();
+    let (reason, message) = code(err);
+    assert_eq!(
+        reason, "wifi_password_wrong",
+        "attempt 2 wrong password must not be masked by attempt 1 link-health.json self-disconnect (got {message})"
+    );
+    assert_eq!(phone.world().activated.len(), 2);
+    assert_eq!(phone.world().activated[1].2, ap_path(1).to_string());
 }
