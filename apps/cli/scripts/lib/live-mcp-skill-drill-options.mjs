@@ -1,3 +1,5 @@
+import path from 'node:path'
+
 const DEFAULT_KERNEL = 'ws://127.0.0.1:43284'
 const DEFAULT_MODEL = 'gpt-5.2'
 const DEFAULT_PROVIDERS = ['opencode', 'codex']
@@ -50,6 +52,22 @@ export function parseArgs(argv) {
   return options
 }
 
+/** The drill's kernel gets a home of its own: a home's Skills catalog belongs to the first kernel that opens it. */
+export function drillKernelEnvironment({ base, rootDir, ports, historyDir }) {
+  return {
+    ...base,
+    CHARIOX_HOME: path.join(rootDir, 'chariox-home'),
+    CHARIOX_LOG_DIR: path.join(rootDir, 'logs'),
+    CHARIOX_KERNEL_PORT: String(ports.kernelPort),
+    CHARIOX_MCP_PORT: String(ports.mcpPort),
+    CHARIOX_OPENCODE_PORT: String(ports.opencodePort),
+    CHARIOX_CODEX_PORT: String(ports.codexPort),
+    CHARIOX_DAEMON_ID: `mcp-skill-drill-${process.pid}-${Date.now()}`,
+    CHARIOX_DAEMON_SOCKET: path.join(rootDir, 'daemon.sock'),
+    CHARIOX_SESSION_HISTORY_DIR: historyDir,
+  }
+}
+
 export function printHelp() {
   console.log([
     'Usage: node apps/cli/scripts/live-mcp-skill-drill.mjs [options]',
@@ -57,9 +75,9 @@ export function printHelp() {
     'Runs a local M7 MCP/skill drill with isolated daemon/session/workspace lifecycle:',
     '- installs MCPs into the Chariox registry, including Playwright and a deterministic local echo MCP by default',
     '- optionally installs GitHub MCP when --include-github-mcp is set and a GitHub token env var exists',
-    '- installs a public web skill repo into an isolated Chariox skill root when reachable',
-    '- verifies per-agent MCP/skill grants and same-turn skill request bodies',
-    '- optionally prompts local Codex/OpenCode agents to use granted skills and Playwright MCP',
+    '- installs a public web skill repo into the Skills catalog of the drill kernel when reachable',
+    '- verifies per-agent MCP grants and that an agent finds and loads a catalog skill in the same turn',
+    '- optionally prompts local Codex/OpenCode agents to use catalog skills and Playwright MCP',
     '',
     'Options:',
     `  --kernel ${DEFAULT_KERNEL}`,

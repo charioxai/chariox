@@ -62,6 +62,11 @@ export async function installNativeDrillCapabilities({
   }
 }
 
+/** What a native terminal is started with for the installed capabilities. Skills need nothing here: agents take them from the catalog. */
+export function nativeCapabilityLaunchArgs(nativeCapabilities) {
+  return nativeCapabilities ? ["--grant-mcp", nativeCapabilities.mcpName] : []
+}
+
 export async function cleanupNativeDrillCapabilities(workspace, nativeCapabilities) {
   if (!nativeCapabilities) return
   await rm(path.join(workspace, ".chariox", "skills", nativeCapabilities.skillName), {

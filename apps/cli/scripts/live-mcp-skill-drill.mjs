@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from './lib/drill-artifacts.mjs'
 import { installDrillSkill, listDrillSkills } from './lib/drill-skills.mjs'
-import { parseArgs, printHelp } from './lib/live-mcp-skill-drill-options.mjs'
+import { drillKernelEnvironment, parseArgs, printHelp } from './lib/live-mcp-skill-drill-options.mjs'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const cliRoot = path.resolve(scriptDir, '..')
@@ -79,9 +79,9 @@ async function terminateChild(child, signal = 'SIGTERM') {
   }
 }
 
-async function waitForLocalDaemon(LocalIpcClient, kernelUrl, createSessionRequest, endSessionRequest, workspace, worktree) {
+async function waitForLocalDaemon(LocalIpcClient, kernelUrl, createSessionRequest, endSessionRequest, workspace, worktree, localAuthEnvironment) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    const probe = new LocalIpcClient(kernelUrl)
+    const probe = new LocalIpcClient(kernelUrl, { localAuthEnvironment })
     try {
       const session = unwrap(await probe.send(createSessionRequest(workspace, worktree)), 'SessionCreated').session
       await probe.send(endSessionRequest(session.id)).catch(() => {})
@@ -483,6 +483,7 @@ async function main() {
 
   let daemonChild = null
   let kernelUrl = options.kernel
+  let kernelEnv = process.env
   const startedAt = Date.now()
   let sessionId = null
   let succeeded = false
@@ -497,24 +498,16 @@ async function main() {
         path.join(repoRoot, 'apps/kernel/Cargo.toml'),
         'chariox-kernel',
       )
+      kernelEnv = drillKernelEnvironment({ base: process.env, rootDir, ports, historyDir })
       daemonChild = spawn(daemonBinary, [], {
         cwd: repoRoot,
-        env: {
-          ...process.env,
-          CHARIOX_KERNEL_PORT: String(ports.kernelPort),
-          CHARIOX_MCP_PORT: String(ports.mcpPort),
-          CHARIOX_OPENCODE_PORT: String(ports.opencodePort),
-          CHARIOX_CODEX_PORT: String(ports.codexPort),
-          CHARIOX_DAEMON_ID: `mcp-skill-drill-${process.pid}-${Date.now()}`,
-          CHARIOX_DAEMON_SOCKET: path.join(rootDir, 'daemon.sock'),
-          CHARIOX_SESSION_HISTORY_DIR: historyDir,
-        },
+        env: kernelEnv,
         stdio: ['ignore', 'ignore', 'inherit'],
       })
-      await waitForLocalDaemon(LocalIpcClient, kernelUrl, createSessionRequest, endSessionRequest, workspace, workspace)
+      await waitForLocalDaemon(LocalIpcClient, kernelUrl, createSessionRequest, endSessionRequest, workspace, workspace, kernelEnv)
     }
 
-    const client = new LocalIpcClient(kernelUrl)
+    const client = new LocalIpcClient(kernelUrl, { localAuthEnvironment: kernelEnv })
     const events = []
     try {
       const session = unwrap(await client.send(createSessionRequest(workspace, workspace, 'm7-mcp-skill-drill')), 'SessionCreated').session

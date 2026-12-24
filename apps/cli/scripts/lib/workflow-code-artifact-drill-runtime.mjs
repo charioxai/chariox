@@ -269,7 +269,7 @@ export async function waitForKernel(client, workspace, worktree, timeoutMs) {
   throw new Error(`kernel did not become ready: ${lastError?.message ?? 'unknown error'}`)
 }
 
-export function workflowCodeSource(skillName) {
+export function workflowCodeSource() {
   return `
 workflow.define({
   alias: "workflow_code_artifact_drill",
@@ -313,7 +313,6 @@ const planner = workflow.node({
   publicLabel: "Planner",
   instructions: "Read the endpoint prompt and hand a numbered task to the worker.",
   canCompleteWorkflowRun: false,
-  extensions: [{ kind: "skill", name: "${skillName}" }],
   canvas: { x: 0, y: 120 },
 });
 
@@ -487,7 +486,7 @@ workflow.endpoint(worker, { handle: "entry", alias: "entry", canvas: { x: -220, 
 `.trim()
 }
 
-export function defaultToyExpectation(skillName = null) {
+export function defaultToyExpectation() {
   return {
     nodes: 3,
     agents: 3,
@@ -496,9 +495,7 @@ export function defaultToyExpectation(skillName = null) {
     queues: 1,
     schedules: 1,
     requiredSchemas: ['handoff', 'final_output'],
-    nodeExtensions: skillName
-      ? { planner: [{ kind: 'skill', name: skillName }] }
-      : {},
+    nodeExtensions: {},
   }
 }
 

@@ -12,7 +12,7 @@ import {
   writeWorkflowCodeArtifactSkillSource,
 } from './workflow-code-artifact-drill-topology.mjs'
 import { remoteWorkflowCodeRunnerSource } from './workflow-code-artifact-drill-remote-runner.mjs'
-import { buildKernel } from './workflow-code-artifact-drill-runtime.mjs'
+import { buildKernel, defaultToyExpectation, workflowCodeSource } from './workflow-code-artifact-drill-runtime.mjs'
 
 test('workflow-code artifact topology helpers keep their filesystem dependencies', async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), 'chariox-workflow-code-topology-'))
@@ -30,6 +30,16 @@ test('workflow-code artifact topology helpers keep their filesystem dependencies
   } finally {
     await rm(tempDir, { recursive: true, force: true })
   }
+})
+
+test('the drill workflow declares only extensions the kernel can grant', async () => {
+  const kinds = await readFile(path.join(process.cwd(), 'apps/kernel/src/extension.rs'), 'utf8')
+  const known = new Set([...kinds.match(/pub enum ExtensionKind \{([^}]*)\}/)[1].matchAll(/^\s*([A-Z]\w*),/gm)].map(([, name]) => name.toLowerCase()))
+  assert.ok(known.has('mcp') && !known.has('skill'))
+  const declared = [...workflowCodeSource().matchAll(/extensions: \[([^\]]*)\]/g)].flatMap(([, list]) => [...list.matchAll(/kind: "(\w+)"/g)].map(([, kind]) => kind))
+  assert.deepEqual(declared.filter((kind) => !known.has(kind)), [])
+  const expected = Object.values(defaultToyExpectation().nodeExtensions).flat().map(({ kind }) => kind)
+  assert.deepEqual(expected.filter((kind) => !known.has(kind)), [])
 })
 
 test('workflow-code artifact drill launches the kernel binary Cargo built', async () => {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { access, mkdtemp, rm } from "node:fs/promises"
+import { access, mkdtemp, readFile, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -7,7 +7,10 @@ import test from "node:test"
 import {
   cleanupNativeDrillCapabilities,
   installNativeDrillCapabilities,
+  nativeCapabilityLaunchArgs,
 } from "./native-tui-capabilities.mjs"
+import { parseNativeClaudeArgs } from "../../dist/native-tui/claude.js"
+import { parseNativeOpenCodeArgs } from "../../dist/native-tui/opencode.js"
 
 function fakeClient(requests) {
   const skills = []
@@ -77,4 +80,17 @@ test("installs matching MCP and skill capabilities on a relay-addressed remote k
   assert.equal(installed.skillName, path.basename(synced[0].skillSource))
 
   await cleanupNativeDrillCapabilities(workspace, installed)
+})
+
+test("the native terminals accept what the drill starts them with for its capabilities", async () => {
+  const args = nativeCapabilityLaunchArgs({ mcpName: "drill-mcp", skillName: "drill-skill" })
+  assert.deepEqual(nativeCapabilityLaunchArgs(null), [])
+  for (const parse of [parseNativeClaudeArgs, parseNativeOpenCodeArgs]) {
+    assert.deepEqual(parse(args).grantMcps, ["drill-mcp"])
+    assert.throws(() => parse(["--grant-skill", "drill-skill"]), /--grant-skill is retired/)
+  }
+  // The scenario passes no capability flag of its own next to these.
+  const scenario = await readFile(new URL("./live-remote-native-tui-drill-scenario.mjs", import.meta.url), "utf8")
+  assert.equal(scenario.match(/nativeCapabilityLaunchArgs\(nativeCapabilities\)/g)?.length, 2)
+  assert.doesNotMatch(scenario, /"--grant-/)
 })

@@ -14,7 +14,7 @@ import { applyExistingAgentArtifact, applyOutputSchemaArtifact } from './lib/wor
 async function main() {
   const options = parseArgs(process.argv.slice(2))
   const skillName = `${WORKFLOW_CODE_ARTIFACT_SKILL_PREFIX}-${process.pid}-${Date.now()}`
-  const source = workflowCodeSource(skillName)
+  const source = workflowCodeSource()
   if (options.dryRun) {
     console.log(JSON.stringify({
       artifactRoot: options.artifactRoot,
@@ -130,7 +130,7 @@ async function main() {
       await client.send(applyWorkflowCodeArtifactRequest(session.id, artifactName, providerRebindings())),
       'WorkflowCodeApplied',
     )
-    const defaultExpected = defaultToyExpectation(skillName)
+    const defaultExpected = defaultToyExpectation()
     const firstApply = validateApplyResult(appliedResponse.result, 'artifact apply', defaultExpected)
     validateSessionProjection(appliedResponse.session, firstApply, 'artifact apply', defaultExpected)
 
