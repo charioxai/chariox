@@ -77,6 +77,7 @@ export function browserFailureReason(error:unknown):string {
  for(const [start,reason] of startRefusals)if(refused.startsWith(start))return reason
  const fence=/\bfailed with (browser_(?:unavailable|action_cancelled|navigation_invalid|navigation_failed|tab_close_failed|target_not_found|tab_limit|action_timeout|wait_timeout)|stale_document_reference):/.exec(clean)?.[1]
  if(fence)return fence
+ if(/could not locate a trusted Node\.js executable|\bCHARIOX_NODE_BIN\b/i.test(clean))return 'browser_runtime_node_missing'
  const admission=/\bfailed with (user_domain_(?:foreign_owner|stale_epoch|stale_reference|not_granted|sensitive_requires_focus)):/.exec(clean)?.[1]
  if(admission)return admission
  if (/^[a-z_]{1,64}$/.test(message)) return message

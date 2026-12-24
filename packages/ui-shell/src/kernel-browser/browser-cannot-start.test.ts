@@ -96,7 +96,7 @@ test("row 2089: every reason that stays until someone changes the machine is sai
     ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_policy_mount_denied kernel-browser-process.mjs:382:27)", /Run the Chariox Setup there again/],
     ["MP-08: the browser namespace probe did not complete successfully. Ask the host operator to check the service configuration and the Bubblewrap and util-linux installation, then retry", /check of the browser's closed area failed/],
     ["MP-08: the browser namespace launcher is unavailable. Install util-linux or repair the Chariox host installation, then retry", /program unshare is missing/],
-    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_executable_unavailable kernel-browser-process.mjs:41:9)", /no browser was found on this machine\. Install Chromium or Chrome\.$/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_executable_unavailable kernel-browser-process.mjs:41:9)", /no browser was found on this machine\. Run the Chariox Setup there again\.$/],
     ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_sandbox_unavailable kernel-browser-process.mjs:381:27)", /sandbox is not available/],
   ]
   for (const [message, said] of cases) {
@@ -107,4 +107,17 @@ test("row 2089: every reason that stays until someone changes the machine is sai
     assert.match(controller.cannotStart ?? "", /^The browser cannot start because .+\.$/)
     assert.doesNotMatch(controller.cannotStart ?? "", /MP-|MD-|kernel|browser_/)
   }
+})
+
+// The kernel gives this itself, before any browser controller runs, so it lacks the "failed with" of the cases above.
+test("row 2295: a machine without Node says so at the first open and names the Setup", async () => {
+  const { controller, repair } = machine(new BrowserKernelRequestError({ code: "local_transport_error", message: "local transport `kernel_browser` failed: MD-2: could not locate a trusted Node.js executable for the browser controller; install Node.js or set CHARIOX_NODE_BIN" }))
+  await controller.refreshWindowAccess(true)
+  await controller.openHome()
+  assert.equal(controller.cannotStart, "The browser cannot start because the browser runtime (Node.js) is missing on this machine. Run the Chariox Setup there again.")
+  repair()
+  await controller.retry()
+  for (let wait = 0; wait < 200 && !controller.tabs.length; wait++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(controller.tabs.length, 1, "Try again opens the browser once the Setup has run")
+  assert.equal(controller.cannotStart, null)
 })

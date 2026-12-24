@@ -45,9 +45,10 @@ const causes: ReadonlyMap<string, string> = new Map([
   ["user_domain_sensitive_requires_focus", "this page needs the focused agent to act on it"],
   ["browser_root_user_unsupported", "the machine's browser cannot run as the root user, so the machine must run as a normal user"],
   ["browser_launch_failed", "the browser could not start on this machine"],
-  ["browser_executable_missing", "no browser is installed on this machine"],
+  ["browser_executable_missing", "no browser is installed on this machine. Run the Chariox Setup there again"],
+  ["browser_runtime_node_missing", "the browser runtime (Node.js) is missing on this machine. Run the Chariox Setup there again"],
   ["browser_pivot_root_missing", "the program pivot_root is missing on this machine. Install the package that has it: util-linux, on Ubuntu 26.04 util-linux-extra"],
-  ["browser_executable_unavailable", "no browser was found on this machine. Install Chromium or Chrome"],
+  ["browser_executable_unavailable", "no browser was found on this machine. Run the Chariox Setup there again"],
   ["browser_account_unavailable", "this machine has no usable account for its browser. Check that the programs useradd and getent are installed and that chariox-browser is a locked system account"],
   ["browser_confinement_nested", "Chariox already runs inside Bubblewrap on this machine, so the browser cannot get a closed area of its own. Start Chariox as a service of the machine"],
   ["browser_mount_not_permitted", "the Chariox service on this machine lacks the right CAP_SYS_ADMIN. Check the service's configuration"],
@@ -109,7 +110,7 @@ function knownCause(reason: string): string | null {
 
 // Reasons that stay until someone changes the machine: the first open says them at once instead of waiting for a browser that cannot come.
 export const browserCannotStart = (reason: string): string | null =>
-  /\bbrowser_(?:pivot_root_missing|account_unavailable|confinement_nested|mount_not_permitted|ownership_not_permitted|confinement_denied|user_namespace_denied|policy_mount_denied|confinement_check_failed|launcher_missing|executable_unavailable|executable_missing|executable_permission_denied|sandbox_unavailable|namespace_permission_denied|root_user_unsupported)\b/.test(reason)
+  /\bbrowser_(?:pivot_root_missing|account_unavailable|confinement_nested|mount_not_permitted|ownership_not_permitted|confinement_denied|user_namespace_denied|policy_mount_denied|confinement_check_failed|launcher_missing|executable_unavailable|executable_missing|runtime_node_missing|executable_permission_denied|sandbox_unavailable|namespace_permission_denied|root_user_unsupported)\b/.test(reason)
     ? `The browser cannot start because ${knownCause(reason)}.`
     : null
 
