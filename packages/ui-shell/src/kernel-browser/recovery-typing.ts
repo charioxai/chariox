@@ -126,7 +126,7 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
       else if(event.ctrlKey&&!event.metaKey&&!event.altKey&&(key==='Backspace'||key==='Delete'))key='Ctrl+'+key
       else return
     }else if(event.shiftKey&&shiftedRecoveryKeys.has(key))key='Shift+'+key
-    const action = key.startsWith('Ctrl+')||key.startsWith('Shift+')?{kind:'key' as const,key}:browserLetterKey(key)??browserKeyInput(key)
+    const action = key.startsWith('Ctrl+')||key.startsWith('Shift+')?{kind:'key' as const,key}:browserLetterKey(key,false)??browserKeyInput(key)
     if (!action) return
     event.preventDefault(); hold(action)
   }
@@ -143,7 +143,7 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
     else if (active && active !== doc.body && !container.contains(active)) ownsFocus = false
   }
   const onInput = (event: Event) => {
-    if ((event as InputEvent).isComposing) return
+    if (event.type !== "compositionend" && (event as InputEvent).isComposing) return
     if (sink.value) hold({kind:"text",text:sink.value})
     sink.value = ""
   }
@@ -191,6 +191,8 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
   doc.addEventListener("focusin", onFocus, true)
   sink.addEventListener("keydown", onKey)
   sink.addEventListener("input", onInput)
+  // The last input of a composition still belongs to it; what was composed is complete only here.
+  sink.addEventListener("compositionend", onInput)
   container.addEventListener("mousedown", onPress as EventListener, true)
   container.addEventListener("click", onClick, true)
   // A sibling stays focusable when the mirror's container is inert.

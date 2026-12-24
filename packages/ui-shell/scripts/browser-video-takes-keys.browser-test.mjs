@@ -122,7 +122,7 @@ for (const outcome of ['the video comes', 'the video fails', 'the video dies bef
     await page.waitForFunction(() => window.state.sent.length >= 3, undefined, { timeout: 3000 })
     await page.keyboard.press('c'); await page.waitForTimeout(100)
     const out = await page.evaluate(() => ({ sent: window.state.sent, typed: window.state.typed, errors: window.state.errors }))
-    assert.deepEqual(out.sent, [{ kind: 'key', key: 'a' }, { kind: 'click', x: (110 - box[0]) * 2, y: (60 - box[1]) * 2 }, { kind: 'key', key: 'B' }, { kind: 'key', key: 'c' }])
+    assert.deepEqual(out.sent, [{ kind: 'key', key: 'a' }, { kind: 'click', x: (110 - box[0]) * 2, y: (60 - box[1]) * 2 }, { kind: 'key', key: 'B', modifiers: 8 }, { kind: 'key', key: 'c' }])
     assert.deepEqual(out.typed, [])
   } else {
     await page.waitForFunction(() => window.state.copies > 1, undefined, { timeout: 5000 })

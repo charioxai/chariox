@@ -23,6 +23,8 @@ import { MirrorCssEvents } from './kernel-browser-mirror2-css.mjs';
 import { discoverClosedHosts } from './kernel-browser-mirror2-closed.mjs';
 // Protocol 530: mirrored undo/redo as named mirror keys (the renderer never sends raw modifiers here).
 const LAYOUT_MOVED = /mirror layout changed during observation/;
+// The letters and signs a keyboard gives with Shift: the page sees Shift on them, as from a keyboard.
+const SHIFTED_LETTER = /^[A-Z~!@#$%^&*()_+{}|:"<>?]$/;
 const MIRROR_CHORDS = new Map([
   ['Ctrl+Z', { key: 'z', modifiers: 2 }],
   ['Ctrl+Shift+Z', { key: 'z', modifiers: 10 }],
@@ -2405,7 +2407,7 @@ export class Mirror2 {
       // Protocol 530 (review #1016 P2): undo/redo and allowlisted page chords keep this mirror
       // admission (observed frames, live focus, epoch) as Linux Chromium chords: Control=2, Shift=8.
       const chord = MIRROR_CHORDS.get(action.key);
-      return { input: chord ? { kind: 'key', ...chord } : { kind: 'key', key: action.key }, guard };
+      return { input: chord ? { kind: 'key', ...chord } : { kind: 'key', key: action.key, ...(SHIFTED_LETTER.test(action.key) ? { modifiers: 8 } : {}) }, guard };
     }
     if (action.kind === 'text') {
       const guard = async () => { assertEpoch(); assertNotCancelled(signal); };

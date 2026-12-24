@@ -44,12 +44,15 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   canvasInputs.set(canvas, () => ({ focused: ownsFocus(), composing }))
   const admitted = (event: Event) => event.isTrusted && ownsFocus()
   const text = (value: string | null) => { if (value && value.length <= 16384) send({kind:"text",text:value}) }
-  const letter = (value: string) => letterKeys ? browserLetterKey(value) : null
+  const letter = (value: string, shift?: boolean) => letterKeys ? browserLetterKey(value, shift) : null
   const typed = (value: string) => { for (const point of value) { const press = letter(point); if (press) send(press); else text(point) } }
+  let committed = "", commitTimer: ReturnType<typeof setTimeout> | undefined
+  const commit = () => { clearTimeout(commitTimer); const value = committed; committed = ""; if (value && ownsFocus()) text(value) }
   const focus = () => { sink.value = ""; sink.focus({preventScroll:true}) }
   const leavesPage = pageKeyExit()
   const keydown = (event: KeyboardEvent) => {
     if (!admitted(event)) return
+    commit()
     if (isPaneKey(event)) { event.preventDefault(); leavePageByPaneKey(canvas); return }
     if (leavesPage(event)) return
     const chord = event.ctrlKey || event.metaKey || event.altKey
@@ -70,10 +73,11 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     const input = protocolVersion >= browserKeyboardModifiersMinimumProtocol && (chord || (event.shiftKey && key.length>1))
       ? browserKeyInput(key, modifiers)
       : browserKeyInput(key === "Tab" && event.shiftKey ? "Shift+Tab" : key)
-    const press = input?.kind === "text" ? letter(key) : input
+    const press = input?.kind === "text" ? letter(key, event.shiftKey) : input
     if (press?.kind === "key") { event.preventDefault(); send(press) }
   }
   const beforeinput = (event: InputEvent) => {
+    commit()
     if (!admitted(event) || composing || event.isComposing) return
     if (event.inputType.startsWith("insert") && event.data !== null) {
       event.preventDefault()
@@ -89,19 +93,30 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     if (!admitted(event) || composing) return
     text(sink.value); sink.value = ""
   }
-  const start = (event: CompositionEvent) => { if (admitted(event)) {composing = true;composition = ""} }
+  const start = (event: CompositionEvent) => { commit(); if (admitted(event)) {composing = true;composition = ""} }
   const update = (event: CompositionEvent) => { if (admitted(event) && composing && event.data.length <= 16384) composition = event.data }
   const end = (event: CompositionEvent) => {
-    if (!event.isTrusted || !composing) return
+    if (!composing) return
+    // Chrome does not mark the end of a composition as trusted when the input method commits it (é, 東京), nor when leaving
+    // the page breaks it off. Only trusted events come this far, so what was composed last is what the person typed; it goes
+    // out unless the focus leaves in the same moment.
+    if (!event.isTrusted) {
+      if (event.data !== composition) return
+      composing = false; composition = ""; sink.value = ""
+      committed = event.data; commitTimer = setTimeout(commit, 0)
+      return
+    }
     const stillFocused = ownsFocus()
     composing = false; composition = ""; sink.value = ""
     if (stillFocused) text(event.data)
   }
   const onSinkBlur = () => {
+    if (!ownsFocus()) { committed = ""; clearTimeout(commitTimer) }
     if (!composing || ownsFocus()) return
     composing = false; composition = ""; sink.value = ""
   }
   const paste = (event: ClipboardEvent) => {
+    commit()
     if (!admitted(event) || composing) return
     event.preventDefault(); text(event.clipboardData?.getData("text/plain") ?? null)
     sink.value = ""
@@ -143,6 +158,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   const unregisterCanvasTarget = registerBrowserKeyboardTarget(canvas, phoneTarget)
   if (retainedFocus) focus()
   return () => {
+    clearTimeout(commitTimer)
     canvas.removeEventListener("pointerdown", onCanvasPointerDown)
     unregisterCanvasTarget()
     unregisterPhoneTarget()

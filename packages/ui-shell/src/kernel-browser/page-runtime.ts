@@ -6,7 +6,7 @@ import { HeldClickKeeper } from './held-click.js'
 import { browserFailureDetail, browserFailureReason, emitBrowserDiagnostic, type BrowserPageDiagnostic } from "./diagnostics.js"
 import { isBrowserUnavailableError, isDisplayUnavailableError, waitForReadiness, waitUntilDisplayReady, type DisplayReadiness } from "./display-readiness.js"
 import { browserInputRefused, browserVideoInterrupted, browserViewInterrupted } from "./failure-wording.js"
-import { type BrowserViewport } from "./input.js"
+import { browserLetterKey, type BrowserViewport } from "./input.js"
 import { browserReadCadence } from "./read-cadence.js"
 import { watchElement, type Watched } from "./watched.js"
 import { attachBrowserMirror } from "../kernel/browser-mirror.js"
@@ -932,7 +932,7 @@ export function startBrowserPage(options: {
       let key=action.key,modifiers=action.modifiers??0
       for(const [name,bit] of [["Ctrl+",2],["Shift+",8]] as const)if(key.length>name.length&&key.startsWith(name)){key=key.slice(name.length);modifiers|=bit}
       if(modifiers&2&&/^[A-Z]$/.test(key)&&!(modifiers&8))key=key.toLowerCase()
-      value=modifiers?{kind:"key",key,modifiers}:{kind:"key",key}
+      value=modifiers?{kind:"key",key,modifiers}:browserLetterKey(key)??{kind:"key",key}
     }
     holdForVideo({value,page})
   }
