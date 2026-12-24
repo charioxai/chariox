@@ -2905,7 +2905,7 @@ impl KernelRuntimeState {
                 .get_run_for_agent(&task.room_id, &task.agent_id)
                 .is_some_and(|run| {
                     run.state() == crate::provider::ProviderRunState::Starting
-                        || (task.provider_run_id.as_deref() != Some(run.id())
+                        || (task.provider_run_id.is_none()
                             && now.saturating_sub(run.ready_at_ms()) < ledger::DELIVERY_TIMEOUT_MS)
                 });
         let queued = session
