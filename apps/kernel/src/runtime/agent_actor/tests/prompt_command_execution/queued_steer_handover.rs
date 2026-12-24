@@ -295,6 +295,19 @@ async fn send_now_while_the_first_message_is_on_its_way_stays_behind_it() {
     assert_every_round_delivered_once(&seen);
 }
 
+/// The turn it was meant for ended by itself: the press is no refusal, the message goes out next.
+fn assert_goes_out_next(pressed: Result<LocalDaemonResponse, DaemonError>, queued: &str) {
+    let prompt = match pressed {
+        Ok(LocalDaemonResponse::QueuedPromptSteered { prompt, .. }) => prompt,
+        refused => panic!("the press is accepted: {refused:?}"),
+    };
+    assert_eq!(prompt.id(), queued);
+    assert!(matches!(
+        prompt.status(),
+        PromptStatus::Queued | PromptStatus::Dispatching | PromptStatus::Running
+    ));
+}
+
 #[tokio::test]
 async fn send_now_whose_turn_ends_before_the_handover_still_delivers_the_message_once() {
     crate::test_support::isolated_env_test!();
@@ -312,7 +325,7 @@ async fn send_now_whose_turn_ends_before_the_handover_still_delivers_the_message
             .await
             .expect("the turn's end does not wait for the message");
         drop(lane);
-        assert!(pressed.await.is_err(), "the turn it was meant for is over");
+        assert_goes_out_next(pressed.await, &queued);
         seen.push(rig.settled().await);
     }
     assert_every_round_delivered_once(&seen);
@@ -461,7 +474,7 @@ async fn a_new_message_is_taken_while_send_now_waits_and_stays_behind_it() {
         // The turn ends behind both: the first one still goes first.
         rig.complete_turn("complete-first").await;
         drop(lane);
-        assert!(pressed.await.is_err(), "the turn it was meant for is over");
+        assert_goes_out_next(pressed.await, &queued);
         let seen = rig.settled().await;
         assert_eq!((seen.deliveries, seen.queued), (1, 1), "{seen:?}");
         rig.wait_for_running().await;
