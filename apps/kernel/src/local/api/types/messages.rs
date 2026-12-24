@@ -112,6 +112,7 @@ pub struct SmsMessageRecord {
     pub direction: SmsDirection,
     pub state: SmsDeliveryState,
     pub body: String,
+    /// 0 when the modem does not know when the text came.
     pub timestamp_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_at_ms: Option<u64>,
@@ -153,6 +154,7 @@ pub struct SmsThreadSummary {
     pub contact_name: Option<String>,
     pub last_message_preview: String,
     pub last_message_direction: SmsDirection,
+    /// 0 when the modem knows no time for any text of the thread.
     pub last_message_at_ms: u64,
     pub unread_count: u32,
 }

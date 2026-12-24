@@ -22,9 +22,13 @@ pub struct ModemSmsItem {
     pub dbus_path: String,
     pub number: String,
     pub text: String,
+    /// `SMS_TIME_UNKNOWN` when the modem gives none.
     pub timestamp_ms: u64,
     pub received: bool,
 }
+
+/// The time of a text the modem gives no readable time for. Never "now": it may be months old.
+pub const SMS_TIME_UNKNOWN: u64 = 0;
 
 impl std::fmt::Debug for ModemSmsItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -271,6 +275,8 @@ pub mod linux_dbus {
     const MESSAGING_IFACE: &str = "org.freedesktop.ModemManager1.Modem.Messaging";
     const SMS_STATE_RECEIVED: u32 = 3;
     const DBUS_TIMEOUT: Duration = Duration::from_secs(20);
+    /// A modem that has just started may not have the times of its stored texts yet.
+    const ASK_TIME_AGAIN_AFTER: Duration = Duration::from_secs(2);
 
     type Properties = HashMap<String, OwnedValue>;
     type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, Properties>>;
@@ -447,12 +453,7 @@ pub mod linux_dbus {
                 .await
                 .ok()?
                 .ok()?;
-            let ts_raw = tokio::time::timeout(DBUS_TIMEOUT, proxy.timestamp())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
-            let timestamp_ms = parse_modem_timestamp_ms(&ts_raw).unwrap_or_else(unix_epoch_ms);
+            let timestamp_ms = Self::sms_time_ms(&proxy).await;
             Some(ModemSmsItem {
                 dbus_path: path.as_str().to_string(),
                 number,
@@ -461,14 +462,45 @@ pub mod linux_dbus {
                 received,
             })
         }
+
+        async fn sms_time_ms(proxy: &ModemSmsProxy<'_>) -> u64 {
+            tokio::time::timeout(DBUS_TIMEOUT, proxy.timestamp())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|raw| parse_modem_timestamp_ms(&raw))
+                .unwrap_or(SMS_TIME_UNKNOWN)
+        }
+
+        /// Asks once more for the times the modem did not give.
+        async fn ask_times_again(bus: &Connection, items: &mut [ModemSmsItem]) {
+            if items.iter().all(|i| i.timestamp_ms != SMS_TIME_UNKNOWN) {
+                return;
+            }
+            tokio::time::sleep(ASK_TIME_AGAIN_AFTER).await;
+            for item in items
+                .iter_mut()
+                .filter(|i| i.timestamp_ms == SMS_TIME_UNKNOWN)
+            {
+                let Ok(builder) = ModemSmsProxy::builder(bus).path(item.dbus_path.as_str()) else {
+                    continue;
+                };
+                if let Ok(proxy) = builder.build().await {
+                    item.timestamp_ms = Self::sms_time_ms(&proxy).await;
+                }
+            }
+        }
     }
 
+    /// ModemManager writes ISO 8601 with the shortest offset, `+01` for a whole hour, which
+    /// RFC 3339 does not allow.
     fn parse_modem_timestamp_ms(raw: &str) -> Option<u64> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
         }
         chrono::DateTime::parse_from_rfc3339(trimmed)
+            .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f%#z"))
             .ok()
             .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
     }
@@ -543,6 +575,7 @@ pub mod linux_dbus {
                         items.push(item);
                     }
                 }
+                Self::ask_times_again(&bus, &mut items).await;
                 Ok(items)
             })
         }
@@ -707,6 +740,8 @@ pub mod linux_dbus {
                 tokio::spawn(async move {
                     while let Some(Ok(message)) = stream.next().await {
                         let header = message.header();
+                        // Received from the network or completed just now, not found stored.
+                        let mut arrived = true;
                         let path = if header.member().is_some_and(|m| m.as_str() == "Added") {
                             let Ok((path, true)): Result<(OwnedObjectPath, bool), _> =
                                 message.body().deserialize()
@@ -715,10 +750,17 @@ pub mod linux_dbus {
                             };
                             path
                         } else {
+                            arrived = message
+                                .body()
+                                .deserialize::<(String, Properties, Vec<String>)>()
+                                .is_ok_and(|(_, changed, _)| changed.contains_key("State"));
                             let Some(path) = header.path() else { continue };
                             OwnedObjectPath::from(path.clone())
                         };
-                        if let Some(item) = Self::read_sms_item(&bus, path).await {
+                        if let Some(mut item) = Self::read_sms_item(&bus, path).await {
+                            if arrived && item.timestamp_ms == SMS_TIME_UNKNOWN {
+                                item.timestamp_ms = unix_epoch_ms();
+                            }
                             if tx.send(item).await.is_err() {
                                 break;
                             }

@@ -2,12 +2,14 @@
 //! name enrichment via `Device.Contacts` (o#2105), `PersonInbox` notification sync, and the
 //! `sms_reply_approval` send-preview card every agent text waits on (row 1336).
 use super::*;
+use crate::durable_state::messages::preview_snippet;
 use crate::local::{
     ContactsCommand, DeviceCommand, DeviceResult, MessagesCommand, MessagesResult, SmsSenderKind,
     SmsThreadSummary, CONTACTS_LIST_LIMIT_MAX,
 };
 #[cfg(test)]
 use crate::messages::sms_backend::SmsBackend;
+use crate::messages::sms_backend::SMS_TIME_UNKNOWN;
 use crate::messages::{IncomingSmsEvent, MessagesService};
 use std::collections::BTreeMap;
 
@@ -372,6 +374,11 @@ impl KernelRuntimeState {
     }
 
     pub(crate) async fn handle_incoming_sms_event(&self, event: IncomingSmsEvent) {
+        // Nobody knows when it came: it counts as unread, but is not announced or answered as new.
+        if event.message.timestamp_ms == SMS_TIME_UNKNOWN {
+            self.notify_messages_changed();
+            return;
+        }
         let mut thread = event.thread;
         self.enrich_threads_with_contacts(std::slice::from_mut(&mut thread))
             .await;
@@ -385,7 +392,7 @@ impl KernelRuntimeState {
                 &thread.thread_id,
                 &event.message.message_id,
                 &sender_label,
-                &thread.last_message_preview,
+                &preview_snippet(&event.message.body),
             )
             .await;
         self.notify_messages_changed();

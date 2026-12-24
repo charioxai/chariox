@@ -4,6 +4,8 @@
 pub mod normalize;
 pub mod sms_backend;
 
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
+mod sms_time_tests;
 #[cfg(test)]
 mod tests;
 

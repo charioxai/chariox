@@ -686,6 +686,61 @@ fn messages_reach_requires_a_live_owner_run_and_attributes_agent_sends() {
 }
 
 #[test]
+fn messages_text_without_a_time_is_unread_but_never_announced_as_new() {
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    let backend = Arc::new(MockSmsBackend::capable("mock-modem"));
+    state.set_messages_backend(backend.clone());
+    let receive = |sender: &str, body: &str, at| {
+        let item = backend.push_incoming(sender, body, at);
+        harness.block_on_test_task(async {
+            let event = state
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("incoming message");
+            state.handle_incoming_sms_event(event).await;
+        })
+    };
+    let notices = || {
+        let LocalDaemonResponse::PersonInbox { cards, .. } = harness
+            .dispatch_as_user(
+                "alice",
+                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            )
+            .unwrap()
+        else {
+            panic!("expected inbox")
+        };
+        cards
+            .into_iter()
+            .filter_map(|card| match card.body {
+                PersonInboxCardBody::Notice(notice) => notice.body,
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let unread = || {
+        let MessagesResult::Status { status } =
+            messages(&harness, "alice", MessagesCommand::Status)
+        else {
+            panic!("expected status")
+        };
+        status.unread_count
+    };
+    receive("Delivery", "No time", 0);
+    assert_eq!((unread(), notices().len()), (1, 0));
+
+    receive("Delivery", "Just arrived", 1_700_000_010_000);
+    assert_eq!((unread(), notices()), (2, vec!["Just arrived".to_string()]));
+
+    // An older text announces itself, not the newest one of its thread.
+    receive("Delivery", "Older", 1_700_000_000_000);
+    assert_eq!((unread(), notices()), (3, vec!["Older".to_string()]));
+}
+
+#[test]
 fn messages_partial_read_preserves_the_newer_notice_in_the_same_thread() {
     let harness = LocalRouterTestHarness::new();
     let state = harness.runtime_state();

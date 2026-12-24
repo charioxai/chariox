@@ -6,10 +6,11 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
-import type { KernelId, OutlineKernel } from "@chariox/terminal-domain"
+import type { KernelId, KernelMessagesClient, OutlineKernel, SmsMessageRecord, SmsThreadSummary } from "@chariox/terminal-domain"
 import { useAppVisibility } from "../../data/use-messages-unread.js"
 import { MachineServicesContext } from "../../data/use-machine-services.js"
 import { SelectedMachineContext } from "../../selected-machine.js"
+import { MessagesWindow } from "./messages-window.js"
 
 function setupDom() {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
@@ -90,6 +91,39 @@ test("Messages and Phone follow the selected machine's advertised services while
       })
       assert.equal(rootEl.textContent, expected)
     }
+  } finally {
+    cleanup()
+  }
+})
+
+test("a text whose time the modem does not know says so instead of a date", async () => {
+  const { root, rootEl, cleanup } = setupDom()
+  const at = new Date(2026, 11, 20, 10, 15).getTime()
+  const thread: SmsThreadSummary = {
+    thread_id: "t1", peer: "Delivery", can_reply: false, last_message_preview: "No time", last_message_at_ms: 0,
+    unread_count: 0, last_message_direction: "inbound",
+  }
+  const text = (seq: number, timestamp_ms: number): SmsMessageRecord => ({
+    seq, message_id: `m${seq}`, thread_id: "t1", peer: "Delivery", direction: "inbound", state: "received",
+    body: `Text ${seq}`, timestamp_ms, sent_by: "peer",
+  })
+  const client = {
+    kernelId: phoneKernel.id,
+    status: async () => ({ sms_capable: true, unread_count: 0, threads_revision: 1 }),
+    listThreads: async () => ({ threads: [thread], unread_count: 0 }),
+    // The third text is an hour older than the second.
+    getThread: async () => ({ thread, messages: [text(1, 0), text(2, at), text(3, at - 3_600_000)] }),
+    listContacts: async () => [],
+  } as unknown as KernelMessagesClient
+  try {
+    await act(async () => {
+      root.render(<MessagesWindow client={client} initial={phoneKernel.id} initialThreadId="t1" kernels={[phoneKernel]} now={() => at} />)
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+    const times = (within: string) => [...rootEl.querySelectorAll(`${within} .messages-time`)].map(time => time.textContent)
+    assert.equal(times("[data-messages-message-list]")[0], "Time not known")
+    assert.equal(times("[data-messages-message-list]").length, 3)
+    assert.equal(times(".messages-thread-meta")[0], "Time not known")
   } finally {
     cleanup()
   }

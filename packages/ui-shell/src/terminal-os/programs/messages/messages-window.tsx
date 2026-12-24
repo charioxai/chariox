@@ -56,6 +56,8 @@ let messageTimeFormat: Intl.DateTimeFormat | null = null
 let messageDateFormat: Intl.DateTimeFormat | null = null
 
 function formatShortTime(timestampMs: number, nowMs: number): string {
+  // The modem did not say when the text came.
+  if (timestampMs === 0) return "Time not known"
   const diffDays = Math.floor((nowMs - timestampMs) / 86_400_000)
   if (diffDays <= 0) {
     return (messageTimeFormat ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" })).format(timestampMs)
@@ -64,7 +66,7 @@ function formatShortTime(timestampMs: number, nowMs: number): string {
 }
 
 function startsCluster(previous: number | undefined, current: number): boolean {
-  return previous === undefined || current - previous >= 5 * 60_000 ||
+  return previous === undefined || Math.abs(current - previous) >= 5 * 60_000 ||
     new Date(previous).toDateString() !== new Date(current).toDateString()
 }
 

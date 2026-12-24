@@ -297,7 +297,7 @@ fn recompute_thread(
     Ok(())
 }
 
-fn preview_snippet(body: &str) -> String {
+pub(crate) fn preview_snippet(body: &str) -> String {
     let single_line = body.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = single_line.chars();
     let preview: String = chars.by_ref().take(PREVIEW_MAX_CHARS).collect();

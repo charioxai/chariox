@@ -189,6 +189,7 @@ pub mod sms {
         pub handle: String,
         pub number: String,
         pub text: String,
+        /// 0 when the modem does not know when the text came.
         pub timestamp_ms: u64,
         pub received: bool,
     }

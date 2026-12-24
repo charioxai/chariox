@@ -47,6 +47,7 @@ export interface SmsMessageRecord {
   readonly direction: SmsDirection
   readonly state: SmsDeliveryState
   readonly body: string
+  /** 0 when the modem does not know when the text came. */
   readonly timestamp_ms: number
   readonly read_at_ms?: number
   readonly sent_by: SmsSenderKind
@@ -62,6 +63,7 @@ export interface SmsThreadSummary {
   readonly contact_name?: string
   readonly can_reply: boolean
   readonly last_message_preview: string
+  /** 0 when the modem knows no time for any text of the thread. */
   readonly last_message_at_ms: number
   readonly unread_count: number
   readonly last_message_direction: SmsDirection
