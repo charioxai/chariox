@@ -20,8 +20,9 @@ for (const view of ["Room", "machine"] as const) test(`the question about a term
   const asked: string[] = []
   const terminals = () => ["t1", "t2"].map(terminal_id => ({ terminal_id, title: terminal_id, status: { state: "running" }, driver: busy && terminal_id === "t2" ? { state: "busy", driven_by: { kind: "user" } } : { state: "free" } }))
   const client = {
-    send: async (request: { RoomTerminal: { operation: { operation: string; terminal_id: string } } }) => {
-      const { operation, terminal_id } = request.RoomTerminal.operation
+    // A Room asks with RoomTerminal, the machine's own window with KernelTerminal; both are answered with RoomTerminal.
+    send: async (request: Record<string, { operation: { operation: string; terminal_id: string } }>) => {
+      const { operation, terminal_id } = Object.values(request)[0]!.operation
       asked.push(operation)
       const terminal = terminals().find(item => item.terminal_id === terminal_id)
       const result = operation === "list" ? { result: "listed", terminals: terminals(), unavailable: [] }
