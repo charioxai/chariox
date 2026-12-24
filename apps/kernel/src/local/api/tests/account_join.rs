@@ -135,6 +135,7 @@ impl Computer {
     fn join(&self) -> Result<AccountJoinView, DaemonError> {
         self.try_join(AccountJoinRequest::Join {
             accounts: vec![EARLIER.into()],
+            apps: Default::default(),
         })
     }
 

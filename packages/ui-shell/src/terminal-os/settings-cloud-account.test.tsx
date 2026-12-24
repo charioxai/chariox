@@ -174,5 +174,5 @@ test("two accounts with something in one App: the person says whose goes on, and
   await press("join-accounts")
   await settle()
   assert.deepEqual(joins[1], { action: "join", accounts: ["a"], apps: { mail: "a" } })
-  assert.equal(dialog()!.querySelector('[role="status"]')!.textContent, "The approved accounts are together now. One App was put aside, with everything stored in it. 2 unsent drafts or Desks did not fit and are not shown.")
+  assert.equal(dialog()!.querySelector('[role="status"]')!.textContent, "Everything is together now. One App was put aside, with everything stored in it. 2 unsent drafts or Desks did not fit and are not shown.")
 })
