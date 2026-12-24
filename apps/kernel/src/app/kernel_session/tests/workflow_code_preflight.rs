@@ -94,9 +94,8 @@ fn destroy_agent_writes_durable_state_event() {
 #[test]
 fn row_1936_the_agents_of_a_workflow_that_a_guests_agent_applies_are_the_guests() {
     for guest in [false, true] {
-        let mut config = DaemonConfig::for_tests();
-        config.room_agent_tools = true;
-        let mut app = DaemonApp::bootstrap(config).unwrap();
+        // Without the Room's tools: with them an agent also needs a running turn to make others, which is not the point.
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
         let mut service = crate::app::KernelSessionService::new(&mut app);
         let (session, _) = service
             .create_session(CreateSessionRequest::new("workspace", "worktree"))
