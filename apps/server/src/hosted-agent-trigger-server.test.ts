@@ -4,6 +4,7 @@ import Fastify from "fastify"
 import {buildHostedAgentTriggerServer} from "./hosted-agent-trigger-server.js"
 import {remoteAdmission} from "./agent-trigger-admission.js"
 import type {AgentHttpOptions, TriggerReply} from "@chariox/agent-trigger-gateway/http-trigger"
+import {agentTriggerPage} from "@chariox/agent-trigger-gateway/page"
 
 // MP-08 / MP-09 / MP-10 / MP-11: runtime bytes never enter the control-plane request.
 async function fixture(options: AgentHttpOptions = {route: "/", methods: ["GET", "POST"], parser: {kind: "json"}, mode: "async"}) {
@@ -208,6 +209,16 @@ test("row 2056: a changed or invented value becomes a new visitor, never somebod
     }
     assert.deepEqual(f.texts()["given-1.sig"], ["ADA_ASKS"])
   } finally {await f.app.close()}
+})
+
+test("row 2056: the hosted page says in one sentence why earlier answers are not shown, the local page does not", async () => {
+  const f = await fixture()
+  try {
+    const page = (await f.app.inject({url: "/agent-triggers/deployment/"})).body
+    assert.equal(page.split('<p id="earlier-note">Earlier answers are not shown at this address, because they only travel encrypted between your browser and the machine.</p>').length, 2)
+    const local = agentTriggerPage({alias: "Desk", online: true, enabled: true, activity: "idle", entries: [], turns: [], nextBefore: null, unconfirmed: [], pictures: []}, "/desk/")
+    assert.match(local, /id="conversation"/);assert.doesNotMatch(local, /earlier-note"|Earlier answers/)
+  } finally {await f.close()}
 })
 
 test("row 2056: a webhook's headers reach the agent without the browser's cookies", async () => {
