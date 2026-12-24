@@ -165,6 +165,9 @@ export async function installLocal(options) {
   const parent = await tree(home, ".local/share/chariox/machines")
   const root = join(parent, installId)
   const stage = await mkdtemp(join(parent, ".setup-"))
+  // The kernel's folders start in this process, at the sign-in, and Apps refuse one that a group may write. install.sh
+  // sets the same umask, but Setup is also started from a shell, and there Ubuntu's own is 0002.
+  const umask = process.umask(0o077)
   try {
     // Preflight CLI ownership before changing any install/service state.
     const bin = await tree(home, ".local/bin")
@@ -207,6 +210,7 @@ export async function installLocal(options) {
     }
     return await runMachine({ ...request, releaseDigest: installed.releaseDigest ?? digest, action: "start" }, { ...deps, enrollKernel })
   } finally {
+    process.umask(umask)
     options.ticket = ""
     await rm(stage, { recursive: true, force: true })
     if (action === "remove") await removeNode(home)

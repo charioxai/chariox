@@ -562,6 +562,13 @@ test("Setup deletes its Node.js with the last install of the user and keeps file
   await installLocal({ ...kept.options, action: "remove" }); assert.deepEqual(await readdir(kept.folder), ["bin"]); assert.deepEqual(await readdir(join(kept.folder, "bin")), ["notes"])
 })
 
+test("Setup signs the kernel in with private folders whatever the umask of the person's shell is", async t => {
+  const h = await harness(t), state = join(h.home, ".chariox/dev/machines/local/state"), before = process.umask(0o002); t.after(() => process.umask(before))
+  const kernelCommand = async () => { await mkdir(state, { recursive: true }); return { kernelId: "kernel", machineId: "machine", userId: "owner", publicKeyThumbprint: "pin", connected: true } }
+  assert.equal((await installLocal({ ...h.options, installOnly: false, ticket: "synthetic-single-use-code", kernelCommand })).status, "ready")
+  assert.equal((await lstat(state)).mode & 0o777, 0o700); assert.equal(process.umask(), 0o002, "the shell's umask is back afterwards")
+})
+
 test("Setup trusts group write access only in a group that is the user's alone, like the kernel", () => {
   const passwd = "root:x:0:0::/root:/bin/sh\nkim:x:1000:1000::/home/kim:/bin/sh\n", group = "root:x:0:\nkim:x:1000:\n"
   assert.equal(privateUserGroup(1000, 1000, passwd, group), true)
