@@ -45,6 +45,20 @@ impl FilesAfter {
             .success()
             .then(|| content_snapshot(output.stdout))
     }
+
+    /// Whether a file without content is deleted. An untracked file is also missing in the picture
+    /// once git ignores it, so there only a clear no from git counts.
+    fn is_gone(self, after: &GitTurnSnapshot, path: &str) -> bool {
+        self == Self::InWorktree
+            || after.workspace_live_sync_file_snapshots.contains_key(path)
+            || crate::process_spawn::command("git")
+                .arg("-C")
+                .arg(&after.repo_root)
+                .args(["check-ignore", "--quiet", "--"])
+                .arg(path)
+                .bounded_output()
+                .is_ok_and(|output| output.status.code() == Some(1))
+    }
 }
 
 pub(super) fn change_after_turn(
@@ -129,6 +143,7 @@ fn dirty_change_after_turn(
                 .and_then(|snapshot| snapshot.content_base64.as_ref()),
         ) {
             (None, Some(_)) => WorkspaceLiveSyncFileChangeKind::Added,
+            (Some(_), None) if !files_after.is_gone(after, &path) => continue,
             (Some(_), None) => WorkspaceLiveSyncFileChangeKind::Deleted,
             (Some(_), Some(_)) => WorkspaceLiveSyncFileChangeKind::Modified,
             (None, None) => continue,
