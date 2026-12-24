@@ -15,17 +15,16 @@ pub struct SpokenSummary {
 
 /// Extracts concise spoken prose from a raw Markdown reply.
 pub fn prepare_spoken_text(raw: &str, max_chars: usize) -> SpokenSummary {
-    prepare(raw, max_chars, false)
+    prepare(raw, max_chars, false, false)
 }
 
-/// The same for text that begins in the middle of a line: "at 7:45 from platform 4." is the rest of a sentence there,
-/// not a line of a stack trace. Empty when nothing of it can be said, because something was said before it.
-pub fn prepare_spoken_rest(raw: &str, max_chars: usize) -> SpokenSummary {
-    prepare(raw, max_chars, true)
+/// The same for the rest of a reply. Empty when nothing of it can be said, because something came before it. In
+/// `mid_line` it is the rest of a line: "at 7:45 from platform 4." is no line of a stack trace there.
+pub fn prepare_spoken_rest(raw: &str, max_chars: usize, mid_line: bool) -> SpokenSummary {
+    prepare(raw, max_chars, true, mid_line)
 }
 
-fn prepare(raw: &str, max_chars: usize, mut mid_line: bool) -> SpokenSummary {
-    let is_rest = mid_line;
+fn prepare(raw: &str, max_chars: usize, is_rest: bool, mut mid_line: bool) -> SpokenSummary {
     if raw.trim().is_empty() {
         return SpokenSummary {
             text: String::new(),
@@ -41,7 +40,7 @@ fn prepare(raw: &str, max_chars: usize, mut mid_line: bool) -> SpokenSummary {
 
     let cleaned_input = strip_ansi(raw);
     let mut segments: Vec<(String, bool)> = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence: Option<Fence> = None;
     let mut in_diff = false;
     let mut saw_blank = false;
 
@@ -173,7 +172,10 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
-fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
+/// The marks that open a code block, and how many.
+pub(super) type Fence = (char, usize);
+
+pub(super) fn opening_fence(trimmed: &str) -> Option<Fence> {
     let first = trimmed.chars().next()?;
     if first != '`' && first != '~' {
         return None;
@@ -191,7 +193,7 @@ fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
     }
 }
 
-fn is_closing_fence(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
+pub(super) fn is_closing_fence(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
     let count = trimmed.chars().take_while(|&c| c == fence_char).count();
     count >= fence_len && trimmed[count..].trim().is_empty()
 }

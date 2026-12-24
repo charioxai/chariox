@@ -1,4 +1,4 @@
-use super::{Piece, ReplyListeners, ReplyText, SentenceSplitter};
+use super::{After, Piece, ReplyListeners, ReplyText, SentenceSplitter};
 
 /// The same as text alone.
 impl SentenceSplitter {
@@ -264,7 +264,7 @@ fn row_1409_only_a_piece_whose_sentence_goes_on_gets_a_comma_for_the_voice() {
     let piece = |text: &str, goes_on| Piece {
         text: text.to_owned(),
         goes_on,
-        mid_line: false,
+        after: After::Nothing,
     };
     for (piece, voice) in [
         (piece("I sent the draft", true), "I sent the draft,"),
@@ -280,6 +280,14 @@ fn row_1409_only_a_piece_whose_sentence_goes_on_gets_a_comma_for_the_voice() {
 }
 
 /// What the person hears and reads of `answer`: cut into pieces, and each piece prepared.
+fn aloud(pieces: &[Piece]) -> String {
+    let words = pieces.iter().map(|piece| piece.words(600));
+    words
+        .filter(|words| !words.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn heard(mut splitter: SentenceSplitter, answer: &str, letter_by_letter: bool) -> String {
     let mut pieces = Vec::new();
     if letter_by_letter {
@@ -290,8 +298,7 @@ fn heard(mut splitter: SentenceSplitter, answer: &str, letter_by_letter: bool) -
         pieces.extend(splitter.pieces(&added("a", answer)));
     }
     pieces.extend(splitter.last_pieces());
-    let words: Vec<_> = pieces.iter().map(|piece| piece.words(600)).collect();
-    words.join(" ").trim().to_owned()
+    aloud(&pieces)
 }
 
 #[test]
@@ -363,16 +370,20 @@ fn row_1409_an_answer_in_pieces_keeps_every_word_of_it() {
 
 #[test]
 fn row_1409_code_in_the_rest_of_a_line_is_not_announced() {
-    let piece = |mid_line| Piece {
+    let piece = |after| Piece {
         text: "`cargo test --workspace --all-features --locked`".to_owned(),
         goes_on: false,
-        mid_line,
+        after,
     };
-    assert_eq!(piece(true).words(600), "", "words came before it");
-    assert_eq!(piece(false).words(600), "Done. I updated the code.");
+    assert_eq!(piece(After::Words).words(600), "", "words came before it");
+    assert_eq!(piece(After::Lines).words(600), "", "lines came before it");
+    assert_eq!(
+        piece(After::Nothing).words(600),
+        "Done. I updated the code."
+    );
     let full_stop = Piece {
         text: "`cargo test --workspace --all-features --locked`.".to_owned(),
-        ..piece(true)
+        ..piece(After::Words)
     };
     assert_eq!(full_stop.words(600), "", "only its full stop is left");
 }
@@ -391,4 +402,73 @@ fn row_2158_a_code_block_that_opens_after_other_words_is_left_out() {
         let heard: Vec<_> = pieces.iter().map(|piece| piece.words(600)).collect();
         assert_eq!(heard.join(" "), "Run this on your computer: Then tell me.");
     }
+}
+
+#[test]
+fn row_2165_code_is_left_out_and_the_words_after_it_are_said() {
+    for (answer, words) in [
+        (
+            "Run this:\n```sh\ncd app\n\ncargo build --release\n```\nThen tell me what you see.",
+            "Run this: Then tell me what you see.",
+        ),
+        (
+            "Here is the file:\n```yaml\nname: a\nserver:\n  host: b\n```\nIs that right? Then I go on.",
+            "Here is the file: Is that right? Then I go on.",
+        ),
+        (
+            "Look at this\n~~~\nOne. Two! `Three? and four\n```\nfive\n~~~\n\nIt begins tomorrow at 7:45.",
+            "Look at this It begins tomorrow at 7:45.",
+        ),
+        (
+            "```js\nlet a = 1;\n\nlet b = 2;\n```\nThat is all of it.",
+            "That is all of it.",
+        ),
+        (
+            "Esto es lo primero:\n```\na: 1\n```\nY esto lo segundo:\n```\nb: 2\n\nc: 3\n```\n¿Sigo con el resto?",
+            "Esto es lo primero: Y esto lo segundo: ¿Sigo con el resto?",
+        ),
+        ("Das ist der Befehl:\n```\nmake: all\n\n", "Das ist der Befehl:"),
+        (
+            "This is the text:\n```md\n```sh is how it begins\na: 1. b\n```\nShall I save it?",
+            "This is the text: Shall I save it?",
+        ),
+        ("```\na: 1\n\nb: 2\n```", "Done. I updated the code."),
+    ] {
+        for letter_by_letter in [false, true] {
+            for splitter in [
+                SentenceSplitter::default(),
+                SentenceSplitter::starting_early(),
+                SentenceSplitter::growing(),
+            ] {
+                assert_eq!(
+                    heard(splitter, answer, letter_by_letter),
+                    words,
+                    "letter by letter: {letter_by_letter}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn row_2165_a_reply_that_goes_quiet_inside_code_goes_on_after_it() {
+    let mut splitter = SentenceSplitter::default();
+    let mut pieces = splitter.pieces(&added("a", "Run this:\n```sh\ncd app\n"));
+    pieces.extend(splitter.last_pieces());
+    assert_eq!(aloud(&pieces), "Run this:");
+    let mut pieces = splitter.pieces(&added("a", "\nls: all. now\n"));
+    pieces.extend(splitter.last_pieces());
+    assert_eq!(aloud(&pieces), "", "still code");
+    let mut pieces = splitter.pieces(&added("a", "```\nThen tell me. "));
+    pieces.extend(splitter.last_pieces());
+    assert_eq!(aloud(&pieces), "Then tell me.");
+}
+
+#[test]
+fn row_2165_a_rewritten_reply_does_not_say_its_code() {
+    let mut splitter = SentenceSplitter::default();
+    let before = splitter.pieces(&whole("a", "Run this:\n```\na: 1\n```\nThen tell me. "));
+    assert_eq!(aloud(&before), "Run this: Then tell me.");
+    let after = splitter.pieces(&whole("a", "Run this:\n```\na: 2\n```\nThen wait. "));
+    assert_eq!(aloud(&after), "Then wait.");
 }
