@@ -78,6 +78,9 @@ export class MirrorTypingHold {
     resolve?(locator: NodeLocator): string | null
     /** Painted replacement for clicks made on the native window pixels. */
     frame?(): HTMLIFrameElement | undefined
+    /** Where typing goes while live video is the view and no mirror is live (a page over the copy's size may get none for
+     * minutes): undefined while there is no such video. */
+    video?(): ((action: { kind: "text"; text: string } | { kind: "key"; key: string; modifiers?: number }, page: string | undefined) => void) | undefined
     /** Called when typing starts or stops waiting (the view shows it is reconnecting). */
     changed?(waiting: boolean): void
     refused?(error: BrowserKernelRequestError): void
@@ -204,7 +207,7 @@ export class MirrorTypingHold {
     this.options.trace?.('held', this.held.length)
     if (this.held.length > this.options.max) this.evict(this.held.length - this.options.max)
     this.report()
-    this.arm()
+    this.arm(!retry && this.options.video?.() ? 0 : this.options.retryMs)
   }
 
   /** Drops the first entry that cannot go out (its node is gone, or the kernel refused it) and the typing that was made for it,
@@ -263,9 +266,9 @@ export class MirrorTypingHold {
     this.report()
   }
 
-  private arm(): void {
+  private arm(ms = this.options.retryMs): void {
     if (this.timer || this.closed) return
-    this.timer = setTimeout(() => { this.timer = null; void this.flush() }, this.options.retryMs)
+    this.timer = setTimeout(() => { this.timer = null; void this.flush() }, ms)
   }
 
   private async flush(): Promise<void> {
@@ -278,22 +281,39 @@ export class MirrorTypingHold {
         if (!next) return
         // A key typed before this one that has not been answered yet may still come back to be held: it goes first.
         for (const ticket of this.inflight) if (ticket < next.ticket) return
-        if (!this.options.ready()) { this.options.trace?.('no_mirror', this.held.length); return }
-        // A request already prepared names its own document, and the kernel refuses it on any other.
-        const page = this.options.page()
-        if (!next.retry && !staysOnSite(next.page, page)) { this.held.shift(); this.options.trace?.('other_site', next.ticket); this.report(); continue }
-        if (!next.retry && next.pin) {
-          const bound = next.pin(locator => this.options.resolve?.(locator) ?? null, this.options.frame?.())
-          if (bound === undefined) return // layout has not painted yet; no missing-node timeout
-          // Its node is gone: the edits made for it must not be applied to whatever else has focus.
-          if (!bound) {
-            // The replacement may still be building the page: give its nodes a moment before dropping the input made for them.
-            next.unplacedAt ??= this.options.now()
-            if (this.options.now() - next.unplacedAt < PLACE_MS) { this.options.trace?.('unplaced', this.held.length); return }
-            this.dropDependents(new BrowserKernelRequestError({ code: 'mirror_node_gone', message: 'The field this input was for is no longer on the page' })); continue
+        if (!this.options.ready()) {
+          const video = this.options.video?.()
+          if (!video) { this.options.trace?.('no_mirror', this.held.length); return }
+          // A request the retired mirror may have taken is settled by its own receipt below; everything else goes on here.
+          if (!next.retry) {
+            const action = next.action
+            if (action.kind === 'text' || action.kind === 'key') {
+              this.held.shift(); this.report()
+              this.options.trace?.('to_video', next.ticket)
+              video(action, next.page)
+            } else if (action.kind === 'blur' || action.kind === 'focus' && !this.held.slice(1).some(entry => isTyping(entry.action))) {
+              // It moved the focus of a copy that is gone, and nothing was typed for it.
+              this.held.shift(); this.report()
+            } else this.dropDependents(new BrowserKernelRequestError({ code: 'mirror_node_gone', message: 'The page changed to video before this input went out' }))
+            continue
           }
-          // A click waits for its own document only. On another page of the site it presses nothing: the typing behind it still finds its field.
-          next.action = bound.kind === 'click' && next.page !== page ? { kind: 'focus', node_id: bound.node_id } : bound
+        } else {
+          // A request already prepared names its own document, and the kernel refuses it on any other.
+          const page = this.options.page()
+          if (!next.retry && !staysOnSite(next.page, page)) { this.held.shift(); this.options.trace?.('other_site', next.ticket); this.report(); continue }
+          if (!next.retry && next.pin) {
+            const bound = next.pin(locator => this.options.resolve?.(locator) ?? null, this.options.frame?.())
+            if (bound === undefined) return // layout has not painted yet; no missing-node timeout
+            // Its node is gone: the edits made for it must not be applied to whatever else has focus.
+            if (!bound) {
+              // The replacement may still be building the page: give its nodes a moment before dropping the input made for them.
+              next.unplacedAt ??= this.options.now()
+              if (this.options.now() - next.unplacedAt < PLACE_MS) { this.options.trace?.('unplaced', this.held.length); return }
+              this.dropDependents(new BrowserKernelRequestError({ code: 'mirror_node_gone', message: 'The field this input was for is no longer on the page' })); continue
+            }
+            // A click waits for its own document only. On another page of the site it presses nothing: the typing behind it still finds its field.
+            next.action = bound.kind === 'click' && next.page !== page ? { kind: 'focus', node_id: bound.node_id } : bound
+          }
         }
         next.retry ??= this.options.prepare(next.action)
         try { await next.retry() } catch (error) {

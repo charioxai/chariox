@@ -151,6 +151,14 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
   const lease={binding_id:`host-page-region-${randomUUID()}`,document_id:document,sequence:window.window_generation,
    isAlive:alive,isCurrent:current,close:async()=>{closeVerify();closeObserver();await releaseWatch();}};
   installObserver();
+  // The source follows a commit from its admission on, the display listens only once it is set up (the lease is read again
+  // in between). A commit in that gap is taken up here: a lease that kept the page before refused every later input.
+  const followSource=stream=>{
+   const follow=next=>{document=next;lease.document_id=next;installObserver();stream.park(false);};
+   stream.regionSource.onDocument(follow);
+   const shown=stream.regionSource.tab?.document_id;
+   if(typeof shown==='string'&&shown&&shown!==lease.document_id)follow(shown);
+  };
   const args={window,viewport,attestation,followsDocument:follows,validateCurrent:current,publishCurrent:publishable,cachedCurrent:typeof window.isPageCurrentCached==='function'?()=>alive()&&window.isPageCurrentCached(tab.target_id):undefined,occluded:async()=>{
     if(typeof host.chromeWindows.inWindowOverNow!=='function')throw Error('MP-11: visible page occlusion unavailable');
     return host.chromeWindows.inWindowOverNow({left:geometry.window_region.left,top:geometry.window_region.top,width:geometry.width,height:geometry.height});
@@ -161,7 +169,7 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
     if(rebind.tab_id!==tab.tab_id||rebind.regionLease.document_id!==document)refuse();
     await rebindRegion(host,rebind,{lease,args,window,tab,policy,generation,Capture});
     leaseOwned=true;
-    if(follows)rebind.regionSource.onDocument(next=>{document=next;lease.document_id=next;installObserver();rebind.park(false);});
+    if(follows)followSource(rebind);
     return null;
    }
    const result=await createRegionDisplay({host,command,scope,signal,target:{kind:'visible_page'},lease,args,window,tab,policy,generation,Capture});
@@ -172,7 +180,8 @@ async function visiblePageBinding(host,command,scope,signal,Capture,rebind){
    const rebindable=stream?.resizeRebind===true?{resize_rebind:true}:{};
    if(!follows)return {...result,...rebindable};
    // The commit unparks the display: the new document's first frame leaves without waiting for the viewer.
-   stream.regionSource.onDocument(next=>{document=next;lease.document_id=next;installObserver();stream.park(false);});
+   followSource(stream);
+   result.document_id=lease.document_id;
    stream.tabDisplay=true;
    return {...result,tab_display:true,...rebindable};
   }catch(error){closeVerify();closeObserver();throw error;}

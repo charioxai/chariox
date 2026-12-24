@@ -89,6 +89,9 @@ function layoutChanged(a:ReturnType<typeof displayLayout>,b:ReturnType<typeof di
 // re-bind) a refused subscribe goes again every RESIZE_RETRY_MS, for RESIZE_RECONNECT_MS after the resize at most.
 const RESIZE_RECONNECT_MS=3000,RESIZE_RETRY_MS=40,RESIZE_RETRIES=40
 const RESIZE_APPLIED=Error("resize applied")
+// A video whose area the kernel no longer takes input on: how long the next page's picture may still be on its way, and how
+// long a replacement may take (and the least time between two).
+const AREA_REFUSED=Error("video area refused input"),AREA_SETTLE_MS=250,AREA_RENEW_MS=5000
 export function startBrowserPage(options: {
   client: UserAppKernelClient; binding: BrowserBinding; container: HTMLElement; canvas: HTMLCanvasElement
   onMode(mode: BrowserPaintMode, preview?: string): void; onError(message: string): void; onMirror(mirror: Mirror, wire: 1 | 2): void
@@ -185,6 +188,8 @@ export function startBrowserPage(options: {
   // returning to it is not a link outage and must not flash "Reconnecting…" or stall first input on LinkProbe.
   let parked=false
   let typingWaiting=false
+  // The live video is the page the person sees and works on, from its first picture until a copy takes over again.
+  let videoView=false
   // A 15 s outage plus mirror reconstruction can exceed the old 20 s limit.
   // Keep a bounded minute of typing; the existing 256-action cap still applies.
   const typing=new MirrorTypingHold({now:()=>performance.now(),maxAgeMs:60_000,max:256,retryMs:500,slowMs:1500,trace:(event,detail)=>diagnostic('typing_'+event,'ok',{detail:String(detail)}),
@@ -197,6 +202,7 @@ export function startBrowserPage(options: {
     },
     pin:action=>mirror2?.renderer.pin?.(action),resolve:locator=>mirror2?.renderer.resolve?.(locator)??null,
     frame:()=>mirror2?.renderer.painted!==false?mirror2?.renderer.frame:undefined,
+    video:()=>videoView&&active&&!(mirror2&&epoch)?(action,page)=>typeToVideo(action,page):undefined,
     refused:error=>{diagnostic('typing_refused',error,{detail:error.code??'unknown'});options.onError(browserInputRefused(browserFailureReason(error)))},
     changed:waiting=>{typingWaiting=waiting;if(active&&!parked)options.onError(waiting?"Reconnecting… what you typed is kept and goes out when the page is back":"");if(waiting){if(displayReady?.value!==false)probe.start()}else probe.stop()}})
   // The link is back (the kernel answered after not answering): a retry wait ends now and a stalled mirror subscribes again at once.
@@ -206,7 +212,7 @@ export function startBrowserPage(options: {
   // subscribed again (one snapshot, the painted frame held meanwhile) when it is seen. The display streams follow `watched` themselves.
   // A short hide (a tab switch and back) keeps the subscription: only a hide that outlasts the grace releases it.
   let hideTimer:ReturnType<typeof setTimeout>|undefined
-  let resizedAt=-Infinity,resizeRetries=0,resizeApplied=false
+  let resizedAt=-Infinity,resizeRetries=0,resizeApplied=false,areaRefused=false
   const unwatch=watched.subscribe(value=>{
     clearTimeout(hideTimer);hideTimer=undefined
     if(value){restoreChromeFocus(true);mirror2?.wake?.()}
@@ -289,6 +295,17 @@ export function startBrowserPage(options: {
     // close removes the held view synchronously. Its remote reply already had
     // a bounded wait at teardown and must not delay the replacement frame.
     void held?.close().catch(()=>{})
+  }
+  // The video took over from a copy: the keys caught for the next copy go to the video, those already caught first, and so
+  // does the keyboard. A page over the copy's size may get no copy for minutes; every key typed until then was lost.
+  const videoTakesTyping=()=>{
+    videoView=true
+    if(captureOff){
+      const typed=captureOff()
+      captureOff=undefined
+      if(typed)options.canvas.focus({preventScroll:true})
+    }
+    typing.poke()
   }
   // The sheets and fonts the view received outlive the subscription of each page: the next page of a site names them instead of carrying them again.
   const ownsRetention=!options.retention
@@ -692,7 +709,7 @@ export function startBrowserPage(options: {
     if(!active||shownSize&&shownSize.width===size.width&&shownSize.height===size.height)return
     shownSize={width:size.width,height:size.height};options.onPresentedSize?.(shownSize)
   }
-  const video=async():Promise<boolean>=>{try{return await videoLoop()}finally{clearInterruptionNotice()}}
+  const video=async():Promise<boolean>=>{try{return await videoLoop()}finally{videoView=false;clearInterruptionNotice()}}
   const videoLoop=async():Promise<boolean>=>{
     videoUnavailable=undefined
     resizeRetries=0
@@ -754,6 +771,7 @@ export function startBrowserPage(options: {
           if(probePromoted) return true
           // Row 487: the kernel applied this view's resize; the crop it retired for it is replaced now, not when its pump notices.
           if(resizeApplied){resizeApplied=false;throw RESIZE_APPLIED}
+          if(areaRefused)throw AREA_REFUSED
           if (!active) return false
           if(changed!==false && display.viewport!==null) {
             resizeRetries=0
@@ -765,6 +783,8 @@ export function startBrowserPage(options: {
             options.canvas.hidden=false
             videoPainted=true
             options.onMode("video")
+            videoTakesTyping()
+            if(refusedBy&&refusedBy!==display)settleRefused(true)
             flushHeldTyping()
           }
           delay=125
@@ -773,11 +793,13 @@ export function startBrowserPage(options: {
           if(probePromoted) return true
           // An idle page waits in the cadence (up to 8 s): the resize wakes it, and the swap happens before another read.
           if(resizeApplied){resizeApplied=false;throw RESIZE_APPLIED}
+          if(areaRefused)throw AREA_REFUSED
         }
       } catch (error) {
         if (probePromoted) return true
         if (!active) return false
         if(error===RESIZE_APPLIED||resizeApplied){resizeApplied=false;reconnect=true;interrupted=true;bindingRetired=true}
+        else if(error===AREA_REFUSED||areaRefused){areaRefused=false;reconnect=true}
         else {
         diagnostic("display_error",error)
         if ((options.client.localDaemonProtocolVersion??0)<browserVideoRecoveryMinimumProtocol||/\bdisplay disabled\b/.test(String((error as Error)?.message))) {
@@ -830,16 +852,60 @@ export function startBrowserPage(options: {
   const videoDocument=():string|undefined=>transition?.showing?transition.shownDocument:display?.documentId
   const videoReportsDocuments=()=>Boolean(transition?.showing||display&&"documentId" in display)
   const videoShowsDocument=()=>Boolean(transition?.showing||display&&(!videoReportsDocuments()||display.documentId))
-  const sendDisplayInput=(value:KernelBrowserInput)=>{
+  const sendDisplayInput=(value:KernelBrowserInput,again=false)=>{
     if(!active||options.inputAllowed?.()===false)return
+    const area=transition?.showing?undefined:display,page=videoDocument()
     const pending=transition?.showing?transition.input(value):display!.input(value)
     displayInputs.add(pending)
-    void pending.then(()=>cadence.wake()).catch(error=>{if(active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused(browserFailureReason(error)))}).finally(()=>displayInputs.delete(pending))
+    void pending.then(()=>cadence.wake()).catch(error=>{
+      if(!active||options.inputAllowed?.()===false)return
+      if(!again&&area&&isRetiredDisplayReference(error)){keepRefused(area,{value,page});return}
+      options.onError(browserInputRefused(browserFailureReason(error)))
+    }).finally(()=>displayInputs.delete(pending))
+  }
+  // The kernel no longer takes input on this video; it says so before the input has any effect. A picture of the next page
+  // may be on its way, and then the refusal is right. A video that still shows the page the person pressed on a moment
+  // later is replaced at once and its inputs go out once more, in order: such a video refused every later press.
+  const refusedInputs:{value:KernelBrowserInput;page:string|undefined}[]=[]
+  let refusedBy:typeof display, renewedAt=-Infinity
+  const settleRefused=(send:boolean)=>{
+    const inputs=refusedInputs.splice(0);refusedBy=undefined
+    let lost=0
+    for(const {value,page} of inputs)if(send&&active&&videoDocument()===page)sendDisplayInput(value,true);else lost++
+    if(lost&&active&&options.inputAllowed?.()!==false)options.onError(browserInputRefused("the page changed"))
+    flushHeldTyping()
+  }
+  const keepRefused=(area:NonNullable<typeof display>,input:(typeof refusedInputs)[number])=>{
+    refusedInputs.push(input)
+    if(refusedInputs.length>1)return
+    refusedBy=area
+    const shown=()=>display===area?videoDocument()===input.page:!display||videoShowsDocument()
+    setTimeout(()=>{
+      if(!active||refusedBy!==area)return
+      if(display!==area&&display&&videoShowsDocument()){settleRefused(true);return}
+      if(!shown()||performance.now()-renewedAt<AREA_RENEW_MS){settleRefused(false);return}
+      if(display===area){renewedAt=performance.now();areaRefused=true;void area.close({preserveFrame:true}).catch(()=>{});cadence.wake()}
+      setTimeout(()=>{if(active&&refusedBy===area)settleRefused(false)},AREA_RENEW_MS)
+    },AREA_SETTLE_MS)
+  }
+  // Typing caught for the next copy. The copy names an editing chord in the key; the video takes it as modifier bits.
+  const typeToVideo=(action:{kind:"text";text:string}|{kind:"key";key:string;modifiers?:number},page:string|undefined)=>{
+    let value:KernelBrowserInput=action
+    if(action.kind==="key"){
+      let key=action.key,modifiers=action.modifiers??0
+      for(const [name,bit] of [["Ctrl+",2],["Shift+",8]] as const)if(key.length>name.length&&key.startsWith(name)){key=key.slice(name.length);modifiers|=bit}
+      if(modifiers&2&&/^[A-Z]$/.test(key)&&!(modifiers&8))key=key.toLowerCase()
+      value=modifiers?{kind:"key",key,modifiers}:{kind:"key",key}
+    }
+    if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
+    heldTyping.push({value,page})
+    heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)options.onError("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
+    flushHeldTyping()
   }
   // Sent without waiting for replies, like live typing: the kernel takes display input in arrival order.
   const flushHeldTyping=()=>{
     let lost=false
-    while(active&&heldTyping.length&&videoShowsDocument()){
+    while(active&&heldTyping.length&&!refusedInputs.length&&videoShowsDocument()){
       const {value,page}=heldTyping.shift()!
       if(!page||!videoReportsDocuments()||staysOnSite(page,videoDocument()))sendDisplayInput(value);else lost=true
     }
@@ -905,7 +971,7 @@ export function startBrowserPage(options: {
     },
     input(value: KernelBrowserInput) {
       if(!active||options.inputAllowed?.()===false)return
-      if(active&&(value.kind==="text"||value.kind==="key")&&(heldTyping.length||!videoShowsDocument())){
+      if(active&&(value.kind==="text"||value.kind==="key")&&(heldTyping.length||refusedInputs.length||!videoShowsDocument())){
         if(heldTyping.length>=HELD_TYPING_LIMIT){options.onError("Too much typing is waiting for the video, so the newest keys were dropped. Type them again.");return}
         heldTyping.push({value,page:shownPage.document_id})
         heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)options.onError("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)
