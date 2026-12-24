@@ -239,6 +239,28 @@ pub struct SliceDisplayEndpoint {
     pub shared_display: Option<super::RoomDisplayBinding>,
 }
 
+/// What a machine does for a slice it is starting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SliceStartStep {
+    /// The machine builds the system image every slice runs on; the first time takes hours.
+    BuildingImage,
+    /// The machine checks and loads the ready-made system image of its release.
+    LoadingImage,
+    Starting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceStartProgress {
+    pub slice_id: String,
+    pub step: SliceStartStep,
+    /// How long the start has run, by the machine's own clock.
+    pub running_ms: u64,
+    /// What the image step works on, for display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SliceLogEntry {
     pub source: String,

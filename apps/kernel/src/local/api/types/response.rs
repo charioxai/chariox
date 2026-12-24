@@ -364,7 +364,12 @@ pub enum LocalDaemonResponse {
     ManagedContextTransferStarted { status: crate::managed_context::outbound_service::ManagedContextOutboundOperationStatus, },
     ManagedContextTransferStatus { status: crate::managed_context::outbound_service::ManagedContextOutboundOperationStatus, },
     ManagedContextLaunchTarget { target: ManagedContextLaunchTarget, },
-    SlicesListed { slices: Vec<SliceRecord>, },
+    SlicesListed {
+        slices: Vec<SliceRecord>,
+        /// One entry for each slice this machine is starting.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        starts: Vec<crate::slice::SliceStartProgress>,
+    },
     SliceCreated { slice: SliceRecord, },
     Slice { slice: SliceRecord, },
     SliceStarted { slice: SliceRecord, },

@@ -52,7 +52,7 @@ pub(crate) async fn execute_slice_request(
         .unwrap_or(crate::session::DEFAULT_LOCAL_USER_ID);
     match request {
         LocalDaemonRequest::ListSlices(request) => {
-            execute_list_slices_request(runtime_state, request).await
+            execute_list_slices_request(runtime_state, config_projection, request).await
         }
         LocalDaemonRequest::CreateSlice(request) => {
             let mut request = request;

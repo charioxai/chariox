@@ -19,6 +19,7 @@ pub(crate) use worker_identity::{
 
 #[cfg(unix)]
 pub(crate) use local_docker::hand_over_managed_docker_broker;
+pub(crate) use local_docker::slice_start_progress;
 pub(crate) use local_docker::{
     acknowledge_protected_home_restore, cleanup_replaced_saved_state_generation,
     fresh_local_docker_observation_environment, reconcile_local_docker_restore_acknowledgements,
@@ -50,7 +51,7 @@ pub use model::{
     SliceDevelopmentPublication, SliceDisplayBackend, SliceDisplayEndpoint,
     SliceDisplayEndpointAccess, SliceDisplayEndpointKind, SliceDisplayMode, SliceLocalDockerPorts,
     SliceLogEntry, SliceOperationStatus, SliceProviderLoginStart, SliceRecord, SliceRelayEndpoint,
-    SliceSavedStateRecord, SliceSavedStateStatus, SliceStatus,
+    SliceSavedStateRecord, SliceSavedStateStatus, SliceStartProgress, SliceStartStep, SliceStatus,
 };
 #[cfg(test)]
 use ports::LocalDockerSlicePorts;
@@ -1252,6 +1253,32 @@ mod tests {
         assert!(entries.iter().any(|entry| entry.source == "container"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_docker_slice_logs_include_the_image_build() {
+        let store = SliceStore::default();
+        let slice = store
+            .create("kernel-1", "machine-1", create_input("dev"))
+            .expect("slice should create");
+        let temp = crate::test_support::TestTempDir::new("slice-image-build-log");
+        let options = LocalDockerSliceOptions {
+            root: temp.path().to_path_buf(),
+            ..LocalDockerSliceOptions::from_config(&crate::config::DaemonConfig::for_tests())
+        };
+        let log_path = local_docker_slice_action_log_path(
+            &options.root,
+            &slice,
+            LocalDockerSliceAction::BuildImage,
+        );
+        fs::create_dir_all(log_path.parent().expect("log should have parent"))
+            .expect("log dir should create");
+        fs::write(&log_path, "#74 580.5 Compiling chrono\n").expect("log should write");
+
+        let entries = collect_local_docker_slice_logs(&slice, &options, Some(2))
+            .expect("logs should collect");
+        assert_eq!(entries[0].source, "build-image");
+        assert_eq!(entries[0].text, "#74 580.5 Compiling chrono");
     }
 
     #[test]

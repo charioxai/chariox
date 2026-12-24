@@ -92,13 +92,34 @@ function readSingleSlice(reply: unknown, key: "Slice" | "SliceStarted" | "SliceS
   return clean
 }
 
-async function readKernelSlices(navigator: Navigator, kernelId: KernelId): Promise<readonly SliceRecord[]> {
+/** A start the machine reports, with its beginning on this device's clock. */
+export interface SliceStart {
+  readonly step: "building" | "loading" | "starting"
+  readonly sinceMs: number
+  readonly activity: string | null
+}
+
+function readStarts(value: unknown): Readonly<Record<string, SliceStart>> {
+  if (!Array.isArray(value)) return {}
+  return Object.fromEntries(value.flatMap((item): [string, SliceStart][] => {
+    const rec = asRecord(item)
+    const id = nonEmptyText(rec?.slice_id)
+    if (!rec || !id || typeof rec.running_ms !== "number") return []
+    const step = rec.step === "building_image" ? "building" : rec.step === "loading_image" ? "loading" : "starting"
+    return [[id, { step, sinceMs: Date.now() - rec.running_ms, activity: nonEmptyText(rec.activity) }]]
+  }))
+}
+
+interface KernelSlices { readonly slices: readonly SliceRecord[]; readonly starts: Readonly<Record<string, SliceStart>> }
+
+async function readKernelSlices(navigator: Navigator, kernelId: KernelId): Promise<KernelSlices> {
   const reply = asRecord(await navigator.requestKernel(kernelId, listSlicesRequest()))
   const err = asRecord(reply?.Error)
   if (err) throw new Error(typeof err.message === "string" && err.message.trim() ? err.message.trim() : "The machine refused to list slices.")
-  const slices = asRecord(reply?.SlicesListed)?.slices
+  const listed = asRecord(reply?.SlicesListed)
+  const slices = listed?.slices
   if (!Array.isArray(slices)) throw new Error("The machine returned an unexpected slices list.")
-  return slices.map(normalizeSliceRecord).filter((entry): entry is SliceRecord => entry !== null)
+  return { slices: slices.map(normalizeSliceRecord).filter((entry): entry is SliceRecord => entry !== null), starts: readStarts(listed?.starts) }
 }
 
 async function readKernelSlice(navigator: Navigator, kernelId: KernelId, sliceRef: string): Promise<SliceRecord> {
@@ -138,6 +159,10 @@ export interface SliceInspection {
   readonly logsError: string | null
 }
 
+/** How often the machine is asked again about a slice it is starting or stopping; such a start can take hours. */
+const transitionReadMs = 5_000
+const inTransition = (status: SliceRecord["status"]) => status === "starting" || status === "stopping"
+
 const revertedStatusText: Readonly<Record<SliceRecord["status"], string>> = {
   running: "Running",
   stopped: "Stopped",
@@ -165,7 +190,10 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [pendingById, setPendingById] = useState<Readonly<Record<string, "starting" | "stopping">>>({})
   const [inspection, setInspection] = useState<SliceInspection | null>(null)
+  const [starts, setStarts] = useState<KernelSlices["starts"]>({})
   const inspectSeq = useRef(0)
+  /** The state a refused start or stop put back, by slice; absent when the machine's own state replaced it. */
+  const putBack = useRef(new Map<string, SliceRecord["status"]>())
   const activeKernelRef = useRef(kernelId)
   activeKernelRef.current = kernelId
   const mountedRef = useRef(true)
@@ -179,8 +207,9 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     if (!targetKernel) return
     try {
       const next = await readKernelSlices(navigator, targetKernel)
-      store.put(slicesResource, targetKernel, undefined, next)
+      store.put(slicesResource, targetKernel, undefined, next.slices)
       if (mountedRef.current && activeKernelRef.current === targetKernel) {
+        setStarts(next.starts)
         setLoaded(true)
         setLoadError(null)
       }
@@ -197,6 +226,7 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     setSelectedId(null)
     setInspection(null)
     setPendingById({})
+    setStarts({})
     setLoadError(null)
     setLoaded(view.state === "data")
   }, [kernelId])
@@ -215,7 +245,8 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     readKernelSlices(navigator, targetKernel).then(
       next => {
         if (!live) return
-        store.put(slicesResource, targetKernel, undefined, next)
+        store.put(slicesResource, targetKernel, undefined, next.slices)
+        setStarts(next.starts)
         setLoaded(true)
         setLoadError(null)
       },
@@ -227,6 +258,28 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     )
     return () => { live = false }
   }, [navigator, store, kernelId, active])
+
+  // Another client may have asked for the start, and this one stops waiting for its own long before a first start ends.
+  const movingIds = slices.filter(entry => inTransition(entry.status) || pendingById[entry.id]).map(entry => entry.id).join("\n")
+  useEffect(() => {
+    if (!active || !kernelId || !movingIds) return
+    let live = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const targetKernel = kernelId
+    const read = async () => {
+      try {
+        const next = await readKernelSlices(navigator, targetKernel)
+        if (!live) return
+        store.put(slicesResource, targetKernel, undefined, next.slices)
+        setStarts(next.starts)
+      } catch (error) {
+        if (live) reportBackgroundReadError("slices.progress", error)
+      }
+      if (live) timer = setTimeout(() => { void read() }, transitionReadMs)
+    }
+    void read()
+    return () => { live = false; clearTimeout(timer) }
+  }, [navigator, store, kernelId, active, movingIds])
 
   const loadInspection = useCallback(async (sliceId: string) => {
     const targetKernel = kernelId
@@ -292,11 +345,19 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
           void loadInspection(sliceId)
         }
       } catch (error) {
-        if (priorEntry) {
+        // No answer in time says nothing about the work: a first start builds for hours. The machine says where the slice stands.
+        const now = await readKernelSlice(navigator, targetKernel, sliceId).catch(() => null)
+        const shown = now ?? priorEntry
+        if (shown) {
           const latest = store.view(slicesResource, targetKernel, undefined)
           const base = latest.state === "data" ? latest.data : before
-          store.put(slicesResource, targetKernel, undefined, replaceSlice(base, priorEntry))
+          store.put(slicesResource, targetKernel, undefined, replaceSlice(base, shown))
         }
+        if (now && (now.status === phase || now.status === (phase === "starting" ? "running" : "stopped"))) return
+        // Without an answer the start may still be on its way, so nothing is said to be back.
+        const refused = !/\b(?:timed out|answer in time)\b/i.test(error instanceof Error ? error.message : String(error))
+        if (refused && now && now.status === priorEntry?.status) putBack.current.set(sliceId, now.status)
+        else putBack.current.delete(sliceId)
         throw error
       } finally {
         if (mountedRef.current && activeKernelRef.current === targetKernel) {
@@ -319,8 +380,8 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
   }
   const sliceLabel = (sliceId: string) => currentSliceEntry(sliceId)?.name ?? "this slice"
   const sliceRevertedTo = (sliceId: string) => {
-    const entry = currentSliceEntry(sliceId)
-    return entry ? revertedStatusText[entry.status] : undefined
+    const status = putBack.current.get(sliceId)
+    return status ? revertedStatusText[status] : undefined
   }
 
   const startAction = useKeyedAction(
@@ -359,6 +420,7 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     selected,
     inspection,
     pendingById,
+    starts,
     refresh: refreshAction.run,
     inspect: loadInspection,
     closeInspection,

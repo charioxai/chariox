@@ -87,6 +87,11 @@ export const slicesStyles = `
   white-space: nowrap;
   max-width: 100%;
 }
+.slices-progress {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
 .slices-row-actions {
   display: flex;
   align-items: center;

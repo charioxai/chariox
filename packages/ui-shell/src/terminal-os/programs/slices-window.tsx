@@ -3,10 +3,12 @@
 // Slices view for Settings -> Slices (machine-wide) and Room -> Slices (highlights slices bound to the Room).
 import type { KernelId, Navigator, SliceRecord } from "@chariox/terminal-domain"
 
-import { useSlices } from "../data/use-slices.js"
+import { useSlices, type SliceStart } from "../data/use-slices.js"
 import { Icon } from "../icon.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
+import { usePaneNow } from "../pane-tick.js"
 import { PlaceholderView } from "./program-window.js"
+import { sliceStartFailure, sliceStartSentence } from "./slice-start-progress.js"
 import { slicesStyles } from "./slices-styles.js"
 
 const statusLabel: Readonly<Record<SliceRecord["status"], string>> = {
@@ -36,6 +38,10 @@ function isStoppable(status: SliceRecord["status"]): boolean {
   return status === "running" || status === "unhealthy"
 }
 
+function SliceStartLine({ start }: { readonly start: SliceStart | undefined }) {
+  return <span className="slices-progress slices-sub" data-slice-progress>{sliceStartSentence(start, usePaneNow(true))}</span>
+}
+
 export function SlicesWindow({
   navigator,
   kernelId,
@@ -59,6 +65,7 @@ export function SlicesWindow({
     selected,
     inspection,
     pendingById,
+    starts,
     refresh,
     inspect,
     closeInspection,
@@ -112,6 +119,7 @@ export function SlicesWindow({
           const busy = pending !== undefined || slice.status === "starting" || slice.status === "stopping"
           const stoppable = isStoppable(effectiveStatus)
           const isSelected = selected?.id === slice.id
+          const startFailure = pending ? null : sliceStartFailure(slice)
           return (
             <div
               key={slice.id}
@@ -139,6 +147,8 @@ export function SlicesWindow({
                   </span>
                 </span>
                 <span className="slices-meta slices-sub">{sliceMetaLine(slice, roomId)}</span>
+                {effectiveStatus === "starting" ? <SliceStartLine start={starts[slice.id]} /> : null}
+                {startFailure ? <span className="slices-progress slices-sub" data-slice-start-failure>{startFailure}</span> : null}
               </button>
               <div className="slices-row-actions">
                 <button
@@ -152,9 +162,9 @@ export function SlicesWindow({
                     else void start(slice.id)
                   }}
                 >
-                  {pending === "starting"
+                  {effectiveStatus === "starting"
                     ? "Starting…"
-                    : pending === "stopping"
+                    : effectiveStatus === "stopping"
                       ? "Stopping…"
                       : stoppable
                         ? "Stop"

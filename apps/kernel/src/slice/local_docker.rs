@@ -42,6 +42,7 @@ pub(crate) use observation_environment::fresh_local_docker_observation_environme
 mod log_output;
 mod provider_inputs;
 mod snapshot_pause;
+mod start_progress;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -52,6 +53,7 @@ use broker::docker_command;
 pub(crate) use capture_preflight::require_verified_layout as require_supported_slice_capture_layout;
 use provider_inputs::home_provider_credential_sources;
 pub(crate) use snapshot_pause::recover as recover_local_docker_snapshot_pause;
+pub(crate) use start_progress::slice_start_progress;
 pub(crate) use state::{
     acknowledge_protected_home_restore, cleanup_replaced_saved_state_generation,
     reconcile_local_docker_restore_acknowledgements,
@@ -983,6 +985,7 @@ pub fn collect_local_docker_slice_logs(
     let tail_lines = tail_lines.unwrap_or(200).clamp(1, 2_000);
     let mut entries = Vec::new();
     for action in [
+        LocalDockerSliceAction::BuildImage,
         LocalDockerSliceAction::Provision,
         LocalDockerSliceAction::RestoreState,
         LocalDockerSliceAction::Recover,

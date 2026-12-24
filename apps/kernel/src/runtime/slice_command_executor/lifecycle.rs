@@ -38,6 +38,7 @@ enum SliceStartMode {
 
 pub(super) async fn execute_list_slices_request(
     runtime_state: &KernelRuntimeState,
+    config_projection: &DaemonConfigProjectionStore,
     _request: ListSlicesRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let candidates = runtime_state
@@ -58,7 +59,35 @@ pub(super) async fn execute_list_slices_request(
         }
     }
     let slices = runtime_state.list_slices();
-    Ok(LocalDaemonResponse::SlicesListed { slices })
+    let starts = slice_starts(config_projection, &slices).await?;
+    Ok(LocalDaemonResponse::SlicesListed { slices, starts })
+}
+
+async fn slice_starts(
+    config_projection: &DaemonConfigProjectionStore,
+    slices: &[crate::slice::SliceRecord],
+) -> Result<Vec<crate::slice::SliceStartProgress>, DaemonError> {
+    let starting: Vec<_> = slices
+        .iter()
+        .filter(|slice| slice.status == crate::slice::SliceStatus::Starting)
+        .cloned()
+        .collect();
+    if starting.is_empty() {
+        return Ok(Vec::new());
+    }
+    let options = crate::slice::LocalDockerSliceOptions::from_config(&config_projection.snapshot());
+    tokio::task::spawn_blocking(move || {
+        let now_ms = crate::session::unix_epoch_ms();
+        starting
+            .iter()
+            .filter_map(|slice| crate::slice::slice_start_progress(slice, &options.root, now_ms))
+            .collect()
+    })
+    .await
+    .map_err(|error| DaemonError::LocalTransport {
+        operation: "slice.list",
+        message: format!("reading the progress of starting slices failed: {error}"),
+    })
 }
 
 pub(super) async fn execute_create_slice_request(
