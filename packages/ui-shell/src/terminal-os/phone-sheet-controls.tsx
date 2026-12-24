@@ -13,6 +13,8 @@ warmHeadStyle("phone-work-sheet", phoneWorkSheetStyles)
 const controls = "button:not(:disabled), input:not(:disabled):not([type=hidden]), textarea:not(:disabled), select:not(:disabled), [href], [tabindex='0']"
 const sheets: HTMLElement[] = []
 const covered = new Set<HTMLElement>()
+/** Which opening gave a sheet its look last: a closing one takes it off only while it is still its own. */
+const dressedBy = new WeakMap<HTMLElement, object>()
 
 function coverBackground() {
   const next = new Set<HTMLElement>()
@@ -117,6 +119,8 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
       layer.style.removeProperty("--phone-sheet-level")
     }
     stopLeaving(overlay ?? sheet)
+    const wearer = {}
+    dressedBy.set(sheet, wearer)
     sheets.push(sheet)
     coverBackground()
     // A nested picker may be a sibling portal. Its layer belongs above its caller's overlay.
@@ -178,18 +182,20 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
       dragRef.current?.cancel()
       scrimRef.current = null
       if (fitFrame) view?.cancelAnimationFrame(fitFrame)
+      let keepsLook = false
       if (sheet.dataset.sheetGone === undefined) {
         const over = sheet.dataset.phoneWindowSheet, top = sheet.style.getPropertyValue("--phone-sheet-top"), height = sheet.style.getPropertyValue("--phone-sheet-height")
         // One level down it stays above the sheet that opened it and below one that opens now; the scrim has the same level then and goes back in front
         // of its menu in the page, so it lies under it.
         if (scrim) leaveMoving(scrim, { under: sheet })
         // A dialog's owner can take away all it stood in (the screenshot editor does).
-        leaveMoving(overlay ?? modal ?? sheet, { scroller: sheet, ...(modal ? { topLayer: true, host: doc.body } : {}), dress: () => {
+        keepsLook = leaveMoving(overlay ?? modal ?? sheet, { scroller: sheet, ...(modal ? { topLayer: true, host: doc.body } : {}), stays: () => { if (dressedBy.get(sheet) === wearer) undress() }, dress: () => {
           dress(level - 1)
           if (over) sheet.dataset.phoneWindowSheet = over
           if (top) sheet.style.setProperty("--phone-sheet-top", top)
           // A short sheet stands on this height. A full one grows down behind the keyboard, which leaves too.
           if (height && short) sheet.style.setProperty("--phone-sheet-height", height)
+          else sheet.style.removeProperty("--phone-sheet-height")
           // Where the owner only hides the sheet, React has taken this bar out of it.
           if (bar.parentElement === sheet) return undress
           sheet.prepend(bar)
@@ -201,7 +207,7 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
       shellObserver?.disconnect()
       sheets.splice(sheets.indexOf(sheet), 1)
       coverBackground()
-      undress()
+      if (!keepsLook) undress()
       viewport?.removeEventListener("resize", resize)
       viewport?.removeEventListener("scroll", resize)
       doc.removeEventListener("focusin", contain)

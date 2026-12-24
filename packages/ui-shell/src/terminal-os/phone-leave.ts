@@ -42,24 +42,29 @@ interface Leave {
   readonly host?: HTMLElement
   /** The surface stands under this one, which leaves with it. */
   readonly under?: HTMLElement
-  /** Gives the surface the look it had while it was open. Returns what takes that look off again. */
+  /** Gives the surface the look it leaves with. Returns what takes that look off again. */
   readonly dress?: () => () => void
+  /** The surface does not leave after all: its owner still shows it, or it went with all it stood in. */
+  readonly stays?: () => void
 }
 
 /**
  * A closed phone surface moves out instead of vanishing (row 1394). Call it from the layout cleanup of the surface: React then lets go of `layer`
  * or hides it, and the same element is shown for the length of its movement, without input, focus or name, so the next touch reaches what is below
  * at once. In the saving mode, and where the person wants no movement, the surface is just gone.
+ *
+ * True: the surface may stay in its place, so its look must stay on until `dress` or `stays` is called. Without it the surface would be laid out once
+ * more in between, and a list without its height limit forgets how far it was scrolled.
  */
-export function leaveMoving(layer: HTMLElement, { scroller, topLayer = false, host: elsewhere, under, dress }: Leave = {}): void {
+export function leaveMoving(layer: HTMLElement, { scroller, topLayer = false, host: elsewhere, under, dress, stays }: Leave = {}): boolean {
   const doc = layer.ownerDocument, host = elsewhere ?? layer.parentElement
-  if (!host || typeof layer.animate !== "function" || !moves(doc) || !doc.defaultView?.matchMedia?.("(max-width: 700px)")?.matches) return
+  if (!host || typeof layer.animate !== "function" || !moves(doc) || !doc.defaultView?.matchMedia?.("(max-width: 700px)")?.matches) return false
   const top = scroller?.scrollTop ?? 0
   let taken = false
   if (!elsewhere) holdInPlace(layer, () => { taken = true })
   queueMicrotask(() => {
     const inPlace = layer.isConnected, kept = inPlace && !taken
-    if (kept ? !layer.hidden || leaving.has(layer) : !host.isConnected) return
+    if (kept ? !layer.hidden || leaving.has(layer) : !host.isConnected) { stays?.(); return }
     for (const named of [layer, ...layer.querySelectorAll("[aria-modal]")]) named.removeAttribute("aria-modal")
     layer.inert = true
     layer.setAttribute("aria-hidden", "true")
@@ -83,6 +88,7 @@ export function leaveMoving(layer: HTMLElement, { scroller, topLayer = false, ho
     leaving.set(layer, gone)
     layer.addEventListener("animationend", end)
   })
+  return !elsewhere
 }
 
 /** Frees what a closed surface still shows, once it has moved out; at once where nothing moves. The answer calls it off. */
