@@ -575,17 +575,6 @@ export class BrowserKernelClient {
     return this.eventLinkLostAtMs
   }
 
-  /** Which kernel process answers this connection: its Linux process identity from the kernel's status, or null when the kernel names none.
-   * A different value than before is a restarted kernel; a lost or slow answer is not. A hot reload keeps the Linux PID, so its reload epoch distinguishes it. */
-  async kernelProcess(): Promise<string | null> {
-    const response = await this.send<{ RelayStatus?: { status?: { runtime_process_identity?: { pid?: unknown; linux_boot_id?: unknown; start_time_ticks?: unknown } | null } } }>({ RelayStatus: null }, { timeoutMs: 8000, retryOnTimeout: false })
-    const identity = response?.RelayStatus?.status?.runtime_process_identity
-    if (!identity || typeof identity.pid !== "number" || typeof identity.linux_boot_id !== "string" || typeof identity.start_time_ticks !== "string") return null
-    const base = `${identity.pid}:${identity.linux_boot_id}:${identity.start_time_ticks}`
-    const reload = this.targetPace.reloadEpoch()
-    return reload > 0 ? `${base}:reload:${reload}` : base
-  }
-
   /** Fires whenever any client of this kernel in the page hears a hot-reload close frame. */
   onKernelReload(listener: () => void): () => void {
     if (this.disposed) return () => {}
