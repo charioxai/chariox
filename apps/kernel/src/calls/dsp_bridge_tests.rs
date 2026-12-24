@@ -135,7 +135,11 @@ case "${1:-} ${2:-}" in
 	;;
 "suspend-sink "*)
 	# The sound server lets go of the sound card, or may open it again.
-	if [ "$3" = 1 ] && [ ! -f "$dir/sink-stays-open" ]; then rm -f "$dir/sink.open"; fi
+	if [ "$3" = 1 ] && [ -f "$dir/sink-closes-late" ]; then
+		(sleep 2; rm -f "$dir/sink.open") > /dev/null 2>&1 &
+	elif [ "$3" = 1 ] && [ ! -f "$dir/sink-stays-open" ]; then
+		rm -f "$dir/sink.open"
+	fi
 	;;
 "list cards")
 	echo "Card #42"
@@ -1933,6 +1937,27 @@ fn row_2237_the_output_changes_only_after_the_sound_server_let_go_of_it() {
         );
         bridge.stop_bridge("7").unwrap();
     }
+}
+
+/// The sound driver can hold a closing stream for seconds while the sound server already answers. The agent's voice waits
+/// for it and then plays on the loudspeaker.
+#[test]
+fn row_2238_the_agent_waits_for_an_output_that_closes_late() {
+    let phone = Phone::new("q6-late", &card_with_person_output("on"), "b true\n");
+    let bridge = agent_bridge(&phone);
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    let person = bridge.open_person_output(&handle).unwrap();
+    person.write_16khz_pcm(&[1; 640]).unwrap();
+    wait_until("the ear plays", || heard(&phone, EAR_SINK).len() == 640);
+    std::fs::write(phone.dir.path().join("sink-closes-late"), "").unwrap();
+    bridge.set_audio_route("7", false, true).unwrap();
+    assert_eq!(phone.mixer()[PERSON_SPEAKER], "on");
+    person.write_16khz_pcm(&[2; 640]).unwrap();
+    wait_until("the loudspeaker plays", || {
+        heard(&phone, SPEAKER_SINK).len() == 640
+    });
+    assert_eq!(phone.log("chip.log"), [""; 0]);
+    bridge.stop_bridge("7").unwrap();
 }
 
 /// The phone's volume keys set the codec and the sink. The agent passes both and the caller only the codec, so the
