@@ -255,6 +255,8 @@ test("row 1071: the agent totals alone open Start and name each state", async t 
 
 test("the keyboard goes to Start when the agents panel closes with the focused control in it", async t => {
   const shell = await start(t), start_ = shell.doc.querySelector<HTMLElement>("[data-dock-start]")!, hint = shell.doc.querySelector(".app-tooltip")!
+  // The test page does not know which focus came by keyboard; here every one did.
+  start_.matches = selector => selector === ":focus-visible" || shell.doc.defaultView!.HTMLElement.prototype.matches.call(start_, selector)
   for (const close of ["Escape", "New assistant"] as const) {
     await shell.click("[data-dock-start]")
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
