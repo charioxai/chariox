@@ -184,13 +184,19 @@ impl KernelRuntimeState {
                 .acts_for_kernel_owner(&crate::runtime::command::command_caller_user_id(command))
             || self
                 .agent_behind(command)
-                .and_then(|agent_id| self.owned.agent_store.get_agent(&agent_id).ok())
-                .is_some_and(|agent| {
-                    self.owned
-                        .session_store
-                        .get_session(agent.session_id())
-                        .is_ok_and(|session| self.sends_for_a_guest(&session, &agent))
-                })
+                .is_some_and(|agent_id| self.agent_sends_for_a_guest(&agent_id))
+    }
+
+    pub(super) fn agent_sends_for_a_guest(&self, agent_id: &str) -> bool {
+        self.owned
+            .agent_store
+            .get_agent(agent_id)
+            .is_ok_and(|agent| {
+                self.owned
+                    .session_store
+                    .get_session(agent.session_id())
+                    .is_ok_and(|session| self.sends_for_a_guest(&session, &agent))
+            })
     }
 
     /// The agent of this kernel whose turn sent the command, with its usual rights or with elevated ones.
@@ -207,8 +213,7 @@ impl KernelRuntimeState {
     }
 
     /// Whether this inbox event is a message that an agent sent for a guest: the sending turn may have ended since, so
-    /// the event itself says so. One on another kernel counts as a guest's too: who asked it is not known here. So does
-    /// one that is gone.
+    /// the event itself says so. One on another kernel counts as a guest's too: who asked it is not known here.
     pub(super) fn is_from_a_guests_agent(
         &self,
         event: &crate::durable_state::agent_lifecycle::InboxEvent,
@@ -216,11 +221,11 @@ impl KernelRuntimeState {
         event.kind == "message"
             && (event.payload["for_a_guest"] == true
                 || !event.payload["sender_kernel_id"].is_null()
-                || !self
+                || self
                     .owned
                     .agent_store
                     .get_agent(&event.source_id)
-                    .is_ok_and(|sender| self.acts_for_kernel_owner(sender.owner_user_id())))
+                    .is_ok_and(|sender| !self.acts_for_kernel_owner(sender.owner_user_id())))
     }
 
     /// The agent reads its inbox in its turn: a guest's agent's message there takes the words of calls from that turn.
