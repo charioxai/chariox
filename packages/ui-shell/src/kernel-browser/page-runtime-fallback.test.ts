@@ -410,7 +410,7 @@ test("row 1667: the document the person sees is the copy's, and the video's once
 })
 
 /** A page copy that falls back to video, and videos whose input the test answers. */
-function videoView(refuse: (area: number, value: any) => boolean, pending: { action: any; page?: string; at?: { x: number; y: number } }[] = [], documents: (string | undefined)[] = [], reopenMs = 0) {
+function videoView(refuse: (area: number, value: any) => boolean, pending: { action: any; page?: string; at?: { x: number; y: number } }[] = [], documents: (string | undefined)[] = [], reopenMs = 0, closeMs = 0) {
   const { container, canvas } = fakeSurface()
   Object.assign(canvas, { hidden: true, focus() {} })
   const sent: { area: number; value: any }[] = [], errors: string[] = [], closes: number[] = [], areas: { show(): void; fail(): void }[] = []
@@ -432,13 +432,13 @@ function videoView(refuse: (area: number, value: any) => boolean, pending: { act
       display: (async () => {
         if (reopenMs && areas.length) await new Promise(resolve => setTimeout(resolve, reopenMs))
         const area = areas.length, waiting: ((changed: boolean) => void)[] = []
-        let closed = false, failed = false
+        let closed = false, closing = false, failed = false
         areas.push({ show() { for (const resolve of waiting.splice(0)) resolve(true) }, fail() { failed = true; for (const resolve of waiting.splice(0)) resolve(true) } })
         return {
           tabDisplay: true, viewport: { width: 910, height: 460 }, get documentId() { return area < documents.length ? documents[area] : "video-1" }, park: async () => {},
           next: () => new Promise<boolean>((resolve, reject) => { const end = () => reject(Error(failed ? "MD-DISPLAY: push pump failed" : "closed")); if (closed || failed) end(); else waiting.push(changed => closed || failed ? end() : resolve(changed)) }),
-          input: async (value: any) => { if (refuse(area, value)) throw Object.assign(new Error("stale reference"), { code: "user_domain_stale_reference" }); sent.push({ area, value }) },
-          close: async () => { if (!closed) { closed = true; closes.push(area) } for (const resolve of waiting.splice(0)) resolve(false) },
+          input: async (value: any) => { if (closing) throw Error("MD-DISPLAY: no displayed document"); if (failed || refuse(area, value)) throw Object.assign(new Error("stale reference"), { code: "user_domain_stale_reference" }); sent.push({ area, value }) },
+          close: async () => { closing = true; if (closeMs) await new Promise(resolve => setTimeout(resolve, closeMs)); if (!closed) { closed = true; closes.push(area) } for (const resolve of waiting.splice(0)) resolve(false) },
         }
       }) as any,
     },
@@ -509,6 +509,19 @@ test("row 2099: keys typed while the video's stream breaks off arrive once and i
     assert.deepEqual(view.sent.map(entry => entry.value.key), ["a", "b", "c", "d"], `the next video after ${reopenMs} ms: ${JSON.stringify(view.errors)}`)
     await view.runtime.close()
   }
+})
+
+test("row 2099: keys and a click made while a broken-off video is still being closed wait for the next one", async () => {
+  const view = videoView(() => false, [], [], 1, 150)
+  await view.start()
+  // The first key meets a stream that is gone before the view knows, the others a video that is being closed.
+  view.areas[0]!.fail()
+  for (const key of ["a", "b"]) { view.runtime.input({ kind: "key", key }); await new Promise(resolve => setTimeout(resolve, 40)) }
+  view.runtime.input({ kind: "click", x: 10, y: 20 } as any); view.runtime.input({ kind: "key", key: "c" })
+  await view.until(() => view.sent.length >= 4)
+  assert.deepEqual(view.sent, [{ area: 1, value: { kind: "key", key: "a" } }, { area: 1, value: { kind: "key", key: "b" } }, { area: 1, value: { kind: "click", x: 10, y: 20 } }, { area: 1, value: { kind: "key", key: "c" } }], JSON.stringify(view.errors))
+  assert.deepEqual(view.errors.filter(message => !message.startsWith("Reconnecting")), [])
+  await view.runtime.close()
 })
 
 test("row 2099: a press for the page before is not repeated on the next page, and a video that keeps refusing is not replaced over and over", async () => {

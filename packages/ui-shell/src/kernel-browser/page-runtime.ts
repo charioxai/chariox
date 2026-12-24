@@ -156,7 +156,7 @@ export function startBrowserPage(options: {
   /** Row 668: initial backoff before standalone display-readiness `state` probes (default 1000 ms). */
   displayReadyProbeMs?: number
 }, adapters: {mirror:typeof attachBrowserMirror;mirror2?:typeof attachBrowserMirror2;display:(...args:Parameters<typeof attachBrowserDisplay>)=>Promise<Display>;preloadDisplay?:(document:Document)=>void} = {mirror:attachBrowserMirror,mirror2:attachBrowserMirror2,display:attachOptionalDisplay,preloadDisplay:preloadOptionalDisplay}) {
-  let active=true, mirror: Awaited<ReturnType<typeof attachBrowserMirror>>|undefined, mirror2: Mirror2|undefined, display: Display|undefined
+  let active=true, mirror: Awaited<ReturnType<typeof attachBrowserMirror>>|undefined, mirror2: Mirror2|undefined, display: Display|undefined, endedDisplay: Display|undefined
   let pendingSubscription: Record<string, unknown> | undefined = options.initialMirrorSubscription
   const closePendingSubscription = () => {
     const unused = pendingSubscription; pendingSubscription = undefined
@@ -854,6 +854,7 @@ export function startBrowserPage(options: {
         }
         }
       } finally {
+        if(!probePromoted)endedDisplay=display
         probeLoopActive=false
         clearTimeout(probeTimer);probeTimer=undefined
         if(!probePromoted&&probePromise){stopBgProbe();await bounded(probePromise,teardownMs)}
@@ -881,7 +882,9 @@ export function startBrowserPage(options: {
   // A display that reports documents is ready once it names one; one that does not report any always is.
   const videoDocument=():string|undefined=>transition?.showing?transition.shownDocument:display?.documentId
   const videoReportsDocuments=()=>Boolean(transition?.showing||display&&"documentId" in display)
-  const videoShowsDocument=()=>Boolean(transition?.showing||display&&(!videoReportsDocuments()||display.documentId))
+  // A video that ended takes nothing more, also while it is still being closed: what is typed then waits for the next one.
+  const videoTakesInput=()=>Boolean(transition?.showing||display&&display!==endedDisplay)
+  const videoShowsDocument=()=>videoTakesInput()&&(!videoReportsDocuments()||Boolean(videoDocument()))
   const sendDisplayInput=(value:KernelBrowserInput,again=false)=>{
     if(!active||options.inputAllowed?.()===false)return
     const area=transition?.showing?undefined:display,page=videoDocument()
@@ -914,7 +917,7 @@ export function startBrowserPage(options: {
       if(!active||refusedBy!==area)return
       if(display!==area&&display&&videoShowsDocument()){settleRefused(true);return}
       if(!shown()||performance.now()-renewedAt<AREA_RENEW_MS){settleRefused(false);return}
-      if(display===area){renewedAt=performance.now();areaRefused=true;void area.close({preserveFrame:true}).catch(()=>{});cadence.wake()}
+      if(display===area&&area!==endedDisplay){renewedAt=performance.now();areaRefused=true;void area.close({preserveFrame:true}).catch(()=>{});cadence.wake()}
       // A stream that broke off can take longer to come back: these wait as long as what was typed after them.
       const from=performance.now(),giveUp=()=>{
         if(!active||refusedBy!==area)return
@@ -1013,7 +1016,7 @@ export function startBrowserPage(options: {
      *  its retired crop at once instead of waiting for its pump to notice. */
     // Row 487: a subscription the kernel keeps across the resize (resize_rebind) needs no swap: its next
     // frame is at the new size and names the new window epoch.
-    resizeApplied() {if(!display||(display.region as {resize_rebind?:unknown}|undefined)?.resize_rebind===true)return;resizedAt=performance.now();resizeRetries=0;resizeApplied=true;void display.close({preserveFrame:true}).catch(()=>{});cadence.wake()},
+    resizeApplied() {if(!display||(display.region as {resize_rebind?:unknown}|undefined)?.resize_rebind===true)return;resizedAt=performance.now();resizeRetries=0;resizeApplied=true;endedDisplay=display;void display.close({preserveFrame:true}).catch(()=>{});cadence.wake()},
     /** The native document this view shows right now, when it shows one. */
     get documentId():string|undefined {return transition?.showing?transition.shownDocument:mirror2?.renderer.documentId||display?.documentId},
     get hasSelection():boolean|undefined {return mirrorSelection},
@@ -1052,9 +1055,9 @@ export function startBrowserPage(options: {
           return
         }
         if(!heldTyping.length&&!refusedInputs.length)clickLost=false
-        if(heldTyping.length||refusedInputs.length||(typed?!videoShowsDocument():!display&&!transition?.showing)){holdForVideo({value,page,spot});return}
+        if(heldTyping.length||refusedInputs.length||(typed?!videoShowsDocument():!videoTakesInput())){holdForVideo({value,page,spot});return}
       }
-      if(!display&&!transition?.showing){options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
+      if(!videoTakesInput()){options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)
     },
     async close() {active=false;closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
