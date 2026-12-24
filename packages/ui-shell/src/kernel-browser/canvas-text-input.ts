@@ -44,7 +44,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   canvasInputs.set(canvas, () => ({ focused: ownsFocus(), composing }))
   const admitted = (event: Event) => event.isTrusted && ownsFocus()
   const text = (value: string | null) => { if (value && value.length <= 16384) send({kind:"text",text:value}) }
-  const letter = (value: string, shift?: boolean) => letterKeys ? browserLetterKey(value, shift) : null
+  const letter = (value: string) => letterKeys ? browserLetterKey(value) : null
   const typed = (value: string) => { for (const point of value) { const press = letter(point); if (press) send(press); else text(point) } }
   // macOS offers a held key's other letters (é for e) and replaces the letter before the caret with the chosen one: the sink
   // keeps the last letter it sent for that, and nothing else.
@@ -87,7 +87,8 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     const input = protocolVersion >= browserKeyboardModifiersMinimumProtocol && (chord || (event.shiftKey && key.length>1))
       ? browserKeyInput(key, modifiers)
       : browserKeyInput(key === "Tab" && event.shiftKey ? "Shift+Tab" : key)
-    const press = input?.kind === "text" ? letter(key, event.shiftKey) : input
+    // Not the person's own Shift: another layout gives "/" with it, and the browser's US keys would make "?" of that.
+    const press = input?.kind === "text" ? letter(key) : input
     // While macOS shows those letters it types no repeats: only a repeat that it does type goes out (beforeinput).
     if (mac && event.repeat && input?.kind === "text" && press) { unnamed = true; return }
     if (press?.kind === "key") { event.preventDefault(); send(press) }

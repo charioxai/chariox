@@ -14,7 +14,7 @@ export function browserInputPoint(bounds: DOMRect, clientX: number, clientY: num
 export function browserLetterKey(key: string, shift = needsShift(key)): {kind:"key";key:string;modifiers?:number} | null {
   return key === " " ? {kind:"key",key:"Space"} : /^[\x21-\x7e]$/.test(key) ? {kind:"key",key,...(shift?{modifiers:8}:{})} : null
 }
-/** The letters and signs a keyboard gives with Shift: for a letter that comes without its key press. */
+/** The letters and signs the browser's own US layout gives with Shift. */
 const needsShift = (key: string) => /^[A-Z~!@#$%^&*()_+{}|:"<>?]$/.test(key)
 export function browserKeyInput(key: string, modifiers = 0) {
   // protocol498: Chromium modifier bits, never arbitrary chords.

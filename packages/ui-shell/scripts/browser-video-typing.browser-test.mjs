@@ -75,6 +75,7 @@ const cases = [
   ['a dead key and a vowel', steps(...['á', 'é', 'í', 'ó', 'ú'].map(letter => dead('´', letter)), dead('¨', 'ü')), 'text'],
   ['a dead key and a letter without composition', steps(async page => { const cdp = await cdpOf(page); await keyEvent(cdp, 'rawKeyDown', 'Dead', 'Quote', 222); await keyEvent(cdp, 'keyUp', 'Dead', 'Quote', 222) }, one('é', 'KeyE', 69)), 'letters'],
   ['Spanish letters and signs', steps(one('ñ', 'Semicolon', 192), one('Ñ', 'Semicolon', 192, 8), one('¿', 'Equal', 187, 8), one('¡', 'Equal', 187)), 'letters'],
+  ['signs with other keys than on a US keyboard', steps(one('/', 'Digit7', 55, 8), one('=', 'Digit0', 48, 8), one('1', 'Digit1', 49, 8), one('"', 'Digit2', 50, 8)), 'letters'],
   ['German letters', steps(one('ä', 'Quote', 222), one('ö', 'Semicolon', 186), one('ü', 'BracketLeft', 219), one('ß', 'Minus', 189), one('Ä', 'Quote', 222, 8)), 'letters'],
   ['a composed word', composed(['と', 'とう', '東京'], '東京'), 'text'],
   ['a word that replaces the composed one', composed(['h', 'hy', 'hyva'], 'hyvää'), 'text'],
@@ -169,7 +170,7 @@ for (const show of ['the video', 'the page copy']) test(`row 2099: typing on ${s
       assert.equal(ours.value, own.value, `sent ${JSON.stringify(sent)}`); if (where === 'field') assert.ok(own.value.endsWith('b'))
       // No key press is made up for text; the letter after it is one. A letter with a key of its own is a key press in the copy.
       const real = own.log.filter(line => line.startsWith('key')), after = real.filter(line => line.includes(' b KeyB')), names = lines => lines.map(line => line.split(' ').slice(0, 2).join(' '))
-      if (kind === 'letters' && copy) assert.deepEqual(names(keys), names(real).filter(line => !line.endsWith('Dead')), `sent ${JSON.stringify(sent)}`)
+      if (kind === 'letters' && (copy || name.startsWith('signs'))) assert.deepEqual(names(keys), names(real).filter(line => !line.endsWith('Dead')), `sent ${JSON.stringify(sent)}`)
       else assert.deepEqual(keys.filter(line => kind !== 'chosen' || !line.includes('Backspace') && !line.endsWith('true')), [...(kind === 'chosen' ? real.filter(line => line.includes(' e KeyE') && !line.endsWith('true')) : []), ...after], `sent ${JSON.stringify(sent)}`)
     }
   })
