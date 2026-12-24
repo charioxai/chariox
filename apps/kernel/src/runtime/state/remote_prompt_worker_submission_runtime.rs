@@ -93,14 +93,19 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
             &dispatch.prompt_id,
             "worker_attempt_started",
         );
-        let outcome = state
-            .submit_remote_prompt_attempt_with_outcome(
-                dispatch,
-                prompt.clone(),
-                attachments.clone(),
-                "unexpected remote prompt response",
-            )
-            .await;
+        let outcome = match state.confirm_remote_worker_format(&dispatch.agent_id).await {
+            Ok(()) => {
+                state
+                    .submit_remote_prompt_attempt_with_outcome(
+                        dispatch,
+                        prompt.clone(),
+                        attachments.clone(),
+                        "unexpected remote prompt response",
+                    )
+                    .await
+            }
+            Err(error) => RemotePromptSubmissionOutcome::DefinitelyPreSend(error),
+        };
         #[cfg(test)]
         super::remote_prompt_dispatch_execution_runtime::record_remote_prompt_dispatch_test_stage(
             &dispatch.prompt_id,
@@ -250,6 +255,9 @@ pub(super) async fn query_remote_prompt_worker_receipt(
     state: &KernelRuntimeState,
     dispatch: &crate::app::KernelRemotePromptDispatch,
 ) -> Result<Option<crate::transport::relay_peer::LeasedPromptReceipt>, DaemonError> {
+    state
+        .confirm_remote_worker_format(&dispatch.agent_id)
+        .await?;
     query_remote_prompt_worker_receipt_with_transport(state, dispatch, |config, target, request| {
         async move {
             let relay_state = state.transport_for_peer(&config, &target).await;
@@ -291,6 +299,7 @@ pub(super) async fn query_remote_queued_steer_receipt(
     worker_provider_run_id: &str,
     execution_lease_id: &str,
 ) -> Result<Option<crate::transport::relay_peer::LeasedPromptReceipt>, DaemonError> {
+    state.confirm_remote_worker_format(agent_id).await?;
     query_remote_queued_steer_receipt_with_transport(
         state,
         agent_id,

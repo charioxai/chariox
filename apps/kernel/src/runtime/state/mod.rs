@@ -866,6 +866,7 @@ mod remote_prompt_worker_submission_runtime;
 mod remote_provider_failure_runtime;
 #[cfg(test)]
 mod remote_queue_advance_tests;
+mod remote_worker_format;
 mod restart_recovery_runtime;
 mod worker_lease_trust;
 pub(crate) use restart_recovery_runtime::is_internal_recovery_prompt_attachment;

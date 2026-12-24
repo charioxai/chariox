@@ -807,6 +807,16 @@ impl AgentServiceStore {
             .set_remote_execution_active_worker_provider_run_id(agent_id, provider_run_id)
     }
 
+    pub(crate) fn set_remote_worker_format(
+        &self,
+        agent_id: &str,
+        leased_agent_id: &str,
+        format: u32,
+    ) -> Result<bool, DaemonError> {
+        self.write()
+            .set_remote_worker_format(agent_id, leased_agent_id, format)
+    }
+
     pub(crate) fn apply_committed_agent_fields(
         &self,
         agent_id: &str,

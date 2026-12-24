@@ -181,6 +181,11 @@ impl KernelRuntimeState {
                 operation: "launch provider run",
             });
         }
+        if agent.remote_execution().is_none() {
+            return Ok(None);
+        }
+        self.confirm_remote_worker_format(&agent_id).await?;
+        let agent = self.owned.agent_store.get_agent(&agent_id)?;
         let Some(remote_execution) = agent.remote_execution().cloned() else {
             return Ok(None);
         };

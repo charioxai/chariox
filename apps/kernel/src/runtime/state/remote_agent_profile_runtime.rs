@@ -204,7 +204,7 @@ impl KernelRuntimeState {
         }
     }
 
-    async fn send_remote_profile_request_once(
+    pub(super) async fn send_remote_profile_request_once(
         &self,
         config: &crate::config::DaemonConfig,
         worker_kernel_id: &str,
@@ -225,6 +225,7 @@ impl KernelRuntimeState {
                     RelayPeerRequest::EnsureRemoteProviderAccount { .. } => "ensure_account",
                     RelayPeerRequest::UpdateLeasedAgentProfile { .. } => "update_profile",
                     RelayPeerRequest::GetLeasedPromptReceipt { .. } => "lease_probe",
+                    RelayPeerRequest::Ping { .. } => "format_probe",
                     _ => "other",
                 },
             }),

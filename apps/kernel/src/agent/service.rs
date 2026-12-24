@@ -1217,6 +1217,44 @@ impl AgentService {
         Ok(agent.clone())
     }
 
+    /// Records the connection format the worker of this lease speaks now. False: the agent has
+    /// another lease by now, and nothing changed.
+    pub(crate) fn set_remote_worker_format(
+        &mut self,
+        agent_id: &str,
+        leased_agent_id: &str,
+        format: u32,
+    ) -> Result<bool, DaemonError> {
+        let agent = self
+            .store
+            .get_mut(agent_id)
+            .ok_or_else(|| DaemonError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        let Some(mut binding) = agent
+            .remote_execution()
+            .filter(|binding| binding.leased_agent_id == leased_agent_id)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let previous = agent.clone();
+        binding.relay_peer_protocol_version = Some(format);
+        agent.set_remote_execution(Some(binding));
+        let updated = agent.clone();
+        if let Some(state) = self.durable_state.as_ref() {
+            if let Err(error) = state.append_event(
+                "agent.updated",
+                Some(updated.id().to_string()),
+                serde_json::json!({ "agent": &updated, "source": "remote_worker_format_changed" }),
+            ) {
+                self.store.insert_restored(previous);
+                return Err(error);
+            }
+        }
+        Ok(true)
+    }
+
     /// Records the worker run a native provider launch or a verified worker receipt found;
     /// replay takes only that run from the record.
     pub fn set_remote_execution_active_worker_provider_run_id(

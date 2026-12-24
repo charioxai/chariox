@@ -151,6 +151,8 @@ impl KernelRuntimeState {
         ),
         DaemonError,
     > {
+        self.confirm_remote_worker_format(agent.id()).await?;
+        let agent = &self.owned.agent_store.get_agent(agent.id())?;
         match self
             .remote_skill_native_inventory(agent, catalog_revision, refresh, details_for.clone())
             .await

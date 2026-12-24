@@ -935,15 +935,42 @@ async fn trigger_origin_peer_submission(
     });
 
     if !supported {
-        tokio::select! {
-            result = submit_task => {
-                let error = result.unwrap().expect_err("legacy worker must refuse new trigger origins");
-                assert!(error.to_string().contains("incompatible or legacy relay peer protocol"));
-                assert!(peer_requests.try_recv().is_err(), "no request may cross the unsupported peer boundary");
-            }
-            _ = peer_requests.recv() => panic!("legacy worker was sent a trigger origin it cannot deserialize"),
-            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => panic!("legacy worker refusal timed out"),
-        }
+        // Only the question for its format may cross to a worker that is still the older one.
+        let (ping_id, request) =
+            receive_fake_worker_request(&mut peer_requests, &worker_config.relay_private_key).await;
+        let crate::transport::relay_peer::RelayPeerRequest::Ping { value } = request else {
+            panic!("legacy worker was sent a trigger origin it cannot deserialize");
+        };
+        let pong = crate::transport::relay_peer::RelayPeerResponse::Pong {
+            value,
+            daemon_id: CANCELLATION_GUARD_WORKER_ID.to_string(),
+            relay_peer_protocol_version: Some(version),
+        };
+        let encrypted_pong = crate::transport::relay_crypto::encrypt_payload_for_peer(
+            &worker_config.relay_private_key,
+            &home_public_key,
+            &serde_json::to_vec(&pong).unwrap(),
+        )
+        .unwrap();
+        crate::transport::relay_client::resolve_pending_peer_response_for_test(
+            &relay_state,
+            ping_id,
+            CANCELLATION_GUARD_WORKER_ID.to_string(),
+            encrypted_pong,
+        )
+        .await;
+        let error = tokio::time::timeout(std::time::Duration::from_secs(3), submit_task)
+            .await
+            .expect("legacy worker refusal timed out")
+            .unwrap()
+            .expect_err("legacy worker must refuse new trigger origins");
+        assert!(error
+            .to_string()
+            .contains("incompatible or legacy relay peer protocol"));
+        assert!(
+            peer_requests.try_recv().is_err(),
+            "no request may cross the unsupported peer boundary"
+        );
         return;
     }
     let (submit_request_id, request) =
