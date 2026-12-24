@@ -44,7 +44,7 @@ function parameterRows(): ReadonlyMap<string, string> {
 async function renderNodeSettings(options: {
   readonly node?: Partial<RuntimeWorkflowNodeSummary>
   readonly agent?: RuntimeAgentSummary | undefined
-  readonly configuration: PromptAgentConfiguration | null
+  readonly configuration: PromptAgentConfiguration | null | (() => Promise<PromptAgentConfiguration | null>)
   readonly accountsByKernel?: Readonly<Record<string, readonly ProviderAccountProfile[]>>
 }) {
   const host = document.createElement("div")
@@ -56,6 +56,8 @@ async function renderNodeSettings(options: {
   for (const [id, accounts] of Object.entries(options.accountsByKernel ?? {})) {
     byKernel[id] = { state: "ready", catalog: { accounts } }
   }
+  const warmed: string[] = []
+  let readCount = 0
 
   const navigator = {
     kernels: store({
@@ -66,11 +68,14 @@ async function renderNodeSettings(options: {
       order: ["k-home", "k-worker"],
     }),
     launch: store({ byKernel }),
-    warmLaunch: () => {},
+    warmLaunch: (id: string) => { warmed.push(id) },
     stops: { turns: store([]), ends: store([]), stop: async () => {} },
     prompts: {
       failures: store([]),
-      configuration: async () => options.configuration,
+      configuration: async () => {
+        readCount += 1
+        return typeof options.configuration === "function" ? options.configuration() : options.configuration
+      },
       submit: async () => {},
     },
   } as unknown as Navigator
@@ -100,25 +105,34 @@ async function renderNodeSettings(options: {
     ...options.node,
   } as unknown as RuntimeWorkflowNodeSummary
 
-  await act(async () => {
-    root.render(
-      <NodeSettings
-        node={node}
-        workflow={workflow}
-        agent={options.agent}
-        controller={controller}
-        room={room}
-        navigator={navigator}
-        kernelId={kernelId}
-        roomId="room-1"
-      />,
-    )
-    await Promise.resolve()
-  })
+  const draw = async (agent: RuntimeAgentSummary | undefined = options.agent) => {
+    await act(async () => {
+      root.render(
+        <NodeSettings
+          node={node}
+          workflow={workflow}
+          agent={agent}
+          controller={controller}
+          room={room}
+          navigator={navigator}
+          kernelId={kernelId}
+          roomId="room-1"
+        />,
+      )
+      await Promise.resolve()
+    })
+  }
 
-  return async () => {
-    await act(async () => root.unmount())
-    host.remove()
+  await draw(options.agent)
+
+  return {
+    rerender: draw,
+    warmed,
+    getReadCount: () => readCount,
+    cleanup: async () => {
+      await act(async () => root.unmount())
+      host.remove()
+    },
   }
 }
 
@@ -130,7 +144,7 @@ test.beforeEach(() => {
 })
 
 test("shows plain Account row with provider and human account name from Accounts catalog, with no warning", async (t) => {
-  const cleanup = await renderNodeSettings({
+  const view = await renderNodeSettings({
     configuration: {
       provider: "claude",
       accountProfile: "default",
@@ -146,7 +160,7 @@ test("shows plain Account row with provider and human account name from Accounts
       ],
     },
   })
-  t.after(cleanup)
+  t.after(view.cleanup)
 
   const rows = parameterRows()
   assert.equal(rows.get("Provider"), "claude")
@@ -157,9 +171,51 @@ test("shows plain Account row with provider and human account name from Accounts
   assert.equal(dl.querySelector("[data-warning], .warning, .ap-warning"), null)
 })
 
-test("resolves copied internal profile id to its Accounts page label and never prints copy-...", async (t) => {
+test("leased agent reads home Accounts catalog first (for default and named ids) and uses worker only for an unmatched named id", async (t) => {
   const copiedId = "copy-069b9acbfe8818eef486256297cdc490e142836b"
-  const cleanup = await renderNodeSettings({
+
+  // 1. Leased agent with "default" uses the HOME kernel's default, never the worker's default.
+  const defaultView = await renderNodeSettings({
+    configuration: {
+      provider: "claude",
+      accountProfile: "default",
+      model: "claude-opus-4-6",
+      effort: "high",
+      mode: "build",
+      permission: "yolo",
+      worktree: "",
+      workerKernelId: "k-worker",
+    },
+    accountsByKernel: {
+      "k-home": [makeAccount({ provider: "claude", profile_id: "home-def", label: "Home Personal", is_default: true })],
+      "k-worker": [makeAccount({ provider: "claude", profile_id: "worker-def", label: "Worker Account", is_default: true })],
+    },
+  })
+  assert.equal(parameterRows().get("Account"), "Claude · Home Personal")
+  await defaultView.cleanup()
+
+  // 2. Leased agent with "default" and no home default does NOT fall back to worker default.
+  const noHomeDefaultView = await renderNodeSettings({
+    configuration: {
+      provider: "claude",
+      accountProfile: "default",
+      model: "claude-opus-4-6",
+      effort: "high",
+      mode: "build",
+      permission: "yolo",
+      worktree: "",
+      workerKernelId: "k-worker",
+    },
+    accountsByKernel: {
+      "k-worker": [makeAccount({ provider: "claude", profile_id: "worker-def", label: "Worker Account", is_default: true })],
+    },
+  })
+  assert.equal(parameterRows().has("Account"), false)
+  assert.deepEqual(noHomeDefaultView.warmed, ["k-home"])
+  await noHomeDefaultView.cleanup()
+
+  // 3. Leased agent with a named account present on HOME prefers HOME over worker.
+  const homeNamedView = await renderNodeSettings({
     configuration: {
       provider: "claude",
       accountProfile: copiedId,
@@ -171,23 +227,81 @@ test("resolves copied internal profile id to its Accounts page label and never p
       workerKernelId: "k-worker",
     },
     accountsByKernel: {
-      "k-worker": [
-        makeAccount({ provider: "claude", profile_id: copiedId, label: "Work" }),
+      "k-home": [makeAccount({ provider: "claude", profile_id: copiedId, label: "Home Work" })],
+      "k-worker": [makeAccount({ provider: "claude", profile_id: copiedId, label: "Worker Work" })],
+    },
+  })
+  assert.equal(parameterRows().get("Account"), "Claude · Home Work")
+  assert.equal(document.body.textContent?.includes("copy-"), false)
+  await homeNamedView.cleanup()
+
+  // 4. Leased agent with a named id absent from HOME falls back to worker's catalog.
+  const workerNamedView = await renderNodeSettings({
+    configuration: {
+      provider: "claude",
+      accountProfile: copiedId,
+      model: "claude-sonnet-4-6",
+      effort: "medium",
+      mode: "build",
+      permission: "required",
+      worktree: "",
+      workerKernelId: "k-worker",
+    },
+    accountsByKernel: {
+      "k-home": [makeAccount({ provider: "claude", profile_id: "other", label: "Other", is_default: true })],
+      "k-worker": [makeAccount({ provider: "claude", profile_id: copiedId, label: "Worker Work" })],
+    },
+  })
+  t.after(workerNamedView.cleanup)
+  assert.equal(parameterRows().get("Account"), "Claude · Worker Work")
+  assert.equal(document.body.textContent?.includes("copy-"), false)
+})
+
+test("updates Account row when provider or account_profile changes while settings are open and falls back to agent.account_profile", async (t) => {
+  let activeConfig: PromptAgentConfiguration | null = {
+    provider: "claude",
+    accountProfile: "acct-personal",
+    model: "claude-opus-4-6",
+    effort: "high",
+    mode: "build",
+    permission: "yolo",
+    worktree: "",
+  }
+  const view = await renderNodeSettings({
+    agent: { id: "agent-1", provider: "claude", account_profile: "acct-personal", model: "claude-opus-4-6" },
+    configuration: async () => activeConfig,
+    accountsByKernel: {
+      "k-home": [
+        makeAccount({ provider: "claude", profile_id: "acct-personal", label: "Personal", is_default: true }),
+        makeAccount({ provider: "claude", profile_id: "acct-work", label: "Work" }),
+        makeAccount({ provider: "codex", profile_id: "acct-codex", label: "Codex Team", is_default: true }),
       ],
     },
   })
-  t.after(cleanup)
+  t.after(view.cleanup)
 
-  const rows = parameterRows()
-  assert.equal(rows.get("Account"), "Claude · Work")
-  assert.equal(document.body.textContent?.includes("copy-"), false)
+  assert.equal(parameterRows().get("Account"), "Claude · Personal")
+  assert.equal(view.getReadCount(), 1)
+
+  // Account changes while NodeSettings stays open: re-reads configuration and updates the row.
+  activeConfig = { ...activeConfig, accountProfile: "acct-work" }
+  await view.rerender({ id: "agent-1", provider: "claude", account_profile: "acct-work", model: "claude-opus-4-6" })
+  assert.equal(view.getReadCount(), 2)
+  assert.equal(parameterRows().get("Account"), "Claude · Work")
+
+  // Provider changes while NodeSettings stays open and configuration falls back to agent.account_profile when null.
+  activeConfig = null
+  await view.rerender({ id: "agent-1", provider: "codex", account_profile: "acct-codex", model: "gpt-5" })
+  assert.equal(view.getReadCount(), 3)
+  assert.equal(parameterRows().get("Provider"), "codex")
+  assert.equal(parameterRows().get("Account"), "Codex · Codex Team")
 })
 
 test("omits Account row when profile id is unmatched, internal-only, or step has no configured account", async (t) => {
   const copiedId = "copy-069b9acbfe8818eef486256297cdc490e142836b"
 
   // 1. Unmatched copied internal id must not leak copy-...
-  let cleanup = await renderNodeSettings({
+  let view = await renderNodeSettings({
     configuration: {
       provider: "claude",
       accountProfile: copiedId,
@@ -201,10 +315,10 @@ test("omits Account row when profile id is unmatched, internal-only, or step has
   })
   assert.equal(parameterRows().has("Account"), false)
   assert.equal(document.body.textContent?.includes("copy-"), false)
-  await cleanup()
+  await view.cleanup()
 
   // 2. Profile whose own label is still an internal copy-... id is hidden
-  cleanup = await renderNodeSettings({
+  view = await renderNodeSettings({
     configuration: {
       provider: "claude",
       accountProfile: copiedId,
@@ -220,10 +334,10 @@ test("omits Account row when profile id is unmatched, internal-only, or step has
   })
   assert.equal(parameterRows().has("Account"), false)
   assert.equal(document.body.textContent?.includes("copy-"), false)
-  await cleanup()
+  await view.cleanup()
 
   // 3. Unconfigured (not_configured) account profile is treated as no account
-  cleanup = await renderNodeSettings({
+  view = await renderNodeSettings({
     configuration: {
       provider: "claude",
       accountProfile: "default",
@@ -238,16 +352,16 @@ test("omits Account row when profile id is unmatched, internal-only, or step has
     },
   })
   assert.equal(parameterRows().has("Account"), false)
-  await cleanup()
+  await view.cleanup()
 
   // 4. Step with no agent_id omits Account row
-  cleanup = await renderNodeSettings({
+  view = await renderNodeSettings({
     node: { agent_id: undefined },
     configuration: null,
     accountsByKernel: {
       "k-home": [makeAccount({ provider: "claude", profile_id: "default", label: "Personal", is_default: true })],
     },
   })
-  t.after(cleanup)
+  t.after(view.cleanup)
   assert.equal(parameterRows().has("Account"), false)
 })
