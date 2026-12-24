@@ -1,7 +1,28 @@
 //! A finishing child tells its parent once: the `child_finished` event is also the receipt of the
 //! delegation, so its wake settles the obligation and no second event is delivered.
-use super::child_finished::family;
+use super::child_finished::{family, Family};
 use crate::durable_state::agent_lifecycle::Operation;
+
+/// Every child's turn has ended and its settlement runs, one after the other. As in the kernel,
+/// each settlement is held until it is through, so the sweep a sibling's finish starts leaves
+/// the others to their own.
+async fn finish_children(team: &Family) {
+    let held: Vec<_> = team
+        .kids
+        .iter()
+        .map(|kid| team.runtime.hold_task_settlement(&kid.task.task_id))
+        .collect();
+    for (kid, settling) in team.kids.iter().zip(held) {
+        team.runtime
+            .finish_agent_task_settlement(
+                Some((kid.task.clone(), kid.correction)),
+                &kid.child_prompt,
+            )
+            .await
+            .unwrap();
+        drop(settling);
+    }
+}
 
 #[tokio::test]
 async fn each_finished_child_is_one_inbox_item_and_its_wake_settles_the_delegation() {
@@ -27,15 +48,7 @@ async fn each_finished_child_is_one_inbox_item_and_its_wake_settles_the_delegati
         .owned
         .complete_local_prompt_without_advance(&team.room, &team.parent, Some(&team.parent_run))
         .unwrap();
-    for kid in &team.kids {
-        team.runtime
-            .finish_agent_task_settlement(
-                Some((kid.task.clone(), kid.correction)),
-                &kid.child_prompt,
-            )
-            .await
-            .unwrap();
-    }
+    finish_children(&team).await;
 
     // The wake carried each child's report, so the three events are already settled.
     let finished: Vec<_> = store
@@ -93,15 +106,7 @@ async fn a_retry_after_the_lead_shows_what_the_wake_left_open_and_the_ack_throug
         .owned
         .complete_local_prompt_without_advance(&team.room, &team.parent, Some(&team.parent_run))
         .unwrap();
-    for kid in &team.kids {
-        team.runtime
-            .finish_agent_task_settlement(
-                Some((kid.task.clone(), kid.correction)),
-                &kid.child_prompt,
-            )
-            .await
-            .unwrap();
-    }
+    finish_children(&team).await;
     store
         .agent_lifecycle(Operation::Occur(
             crate::durable_state::agent_lifecycle::occurrence(

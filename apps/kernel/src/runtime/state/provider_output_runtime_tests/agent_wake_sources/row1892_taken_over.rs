@@ -192,7 +192,10 @@ async fn row1892_the_real_end_is_told_when_the_newer_task_ends_first() {
         }
     })
     .await
-    .expect("the long command's end starts a turn");
+    .unwrap_or_else(|_| {
+        let inbox = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+        panic!("the long command's end starts a turn: {inbox:#?}")
+    });
     f.handle_inbox();
     let last = f.end_turn(&last).await;
     assert_ne!(last.task_id, second.task_id);
