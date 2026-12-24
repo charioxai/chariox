@@ -7710,6 +7710,33 @@ for (const [what, change] of [["is gone", "document.querySelector('#s').remove()
     assert.notEqual((await timed(input(first.sequence, { kind: "set", node_id: select, selected_index: 2 }))).outcome, "taken");
     await settle(4500); assert.equal(await evaluate("document.querySelector('#s')?.selectedIndex ?? 0"), 0);
   }));
+const refill = labels => `(() => { const s = document.querySelector("#s"); s.replaceChildren(...${JSON.stringify(labels)}.map(label => new Option(label))); })()`;
+for (const [what, change, taken] of [
+  ["whose options were refilled with others", refill(["one", "two", "four"]), false], ["whose options stand in another order", refill(["three", "one", "two"]), false],
+  ["whose option got another text", "document.querySelector('#s').options[2].firstChild.data = 'four'", false], ["whose options were built again with the same words", refill(["one", "two", "three"]), true],
+]) test(`Row 1870: a choice from before a rebuilt copy, in a list ${what}, is ${taken ? "taken" : "refused"}`, () => mirrored(listForm, async ({ next, input, evaluate }) => {
+  const first = await next(0, true), select = byId(first, "s"), pick = { kind: "set", node_id: select, selected_index: 2 };
+  await evaluate(change); await next(0, true);
+  assert.equal((await timed(input(first.sequence, pick))).outcome === "taken", taken); assert.equal(await evaluate("document.querySelector('#s').selectedIndex"), taken ? 2 : 0);
+}));
+test("Row 1870: a choice from before a rebuilt copy is refused when its list had changed before that, after the viewer looked", () => mirrored(listForm, async ({ next, input, evaluate }) => {
+  const first = await next(0, true); await evaluate(refill(["one", "two", "four"]));
+  for (let i = 0; i < 20 && !(await next(200)).ops.some(op => op.op === "children"); i++);
+  await next(0, true);
+  assert.notEqual((await timed(input(first.sequence, { kind: "set", node_id: byId(first, "s"), selected_index: 2 }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#s').selectedIndex"), 0);
+}));
+test("Row 1870: a scroll in a list and a choice below the fold are kept before the rebuilt copy has reached them", () => mirrored(`${Array.from({ length: 400 }, (_, i) => `<div><p>paragraph ${i}</p><p><b>more</b> of it</p></div>`).join("")}<div><div>${listForm}</div></div>`, async ({ next, input, evaluate }) => {
+  const ids = {}, find = nodes => { for (const [id, , attrs] of elements({ nodes })) if (["list", "s"].includes(attrs?.id)) ids[attrs.id] = id; };
+  let packet = await next(0, true); find(packet.nodes);
+  for (let i = 0; i < 200 && !(ids.list && ids.s && packet.snapshot_complete); i++) { packet = await next(200); for (const op of packet.ops) if (op.op === "children") find(op.nodes); }
+  const { list, s: select } = ids; assert.ok(list && select, "the viewer saw both"); delete ids.list; delete ids.s;
+  const second = await next(0, true); find(second.nodes); assert.deepEqual(ids, {}, "the rebuilt copy starts without them");
+  for (const action of [{ kind: "scroll_to", node_id: list, x: 0, y: 500 }, { kind: "set", node_id: select, selected_index: 2 }]) assert.equal((await timed(input(packet.sequence, action))).outcome, "taken", action.kind);
+  assert.equal(await evaluate(chosen), '[500,2,"",""]');
+  let scroll; const look = nodes => { for (const { id, extra } of viewportRows(nodes)) if (id === ids.list && extra.scroll) scroll = extra.scroll; };
+  for (let i = 0; i < 200 && !scroll; i++) { packet = await next(200); for (const op of packet.ops) { if (op.op === "children") { find(op.nodes); look(op.nodes); } if (op.op === "scroll" && op.id === ids.list) scroll = op.scroll; } }
+  assert.deepEqual(scroll, [0, 500], "and shows the list where it stands");
+}, {}, { viewport_first: true }));
 test("Row 1870: what was scrolled and chosen while a next page took 12 s and did not come is there afterwards", () => mirrored(`<a id="go" href="/slow">go on</a>${listForm}`, async context => {
   const { next, input, evaluate, requested, host } = context, snapshot = await next(0, true), [list, select, day] = ["list", "s", "c"].map(id => byId(snapshot, id));
   await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);

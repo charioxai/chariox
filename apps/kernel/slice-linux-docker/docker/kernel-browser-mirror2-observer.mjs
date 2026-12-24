@@ -3194,8 +3194,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return out;
     };
     // MP-08 / MP-11: input follows live geometry; Vault protection applies to model observations.
-    const live = id => {
-      const node = nodes.get(id);
+    const live = (id, copy = copyNumber) => {
+      const node = copyOf(copy)?.nodes.get(id);
       if (!node?.isConnected || node.nodeType !== 1 && node.nodeType !== 3) throw new Error('mirror2 stale node');
       return node;
     };
@@ -3423,16 +3423,21 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // The target and every mirrored ancestor, leaf first (the kernel checks each against the viewer's epoch).
     const ancestry = id => { const out = []; for (let at = id; at && out.length < 4096; at = parentOf.get(at)) out.push(at); return out; };
-    // Row 1870: the id an element of an earlier copy has now, with the ids its viewer saw around it. Null once it is not in the
-    // page any more, or no longer inside the same elements.
-    const inThisCopy = (from, id) => {
-      const old = from === copyNumber ? { nodes, parentOf } : copies.find(entry => entry.copyNumber === from), node = old?.nodes.get(id), now = node?.isConnected ? ids.get(node) : undefined;
-      if (!now || nodes.get(now) !== node) return null;
-      const seen = []; let at = now, was = id;
-      for (; at && was && seen.length < 4096; at = parentOf.get(at), was = old.parentOf.get(was)) { if (nodes.get(at) !== old.nodes.get(was)) return null; seen.push(was); }
-      return at || was ? null : { id: now, copy: copyNumber, seen };
+    // Row 1870: whether an element of an earlier copy still stands inside the same elements, with the ids its viewer saw around it
+    // and the id it has now (none while the stepwise walk of a long page has not reached it). Null once it is gone or moved.
+    // `labels`: what its viewer read in this list, or in this option; other words there now mean another choice.
+    const copyOf = number => number === copyNumber ? { nodes, parentOf } : copies.find(entry => entry.copyNumber === number);
+    const above = node => node.parentNode ?? node.host ?? node.defaultView?.frameElement ?? null;
+    const labelsOf = node => (node.localName === 'select' ? [...node.options] : [node]).map(option => (option.label ?? '').replace(/\s+/g, ' ').trim());
+    const asSeen = (from, id, labels = null) => {
+      const old = copyOf(from), node = old?.nodes.get(id), seen = [];
+      if (!node?.isConnected) return null;
+      let at = node, was = id;
+      for (; at && was && seen.length < 4096; at = above(at), was = old.parentOf.get(was)) { if (old.nodes.get(was) !== at) return null; seen.push(was); }
+      if (at || was || labels && JSON.stringify(labelsOf(node)) !== JSON.stringify(labels)) return null;
+      return { id: mirrored(node), seen };
     };
-    const requireCopy = number => { if (number !== copyNumber) throw new Error('mirror2:stale_node'); return true; };
+    const requireSeen = (from, id, labels) => { if (!asSeen(from, id, labels)) throw new Error('mirror2:stale_node'); return true; };
     const focusedTarget = node => {
       let active = node.ownerDocument.activeElement;
       let delegated = false;
@@ -3452,7 +3457,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // picker, a multiple select's option). Written here; the page sees input + change.
     const PICKED = new Set('date time datetime-local month week color range'.split(' '));
     const set = request => {
-      const node = live(request.node_id), keys = ['value', 'checked', 'selected_index'].filter(key => request[key] !== undefined).join();
+      const node = live(request.node_id, request.copy), keys = ['value', 'checked', 'selected_index'].filter(key => request[key] !== undefined).join();
       const control = node.localName === 'option' ? node.closest('select') : node;
       if (node.nodeType !== 1 || !control || control.matches(':disabled') || node.matches?.(':disabled') || control.readOnly) throw new Error('mirror2 control unavailable');
       if (node.localName === 'select' && !node.multiple && keys === 'selected_index' && Number.isInteger(request.selected_index) && request.selected_index >= -1 && request.selected_index < node.options.length) node.selectedIndex = request.selected_index;
@@ -3551,10 +3556,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         ];
       }
       else {
-        const node = nodes.get(request.node_id);
+        const node = copyOf(request.copy ?? copyNumber)?.nodes.get(request.node_id);
         // A document id scrolls that document's window (same-origin frames too).
         if (node?.nodeType === 9 && node.defaultView) { node.defaultView.scrollTo(at(request.x, request.y)); pos = [node.defaultView.scrollX, node.defaultView.scrollY]; if (node === document) cachedScroll = pos; }
-        else { const element = live(request.node_id); if (element.nodeType !== 1) throw new Error('mirror2 element required'); element.scrollTo(at(request.x, request.y)); pos = [element.scrollLeft, element.scrollTop]; if (pos[0] || pos[1]) scrolledIds.add(request.node_id); else scrolledIds.delete(request.node_id); }
+        else { const element = live(request.node_id, request.copy), id = mirrored(element); if (element.nodeType !== 1) throw new Error('mirror2 element required'); element.scrollTo(at(request.x, request.y)); pos = [element.scrollLeft, element.scrollTop]; if (!id || !pos[0] && !pos[1]) scrolledIds.delete(id); else scrolledIds.add(id); }
       }
       if (!Array.isArray(request.watch) || !request.watch.length) return clamped ? { pos, clamped } : pos;
       const regions = [];
@@ -3898,6 +3903,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return null;
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, inThisCopy, requireCopy, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
   }
 }

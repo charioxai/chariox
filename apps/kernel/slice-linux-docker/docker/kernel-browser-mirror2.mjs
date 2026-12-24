@@ -32,6 +32,36 @@ const MIRROR_CHORDS = new Map([
 import { Mirror2Regions, packetAffectsRegionLayout } from './kernel-browser-mirror2-regions.mjs';
 import { FontSubsets } from './kernel-browser-font-subset.mjs';
 
+// Row 1870: what a viewer read in each list of a page. A choice travels as a place in its list, so one kept while the page was
+// busy must find the same words there.
+const noteLists = (lists, packet, sequence) => {
+  const add = record => {
+    const list = lists.get(record.parent);
+    if (record.tag !== 'select' && !list) return;
+    lists.set(record.id, { tag: record.tag, text: record.text ?? '', label: record.attrs?.label ?? '', children: [], at: sequence });
+    list?.children.push(record.id);
+  };
+  for (const record of packet.nodes ?? []) add(record);
+  for (const op of packet.ops ?? []) {
+    if (op.op === 'children') for (const record of op.nodes ?? []) add(record);
+    const list = lists.get(op.id);
+    if (!list) continue;
+    if (op.op === 'children') list.children = op.children;
+    else if (op.op === 'text') list.text = op.text;
+    else if (op.op === 'attr' && op.name === 'label') list.label = op.value ?? '';
+    else continue;
+    list.at = sequence;
+  }
+};
+/** The labels of a list, or of one option of it, at `sequence`; null for another control, undefined when it changed since. */
+const listLabels = (lists, id, sequence) => {
+  if (!lists?.has(id)) return null;
+  let changed = false;
+  const walk = at => { const entry = lists.get(at); if (!entry || entry.at > sequence) { changed = true; return []; } return [entry, ...entry.children.flatMap(walk)]; };
+  const textOf = entry => entry.text + entry.children.map(child => textOf(lists.get(child))).join('');
+  const all = walk(id);
+  return changed ? undefined : all.filter(entry => entry.tag === 'option').map(entry => (entry.label || textOf(entry)).replace(/\s+/g, ' ').trim());
+};
 const TARGET_ATTRIBUTES = new Set(['type', 'contenteditable']);
 // Hover/tooltip/presentation attributes mutated by page scripts on pointermove/mouseenter
 // (e.g. Wikipedia PagePreviews clearing `title`, Radix/MUI toggling `aria-*`/`data-*`/`class`/`style`,
@@ -1327,6 +1357,8 @@ export class Mirror2 {
     if (reset) { stream.introduced = new Map(); stream.identity = new Map(); }
     for (const record of [...(packet.nodes ?? []), ...(packet.ops ?? []).flatMap(op => op.op === 'children' ? op.nodes : [])]) if (!stream.introduced.has(record.id)) stream.introduced.set(record.id, sequence);
     for (const id of [...(packet.ops ?? []).filter(op => op.op === 'attr' && TARGET_ATTRIBUTES.has(op.name)).map(op => op.id), ...(reset ? [] : source?.changed ?? [])]) stream.identity.set(id, sequence);
+    if (reset) stream.lists = new Map();
+    noteLists(stream.lists ??= new Map(), packet, sequence);
     // Row 1106: attach trusted `chariox-wheel="1"` annotations after attrSequence/identity tracking so background wheel-listener
     // discovery never causes false MP-11 changed-target refusals, and before encodeMirrorRecords packs node records for the wire.
     if (!fallback) {
@@ -1341,7 +1373,7 @@ export class Mirror2 {
     if (packet.ops) packet.ops = packet.ops.map(op => op.op === 'children' ? { ...op, nodes: encodeMirrorRecords(op.nodes, op.id) } : op);
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
     // Row 1870: which copy of the page the viewer saw at which sequence, and what changed in it since.
-    if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity }].slice(-3);
+    if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity, lists: stream.lists }].slice(-3);
     if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     if (reset) stream.pageScroll = JSON.stringify(header.scroll);
@@ -2249,12 +2281,15 @@ export class Mirror2 {
     const m = world.ref;
     // The target (or live focused leaf) and its ancestry must be part of the viewer's applied epoch.
     const seen = (ids, { introduced, identity } = stream) => { for (const id of ids) { const at = introduced?.get(id); if (!at || at > input.sequence || (identity.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target'); } };
-    let sameCopy = '';
+    // An earlier copy's element is named by that copy, not by its number of now: a long page is numbered step by step.
+    let asSeen = '', shownId = action.node_id ?? null;
     if (earlier) {
-      const now = await call(`${m}.inThisCopy(${earlier.copy}, ${JSON.stringify(action.node_id)})`);
+      const labels = action.kind === 'set' ? listLabels(earlier.lists, action.node_id, input.sequence) : null;
+      const now = labels === undefined ? null : await call(`${m}.asSeen(${earlier.copy}, ${JSON.stringify(action.node_id)}, ${JSON.stringify(labels)})`);
       if (!now) throw new MirrorInputEpochRefusal();
       seen(now.seen, earlier);
-      action = { ...action, node_id: now.id }; sameCopy = `${m}.requireCopy(${now.copy}) && `;
+      asSeen = `${m}.requireSeen(${earlier.copy}, ${JSON.stringify(action.node_id)}, ${JSON.stringify(labels)}) && `; shownId = now.id;
+      action = { ...action, copy: earlier.copy };
     }
     // Nodes of a mirrored cross-origin frame live in that frame's own world.
     const frameOf = id => { const slot = id ? slotOf(id) : 0; if (!slot) return null; const entry = stream.frameSlots.get(slot); if (!entry) throw new Error('MP-11: changed mirror input target'); return entry; };
@@ -2379,11 +2414,12 @@ export class Mirror2 {
           wakeTiles();
           return;
         }
-        const watch = this.regions?.prepareScroll?.(stream, action.node_id ?? null) ?? [];
-        const payload = watch.length ? { node_id: action.node_id ?? null, x: action.x, y: action.y, watch } : { node_id: action.node_id ?? null, x: action.x, y: action.y };
+        // An element the rebuilt copy has not reached yet has no regions in it.
+        const watch = action.node_id && !shownId ? [] : this.regions?.prepareScroll?.(stream, shownId) ?? [];
+        const payload = { node_id: action.node_id ?? null, x: action.x, y: action.y, ...(earlier ? { copy: earlier.copy } : {}), ...(watch.length ? { watch } : {}) };
         stream.scrollToInFlight = (stream.scrollToInFlight ?? 0) + 1;
         let out;
-        try { out = await call(`${sameCopy}${m}.scrollTo(${JSON.stringify(payload)})`); }
+        try { out = await call(`${asSeen}${m}.scrollTo(${JSON.stringify(payload)})`); }
         finally { stream.scrollToInFlight = Math.max(0, (stream.scrollToInFlight ?? 1) - 1); }
         const pos = Array.isArray(out) ? out : out.pos;
         const movedAt = Math.max((stream.movedAt ?? 0) + 1, Date.now());
@@ -2402,12 +2438,12 @@ export class Mirror2 {
           recent.set(posKey, Date.now());
           if (recent.size > 16) recent.delete(recent.keys().next().value);
         }
-        if (watch.length) this.regions?.reconcileScroll?.(stream, Array.isArray(out?.regions) ? out.regions : [], movedAt, action.node_id ?? null);
+        if (watch.length) this.regions?.reconcileScroll?.(stream, Array.isArray(out?.regions) ? out.regions : [], movedAt, shownId);
         wakeTiles();
       } };
     }
     if (['focus', 'blur', 'set'].includes(action.kind)) {
-      const entry = frameOf(action.node_id), request = { ...action, node_id: entry ? localId(action.node_id) : action.node_id }, expression = `${sameCopy}${m}.${action.kind}(${JSON.stringify(request)})`;
+      const entry = frameOf(action.node_id), request = { ...action, node_id: entry ? localId(action.node_id) : action.node_id }, expression = `${asSeen}${m}.${action.kind}(${JSON.stringify(request)})`;
       return { perform: async () => {
         // Protocol 492: a committed control state names a control the viewer saw, inside a document it saw.
         if (action.kind === 'set' && !earlier) { if (entry) { seen((await inFrame(entry, `${m}.ancestry(${JSON.stringify(request.node_id)})`)).map(id => rebaseId(id, entry.slot))); for (const level of hosts(entry)) seen((await onHost(level, `${m}.ancestry(${JSON.stringify(ownerOf(level))})`)).map(id => rebaseId(id, level.hostSlot))); } else seen(await call(`${m}.ancestry(${JSON.stringify(action.node_id)})`)); }
