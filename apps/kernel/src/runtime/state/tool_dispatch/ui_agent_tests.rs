@@ -333,7 +333,7 @@ fn the_persons_prompt_routes_ui_calls_to_their_own_screen_only() {
         let gates = [
             (
                 json!({"action": "vault.unlock", "input": {}}),
-                "unknown_action",
+                "person_only",
             ),
             (
                 json!({"action": "app.open", "input": {"app": ""}}),
@@ -1349,7 +1349,7 @@ fn ui_batch_runs_its_steps_in_order_and_stops_at_the_first_failure() {
         for (step, code) in [
             (
                 json!({"action": "vault.unlock", "input": {}}),
-                "unknown_action",
+                "person_only",
             ),
             (
                 json!({"action": "app.open", "input": {"app": ""}}),
@@ -1408,7 +1408,7 @@ fn ui_batch_runs_its_steps_in_order_and_stops_at_the_first_failure() {
                 ("ui.highlight", "control_not_found"),
                 ("app.open", "not_run"),
                 ("app.open", "not_run"),
-                ("vault.unlock", "unknown_action"),
+                ("vault.unlock", "person_only"),
             ])[..],
             "one line per step: {log:?}"
         );
