@@ -1063,6 +1063,51 @@ async fn row_2238_the_loudspeaker_comes_on_and_goes_off_without_the_sound_server
 }
 
 #[tokio::test]
+async fn row_2238_a_loudspeaker_pressed_while_the_calls_sound_starts_comes_late_and_is_not_refused()
+{
+    let mut phone = phone_that_moves_calls_itself("q6-early");
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let before = phone.mixer();
+    let (service, backend) = phone.service();
+    service.watch_modem().await;
+    backend.simulate_incoming_call("0", "+14155550101").unwrap();
+    let ringing = service.reconcile(600).await.unwrap().remove(0);
+    // The sound server answers nobody from before the answer on.
+    let busy = phone.dir.path().join("chip-busy-until");
+    std::fs::write(&busy, "9000000000000000000").unwrap();
+    service.answer(&ringing.call_id, person()).await.unwrap();
+    let pressed = std::time::Instant::now();
+    let (on, served) = tokio::join!(
+        service.set_audio_route(&ringing.call_id, false, true),
+        async {
+            // The stand-in gives up after 10 s; the phone's owner is there all the time.
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            VoiceOwner::serve(
+                listener,
+                phone.dir.path().join("controls.tsv"),
+                vec![Some(b"1")],
+            )
+        }
+    );
+    println!(
+        "the loudspeaker came {} ms after the press",
+        pressed.elapsed().as_millis()
+    );
+    let on = on.unwrap();
+    assert!(on.audio.speaker && !on.audio.muted);
+    let mixer = phone.mixer();
+    assert_eq!(
+        [mixer[VOICE_SPEAKER].as_str(), mixer[MIC_MUX].as_str()],
+        ["on", "DEC7"]
+    );
+    assert_eq!(served.join().unwrap().len(), 1);
+    std::fs::remove_file(&busy).unwrap();
+    service.hangup(&ringing.call_id, person()).await.unwrap();
+    assert_eq!(phone.mixer(), before);
+}
+
+#[tokio::test]
 async fn row_2238_a_call_that_ends_on_the_loudspeaker_gives_the_outputs_back() {
     // The amplifier can already be on at the ear, as on the phone between calls.
     for amp in ["off", "on"] {
