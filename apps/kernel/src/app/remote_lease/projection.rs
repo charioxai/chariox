@@ -147,6 +147,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .and_then(|completion| completion.home_prompt_id.clone())
         });
         let home_prompt_started_at_ms = leased_agent.active_home_prompt_started_at_ms;
+        let home_prompt_promoted_at_ms = leased_agent.active_home_prompt_promoted_at_ms;
         let mut pumped_output_records = Vec::new();
         let mut settled_quiet = false;
         if pump_output {
@@ -424,8 +425,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .filter(|record| {
                 record.message_id.starts_with(
                     crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX,
-                ) || home_prompt_started_at_ms
+                ) || (home_prompt_started_at_ms
                     .is_none_or(|started_at_ms| record.completed_at_ms >= started_at_ms)
+                    && home_prompt_promoted_at_ms
+                        .is_none_or(|promoted_at_ms| record.completed_at_ms > promoted_at_ms))
             })
             .map(|record| {
                 let is_notification = record.message_id.starts_with(
@@ -886,6 +889,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 if agent.active_home_prompt_id.as_deref() == home_prompt_id.as_deref() {
                     agent.active_home_prompt_id = None;
                     agent.active_home_prompt_started_at_ms = None;
+                    agent.active_home_prompt_promoted_at_ms = None;
                     agent.applied_home_steer_ids.clear();
                 }
             }

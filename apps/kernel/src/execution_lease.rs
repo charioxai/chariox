@@ -87,6 +87,10 @@ pub struct LeasedAgent {
     pub active_home_prompt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_home_prompt_started_at_ms: Option<u64>,
+    /// When a prompt that waited behind another turn became the active one. Its creation time above identifies it;
+    /// an answer recorded before this moment belongs to the turn before it.
+    #[serde(skip)]
+    pub active_home_prompt_promoted_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied_home_steer_ids: Vec<String>,
     /// In-memory projection of exact queued-steer receipts retained for wire
@@ -199,6 +203,7 @@ impl LeasedAgent {
             projected_provider_run: None,
             active_home_prompt_id: None,
             active_home_prompt_started_at_ms: None,
+            active_home_prompt_promoted_at_ms: None,
             applied_home_steer_ids: Vec::new(),
             home_steer_receipts: Vec::new(),
             replayable_completion: None,

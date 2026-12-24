@@ -632,6 +632,9 @@ fn queued_leased_workflow_context_rotates_by_backing_prompt_after_completion() {
         other => panic!("second workflow prompt should queue: {other:?}"),
     };
     assert_eq!(queued_provider_run_id, first_provider_run_id);
+    // The first step answers while the second one already waits.
+    let first_answered_at_ms = crate::session::unix_epoch_ms();
+    std::thread::sleep(std::time::Duration::from_millis(2));
 
     RemoteLeaseRuntime::new(&mut app)
         .complete_leased_workflow_prompt_for_provider_run(&first_provider_run_id)
@@ -669,10 +672,41 @@ fn queued_leased_workflow_context_rotates_by_backing_prompt_after_completion() {
     assert_eq!(
         RemoteLeaseRuntime::new(&mut app)
             .leased_workflow_turn_binding_for_test(second_home_prompt_id),
-        Some((second_backing_prompt_id, second_provider_run_id))
+        Some((second_backing_prompt_id, second_provider_run_id.clone()))
     );
     assert!(!RemoteLeaseRuntime::new(&mut app)
         .has_leased_workflow_turn_binding_for_test(first_home_prompt_id));
+
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    for (message_id, completed_at_ms) in [
+        ("answer-of-the-first-step", first_answered_at_ms),
+        ("answer-of-the-second-step", crate::session::unix_epoch_ms()),
+    ] {
+        app.terminal_mut().record_assistant_message_completion(
+            &leased_agent.backing_session_id,
+            &second_provider_run_id,
+            Some(&leased_agent.backing_agent_id),
+            vec![leased_agent.backing_attachment_id.clone()],
+            message_id,
+            completed_at_ms,
+        );
+    }
+    let (_, event) = RemoteLeaseRuntime::new(&mut app)
+        .drain_leased_runtime_projection(&leased_agent.id, &second_provider_run_id, false)
+        .expect("the second step's answer should be read")
+        .expect("the second step's answer should reach the home");
+    let RelayPeerEvent::LeasedRuntimeProjection { completions, .. } = event;
+    assert_eq!(
+        completions
+            .iter()
+            .map(|completion| (
+                completion.message_id.as_str(),
+                completion.home_prompt_id.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        [("answer-of-the-second-step", Some(second_home_prompt_id))],
+        "a step carries its own answer, not the one before it"
+    );
 }
 
 #[test]

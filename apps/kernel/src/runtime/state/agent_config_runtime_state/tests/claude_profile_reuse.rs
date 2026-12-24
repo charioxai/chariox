@@ -252,6 +252,7 @@ async fn assert_reuses_worker_transferred_claude_copy(worker_returned_profile_id
                 projected_provider_run: None,
                 active_home_prompt_id: None,
                 active_home_prompt_started_at_ms: None,
+                active_home_prompt_promoted_at_ms: None,
                 applied_home_steer_ids: Vec::new(),
                 home_steer_receipts: Vec::new(),
                 replayable_completion: None,

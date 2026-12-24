@@ -1088,6 +1088,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 }
                 agent.active_home_prompt_id = home_prompt_id.clone();
                 agent.active_home_prompt_started_at_ms = Some(accepted_prompt.created_at_ms());
+                agent.active_home_prompt_promoted_at_ms = None;
             }
         }
         // The home kernel binds this provider run only when it processes the

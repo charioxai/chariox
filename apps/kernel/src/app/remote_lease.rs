@@ -1458,6 +1458,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             }
             agent.active_home_prompt_id = Some(binding.home_prompt_id.clone());
             agent.active_home_prompt_started_at_ms = Some(backing_prompt_created_at_ms);
+            agent.active_home_prompt_promoted_at_ms = Some(crate::session::unix_epoch_ms());
         }
         if let Some(binding) = self.app.leased_workflow_turns.get_mut(&binding_key) {
             binding.provider_run_id = provider_run_id.to_string();
