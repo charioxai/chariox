@@ -5,7 +5,6 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 import { FakeKernel, mount } from "./shell-test-support.js"
 
@@ -45,12 +44,8 @@ async function openSettingsApps(shell: Awaited<ReturnType<typeof mount>>) {
   await settle()
 }
 
-test("row 1473: the app_agent_prompt card is in the pinned registry, so web shows it as a person card", () => {
-  assert.equal(runtimeCardClass("app_agent_prompt"), "person action or answer")
-  const copy = (runtimeCardCopy as Readonly<Record<string, Readonly<Record<string, string>>>>).app_agent_prompt
-  assert.ok(copy, "the registry carries the card's copy")
-  assert.deepEqual([copy.allow_once, copy.always, copy.deny], ["Allow once", "Always", "Deny"])
-  assert.deepEqual([copy.settings_heading, copy.settings_always, copy.settings_deny, copy.settings_revoke], ["Can message your agents", "Always allowed", "Denied", "Revoke"])
+test("app_agent_prompt is no longer a registered runtime card", () => {
+  assert.equal(runtimeCardClass("app_agent_prompt"), undefined)
 })
 
 test("row 1473: Settings > Apps lists the agents an App may or may not message, and Revoke re-renders from the kernel's answer", async t => {

@@ -47,7 +47,6 @@ export const runtimeCardTypes: Readonly<Record<string, string>> = Object.freeze(
   "app_file_export": "person action or answer",
   "app_view_action": "person action or answer",
   "app_view_confirmation": "person action or answer",
-  "app_agent_prompt": "person action or answer",
   "owner_handoff_click": "live browser card",
   "owner_handoff_input": "live browser card",
   "popup_browser_region": "live browser card",

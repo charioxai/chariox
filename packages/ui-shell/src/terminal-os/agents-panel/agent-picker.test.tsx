@@ -4,7 +4,6 @@ import "../test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act, cleanup, fireEvent, render } from "@testing-library/react"
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { createDataStore, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
 import { createAppChromeBridge, type AppKnownAgent, type AppPickedAgent } from "../programs/app-view-chrome-bridge.js"
@@ -74,20 +73,19 @@ test("the list holds the agents and Assistants of all the person's own machines,
   assert.equal(document.querySelector("[data-one-machine]"), null, "the machine filter is offered")
 })
 
-test("an agent on another machine is named with it, and the App learns where it is", async () => {
+test("an agent on another machine is named with it, and picking it stores permission directly", async () => {
   const { chosen } = open()
   await settle()
   fireEvent.input(document.querySelector(".agents-search input")!, { target: { value: "deploy" } })
-  click("[data-agent]")
   const label = "Deployer in Infra on Server"
-  assert.match(document.querySelector("[data-agent-pick-question]")!.textContent!, new RegExp(`^Let Todo message ${label}\\?`))
   apart = true
-  click('[data-action="agent-pick-allow"]')
+  click("[data-agent]")
   await settle()
+  assert.equal(document.querySelector("[data-agent-pick-question]"), null, "no second confirmation dialog")
   assert.equal(document.querySelector("[role=alert]")?.textContent, "Todo’s machine isn’t connected to your account, so it can’t reach Server. Connect it first, or choose an agent on its own machine.")
   assert.equal(chosen.length, 0)
   apart = false
-  click('[data-action="agent-pick-allow"]')
+  click("[data-agent]")
   await settle()
   assert.deepEqual(sent.at(-1), { installation_id: "app-todo", agent_id: "a9", decision: "always", machine: { machine_id: away, agent_label: label } })
   assert.deepEqual(chosen, [{ id: "a9", kind: "agent", name: "Deployer", roomId: "r9", roomName: "Infra", machineId: away, machineName: "Server" }])
@@ -100,60 +98,60 @@ test("search narrows the list, and a click gives the App that one agent", async 
   fireEvent.input(document.querySelector(".agents-search input")!, { target: { value: "wri" } })
   assert.deepEqual(names(), ["Writer"])
   fireEvent.click(document.querySelector("[data-agent]")!)
-  assert.deepEqual(chosen, [{ id: "a2", kind: "agent", name: "Writer", roomId: "r1", roomName: "Launch" }], "allowed before: nothing is asked again")
+  assert.deepEqual(chosen, [{ id: "a2", kind: "agent", name: "Writer", roomId: "r1", roomName: "Launch" }], "allowed before: no extra kernel write")
   assert.deepEqual(sent, [])
 })
 
-test("the first time an agent is chosen the person is asked, and Allow gives the App that agent", async () => {
+test("picking an agent stores always permission directly without a second question, and surfaces save failure inline", async () => {
   kept.set("a1", "deny")
   const { chosen } = open()
   await settle()
-  click('[data-agent="a1"], [data-agent]')
-  const question = document.querySelector("[data-agent-pick-question]")!
-  assert.equal(document.querySelector("[data-agent-picker]"), null)
-  assert.match(question.textContent!, /^Let Todo message Planner in Launch\?Todo can then send Planner messages without asking again\. You can change this in Settings > Apps\./)
-  assert.equal(chosen.length, 0, "nothing goes to the App before the answer")
 
   refuses = true
-  click('[data-action="agent-pick-allow"]')
+  click('[data-agent="a1"], [data-agent]')
   await settle()
-  assert.equal(document.querySelector("[role=alert]")?.textContent, "Your answer couldn’t be saved. Try again.")
+  assert.equal(document.querySelector("[data-agent-pick-question]"), null, "no second confirmation dialog")
+  assert.ok(document.querySelector("[data-agent-picker]"), "the picker stays open on save failure")
+  assert.equal(document.querySelector("[role=alert]")?.textContent, "Your choice couldn’t be saved. Try again.")
   assert.equal(chosen.length, 0)
 
   refuses = false
-  click('[data-action="agent-pick-allow"]')
+  click('[data-agent="a1"], [data-agent]')
   await settle()
   assert.deepEqual(sent.at(-1), { installation_id: "app-todo", agent_id: "a1", decision: "always" })
   assert.deepEqual(chosen.map(agent => agent?.id), ["a1"])
 })
 
-test("Deny is kept and gives the App nobody; closing the question decides nothing", async () => {
+test("closing the picker decides nothing; clicking an Assistant stores permission directly", async () => {
   const { chosen } = open()
   await settle()
-  click("[data-assistant]")
-  assert.match(document.querySelector("[data-agent-pick-question]")!.textContent!, /^Let Todo message Ada\?/)
-  const words = runtimeCardCopy.app_agent_prompt
-  assert.deepEqual([...document.querySelectorAll("[data-agent-pick-question] button")].map(button => button.textContent), [words.deny, words.pick_allow], "the words of the registered card")
   fireEvent.keyDown(document.body, { key: "Escape" })
   assert.deepEqual([chosen, sent], [[null], []])
-  click('[data-action="agent-pick-deny"]')
+  click("[data-assistant]")
   await settle()
-  assert.deepEqual([chosen, sent], [[null, null], [{ installation_id: "app-todo", agent_id: "a-ada", decision: "deny" }]])
+  assert.equal(document.querySelector("[data-agent-pick-question]"), null)
+  assert.deepEqual(sent, [{ installation_id: "app-todo", agent_id: "a-ada", decision: "always" }])
+  assert.deepEqual(chosen.at(-1), { id: "a-ada", kind: "assistant", name: "Ada", roomId: "room-of-s1", roomName: "" })
 })
 
-test("an agent the App knows is asked about at once; one that is allowed comes back, and one that isn't there gives the list", async () => {
+test("an agent the App knows returns at once only when already allowed; otherwise the picker list stays open for a real click", async () => {
   const first = open({ id: "a9", machineId: "k-away" })
   await settle()
-  assert.equal(document.querySelector("[data-agent-pick-question] .agent-pick-title")?.textContent, "Let Todo message Deployer in Infra on Server?")
-  assert.equal(document.querySelector("[data-agent-picker]"), null, "no list")
-  click('[data-action="agent-pick-allow"]')
+  assert.equal(document.querySelector("[data-agent-pick-question]"), null, "no second question")
+  assert.ok(document.querySelector("[data-agent-picker]"), "unpermitted known agent shows the list instead of auto-granting")
+  assert.equal(first.chosen.length, 0)
+  assert.equal(sent.length, 0)
+  fireEvent.input(document.querySelector(".agents-search input")!, { target: { value: "deploy" } })
+  click("[data-agent]")
   await settle()
   assert.equal(first.chosen[0]?.id, "a9")
   cleanup()
+
   const again = open({ id: "a9", machineId: "k-away" })
   await settle()
   assert.deepEqual(again.chosen.map(agent => agent?.machineName), ["Server"])
   cleanup()
+
   // The same id on the App's own machine is another agent.
   const gone = open({ id: "a9" })
   await settle()

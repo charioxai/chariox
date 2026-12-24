@@ -10,7 +10,6 @@ use std::sync::mpsc;
 /// owner column is classified here or in the enrollment test.
 pub(crate) const APP_OWNER_TABLES: &[&str] = &[
     "app_account_bindings",
-    "app_agent_held_prompts",
     "app_agent_permissions",
     "app_agent_sent_prompts",
     "app_automations",

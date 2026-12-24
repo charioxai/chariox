@@ -689,8 +689,6 @@ impl KernelRuntimeState {
         })?;
         self.refresh_uninstalled_app_bindings(&view_owner, &view_installation)
             .await;
-        // Row 1473: a first-use card still open for this App closes; a late answer applies to nothing.
-        self.retire_app_agent_prompt_cards(&view_owner, &view_installation);
         {
             let folder_grants = self.app_control().folder_grants().clone();
             let fg_owner = view_owner.clone();

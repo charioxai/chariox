@@ -69,13 +69,22 @@ impl<'a> TodoOn<'a> {
     }
 
     async fn prompt(&self, b: &Kernel, key: &str) -> Result<Value, (String, bool)> {
+        self.prompt_agent(b, b.agent.id(), key).await
+    }
+
+    async fn prompt_agent(
+        &self,
+        b: &Kernel,
+        agent_id: &str,
+        key: &str,
+    ) -> Result<Value, (String, bool)> {
         let (_signal, cancellation) = BrokerCancellation::fixture();
         self.broker
             .dispatch(BrokerRequest {
                 id: "req-1".into(),
                 method: "agents.prompt".into(),
                 params: json!({
-                    "targetId": b.agent.id(), "roomId": b.room, "machineId": b.id,
+                    "targetId": agent_id, "roomId": b.room, "machineId": b.id,
                     "text": format!("Todo due now: {key}"), "idempotencyKey": key,
                 }),
                 deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -88,8 +97,8 @@ impl<'a> TodoOn<'a> {
     }
 }
 
-/// The App's prompts the agent got, oldest first.
-async fn prompts_from_app(b: &Kernel) -> Vec<String> {
+/// The App's prompts one agent on kernel B got, oldest first.
+async fn prompts_from_app_for(b: &Kernel, agent_id: &str) -> Vec<String> {
     let snapshot = b
         .router
         .runtime_state
@@ -97,17 +106,22 @@ async fn prompts_from_app(b: &Kernel) -> Vec<String> {
         .await
         .unwrap();
     snapshot
-        .active_prompt_for_agent(b.agent.id())
+        .active_prompt_for_agent(agent_id)
         .into_iter()
         .chain(
             snapshot
-                .queued_prompts_for_agent(b.agent.id())
+                .queued_prompts_for_agent(agent_id)
                 .into_iter()
                 .flatten(),
         )
         .map(|item| item.prompt().to_owned())
         .filter(|text| text.starts_with("[App: Todo (com.chariox.todo)]"))
         .collect()
+}
+
+/// The App's prompts the agent got, oldest first.
+async fn prompts_from_app(b: &Kernel) -> Vec<String> {
+    prompts_from_app_for(b, b.agent.id()).await
 }
 
 #[test]
@@ -147,6 +161,76 @@ fn an_app_prompts_an_allowed_agent_on_another_kernel_once() {
         assert_eq!(
             todo.prompt(&b, "todo-2:1").await,
             Err(("PERMISSION_DENIED".into(), false))
+        );
+        assert_eq!(prompts_from_app(&b).await.len(), 1);
+        unlink(&[&a, &b]);
+    });
+}
+
+#[test]
+fn an_app_given_remote_agent_a_reaches_agent_a_but_not_remote_agent_b() {
+    run_peer_test("peer-kernel-app-prompt-scope", || async {
+        let (a, b) = two_kernels(
+            "peer-kernel-app-prompt-scope",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        let agent_b = {
+            let mut app = b.app.lock().await;
+            owned_agent(
+                &mut app,
+                &b.room,
+                "other-worker",
+                OWNER,
+                AgentPermissionLevel::Yolo,
+            )
+        };
+        let todo = TodoOn::new(&a).await;
+
+        // Given no remote agent, the App reaches neither agent A nor agent B.
+        assert_eq!(
+            todo.prompt(&b, "none-a").await,
+            Err(("PERMISSION_REQUIRED".into(), false))
+        );
+        assert_eq!(
+            todo.prompt_agent(&b, agent_b.id(), "none-b").await,
+            Err(("PERMISSION_REQUIRED".into(), false))
+        );
+        assert!(prompts_from_app(&b).await.is_empty());
+        assert!(prompts_from_app_for(&b, agent_b.id()).await.is_empty());
+
+        // Picking remote agent A grants access to A alone; remote agent B stays unreachable.
+        todo.answer(&b, AppAgentPromptDecision::Always)
+            .await
+            .unwrap();
+        let sent_a = todo.prompt(&b, "for-a").await.unwrap();
+        assert!(sent_a["promptId"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(prompts_from_app(&b).await.len(), 1);
+
+        assert_eq!(
+            todo.prompt_agent(&b, agent_b.id(), "for-b").await,
+            Err(("PERMISSION_REQUIRED".into(), false))
+        );
+        assert!(prompts_from_app_for(&b, agent_b.id()).await.is_empty());
+
+        // Revoking remote agent A stops future prompts to A.
+        a.router
+            .runtime_state
+            .app_agent_permission_request(
+                OWNER.into(),
+                APP.into(),
+                LocalDaemonRequest::RevokeAppAgentPermission(
+                    crate::local::RevokeAppAgentPermissionRequest {
+                        installation_id: APP.into(),
+                        agent_id: b.agent.id().into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            todo.prompt(&b, "after-revoke").await,
+            Err(("PERMISSION_REQUIRED".into(), false))
         );
         assert_eq!(prompts_from_app(&b).await.len(), 1);
         unlink(&[&a, &b]);

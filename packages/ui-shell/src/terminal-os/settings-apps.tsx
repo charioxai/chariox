@@ -3,7 +3,6 @@
 // Settings > Apps: installed Chariox Apps (including background/headless Apps with their state and Uninstall)
 // and the selected machine's browser restart & signed-in sites controls in one uniform row layout.
 import { memo, useEffect, useRef, useState } from "react"
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { appDisplayName, isSystemAppId, kernelSupportsBrowserH264, kernelSupportsBrowserRestart, kernelSupportsBrowserSignedInSites, type AppInstallationRecord, type KernelBrowserH264, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
@@ -35,19 +34,25 @@ function browserStateLabel(state: "restarting" | "restarted" | undefined): strin
   return "Running"
 }
 
-/** Row 1473: the agents this App may (Always) or may not (Deny) message without asking again; empty or an older kernel shows nothing. */
+const appAgentPermissionsCopy = {
+  heading: "Can message your agents",
+  always: "Always allowed",
+  deny: "Denied",
+  revoke: "Revoke",
+} as const
+
+/** Row 1473: the agents this App may (Always) or may not (Deny) message; empty or an older kernel shows nothing. */
 function AppAgentPermissions({ navigator, kernel, installationId, name }: {
   readonly navigator: Navigator | undefined
   readonly kernel: OutlineKernel
   readonly installationId: string
   readonly name: string
 }) {
-  const copy = runtimeCardCopy.app_agent_prompt
   const { permissions, revoke } = useAppAgentPermissions(navigator, kernel.id, installationId)
   if (permissions.length === 0) return null
   return (
-    <div className="settings-kernels" data-app-agent-permissions={installationId} aria-label={`${name}: ${copy.settings_heading}`}>
-      <h4 className="settings-window-section">{copy.settings_heading}</h4>
+    <div className="settings-kernels" data-app-agent-permissions={installationId} aria-label={`${name}: ${appAgentPermissionsCopy.heading}`}>
+      <h4 className="settings-window-section">{appAgentPermissionsCopy.heading}</h4>
       {permissions.map(permission => {
         const agent = permission.agentName || "Removed agent"
         return (
@@ -55,8 +60,8 @@ function AppAgentPermissions({ navigator, kernel, installationId, name }: {
             <span className="settings-app-identity">
               <span className="settings-kernel-name">{agent}</span>
             </span>
-            <small className="nav-row-count">{permission.decision === "always" ? copy.settings_always : copy.settings_deny}</small>
-            <button type="button" className="button-secondary settings-app-action" data-action="revoke-app-agent-permission" aria-label={`${copy.settings_revoke} ${name} for ${agent}`} onClick={() => { void revoke(permission.agentId) }}>{copy.settings_revoke}</button>
+            <small className="nav-row-count">{permission.decision === "always" ? appAgentPermissionsCopy.always : appAgentPermissionsCopy.deny}</small>
+            <button type="button" className="button-secondary settings-app-action" data-action="revoke-app-agent-permission" aria-label={`${appAgentPermissionsCopy.revoke} ${name} for ${agent}`} onClick={() => { void revoke(permission.agentId) }}>{appAgentPermissionsCopy.revoke}</button>
           </div>
         )
       })}

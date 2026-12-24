@@ -1914,9 +1914,7 @@ const agents = Object.freeze({
       payload.idempotencyKey = String(opts.idempotencyKey);
     }
     const res = await brokerCall('agents.prompt', payload);
-    const answer = { ok: Boolean(res?.ok), promptId: String(res?.promptId ?? '') };
-    // Held for the person's first-use answer: nothing was sent yet, and the App must not say it was.
-    return res?.awaiting === 'person' ? { ...answer, awaiting: 'person' } : answer;
+    return { ok: Boolean(res?.ok), promptId: String(res?.promptId ?? '') };
   },
 });
 
