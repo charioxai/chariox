@@ -541,6 +541,38 @@ mod tests {
         assert_eq!(after_text(&change, "a.txt"), "whole\n");
     }
 
+    #[test]
+    fn a_late_list_calls_a_file_deleted_only_when_it_is_gone() {
+        let folder = crate::test_support::TestWorktree::new("leased-git-ignored");
+        let root = folder.path().join("repo");
+        let (mut app, agent, run) = worker_with_a_tracked_turn(&root);
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/kept.txt"), "kept\n").unwrap();
+        run_test_git(&root, &["add", "."]);
+        run_test_git(&root, &["commit", "-m", "by the first turn"]);
+        std::fs::write(root.join("sub/out.log"), "log\n").unwrap();
+        std::fs::write(root.join("sub/gone.txt"), "gone\n").unwrap();
+        runtime
+            .observe_leased_git_after(&agent.id, &run)
+            .unwrap()
+            .1
+            .expect("the first turn changed files");
+
+        // The second turn hides one of the two files from git and removes the other.
+        runtime.observe_leased_git_before(&agent, &run, turn_context("prompt-2"));
+        std::fs::write(root.join("sub/.gitignore"), "out.log\n").unwrap();
+        std::fs::remove_file(root.join("sub/gone.txt")).unwrap();
+        let looking = runtime
+            .begin_leased_git_after(&agent.id, &run)
+            .unwrap()
+            .expect("the second turn has its picture");
+        runtime.observe_leased_git_before(&agent, &run, turn_context("prompt-3"));
+        let change = looking.observe().1.expect("the second turn changed files");
+        assert_eq!(change.prompt_id, "prompt-2");
+        assert_eq!(change.changed_paths, ["sub/.gitignore", "sub/gone.txt"]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_late_list_has_the_files_as_the_ended_turn_left_them() {
