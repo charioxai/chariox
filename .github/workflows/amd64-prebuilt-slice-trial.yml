@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 name: Trial amd64 prebuilt slice image
 
-# Temporary read-only trial for v0.1.1: rebuilds amd64 slice image from run
-# 51579419355's verified unsigned-linux-x64 (5d560a9e3d84) and proves live
-# desktop startup, program windows, H.264 native display codecs, and Selkies
-# video streaming. No secrets, no environment, publishes nothing.
+# Temporary read-only trial for v0.1.1:
+# 1. Reproduces the unmodified main validate-screen.sh failure on BOTH the new
+#    amd64 prebuilt slice image (5d560a9e3d84) and the known-good source-built
+#    arm64 slice image from run 51551929867 (605a1530239f), proving the bug is
+#    in validate-screen.sh (missing export CHARIOX_SLICE_CHROME_PROFILE).
+# 2. Runs the repaired validate-screen.sh (prepare + interact, strict) on BOTH
+#    images plus live codecs, Selkies video, and xfce4-terminal window checks.
+# No secrets, no environment, publishes nothing.
 
 on:
   push:
@@ -26,17 +30,22 @@ env:
   TRIAL_BUILD_RUN_ID: '51579419355'
 
 jobs:
-  slice-image-amd64-live:
+  amd64-prebuilt-validate:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: ${{ env.TRIAL_COMMIT }}
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
+      - name: Save repaired validate-screen.sh from trial head and check out 5d560a9e3d84
+        run: |
+          cp apps/kernel/slice-linux-docker/docker/validate-screen.sh "$RUNNER_TEMP/validate-screen-repaired.sh"
+          chmod 0755 "$RUNNER_TEMP/validate-screen-repaired.sh"
+          git checkout "$TRIAL_COMMIT"
       - name: Download verified Linux x64 runtime from run 51579419355
         uses: actions/download-artifact@v4
         with:
@@ -57,7 +66,7 @@ jobs:
           img_rev="$(docker image inspect chariox-slice-linux:0.1.0 --format '{{index .Config.Labels "io.chariox.runtime-source-revision"}}')"
           test "$img_rev" = "$clean_rev"
           echo "TRIAL_IMAGE_REVISION=$img_rev"
-      - name: Start finished amd64 slice image with program window and video
+      - name: Prove main validate-screen.sh bug, then pass strict repaired validate-screen + codecs + video + windows
         run: |
           node scripts/release-bundle.mjs slice-context --source-commit "$TRIAL_COMMIT" --output "$RUNNER_TEMP/slice-verify-context"
           prov="$RUNNER_TEMP/slice-verify-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh"
@@ -76,36 +85,52 @@ jobs:
                 for f in /tmp/chariox-slice-screen-start.out /opt/chariox-slice/logs/*.log; do
                   if [[ -f "$f" ]]; then echo "--- $f ---"; tail -n 60 "$f"; fi
                 done
-                ps -ef
               ' 2>&1 || true
             fi
             "$prov" destroy || true
           }
           trap cleanup EXIT
 
+          echo "=== A. Reproduce unmodified main validate-screen.sh failure on amd64 prebuilt image ==="
           "$prov" start-desktop
+          docker exec -u slice "$CHARIOX_SLICE_NAME" /bin/bash -lc '
+            set +e
+            bash -x /opt/chariox-slice/validate-screen.sh prepare > /tmp/old-val.out 2> /tmp/old-val.err
+            old_rc=$?
+            echo "old_validate_screen_rc=$old_rc"
+            tail -n 20 /tmp/old-val.err
+            echo "--- what slice-screen.sh screenshot without PROFILE printed ---"
+            /opt/chariox-slice/slice-screen.sh screenshot /tmp/old-shot.png || true
+            echo "--- what slice-screen.sh screenshot WITH PROFILE captures ---"
+            CHARIOX_SLICE_CHROME_PROFILE=/tmp/chariox-slice-chromium-validation /opt/chariox-slice/slice-screen.sh screenshot /tmp/old-shot-with-profile.png
+            CHARIOX_SLICE_CHROME_PROFILE=/tmp/chariox-slice-chromium-validation /opt/chariox-slice/slice-screen.sh ocr /tmp/old-shot-with-profile.png
+            echo "--- tail chromium-gui.log ---"
+            tail -n 30 /opt/chariox-slice/logs/chromium-gui.log
+            test "$old_rc" -ne 0
+          '
 
+          echo "=== B. Install repaired validate-screen.sh and run STRICT prepare + interact ==="
+          docker cp "$RUNNER_TEMP/validate-screen-repaired.sh" "$CHARIOX_SLICE_NAME:/opt/chariox-slice/validate-screen.sh"
+          docker exec -u root "$CHARIOX_SLICE_NAME" chown slice:slice /opt/chariox-slice/validate-screen.sh
+          docker exec -u root "$CHARIOX_SLICE_NAME" chmod 0755 /opt/chariox-slice/validate-screen.sh
+
+          docker exec -u slice "$CHARIOX_SLICE_NAME" /opt/chariox-slice/validate-screen.sh prepare
+          docker exec -u slice "$CHARIOX_SLICE_NAME" /opt/chariox-slice/validate-screen.sh interact
+          docker cp "$CHARIOX_SLICE_NAME:/tmp/chariox-slice-screen-test.png" "$RUNNER_TEMP/amd64-browser-page.png"
+
+          echo "=== C. Verify runtime binaries, H.264 codecs, Selkies video, and live program window ==="
           docker exec -u slice "$CHARIOX_SLICE_NAME" /bin/bash -lc '
             set -euo pipefail
-            echo "=== 1. runtime binaries ==="
             commit="$(/opt/chariox-slice/bin/chariox-kernel --source-commit)"
             echo "slice_kernel_commit=$commit"
             test "$commit" = "'"$TRIAL_COMMIT"'"
             echo "slice_kernel_protocol=$(/opt/chariox-slice/bin/chariox-kernel --print-local-daemon-protocol-version)"
             /opt/chariox-slice/bin/chariox-relay --help >/dev/null
             echo "slice_cli_version=$(/opt/chariox-slice/bin/chariox --version)"
-
-            echo "=== 2. native display codecs (pinned OpenH264 + bundled libavcodec.so.61 / libyuv) ==="
             mkdir -p /tmp/chariox-openh264
             openh264="$(python3 /opt/chariox-slice/install-display-codec.py --root /tmp/chariox-openh264)"
-            echo "openh264=$openh264"
             CHARIOX_BROWSER_DISPLAY_OPENH264="$openh264" /opt/chariox-slice/bin/chariox-kernel --display-native-codec-probe
-            echo "native_codec_probe=ok"
             CHARIOX_BROWSER_DISPLAY_OPENH264="$openh264" /opt/chariox-slice/bin/chariox-kernel --display-native-codec-load
-            echo "native_codec_load=ok"
-
-            echo "=== 3. desktop, Selkies H.264 video streamer, and live program windows ==="
-            /opt/chariox-slice/slice-screen.sh status
             /opt/chariox-selkies/bin/python /opt/chariox-slice/slice-selkies.py status
             DISPLAY=:99 nohup xfce4-terminal --title "CHARIOX-TRIAL-WINDOW" -e "sleep 20" >/dev/null 2>&1 &
             term_pid=$!
@@ -115,22 +140,55 @@ jobs:
             grep -q "\"id\"" <<< "$windows"
             win_tree="$(DISPLAY=:99 xwininfo -root -tree)"
             grep -q "CHARIOX-TRIAL-WINDOW" <<< "$win_tree"
-            echo "program_window_detected=ok"
-            /opt/chariox-slice/slice-screen.sh screenshot /tmp/trial-desktop.png
-            ls -lh /tmp/trial-desktop.png
-            test -s /tmp/trial-desktop.png
             kill "$term_pid" 2>/dev/null || true
-
-            echo "=== 4. validate-screen check (with full output if it fails) ==="
-            if ! /opt/chariox-slice/validate-screen.sh prepare; then
-              echo "validate_screen_prepare_failed=1"
-              cat /tmp/chariox-slice-screen-start.out 2>/dev/null || true
-            else
-              echo "validate_screen_prepare=ok"
-              if ! /opt/chariox-slice/validate-screen.sh interact; then
-                echo "validate_screen_interact_failed=1"
-              else
-                echo "validate_screen_interact=ok"
-              fi
-            fi
+            echo "ALL_AMD64_CHECKS_PASS=1"
           '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: amd64-validate-screen-shot
+          path: ${{ runner.temp }}/amd64-browser-page.png
+          if-no-files-found: ignore
+          retention-days: 1
+
+  arm64-known-good-validate:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download known-good source-built arm64 slice image from run 51551929867
+        uses: actions/download-artifact@v4
+        with:
+          name: slice-image-arm64
+          run-id: 51551929867
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/slice-image-arm64
+      - name: Prove unmodified main validate-screen.sh fails identically on known-good arm64 image, then passes when repaired
+        run: |
+          image_id="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).imageId)' "$RUNNER_TEMP/slice-image-arm64/slice-image.json")"
+          gzip -dc "$RUNNER_TEMP/slice-image-arm64/chariox-slice-linux.tar.gz" | docker load
+          docker tag "$image_id" chariox-slice-linux:arm64-good
+          docker run -d --name chariox-arm64-good --init chariox-slice-linux:arm64-good sleep infinity
+          trap 'docker rm -f chariox-arm64-good || true' EXIT
+
+          echo "=== A. Unmodified main validate-screen.sh on known-good source-built arm64 image ==="
+          docker exec -u slice chariox-arm64-good /bin/bash -lc '
+            set +e
+            bash -x /opt/chariox-slice/validate-screen.sh prepare > /tmp/old-val.out 2> /tmp/old-val.err
+            old_rc=$?
+            echo "arm64_old_validate_screen_rc=$old_rc"
+            tail -n 20 /tmp/old-val.err
+            /opt/chariox-slice/slice-screen.sh screenshot /tmp/old-shot.png || true
+            test "$old_rc" -ne 0
+          '
+
+          echo "=== B. Repaired validate-screen.sh (STRICT prepare + interact) on known-good arm64 image ==="
+          docker cp apps/kernel/slice-linux-docker/docker/validate-screen.sh chariox-arm64-good:/opt/chariox-slice/validate-screen.sh
+          docker exec -u root chariox-arm64-good chown slice:slice /opt/chariox-slice/validate-screen.sh
+          docker exec -u root chariox-arm64-good chmod 0755 /opt/chariox-slice/validate-screen.sh
+
+          docker exec -u slice chariox-arm64-good /opt/chariox-slice/validate-screen.sh prepare
+          docker exec -u slice chariox-arm64-good /opt/chariox-slice/validate-screen.sh interact
+          echo "ALL_ARM64_KNOWN_GOOD_CHECKS_PASS=1"
