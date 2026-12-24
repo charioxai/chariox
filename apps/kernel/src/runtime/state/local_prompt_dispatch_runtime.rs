@@ -2339,7 +2339,8 @@ impl KernelRuntimeState {
     }
 
     /// Row 1788: the turn this instruction was to join is over, and nobody waits for the answer
-    /// to it. It runs as the agent's next turn, as a person's refused steer does.
+    /// to it. It runs as the agent's next turn, as a person's refused steer does. It was allowed
+    /// when it was given, so the kernel submits it even if the giver's own turn is over by now.
     fn submit_refused_steer(
         &self,
         dispatch: crate::app::KernelPromptDispatch,
@@ -2355,16 +2356,18 @@ impl KernelRuntimeState {
             .with_hidden_system_context(&dispatch.hidden_system_context)
             .with_attachments(dispatch.attachments.clone())
             .with_prompt_origin(dispatch.prompt_origin);
-            let submitted = self
-                .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
-                    session_id: dispatch.session_id.clone(),
-                    prompt,
-                    force_queue: false,
-                    refresh_projection: true,
-                })
-                .await;
-            let mut submission = match submitted {
-                Ok(submission) => submission,
+            let prepared = || crate::app::KernelPreparedPromptSubmission {
+                session_id: dispatch.session_id.clone(),
+                prompt: prompt.clone(),
+                force_queue: false,
+                refresh_projection: true,
+            };
+            let giver = self.delegated_prompt_parent().unwrap_or_default();
+            let mut submission = match self.as_kernel().submit_prepared_prompt(prepared()).await {
+                Ok(submission) => {
+                    self.reconcile_delegated_prompt(giver, &prepared());
+                    submission
+                }
                 Err(error) => {
                     let error = crate::terminal::user_facing_dispatch_failure(&error);
                     self.owned.record_notice(
