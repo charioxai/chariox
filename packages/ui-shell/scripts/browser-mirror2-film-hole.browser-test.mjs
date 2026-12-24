@@ -94,6 +94,18 @@ test('row 1363: the hole is one exact colour over the video, above the page and 
 
   await page.evaluate(() => { document.getElementById('m').style.transform = '' })
   assert.equal(await page.evaluate(async () => { const at = performance.now(); await window.hole.painted(); return performance.now() - at < 400 }), true, 'never waits for a picture that does not come')
+  // A busy phone needs far longer for three frames, and the last of them is on the glass later still: the film stays until then.
+  const slow = await page.evaluate(async () => {
+    const real = window.requestAnimationFrame, closing = async () => { window.hole.open(); const at = performance.now(); await window.hole.close(); return performance.now() - at }
+    window.requestAnimationFrame = call => setTimeout(() => call(performance.now()), 100)
+    const busy = await closing()
+    window.requestAnimationFrame = () => 0
+    const none = await closing()
+    window.requestAnimationFrame = real
+    return { busy, none }
+  })
+  assert.ok(slow.busy >= 490, `three frames of 100 ms and the way to the glass, not ${slow.busy} ms`)
+  assert.ok(slow.none < 3000, 'a window that puts no frame together does not hold the film for good')
   await page.evaluate(() => { window.hole.open(); window.surface.close() })
   glass = await shot()
   for (let y = 0; y < glass.height; y += 7) for (let x = 0; x < glass.width; x += 7) assert.notEqual(glass.at(x, y), KEY, 'a closed region leaves no hole')
@@ -127,7 +139,7 @@ test('row 1363: a running video of the page goes below it, and a scroll brings t
     const opened = async on => { for (let i = 0; i < 300; i += 1) { if ((holes() === 1) === on) return i * 10; await sleep(10) } return -1 }
     consumer.update([one]); const first = await opened(true); await sleep(300)
     const before = log.length; frame.contentWindow.scrollTo(0, 30)
-    const closed = await opened(false); await sleep(100); const scrolled = log.slice(before), filmGone = !film
+    const closed = await opened(false); await sleep(400); const scrolled = log.slice(before), filmGone = !film
     const again = await opened(true)
     await consumer.close(); const after = holes(); rests = false; film = false
     // A canvas or an advert is no video: it keeps its own pictures.

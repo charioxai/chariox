@@ -84,11 +84,14 @@ export class NativeWorkerControl {
   const film=this.film;
   if(!this.auto&&!(film&&encoder===undefined))return;
   const generation=Math.max(this.auto?.generation??0,film?.generation??0);this.auto=null;this.lease=null;
-  if(film&&encoder===undefined)this.film=null;
+  // An encoder's end leaves the film on the glass, if it is still allowed: hidden even for one picture, it leaves the
+  // page's open hole dark.
+  const stays=Boolean(film)&&encoder!==undefined&&film.current();
+  if(film&&!stays)this.film=null;
   const pipe=this.retires;
-  try{if(!pipe||pipe.destroyed)throw Error();pipe.write(`${generation}\n`);if(pipe.writableLength)throw Error();}
+  try{if(!pipe||pipe.destroyed)throw Error();pipe.write(`${generation}${stays?' encoder':''}\n`);if(pipe.writableLength)throw Error();}
   catch{this.fence();}
-  if(film&&encoder===undefined)film.end('retired');
+  if(film&&!stays)film.end('retired');
   else if(film&&this.film===film){film.generation=++this.generation;film.permit();}
  }
  // Row 1363: a film shares the worker's generations, so one line on the retire pipe ends whatever is on its way.

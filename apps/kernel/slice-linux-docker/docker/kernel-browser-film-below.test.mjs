@@ -14,7 +14,7 @@ function rig({answer=()=>({film:true}),shows=true,targets=false}={}){
    const id=command[name]?.id;
    if(name==='film'||name==='film_hide'||name==='crop')queueMicrotask(()=>{if(!worker.closed)worker.receive({reply:id},Buffer.from(JSON.stringify(name==='film'?answer(command.film):{film:false})));});
    if(name==='film_allow'&&shows&&!child.told){child.told=true;queueMicrotask(()=>worker.film?.news(true));}
-  }done?.();}},stdio:[,,,{write(line){log.push({retired:Number(line)});},writableLength:0}],kill(){log.push('killed');}};
+  }done?.();}},stdio:[,,,{write(line){const [number,only]=line.trim().split(' ');log.push({retired:Number(number),...(only?{only}:{})});},writableLength:0}],kill(){log.push('killed');}};
  const worker=new NativeWorkerControl(child,()=>{});
  const source={nativeWorker:worker,attested:true,valid:()=>state.valid,regions:{tracker:()=>({targets:state.targets})},occluded:async()=>state.occluded,
   park(value){log.push({pause:value});},fence(){}};
@@ -71,8 +71,22 @@ test('row 1363 an encoder that ends its own record leaves the film, under a new 
   assert.ok(r.worker.arm({encoder:'e',bitrate:8e6,reduced:false,until_ms:1}));
   r.log.length=0;r.worker.retireState('e');
   assert.ok(r.log[0].retired>generation);
+  assert.equal(r.log[0].only,'encoder','the worker keeps the film on the glass: hidden for one picture it leaves the hole dark');
   assert.equal(r.log[1].film_allow.generation,r.log[0].retired+1);
   assert.equal(r.stream.film,r.worker.film);
+ }finally{await r.close();}
+});
+
+test('row 1363 an encoder that ends takes a film with it that is no longer allowed',async()=>{
+ const r=rig();
+ try{
+  await r.ask({spot,screen});
+  r.worker.retiredAt=-Infinity;assert.ok(r.worker.arm({encoder:'e',bitrate:8e6,reduced:false,until_ms:1}));
+  // A protected field appeared since the last look, and the encoder ends because of it.
+  r.state.targets=true;r.log.length=0;r.worker.retireState('e');
+  assert.equal(r.log[0].only,undefined,'the worker takes it off the glass with this very line');
+  assert.ok(!names(r.log).includes('film_allow'));
+  assert.equal(r.worker.film,null);assert.equal(r.stream.film,null);assert.equal(reason(r),'retired');
  }finally{await r.close();}
 });
 
@@ -111,7 +125,9 @@ test('row 1363 the page takes its pictures back: the stream wakes, the film wait
   assert.deepEqual(await r.ask({}),{film:false},'the page shows its own now');
   assert.equal(r.stream.film,null);
   r.child.told=false;await r.ask({spot,screen});await r.ask({});
-  await delay(700);
+  await delay(1500);
+  assert.ok(r.stream.film,'a busy page waits up to 1.2 s for its picture, and its hole must not lose the film before');
+  await delay(1200);
   assert.equal(r.stream.film,null,'a page that never comes back does not keep the film');
   assert.deepEqual(await r.ask({}),{film:false});
  }finally{await r.close();}

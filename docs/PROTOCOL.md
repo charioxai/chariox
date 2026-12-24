@@ -9937,7 +9937,7 @@ inside that place. The page paints that colour over the video (the hole) and dec
   locked phone, no single screen program), `no_native_region`, `unsupported` (the screen program cannot do it),
   `not_now` (a protected field, a page that is not still, a covered Tab) or what the screen said.
 - Without `spot`: the page wants its own pictures. The first one starts the encoded stream again and leaves the film for
-  at most 600 ms; the page closes its hole over its first own picture and sends the second one, which ends the film.
+  at most 2.5 s; the page closes its hole over its first own picture and sends the second one, which ends the film.
 - While the film shows, the display's encoded stream rests and still counts as watched. Whatever ends the film starts the
   stream again. An encoded picture that reaches the page while its hole is open therefore says that the film ended.
 - The client never names the screen. Chariox does, only for a request from the page on this device's own unlocked

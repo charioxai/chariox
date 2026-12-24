@@ -9,8 +9,9 @@ import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {timestamp} from './kernel-browser-timing.mjs';
 
 const RENEW_MS=100,PERMISSION_MS=300,CHECK_MS=200,VERIFIED_MS=400,FIRST_PICTURE_MS=500;
-// After the page asked for its own pictures back the film stays until the page shows them, at most this long.
-const LEAVE_MS=600;
+// After the page asked for its own pictures back the film stays until the page shows them, at most this long. It is more
+// than the page itself waits (1.2 s for a picture, then its frame on the glass): ending sooner leaves the hole dark.
+const LEAVE_MS=2500;
 const refused=reason=>({film:false,refused:reason});
 const numbers=(value,length)=>Array.isArray(value)&&value.length===length&&value.every(Number.isFinite);
 

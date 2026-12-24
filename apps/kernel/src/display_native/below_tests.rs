@@ -526,6 +526,37 @@ fn row1363_a_retire_takes_the_film_away_before_the_next_picture_and_for_good() {
 }
 
 #[test]
+fn row1363_an_encoder_that_ends_leaves_the_film_on_the_glass() {
+    let (_dir, screen) = screen(PHONE);
+    let (mut direct, mut node) = worker(&screen);
+    allow(&mut direct, 1);
+    direct.film_show(&picture(1), 1000.);
+    assert_eq!(next(&screen), Glass::Picture(picture(1)));
+    screen.orders.send(Order::Draw).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    // Only an encoder's record ends. The page's hole is open, so a film that goes even for one picture leaves it dark.
+    node.write_all(b"4 encoder\n").unwrap();
+    assert!(direct.film_state(1000.).showing);
+    direct.film_show(&picture(2), 1000.);
+    assert_eq!(next(&screen), Glass::Picture(picture(2)));
+    // The encoder itself is over, and no permission from before that line lengthens the film's time.
+    assert_eq!(direct.auto.retired(), 4);
+    let old = json!({"generation": 4, "until_ms": 1900.0});
+    direct.film_allow(serde_json::from_value(old).unwrap(), 1000.);
+    assert_eq!(direct.film_state(1500.), FilmState::default());
+    assert_eq!(next(&screen), Glass::Clear);
+    // Every other retire takes the film away at once, also right behind such a line; so does a line nobody knows.
+    for lines in ["6 encoder\n6\n", "8 encoders\n"] {
+        let generation = direct.auto.retired() + 1;
+        allow(&mut direct, generation);
+        assert!(direct.film_state(1000.).showing);
+        node.write_all(lines.as_bytes()).unwrap();
+        direct.film_show(&picture(3), 1000.);
+        assert_eq!(next(&screen), Glass::Clear, "{lines:?}");
+    }
+}
+
+#[test]
 fn row1363_a_lost_screen_is_told_once_and_a_closed_film_is_silent() {
     let (_dir, first) = screen(PHONE);
     let (mut direct, _node) = worker(&first);

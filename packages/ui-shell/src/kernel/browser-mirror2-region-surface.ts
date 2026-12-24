@@ -285,6 +285,10 @@ const coveredAt = (frame: Element, [x, y, width, height]: readonly [number, numb
   }
   return false
 }
+/** A window that puts no frame together for this long is not looked at either: its film may go. */
+const NO_FRAME_MS = 800
+/** From the last counted frame until a busy phone's glass surely shows it. */
+const ON_GLASS_MS = 200
 /**
  * Row 1363: the hole over a video's pixels, in the one colour the screen program leaves out. It is a root patch above the
  * video, because the film below already shows whatever the page paints over its video; the video keeps its last picture.
@@ -317,10 +321,12 @@ const filmHole = (element: HTMLElement, owner: Document, video: () => HTMLVideoE
     if (!node) return gone
     node.remove(); node = undefined
     root?.removeAttribute(FILM_BELOW_ATTRIBUTE); root = undefined
-    // The frame without it is put together at once and shown one or two frames later; a hidden window shows none.
+    // The frame without it is put together at once, but on a busy phone it reaches the glass well after the frames that
+    // are counted here. A film that goes sooner leaves the hole dark; one that stays lies unseen below the closed page.
     return gone = new Promise<void>(resolve => {
       let frames = 3
-      const timer = setTimeout(resolve, 120), next = () => { if (--frames) owner.defaultView?.requestAnimationFrame(next); else { clearTimeout(timer); resolve() } }
+      const timer = setTimeout(resolve, owner.hidden ? 120 : NO_FRAME_MS)
+      const next = () => { if (--frames) owner.defaultView?.requestAnimationFrame(next); else { clearTimeout(timer); setTimeout(resolve, ON_GLASS_MS) } }
       owner.defaultView?.requestAnimationFrame(next)
     })
   }

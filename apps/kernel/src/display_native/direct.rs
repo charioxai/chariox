@@ -237,12 +237,19 @@ impl Direct {
             break;
         }
         while let Some(end) = self.partial.iter().position(|b| *b == b'\n') {
-            let generation = std::str::from_utf8(&self.partial[..end])
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(u64::MAX);
+            // "7 encoder": only an encoder ended. Any other line, also one nobody knows, takes the film away too.
+            let line = std::str::from_utf8(&self.partial[..end]).unwrap_or_default();
+            let (number, film_stays) = line
+                .strip_suffix(" encoder")
+                .map_or((line, false), |number| (number, true));
+            let generation = number.parse::<u64>().unwrap_or(u64::MAX);
+            let film_stays = film_stays && generation != u64::MAX;
             self.partial.drain(..=end);
-            self.retire(generation);
+            if film_stays {
+                self.retire_encoder(generation);
+            } else {
+                self.retire(generation);
+            }
         }
         if self.partial.len() > 64 {
             self.partial.clear();
@@ -251,8 +258,14 @@ impl Direct {
     }
 
     pub(super) fn retire(&mut self, generation: u64) {
-        self.auto.retire(generation);
+        self.retire_encoder(generation);
         self.film_hide();
+    }
+
+    /// Row 1363: an encoder's own end is no reason to doubt the film. It keeps the permission it has, a moment at most,
+    /// and Node renews it under a generation of its own. Hiding it here showed the page's open hole for one picture.
+    fn retire_encoder(&mut self, generation: u64) {
+        self.auto.retire(generation);
         if self
             .lease
             .as_ref()
