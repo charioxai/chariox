@@ -232,7 +232,7 @@ export class FakeKernel implements KernelLink {
   /** Kernel dictation: the model state, what a transcription answers and the audio the kernel received, and a gate that holds transcriptions until it resolves. */
   dictation: { configured: boolean; keyState: "not_required" | "locked" | "missing" | "saved"; service: "local" | "openai" | "elevenlabs"; failure: string | null; partialFailure: string | null; partialTexts: string[]; partialCalls: number; model: "not_downloaded" | "downloading" | "ready" | "failed"; receivedBytes: number; reason: string; text: string; audioBytes: number; transcribeGate: Promise<void> | null; statusGate: Promise<void> | null } = { configured: true, keyState: "missing", service: "local", failure: null, partialFailure: null, partialTexts: [], partialCalls: 0, model: "ready", receivedBytes: 0, reason: "", text: "", audioBytes: 0, transcribeGate: null, statusGate: null }
   /** Kernel voice (P1 Speak): model state, spoken audio bytes, chunk size, and gates for testing mute/cancel. */
-  voice: { configured: boolean; keyState: "not_required" | "locked" | "missing" | "saved"; service: "local" | "openai" | "elevenlabs"; localSupported: boolean; failure: string | null; model: "not_downloaded" | "downloading" | "ready" | "failed"; receivedBytes: number; modelSizeBytes: number; reason: string; voice: string | null; language: string | null; sampleRateHz: number; spokenText: string; pcm: Uint8Array; chunkSize: number; speakGate: Promise<void> | null; chunkGate: Promise<void> | null; statusGate: Promise<void> | null; nextUtteranceSeq: number } = { configured: false, keyState: "missing", service: "local", localSupported: true, failure: null, model: "not_downloaded", receivedBytes: 0, modelSizeBytes: 90_177_536, reason: "", voice: "en_US-ljspeech-medium", language: "en", sampleRateHz: 22050, spokenText: "Done.", pcm: new Uint8Array([1, 0, 2, 0, 3, 0, 4, 0]), chunkSize: 128 * 1024, speakGate: null, chunkGate: null, statusGate: null, nextUtteranceSeq: 0 }
+  voice: { configured: boolean; keyState: "not_required" | "locked" | "missing" | "saved"; service: "local" | "openai" | "elevenlabs"; localSupported: boolean; failure: string | null; model: "not_downloaded" | "downloading" | "ready" | "failed"; receivedBytes: number; modelSizeBytes: number; reason: string; voice: string | null; language: string | null; sampleRateHz: number; spokenText: string; pcm: Uint8Array; chunkSize: number; speakGate: Promise<void> | null; chunkGate: Promise<void> | null; statusGate: Promise<void> | null; nextUtteranceSeq: number; liveVoice: Record<string, unknown> | null } = { configured: false, keyState: "missing", service: "local", localSupported: true, failure: null, model: "not_downloaded", receivedBytes: 0, modelSizeBytes: 90_177_536, reason: "", voice: "en_US-ljspeech-medium", language: "en", sampleRateHz: 22050, spokenText: "Done.", pcm: new Uint8Array([1, 0, 2, 0, 3, 0, 4, 0]), chunkSize: 128 * 1024, speakGate: null, chunkGate: null, statusGate: null, nextUtteranceSeq: 0, liveVoice: null }
   voiceCapabilities: readonly { readonly id: string; readonly display_name: string; readonly capabilities: readonly string[]; readonly configured?: boolean }[] = [
     { id: "local-whisper", display_name: "On this machine (Whisper)", capabilities: ["listen"], configured: true },
     { id: "local-piper", display_name: "On this machine (Piper)", capabilities: ["speak"], configured: true },
@@ -823,6 +823,7 @@ export class FakeKernel implements KernelLink {
             model_size_bytes: state.modelSizeBytes,
             voice: state.voice,
             language: state.language,
+            ...(state.liveVoice ? { live_voice: state.liveVoice } : {}),
             model: state.model === "downloading"
               ? { state: "downloading", received_bytes: state.receivedBytes, total_bytes: state.modelSizeBytes }
               : state.model === "failed"
@@ -835,6 +836,10 @@ export class FakeKernel implements KernelLink {
     switch (command.op) {
       case "set_service": state.configured = true; state.service = command.service as typeof state.service; return status()
       case "clear_service": state.configured = false; state.service = "local"; return status()
+      case "set_live_voice":
+        if (state.failure) throw new Error(`voice failed (code=voice_${state.failure})`)
+        state.liveVoice = command.live_voice as typeof state.liveVoice
+        return status()
       case "set_voice": state.voice = (command.voice as string | null) ?? null; return status()
       case "set_language": state.language = (command.language as string | null) ?? null; return status()
       case "download_model": if (state.model === "not_downloaded" || state.model === "failed") state.model = "downloading"; return status()

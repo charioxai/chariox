@@ -19,6 +19,7 @@ const marks: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   Dictation: { "data-dictation-service": "" },
   "Dictation languages": { "data-dictation-languages": "" },
   "Speech output": { "data-voice-service": "" },
+  "Calls and Talk": { "data-live-voice-mode": "" },
   "Default remote jobs": { "data-offload-default-policy-choice": "" },
   "Machine acquisition": { "data-machine-acquisition-choice": "" },
   "Spending cap": { "data-offload-cap-choice": "" },

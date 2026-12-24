@@ -17,6 +17,7 @@ import {
   notifyVoiceBargeInChanged,
   voiceBargeInKey,
   type KernelVoice,
+  type LiveVoiceChoice,
   type VoiceBargeInChoice,
   type VoiceProvider,
   type VoiceStatus,
@@ -290,6 +291,12 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
   </>
 })
 
+/** The machine reads the choice when a call or a conversation starts; one that already runs keeps its voice. */
+const liveVoiceOptions = [
+  { value: "auto", label: "Live voice, with a saved key" },
+  { value: "off", label: "Step by step" },
+]
+
 const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, vaults, kernel }: { readonly voice: KernelVoice; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel }) {
   const kernelId = kernel.id
   const { status, unreadable, setStatus, pause, refresh } = useSpeechStatus(voice, kernelId, "voice.status")
@@ -321,6 +328,25 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, vaults, k
     failureMessage: "Couldn’t change speech output provider",
     failureDetails: () => ({ machineName: kernel.name, revertedTo: voiceLabel(statusRef.current) }),
   })
+  const [predictedLive, setPredictedLive] = useState<LiveVoiceChoice | null>(null)
+  const chooseLive = useOptimisticAction<[LiveVoiceChoice], VoiceStatus>("voice.setup", {
+    apply: next => {
+      pause()
+      setPredictedLive(next)
+      return () => {
+        if (alive.current) { setPredictedLive(null); refresh() }
+      }
+    },
+    send: next => voice.setLiveVoice(kernelId, next),
+    onConfirmed: confirmed => {
+      if (!alive.current) return
+      setStatus(confirmed)
+      setPredictedLive(null)
+      refresh()
+    },
+    failureMessage: "Couldn’t change the voice for calls",
+    failureDetails: () => ({ machineName: kernel.name, revertedTo: liveVoiceOptions.find(option => option.value === statusRef.current?.liveVoice?.mode)?.label ?? "" }),
+  })
 
   const perform = async (work: () => Promise<VoiceStatus>, failureMessage: string) => {
     if (busy) return
@@ -344,6 +370,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, vaults, k
   if (!status && unreadable) return null
   const activeStatus = status && predictedService ? { ...status, configured: predictedService.configured, service: predictedService.service } : status
   const service = activeStatus?.configured ? activeStatus.service : ""
+  const live = predictedLive ?? status?.liveVoice
   const localSupported = activeStatus?.localSupported !== false
   const speechOptions = [
     { value: "", label: status ? "Not set up" : "Checking speech output…" },
@@ -368,6 +395,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, vaults, k
         <label className="work-editor-field"><span>API key</span><input name="apiKey" type="password" autoComplete="off" spellCheck={false} disabled={busy} data-voice-key /></label>
         <div className="dialog-actions"><button type="submit" className="button-inverted" disabled={busy}>Save to Vault</button></div>
       </form> : null}
+    {live ? <ChoiceRow label="Calls and Talk" value={live.mode} disabled={false} options={liveVoiceOptions} change={mode => { void chooseLive.run({ ...live, mode: mode === "off" ? "off" : "auto" }) }} /> : null}
     {unlockPopup}
   </>
 })

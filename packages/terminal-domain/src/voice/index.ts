@@ -21,6 +21,7 @@ export {
   type VoiceProvider,
   type VoiceModelState,
   type VoiceStatus,
+  type LiveVoiceChoice,
   type VoiceServiceFailure,
   type VoiceContext,
   type VoiceUtterance,

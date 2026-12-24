@@ -12,6 +12,13 @@ export type VoiceModelState =
   | { readonly state: "ready" }
   | { readonly state: "failed"; readonly reason: string }
 
+/** Which voice talks on calls and in Talk. `auto`: a live voice when its key is saved; `off`: always step by step. */
+export interface LiveVoiceChoice {
+  readonly mode: "auto" | "off"
+  readonly provider: string | null
+  readonly voice: string | null
+}
+
 export const voiceProviders: readonly { readonly id: VoiceProvider; readonly label: string }[] = [
   { id: "local", label: "On this machine (Piper)" },
   { id: "openai", label: "OpenAI" },
@@ -32,6 +39,8 @@ export interface VoiceStatus {
   readonly voice: string | null
   /** ISO 639-1 code, or null for the kernel default. */
   readonly language: string | null
+  /** Null on a machine that does not report the choice. */
+  readonly liveVoice: LiveVoiceChoice | null
 }
 
 export type VoiceServiceFailure =
@@ -91,6 +100,7 @@ export interface VoiceCalls {
   saveKey(vaultKey: string, value: string): Promise<VoiceStatus>
   setVoice(voice: string | null): Promise<VoiceStatus>
   setLanguage(language: string | null): Promise<VoiceStatus>
+  setLiveVoice(choice: LiveVoiceChoice): Promise<VoiceStatus>
   speakText(text: string, options?: { readonly raw?: boolean; readonly context?: VoiceContext }): Promise<VoiceUtterance>
   speakAgentAnswer(sessionId: string, agentId: string, promptId?: string | null): Promise<VoiceUtterance>
   readAudioChunk(utteranceId: string, offset: number): Promise<VoiceAudioChunk>
@@ -108,6 +118,7 @@ export interface KernelVoice {
   saveKey(kernelId: KernelId, vaultKey: string, value: string): Promise<VoiceStatus>
   setVoice(kernelId: KernelId, voice: string | null): Promise<VoiceStatus>
   setLanguage(kernelId: KernelId, language: string | null): Promise<VoiceStatus>
+  setLiveVoice(kernelId: KernelId, choice: LiveVoiceChoice): Promise<VoiceStatus>
   speakText(kernelId: KernelId, text: string, options?: { readonly raw?: boolean; readonly context?: VoiceContext }): Promise<VoiceUtterance>
   speakAgentAnswer(kernelId: KernelId, sessionId: string, agentId: string, promptId?: string | null): Promise<VoiceUtterance>
   readAudioChunk(kernelId: KernelId, utteranceId: string, offset: number): Promise<VoiceAudioChunk>
@@ -179,6 +190,16 @@ function failureOf(error: unknown): VoiceServiceError {
   return new VoiceServiceError("kernelUnreachable", message)
 }
 
+function liveVoiceOf(value: unknown): LiveVoiceChoice | null {
+  const choice = value as { mode?: unknown; provider?: unknown; voice?: unknown } | null | undefined
+  if (choice?.mode !== "auto" && choice?.mode !== "off") return null
+  return {
+    mode: choice.mode,
+    provider: typeof choice.provider === "string" ? choice.provider : null,
+    voice: typeof choice.voice === "string" ? choice.voice : null,
+  }
+}
+
 function statusOf(reply: unknown): VoiceStatus {
   const result = (reply as { Voice?: { result?: { event?: string; status?: Record<string, unknown> } } }).Voice?.result
   const status = result?.event === "status" ? result.status : undefined
@@ -211,6 +232,7 @@ function statusOf(reply: unknown): VoiceStatus {
     modelSizeBytes,
     voice: typeof status?.voice === "string" ? status.voice : null,
     language: typeof status?.language === "string" ? status.language : null,
+    liveVoice: liveVoiceOf(status?.live_voice),
   } as const
   switch (model.state) {
     case "not_downloaded": return { ...common, model: { state: "notDownloaded" } }
@@ -385,6 +407,7 @@ export function voiceCalls(send: Send): VoiceCalls {
     },
     setVoice: async voice => statusOf(await command({ op: "set_voice", voice })),
     setLanguage: async language => statusOf(await command({ op: "set_language", language })),
+    setLiveVoice: async ({ mode, provider, voice }) => statusOf(await command({ op: "set_live_voice", live_voice: { mode, provider, voice } })),
     speakText,
     speakAgentAnswer,
     readAudioChunk,
@@ -420,6 +443,7 @@ export function startKernelVoice(open: (kernelId: KernelId) => KernelLink): Kern
     saveKey: (kernelId, vaultKey, value) => use(kernelId, calls => calls.saveKey(vaultKey, value)),
     setVoice: (kernelId, voice) => use(kernelId, calls => calls.setVoice(voice)),
     setLanguage: (kernelId, language) => use(kernelId, calls => calls.setLanguage(language)),
+    setLiveVoice: (kernelId, choice) => use(kernelId, calls => calls.setLiveVoice(choice)),
     speakText: (kernelId, text, options) => use(kernelId, calls => calls.speakText(text, options)),
     speakAgentAnswer: (kernelId, sessionId, agentId, promptId) => use(kernelId, calls => calls.speakAgentAnswer(sessionId, agentId, promptId)),
     readAudioChunk: (kernelId, utteranceId, offset) => use(kernelId, calls => calls.readAudioChunk(utteranceId, offset)),
