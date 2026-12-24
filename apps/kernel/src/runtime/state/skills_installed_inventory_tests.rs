@@ -575,6 +575,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_json({{"data": [{{"id": "build", "mode": "primary", "permissions": []}}]}})
         elif path == "/api/session/active":
             self.send_json({{"data": {{}}}})
+        elif path == "/api/config":
+            self.send_json([])
         elif path == "/api/provider":
             self.send_json({{"data": [{{"id": "opencode", "name": "OpenCode"}}, {{"id": "chariox-model-list-end"}}]}})
         elif path == "/api/model/default":

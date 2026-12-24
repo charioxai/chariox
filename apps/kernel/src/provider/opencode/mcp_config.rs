@@ -7,8 +7,8 @@ use crate::provider::LaunchProviderRequest;
 
 const OPENCODE_CONFIG_CONTENT_ENV: &str = "OPENCODE_CONFIG_CONTENT";
 
-/// A provider without models. OpenCode adds the providers of its settings last, so its
-/// model list is whole once this one is there.
+/// A provider without models. OpenCode adds the providers of its settings last, so once this
+/// one is there, only the models of a gateway can still follow.
 pub(in crate::provider) const MODEL_LIST_END: &str = "chariox-model-list-end";
 
 pub(super) fn runtime_mcp_env(

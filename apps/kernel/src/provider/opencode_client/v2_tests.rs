@@ -239,6 +239,37 @@ fn a_model_list_that_stands_still_for_a_moment_is_not_taken_for_whole() {
     }
 }
 
+/// The end mark is there from the first look; a gateway of the settings answers 1 s later.
+fn with_a_slow_gateway(line: &str, look: usize) -> (u16, String) {
+    let gate = r#"{"id":"one","providerID":"gate","name":"One","enabled":true}"#;
+    match line {
+        "GET /api/model" if look < 4 => (200, MODELS.to_string()),
+        "GET /api/model" => (200, MODELS.replace("\"data\":[", &format!("\"data\":[{gate},"))),
+        "GET /api/config" => (
+            200,
+            r#"[{"type":"document","info":{"providers":{"gate":{"discovery":true}}}},
+              {"type":"document","info":{"providers":{"chariox-model-list-end":{"name":"Chariox"}}}}]"#
+                .to_string(),
+        ),
+        _ => answer(line, look),
+    }
+}
+
+#[test]
+fn models_a_gateway_adds_after_the_end_mark_are_not_missed() {
+    let server = Server::start_with(with_a_slow_gateway);
+    let catalog = server.healthy_client().provider_catalog().unwrap();
+    assert_eq!(catalog.connected, ["anthropic", "gate", "opencode"]);
+
+    // An agent waits for its own model only.
+    for (model, looks) in [("opencode/big-pickle", 1), ("gate/one", 5)] {
+        let server = Server::start_with(with_a_slow_gateway);
+        let found = server.healthy_client().validated_model(Some(model));
+        assert_eq!(found.unwrap().as_deref(), Some(model));
+        assert_eq!(server.sent("GET /api/model").len(), looks, "{model}");
+    }
+}
+
 #[test]
 fn the_most_specific_settings_choose_the_default_model() {
     let defaults = Server::start()

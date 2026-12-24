@@ -30,7 +30,7 @@ impl OpenCodeClient {
         if let Some(resolved) = cached {
             return Ok(Some(resolved));
         }
-        let catalog = self.provider_catalog()?;
+        let catalog = self.v2_provider_catalog(Some(requested))?;
         let resolved = resolve_model(&catalog, requested)
             .map_err(|message| self.protocol_error("opencode_prompt_model", message))?;
         *self
