@@ -437,13 +437,24 @@ impl KernelRuntimeState {
 
     /// The agent dials for the person (asked by the person or by its instructions): no confirmation step; the call
     /// shows on every client like any call, with Hang up and Take over. Never an emergency number.
+    /// The numbers saved under a name, else under a nickname or what a note calls the person, such as "my brother".
+    /// `None` when the address book did not answer.
+    async fn saved_numbers_for(&self, said: &str) -> Option<Vec<crate::calls::NamedNumber>> {
+        let named = crate::calls::numbers_named(&self.search_call_contacts(None).await?, said);
+        if !named.is_empty() {
+            return Some(named);
+        }
+        let found = self.search_call_contacts(Some(said.to_owned())).await?;
+        Some(crate::calls::numbers_nicknamed(&found, said))
+    }
+
     /// The number an agent's call goes to: the one it gave, or the one saved in the contacts at this moment for the
     /// name it gave. Unless exactly one fits, nothing is dialled and the agent learns what to ask the person.
     pub(super) async fn number_to_dial(&self, said: &str) -> Result<String, DaemonError> {
         if crate::calls::emergency::normalize_dial_number(said).is_ok() {
             return Ok(said.to_owned());
         }
-        let contacts = tokio::time::timeout(CONTACTS_WAIT, self.read_call_contacts())
+        let mut found = tokio::time::timeout(CONTACTS_WAIT, self.saved_numbers_for(said))
             .await
             .ok()
             .flatten()
@@ -453,7 +464,6 @@ impl KernelRuntimeState {
                     "The phone's contacts could not be read just now. Nothing was dialled. Try again, or ask the person for the number.",
                 )
             })?;
-        let mut found = crate::calls::numbers_named(&contacts, said);
         match found.len() {
             0 => Err(refusal(
                 "call_contact_not_found",

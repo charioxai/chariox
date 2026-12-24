@@ -6,7 +6,7 @@
 //! supervising call agent's prompt; they are never included in the live-voice brief sent to a
 //! third-party voice service.
 
-use crate::local::{CallDirection, ContactPhoneLabel, ContactSummary};
+use crate::local::{CallDirection, ContactPhone, ContactPhoneLabel, ContactSummary};
 
 use super::agent_call::{DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING};
 
@@ -74,37 +74,59 @@ pub(crate) fn numbers_named(contacts: &[ContactSummary], said: &str) -> Vec<Name
         return Vec::new();
     }
     let exact = contacts.iter().any(|contact| words(&contact.name) == said);
-    let mut found: Vec<NamedNumber> = Vec::new();
-    for contact in contacts {
+    numbers_of(contacts, |contact, phone| {
         let name = words(&contact.name);
         if exact && name != said {
-            continue;
+            return false;
         }
         let organization = words(contact.organization.as_deref().unwrap_or_default());
+        let label = phone.label.map(phone_label_name);
+        let digits = digits_of(&phone.number);
+        said.iter().all(|word| {
+            name.contains(word)
+                || organization.contains(word)
+                || label == Some(word.as_str())
+                || ((3..=4).contains(&word.len())
+                    && word.bytes().all(|byte| byte.is_ascii_digit())
+                    && digits.ends_with(word.as_str()))
+        })
+    })
+}
+
+/// The numbers of the contacts a search for `said` found by a nickname or by what their note calls them. Those it
+/// found because `said` is a piece of their name, organization or address are left out: they are somebody else.
+pub(crate) fn numbers_nicknamed(found: &[ContactSummary], said: &str) -> Vec<NamedNumber> {
+    let said = said.trim().to_lowercase();
+    numbers_of(found, |contact, _| {
+        !std::iter::once(contact.name.as_str())
+            .chain(contact.organization.as_deref())
+            .chain(contact.emails.iter().map(|email| email.address.as_str()))
+            .any(|text| text.to_lowercase().contains(&said))
+    })
+}
+
+/// The numbers of `contacts` that fit, each once however it is written.
+fn numbers_of(
+    contacts: &[ContactSummary],
+    fits: impl Fn(&ContactSummary, &ContactPhone) -> bool,
+) -> Vec<NamedNumber> {
+    let mut found: Vec<NamedNumber> = Vec::new();
+    for contact in contacts {
         for phone in &contact.phones {
-            let label = phone.label.map(phone_label_name);
-            let digits = digits_of(&phone.number);
-            let fits = |word: &String| {
-                name.contains(word)
-                    || organization.contains(word)
-                    || label == Some(word.as_str())
-                    || ((3..=4).contains(&word.len())
-                        && word.bytes().all(|byte| byte.is_ascii_digit())
-                        && digits.ends_with(word.as_str()))
-            };
             let known = found
                 .iter()
                 .any(|known| crate::device::same_phone_number(&known.number, &phone.number));
-            if !digits.is_empty() && !known && said.iter().all(fits) {
-                let called = trimmed_non_empty(&contact.name)
-                    .or(contact.organization.as_deref())
-                    .unwrap_or("A contact without a name");
-                found.push(NamedNumber {
-                    number: phone.number.clone(),
-                    name: called.to_owned(),
-                    label,
-                });
+            if known || digits_of(&phone.number).is_empty() || !fits(contact, phone) {
+                continue;
             }
+            let called = trimmed_non_empty(&contact.name)
+                .or(contact.organization.as_deref())
+                .unwrap_or("A contact without a name");
+            found.push(NamedNumber {
+                number: phone.number.clone(),
+                name: called.to_owned(),
+                label: phone.label.map(phone_label_name),
+            });
         }
     }
     found
@@ -487,7 +509,6 @@ impl CallContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::ContactPhone;
 
     fn contact(
         id: &str,

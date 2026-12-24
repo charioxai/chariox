@@ -304,9 +304,9 @@ pub const CONTACTS_LIST_LIMIT_MAX: u16 = 2000;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContactsCommand {
     /// The contacts sorted by name. `query` keeps those whose name, organization or an email
-    /// address contains it, or one of whose phone numbers it is: spaces, dashes and brackets do
-    /// not count, and a national number finds its `+` country-code form. `limit` is 1 to 2000,
-    /// 50 when absent.
+    /// address contains it, whose nickname or a part of whose note it is ("my brother"), or one
+    /// of whose phone numbers it is: spaces, dashes and brackets do not count, and a national
+    /// number finds its `+` country-code form. `limit` is 1 to 2000, 50 when absent.
     List {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
