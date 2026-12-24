@@ -65,7 +65,7 @@ impl PeerReplayKey {
 
 /// Requests that change nothing, so a repeated one may simply run again. Every other kind keeps
 /// its record: add one here only after reading its handler.
-fn may_run_again(request: &RelayPeerRequest) -> bool {
+pub(super) fn may_run_again(request: &RelayPeerRequest) -> bool {
     match request {
         // The worker keeps a drained projection until the home acknowledges its sequence, and
         // hands out the same one again until then.
