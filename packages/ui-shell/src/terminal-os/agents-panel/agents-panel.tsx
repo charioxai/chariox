@@ -17,6 +17,7 @@ import { filterAssistants, offeredAssistantMachines } from "@chariox/terminal-do
 import { agentListUsageView, agentUsageFromAccountSummaries, compareAgentUsageAscending, type AgentListUsage } from "./agents-panel-usage.js"
 import { useAgentsSearch } from "../data/use-agents-search.js"
 import { AgentDot } from "../agent-pane.js"
+import { MachineReach } from "../kernel-status.js"
 import { DataTable, sortRows, type DataTableColumn, type SortState } from "../data-table.js"
 import { Icon } from "../icon.js"
 import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
@@ -576,7 +577,6 @@ function ExpandedAgentsTable({
         const key = personAgentKey(row)
         const dot = agentDotOf(row)
         const settled = row.last_active_ms
-        const reach = row.unreachable ? "unreachable" : "reachable"
         const where = rowPlace(show, row)
         const active = key === selected
         const menuOpen = rowMenu !== null && personAgentKey(rowMenu.row) === key
@@ -599,7 +599,7 @@ function ExpandedAgentsTable({
                 <span className="agents-cell-where">
                   {where.room ? <span className="agents-where-room" data-tooltip={where.room} data-tooltip-overflow>{where.room}</span> : null}
                   {where.project ? <small className="agents-where-project">{where.project}</small> : null}
-                  {where.machine ? <small className="agents-where-machine"><span className={`kernel-status-dot ${reach}`} /><span>{where.machine}</span></small> : null}
+                  {where.machine ? <small className="agents-where-machine"><MachineReach kernelId={row.kernel_id} unreachable={row.unreachable} /><span>{where.machine}</span></small> : null}
                 </span>
               </td>
               <td data-align="right" data-numeric="true" data-agent-usage={key}>

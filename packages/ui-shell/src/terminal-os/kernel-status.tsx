@@ -130,6 +130,12 @@ export const KernelStatus = memo(function KernelStatus({ connectivity, name, bus
   </span>
 })
 
+/** The dot beside a machine's name in a list of agents, which knows only whether the machine is reached. Without a name it is a drawing only. */
+export const MachineReach = memo(function MachineReach({ kernelId, name, unreachable }: { readonly kernelId: string; readonly name?: string; readonly unreachable: boolean }) {
+  const notSaving = useContext(NotSavingContext).has(kernelId) && !unreachable, reach = unreachable ? "unreachable" : "reachable"
+  return <span className={`kernel-status-dot ${notSaving ? "waiting" : reach}`} {...name === undefined ? {} : { role: "img", "aria-label": `Machine ${name} ${notSaving ? "can no longer save" : reach}` }} />
+})
+
 /** Renders the central status dot for a kernel id from the store without views reading connection state. */
 export const KernelStatusOf = memo(function KernelStatusOf({ kernels, id, name }: { readonly kernels: { readonly byId: Readonly<Record<string, { readonly connectivity: KernelConnectivity; readonly machinePresence?: KernelsState["byId"][string]["machinePresence"]; readonly link?: KernelsState["byId"][string]["link"]; readonly failedAttempts?: number } | undefined>> }; readonly id: string; readonly name?: string }) {
   const item = kernels.byId[id]

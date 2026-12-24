@@ -7,6 +7,7 @@ import { assistantKey, assistantStatusDot, formatElapsed, personAgentKey, waitin
 import { AgentDot } from "../agent-dot.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
+import { MachineReach } from "../kernel-status.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
 
@@ -98,7 +99,6 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
   const dot = dotOf(row)
   const settled = row.last_active_ms
   const elapsed = dot === "idle" && settled !== null && now - settled >= 60_000 ? formatElapsed(settled, now) : null
-  const reach = row.unreachable ? "unreachable" : "reachable"
   const waitText = !row.unreachable && row.status === "waiting" ? waitingForText(row.waiting_on, now) : null
   const noProvider = !hasProviderIcon(row.provider)
   return (
@@ -111,7 +111,7 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
             {row.worktree ? <span className="room-agent-worktree"><Icon name={row.worktree.kind === "branch" ? "branch" : "folder"} /><span>{row.worktree.label}</span></span> : <span />}
             <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
           </span>
-          {chip ? <span className="room-agent-route agents-route"><span className={`kernel-status-dot ${reach}`} role="img" aria-label={`Machine ${row.machine} ${reach}`} />
+          {chip ? <span className="room-agent-route agents-route"><MachineReach kernelId={row.kernel_id} name={row.machine} unreachable={row.unreachable} />
             <span>{where.machine ?? where.room}</span>{where.machine && where.room ? <small>· {where.room}</small> : null}</span> : null}
         </span>
         {columns}
@@ -174,7 +174,7 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
       {rows.length > 0 ? (
         <div className="agents-assistants-list">
           {rows.map(row => {
-            const key = assistantKey(row), dot = assistantStatusDot(row), settled = row.last_active_ms, reach = row.unreachable ? "unreachable" : "reachable", active = key === selectedKey
+            const key = assistantKey(row), dot = assistantStatusDot(row), settled = row.last_active_ms, active = key === selectedKey
             const elapsed = dot === "idle" && settled !== null && now - settled >= 60_000 ? formatElapsed(settled, now) : null
             return (
               <div key={key} className="room-agent-item">
@@ -192,7 +192,7 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
                     </span>
                     <span className="room-agent-secondary">
                       <span className="room-agent-route agents-route">
-                        <span className={`kernel-status-dot ${reach}`} role="img" aria-label={`Machine ${row.machine} ${reach}`} />
+                        <MachineReach kernelId={row.kernel_id} name={row.machine} unreachable={row.unreachable} />
                         <span>{row.machine}</span>
                       </span>
                       <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>

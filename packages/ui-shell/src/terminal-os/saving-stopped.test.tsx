@@ -8,6 +8,7 @@ import { createRoot } from "react-dom/client"
 import { createDataStore } from "@chariox/terminal-domain"
 import { DataProvider } from "./data/data-context.js"
 import { isPersonAction, useInboxCardState, waitingCount, type InboxEntry } from "./data/use-person-inbox.js"
+import { AgentRow } from "./agents-panel/agents-panel-parts.js"
 import { KernelStatus, NotSavingContext } from "./kernel-status.js"
 import { bannerContent, emptyBannerQueueState, reconcileBannerQueue } from "./notification-banner-state.js"
 import { NotificationCenterWindow } from "./notification-center/notification-center-window.js"
@@ -107,4 +108,16 @@ test("row 2135 a connected machine that can no longer save has the attention dot
   const connected = { state: "connected", protocol: 1041 } as never
   await act(async () => root.render(<NotSavingContext.Provider value={new Set(["k1"])}><KernelStatus connectivity={connected} name="studio" kernelId="k1" /><KernelStatus connectivity={connected} name="attic" kernelId="k2" /></NotSavingContext.Provider>))
   assert.deepEqual([...host.querySelectorAll(".kernel-status-dot")].map(dot => [dot.className, dot.getAttribute("aria-label")]), [["kernel-status-dot waiting", "Machine studio can no longer save"], ["kernel-status-dot reachable", "Machine attic reachable"]])
+})
+
+test("row 2135 an agent's row in the list shows the attention dot of its machine", async t => {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  const row = (kernel_id: string, machine: string, unreachable = false) => ({ kernel_id, room_id: "r1", agent_id: `a-${machine}`, name: "agent-1", provider: "codex", status: "idle", worktree: null, machine, project: null, room_name: "Room", activity_line: null, last_said: null, last_active_ms: null, hidden: false, unreachable }) as never
+  const where = { machine: "", room: "Room", project: null } as never
+  await act(async () => root.render(<NotSavingContext.Provider value={new Set(["k1", "k3"])}>{[row("k1", "studio"), row("k2", "attic"), row("k3", "cellar", true)].map((each, index) => <AgentRow key={index} row={each} where={where} chip active={false} menuOpen={false} />)}</NotSavingContext.Provider>))
+  assert.deepEqual([...host.querySelectorAll(".kernel-status-dot")].map(dot => dot.getAttribute("aria-label")), ["Machine studio can no longer save", "Machine attic reachable", "Machine cellar unreachable"])
+  assert.deepEqual([...host.querySelectorAll(".kernel-status-dot")].map(dot => dot.className), ["kernel-status-dot waiting", "kernel-status-dot reachable", "kernel-status-dot unreachable"])
 })

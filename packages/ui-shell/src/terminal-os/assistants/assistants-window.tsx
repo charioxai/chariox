@@ -11,7 +11,7 @@ import { filterAssistants, offeredAssistantMachines } from "@chariox/terminal-do
 import { widthFromDrag, type WindowTab } from "@chariox/terminal-os-model"
 import { AgentDot } from "../agent-pane.js"
 import { Icon } from "../icon.js"
-import { LiveKernelStatus } from "../kernel-status.js"
+import { LiveKernelStatus, MachineReach } from "../kernel-status.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { OptionChooser } from "../option-chooser.js"
 import { ProviderIcon } from "../provider-icon.js"
@@ -201,7 +201,6 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                   const active = selectedAssistant !== null && assistantKey(selectedAssistant) === key
                   const dot = assistantStatusDot(row)
                   const settled = row.last_active_ms
-                  const reach = row.unreachable ? "unreachable" : "reachable"
                   return (
                     <button
                       key={key}
@@ -225,7 +224,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                         </span>
                         <span className="assistant-window-row-bottom">
                           <small className="assistant-window-row-machine">
-                            <span className={`kernel-status-dot ${reach}`} role="img" aria-label={`Machine ${row.machine} ${reach}`} />
+                            <MachineReach kernelId={row.kernel_id} name={row.machine} unreachable={row.unreachable} />
                             <span className="assistant-window-row-machine-name">{row.machine}</span>
                           </small>
                           <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
