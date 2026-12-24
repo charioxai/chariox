@@ -8,6 +8,8 @@ import {
   getAppInstallationJournalRequest,
 } from "@chariox/kernel-client/ipc-requests"
 import type { AppInstallationSummary, AppInstallOperationSummary, AppPackageUploadSummary } from "@chariox/kernel-client/kernel-types"
+import { LocalIpcError } from "@chariox/kernel-client/ipc"
+import { CommandFailure } from "./agent-command-table.js"
 import { KernelProtocolMinimumError } from "./protocol-minimum-diagnostic.js"
 import { AppFileSource, checkCancelled, chunkBytes, InstallCancelled, InstallFileChanged } from "./app-install-file/source.js"
 
@@ -24,6 +26,8 @@ export class KernelFailure extends Error {
     super(Object.hasOwn(messages, code) ? messages[code] : `App request failed: ${code}`)
   }
 }
+/** The kernel's access refusal, or no single kernel to ask: the error says what to do, and asking again changes nothing. */
+const isRefusal = (error: unknown): boolean => error instanceof CommandFailure || (error instanceof LocalIpcError && !!error.code?.startsWith("kernel_access_"))
 /** A followed operation's status could not be read for ten polls in a row. */
 export class FollowLostContact extends Error {
   constructor(request: string) { super(`Lost contact with the kernel while following App operation ${request}.`) }
@@ -166,7 +170,7 @@ export class AppFileInstaller {
       let next: AppInstallOperationSummary
       try { next = await this.status(value.request_id) } catch (error) {
         if (this.disposed) break
-        if (error instanceof KernelFailure && error.code !== "busy") throw error
+        if (isRefusal(error) || (error instanceof KernelFailure && error.code !== "busy")) throw error
         if (++failures < 10) continue
         throw new FollowLostContact(value.request_id)
       }
@@ -312,7 +316,7 @@ export class AppFileInstaller {
         const code = typeof failure.code === "string" ? failure.code : "invalid_response"
         if (code !== "busy" || retry === 2) throw new KernelFailure(code)
       } catch (error) {
-        if (error instanceof KernelFailure || error instanceof InstallCancelled || error instanceof KernelProtocolMinimumError) throw error
+        if (error instanceof KernelFailure || error instanceof InstallCancelled || error instanceof KernelProtocolMinimumError || isRefusal(error)) throw error
         if (retry === 2) throw new ConnectionFailure()
       }
       await delay(200)
