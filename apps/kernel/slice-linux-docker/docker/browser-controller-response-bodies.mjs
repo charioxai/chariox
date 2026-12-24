@@ -13,10 +13,20 @@ const url = value => typeof value === 'string' && value.length <= 8192 && /^http
 const cacheableStatus = status => status === undefined || (status >= 200 && status < 300 && status !== 204 && status !== 205 && status !== 206) || status === 304;
 const cacheableMethod = method => method !== 'HEAD' && method !== 'OPTIONS';
 export class BrowserResponseBodies {
-  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); }
-  clear() { this.requests.clear(); this.loaded.clear(); this.frames.clear(); }
+  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); this.ended = new Map(); }
+  clear() { for (const id of [...this.requests.keys()]) this.end(id); this.loaded.clear(); this.frames.clear(); this.ended.clear(); }
+  // Every way a download leaves the list is counted, and tells whoever waits for it (`underway`).
+  end(id) {
+    const entry = this.requests.get(id);
+    if (!entry) return null;
+    this.requests.delete(id); this.ended.set(entry.sessionId, this.endedCount(entry) + 1); entry.over?.resolve();
+    return entry;
+  }
+  // The page's own load count has no entry for a file that another site's stylesheet names; this one has.
+  endedCount({ sessionId }) { return this.ended.get(sessionId) ?? 0; }
   drop(sessionId) {
-    for (const [id, entry] of this.requests) if (entry.sessionId === sessionId) this.requests.delete(id);
+    for (const [id, entry] of [...this.requests]) if (entry.sessionId === sessionId) this.end(id);
+    this.ended.delete(sessionId);
     for (const [id, entry] of this.loaded) if (entry.sessionId === sessionId) this.loaded.delete(id);
     for (const [id, entry] of this.frames) if (entry.sessionId === sessionId) this.frames.delete(id);
   }
@@ -127,21 +137,22 @@ export class BrowserResponseBodies {
       if (typeof p.loaderId === 'string') entry.loaderId = p.loaderId;
       if (typeof p.type === 'string') entry.type = p.type;
       this.requests.delete(id); this.requests.set(id, entry);
-      if (this.requests.size > MAX) this.requests.delete(this.requests.keys().next().value);
+      if (this.requests.size > MAX) this.end(this.requests.keys().next().value);
     } else if (method === 'Network.loadingFinished') {
-      const entry = this.requests.get(id); this.requests.delete(id);
+      const entry = this.end(id);
       if (!entry || !entry.frameId || !entry.loaderId || !cacheableMethod(entry.method) || !cacheableStatus(entry.status)) return;
       for (const address of entry.urls) {
         const lookup = key(sessionId, entry.frameId, entry.loaderId, address);
         this.loaded.delete(lookup); this.loaded.set(lookup, entry);
         if (this.loaded.size > MAX) this.loaded.delete(this.loaded.keys().next().value);
       }
-    } else if (method === 'Network.loadingFailed') this.requests.delete(id);
+    } else if (method === 'Network.loadingFailed') this.end(id);
   }
-  // The page is still downloading one of these addresses. Chrome answers a second read of it only after the first has ended.
+  // The page is still downloading one of these addresses: a promise of that download's end, else null. Chrome answers a
+  // second read of it only after the first has ended.
   underway(world, ...addresses) {
-    for (const entry of this.requests.values()) if (entry.sessionId === world.sessionId && addresses.some(address => entry.urls.has(address))) return true;
-    return false;
+    for (const entry of this.requests.values()) if (entry.sessionId === world.sessionId && addresses.some(address => entry.urls.has(address))) return (entry.over ??= Promise.withResolvers()).promise;
+    return null;
   }
   // Row 342 F3: the stylesheets this document has finished loading, known from Network events (the browser's, not the
   // page's: a page busy with its own load does not delay the list), so their bodies can be read before the snapshot names them.

@@ -1657,6 +1657,8 @@ export class Mirror2 {
   async materialize(main, stream, kind, drained, shownOnly = false) {
     const worlds = new Map([[0, main], ...[...stream.frameSlots].map(([slot, entry]) => [slot, entry.child])]);
     let counts = 0; for (const [slot, world] of worlds) counts += !slot && Number.isSafeInteger(drained) ? drained : await this.evaluate(world, `${world.ref}.loadedCount()`).catch(() => 0);
+    for (const world of worlds.values()) counts += this.host.browser?.responseBodies?.endedCount?.(world) ?? 0;
+    counts += stream.asides ?? 0;
     // A waiting resource is retried once per load count, counted when it is actually attempted: a font-only credit, or a
     // packet budget a font filled, leaves images their retry.
     stream.loadedCount = counts;
@@ -1824,15 +1826,24 @@ export class Mirror2 {
           // the URL. A cache miss retains the existing Resource Timing/tree gate.
           if (!body) {
             const loadedKeys = await loadedByPage();
-            // The frame tree names it from the first byte on, and the reads below would wait for the last one, with the whole packet behind them.
-            if (!loadedKeys.has(entry.key) && this.host.browser?.responseBodies?.underway?.(world, entry.url, unhashedUrl)) { entry.state = 'waiting'; continue; }
             const frameMap = loadedKeys.has(entry.key) ? null : await frames();
+            // The frame tree names it from the first byte on, and the reads below would wait for the last one, with the whole
+            // packet behind them. Asked after the tree: a download that began meanwhile is on the list by then.
+            const download = loadedKeys.has(entry.key) ? null : this.host.browser?.responseBodies?.underway?.(world, entry.url, unhashedUrl);
+            if (download) { entry.state = 'waiting'; void download.then(() => this.wake(stream)); continue; }
             if (!loadedKeys.has(entry.key) && !frameMap.has(entry.url) && !frameMap.has(unhashedUrl)) { entry.state = 'waiting'; continue; }
             const resolvedFrames = frameMap ?? await frames();
             const frameUrl = resolvedFrames.has(entry.url) ? entry.url : unhashedUrl;
             const frameId = resolvedFrames.get(frameUrl);
             if (frameId) try { const reply = await world.connection.send('Page.getResourceContent', { frameId, url: frameUrl }, world.sessionId); body = reply.base64Encoded ? Buffer.from(reply.content, 'base64') : Buffer.from(reply.content, 'utf8'); } catch { body = null; }
-            body ??= await this.cached(world, entry.url).catch(() => null);
+            if (!body && loadedKeys.has(entry.key)) body = await this.cached(world, entry.url).catch(() => null);
+            else if (!body) {
+              // Not on the list and not loaded: its download may have begun before this session listened. Chrome would answer only
+              // after it, so the read runs on the side and the packet goes out without it.
+              entry.aside ??= this.readAside(world, stream, entry.url);
+              if (!entry.aside.over) { entry.state = 'waiting'; continue; }
+              body = entry.aside.body; entry.aside = null;
+            }
           }
         }
         if (body && entry.kind === 'font') { const whole = body; body = await this.subsetFont(world, whole); if (body !== whole) Object.assign(entry, { whole, shown: body }); }
@@ -1909,6 +1920,12 @@ export class Mirror2 {
       this.host.timing?.event?.('mirror2_font_subset', { whole_bytes: body.length, subset_bytes: 0, error: String(error?.message ?? error).slice(0, 120) });
       return body;
     }
+  }
+  // `cached` without anyone waiting for it: its end makes the stream's waiting files due again.
+  readAside(world, stream, url) {
+    const aside = { over: false, body: null };
+    void this.cached(world, url).catch(() => null).then(body => { Object.assign(aside, { over: true, body }); stream.asides = (stream.asides ?? 0) + 1; this.wake(stream); });
+    return aside;
   }
   async cached(world, url, limit = RESOURCE_BYTES) {
     const { resource } = await world.connection.send('Network.loadNetworkResource', { frameId: world.frame.id, url, options: { disableCache: false, includeCredentials: false } }, world.sessionId);
