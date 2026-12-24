@@ -129,7 +129,7 @@ impl KernelRuntimeOwnedState {
     /// The work of a turn that a guest wrote in stays the guest's when it goes on later.
     pub(super) fn keep_guest_mark(
         &self,
-        task: &crate::durable_state::agent_lifecycle::AgentTask,
+        task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
         turn: &crate::session::PromptQueueItem,
     ) -> Result<(), DaemonError> {
         if !task.for_a_guest && a_guest_wrote(turn, &self.attachment_store, &self.config_projection)
