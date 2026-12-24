@@ -20,7 +20,7 @@ const states = () => Object.fromEntries([...document.querySelectorAll<HTMLElemen
 const press = (selector: string) => act(async () => query(selector)!.click())
 const sentence = () => query("[data-visitor-access]")?.textContent
 
-async function pane(t: TestContext, options: { readonly phone?: boolean; readonly readOnly?: boolean; readonly refused?: string | null; readonly change?: (request: { visitor_access: Record<string, boolean> }) => Promise<Record<string, unknown>> } = {}) {
+async function pane(t: TestContext, options: { readonly phone?: boolean; readonly readOnly?: boolean; readonly refused?: string | null; readonly protocol?: number; readonly change?: (request: { visitor_access: Record<string, boolean> }) => Promise<Record<string, unknown>> } = {}) {
   const matchMedia = window.matchMedia
   window.matchMedia = ((media: string) => ({ matches: options.phone === true && media.includes("max-width: 700px"), media, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia
   t.mock.method(console, "error", () => {})
@@ -31,6 +31,7 @@ async function pane(t: TestContext, options: { readonly phone?: boolean; readonl
   const queueChanges = { get: () => [], subscribe: () => () => {} }
   const navigator = {
     prompts: { queueChanges },
+    kernels: { get: () => ({ byId: { k: { name: "studio", connectivity: { state: "connected", protocol: options.protocol ?? 1096 } } } }) },
     requestKernel: async (_kernel: string, request: Record<string, any>) => {
       if (request.ReadAgentVisitorAccess) return { AgentVisitorAccessRead: { refused: options.refused ?? null } }
       const { visitor_access } = request.UpdateAgentTrigger
@@ -139,9 +140,9 @@ const publicUrl = "https://cloud.example/agent-triggers/desk/"
 const everybody = () => query("[data-open-to-everybody]")?.getAttribute("aria-checked")
 const givenAddress = () => query("[data-public-address]")?.textContent
 
-async function publicPane(t: TestContext, answer: (open: boolean) => Promise<Record<string, unknown>>) {
+async function publicPane(t: TestContext, answer: (open: boolean) => Promise<Record<string, unknown>>, protocol?: number) {
   const asked: unknown[] = []
-  const { show } = await pane(t, { change: request => {
+  const { show } = await pane(t, { ...(protocol ? { protocol } : {}), change: request => {
     const { open_to_everybody } = request as unknown as { open_to_everybody: boolean }
     asked.push(request)
     return answer(open_to_everybody)
@@ -192,11 +193,19 @@ test("the switch goes back when Cloud or the machine refuses", async t => {
   })
 })
 
-test("a machine without Cloud says that it has no address, and an older one has no switch", async t => {
+test("a machine without Cloud says that it has no address", async t => {
   const { show } = await publicPane(t, async () => ({}))
   await show(withPublicAddress({ open: true }))
   await press("[data-action=address-visitors]")
   assert.match(givenAddress()!, /not connected to Chariox Cloud/)
-  await show(address(off))
-  assert.equal(everybody(), undefined)
+})
+
+test("an older machine would refuse the change, so it has no switch", async t => {
+  for (const [protocol, expected] of [[1095, undefined], [1096, "false"]] as const) await t.test(String(protocol), async inner => {
+    const { show } = await publicPane(inner, async () => ({}), protocol)
+    await show(withPublicAddress({ open: false }))
+    await press("[data-action=address-visitors]")
+    assert.equal(everybody(), expected)
+    assert.deepEqual(Object.keys(states()), ["change_files", "apps", "browser"], "the single permissions stay")
+  })
 })

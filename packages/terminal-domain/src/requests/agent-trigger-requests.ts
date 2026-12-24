@@ -61,6 +61,11 @@ export function readPublicAddress(trigger: { readonly open_to_everybody?: unknow
   return { open: trigger.open_to_everybody === true, ...(typeof url === "string" && /^https?:\/\//.test(url) ? { url } : {}) }
 }
 
+/** An older machine refuses the change, so the switch is not offered there. */
+export function machineOpensAddresses(machine: { readonly connectivity: { readonly state: string; readonly protocol?: number | null }; readonly lastProtocol?: number | null } | null | undefined): boolean {
+  return (machine?.connectivity.protocol ?? machine?.lastProtocol ?? 0) >= 1096
+}
+
 /** Done only when the machine's own answer says so; it asks Cloud for the address before it opens. */
 export async function requestPublicAddress(machine: { requestKernel(kernelId: KernelId, request: Record<string, unknown>): Promise<Record<string, unknown>> }, kernelId: KernelId, roomId: string, triggerId: string, open: boolean): Promise<void> {
   const reply = await machine.requestKernel(kernelId, { UpdateAgentTrigger: { session_id: roomId, trigger_id: triggerId, open_to_everybody: open } })
