@@ -1468,9 +1468,13 @@ fn row_1845_a_phone_output_that_fails_leaves_the_call_alone_and_is_not_started_i
 
 /// The card of a phone whose pack names the switches of the headphone jack, with nothing plugged in.
 fn phone_with_a_jack(name: &str) -> (Phone, DspCallBridge) {
+    phone_with_a_jack_and_call_mode(name, "b true\n")
+}
+
+fn phone_with_a_jack_and_call_mode(name: &str, call_mode: &str) -> (Phone, DspCallBridge) {
     let mut controls = card_with_person_output("off");
     controls.extend([("EAR", "on"), ("HEADPHONES", "off"), ("HEADSET MIC", "off")]);
-    let phone = Phone::new(name, &controls, "b true\n");
+    let phone = Phone::new(name, &controls, call_mode);
     std::fs::write(phone.dir.path().join("profile-has-the-ear"), "").unwrap();
     plug(&phone, false, false);
     let switch = |control: &str, plugged: &str, unplugged: &str| serde_json::json!({ "control": control, "plugged": plugged, "unplugged": unplugged });
@@ -1557,6 +1561,39 @@ fn row_1848_a_call_moves_to_wired_headphones_and_back() {
             .status()
             .unwrap();
         assert_eq!(phone.mixer(), before);
+    }
+}
+
+/// callaudiod refused call mode, so the everyday profile stays on and opens nothing after the call: whatever happened to
+/// the jack meanwhile, its switches are as before.
+#[test]
+fn row_1848_without_call_mode_the_headphones_play_on_after_the_call() {
+    for stay_in in [true, false] {
+        let (phone, bridge) = phone_with_a_jack_and_call_mode("q6-headphones-no-mode", "b false\n");
+        for (control, value) in [("name=EAR", "off"), ("name=HEADPHONES", "on")] {
+            let set = std::process::Command::new(phone.bin("amixer"))
+                .args(["-c", "0", "-q", "cset", control, value])
+                .status();
+            assert!(set.unwrap().success());
+        }
+        plug(&phone, true, true);
+        let before = phone.mixer();
+        let handle = bridge.start_bridge("7", CallAudioUse::Person).unwrap();
+        assert!(matches!(
+            handle.call_audio_mode,
+            CallAudioModeState::AudioModeRefused { .. }
+        ));
+        wait_until("the headset has the call", || {
+            places(&phone) == ["off", "on", "on"]
+        });
+        if !stay_in {
+            plug(&phone, false, false);
+            wait_until("the ear has the call", || {
+                places(&phone) == ["on", "off", "off"]
+            });
+        }
+        bridge.stop_bridge("7").unwrap();
+        assert_eq!(phone.mixer(), before, "headphones stay in: {stay_in}");
     }
 }
 

@@ -20,7 +20,7 @@ use super::bridge::{
     BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
 use super::callaudiod::{CallAudioDaemon, CallAudioMode};
-use super::headphones::{DspHeadphones, Until};
+use super::headphones::{DspHeadphones, Plugged, Until};
 use super::mixer::{AlsaMixer, MixerValues};
 use super::modem::validate_call_id;
 use super::person_output::PersonCallOutput;
@@ -92,10 +92,27 @@ struct ActiveCallAudio {
     pre_call_source_muted: Option<bool>,
     /// The agent's voice on the phone's own output, while an agent talks.
     person: Option<PersonOutput>,
-    /// Whether headphones were in at some time of this call.
-    used_headphones: bool,
+    /// The jack's switches as they were before headphones first had this call. `None`: there were none in it.
+    before_headphones: Option<MixerValues>,
+    /// callaudiod refused call mode: the everyday sound profile stayed on.
+    call_mode_refused: bool,
     /// Ends the look at the headphone jack with the call.
     _plugs: Option<mpsc::Sender<()>>,
+}
+
+impl ActiveCallAudio {
+    /// Keeps the jack's switches as they are, the first time headphones are in.
+    fn note_headphones(
+        &mut self,
+        names: &DspHeadphones,
+        mixer: &AlsaMixer,
+        plugged: Plugged,
+    ) -> Result<(), DaemonError> {
+        if plugged.headphones && self.before_headphones.is_none() {
+            self.before_headphones = Some(names.values(mixer)?);
+        }
+        Ok(())
+    }
 }
 
 struct PersonOutput {
@@ -319,8 +336,8 @@ impl DspCallBridge {
                         .filter(|current| current.call_id == call_id && placed != Some(plugged));
                     if let Some(current) = current {
                         let speaker = current.route.speaker;
-                        current.used_headphones |= plugged.headphones;
-                        if current.used_headphones {
+                        current.note_headphones(&names, &mixer, plugged)?;
+                        if current.before_headphones.is_some() {
                             names.follow(&mixer, plugged, Until::CallGoesOn { speaker })?;
                         }
                         placed = Some(plugged);
@@ -346,12 +363,15 @@ impl DspCallBridge {
             return;
         };
         let followed = names.plugged(&self.mixer).and_then(|plugged| {
-            current.used_headphones |= plugged.headphones;
+            current.note_headphones(names, &self.mixer, plugged)?;
             // Without headphones in this call their switches are as the everyday profile left them.
-            if current.used_headphones {
-                names.follow(&self.mixer, plugged, until)
-            } else {
-                Ok(())
+            match &current.before_headphones {
+                None => Ok(()),
+                // The everyday profile was never left, so nothing opens the headphones or the ear again after the call.
+                Some(before) if until == Until::CallEnds && current.call_mode_refused => {
+                    names.put_back(&self.mixer, before)
+                }
+                Some(_) => names.follow(&self.mixer, plugged, until),
             }
         });
         if let Err(error) = followed {
@@ -763,7 +783,11 @@ impl CallAudioBridge for DspCallBridge {
             daemon_muted: false,
             pre_call_source_muted,
             person: None,
-            used_headphones: false,
+            before_headphones: None,
+            call_mode_refused: matches!(
+                call_audio_mode,
+                CallAudioModeState::AudioModeRefused { .. }
+            ),
             _plugs: self.watch_plugs(call_id),
         });
         Ok(BridgeHandle {

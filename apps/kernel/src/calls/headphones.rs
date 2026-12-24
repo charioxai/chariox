@@ -7,7 +7,7 @@
 //! that cuts the microphone stay as they are. The agent's voice and the end tones take the same line and move along.
 //! The loudspeaker has its own line; a call on it stays there until the person turns it off.
 
-use super::mixer::AlsaMixer;
+use super::mixer::{AlsaMixer, MixerValues};
 use crate::error::DaemonError;
 
 /// The switches of one device's headphone jack: they come from the device pack's `audio` data
@@ -96,6 +96,36 @@ impl DspHeadphones {
             }
         }
         Ok(())
+    }
+
+    /// Every switch of the jack as it is now.
+    pub(super) fn values(&self, mixer: &AlsaMixer) -> Result<MixerValues, DaemonError> {
+        let mut now = mixer.read()?;
+        now.retain(|control, _| self.switches().any(|switch| switch.control == *control));
+        Ok(now)
+    }
+
+    /// Puts back what [`Self::values`] read.
+    pub(super) fn put_back(
+        &self,
+        mixer: &AlsaMixer,
+        before: &MixerValues,
+    ) -> Result<(), DaemonError> {
+        let now = mixer.read()?;
+        for (control, value) in before {
+            if now.get(control) != Some(value) {
+                mixer.set(control, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn switches(&self) -> impl Iterator<Item = &DspSwitch> {
+        let microphone = self.microphone.iter();
+        let microphone = microphone.flat_map(|microphone| microphone.switches.iter());
+        (self.outputs.iter())
+            .chain([&self.earpiece])
+            .chain(microphone)
     }
 
     fn changes(&self, plugged: Plugged, until: Until) -> Vec<(&str, &str)> {
