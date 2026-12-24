@@ -397,6 +397,11 @@ impl AgentObligation {
         )
     }
 
+    /// The agent or the person asked to stop this work, whether or not it has ended yet.
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.status == "cancelled" || self.dispatch_state == "cancel_requested"
+    }
+
     /// A card that waits for the person (row 1216): it stays open until the person answers, it
     /// expires, or its asker withdraws it or is removed. Ending, stopping or cancelling the work
     /// that raised it does not close it; its answer wakes the agent.

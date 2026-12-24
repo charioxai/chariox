@@ -485,3 +485,51 @@ fn an_end_the_correction_prompt_named_starts_no_further_turn() {
         assert_eq!(c.told().payload["after_turn"], true, "{:?}", c.told());
     }
 }
+
+/// The agent stops its own work in the correction turn, as the correction prompt tells it to, and
+/// the work ends while that turn runs: its end starts no further turn.
+#[test]
+fn work_the_agent_stops_in_the_correction_turn_wakes_nobody() {
+    for (kind, end) in [
+        ("job", WakeEnd::Failed),
+        ("job", WakeEnd::Lost),
+        ("process", WakeEnd::Failed),
+        ("process", WakeEnd::Lost),
+    ] {
+        let c = Corrected::new(true);
+        ended(&c.f, "build", Some(0));
+        let mut wake = unused(&c.f, "stopped");
+        wake.kind = kind.into();
+        wake.state = "starting".into();
+        c.f.apply(Operation::ArmWake {
+            task: "p".into(),
+            prompt: c.correction.clone(),
+            wake: Box::new(wake),
+        });
+        c.f.wakes(Operation::WakeVerified {
+            id: "stopped".into(),
+            now: 21,
+        });
+        c.f.apply(Operation::CancelWake {
+            id: "stopped".into(),
+            task: "p".into(),
+            prompt: Some(c.correction.clone()),
+            pending: true,
+        });
+        assert_eq!(c.f.wake("stopped").state, "cancelling");
+        c.f.wakes(Operation::WakeOccurred {
+            occurrence: "stopped-exit".into(),
+            id: "stopped".into(),
+            kind: "test_exited".into(),
+            payload: serde_json::json!({}),
+            summary: None,
+            end: Some(end),
+            now: 50,
+        });
+        assert_eq!(c.end_turn().state, ExecutionState::Blocked);
+        let events = events_of(&c, "stopped");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].payload["after_turn"].is_null(), "{events:?}");
+        assert_eq!(c.told().payload["after_turn"], true, "{:?}", c.told());
+    }
+}

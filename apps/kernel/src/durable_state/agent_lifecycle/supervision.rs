@@ -60,7 +60,8 @@ fn close_outlived(
 /// Set on an end that the correction prompt names, with the calls that settle it.
 const NAMED_IN_CORRECTION: &str = "named_in_correction";
 
-/// The ends of `t`'s watched work that no turn has read.
+/// The ends of `t`'s watched work that no turn has read. A stop the agent or the person asked for
+/// is no such end: it starts no turn (row 868).
 fn unread_ends(
     tx: &Transaction<'_>,
     t: &AgentTaskExecution,
@@ -69,7 +70,7 @@ fn unread_ends(
     let sources = t
         .obligations
         .iter()
-        .filter(|o| o.reports_after_turn())
+        .filter(|o| o.reports_after_turn() && !o.stop_requested())
         .filter_map(|o| o.completion_source());
     for source in sources {
         let unread: Vec<i64> = tx
