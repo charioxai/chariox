@@ -81,12 +81,15 @@ impl OwnerEnrollment {
     }
 }
 
+/// What was stored, and the events that say so.
+type Enrolled = (Vec<OwnerEnrollment>, Vec<DurableStateEvent>);
+
 pub(super) enum OwnerEnrollmentRequest {
     Enroll {
         enrollments: Vec<OwnerEnrollment>,
         /// The join order this carries out; it is marked in the same transaction.
         order: Option<i64>,
-        response: mpsc::Sender<Result<(Vec<OwnerEnrollment>, Vec<DurableStateEvent>), DaemonError>>,
+        response: mpsc::Sender<Result<Enrolled, DaemonError>>,
     },
     Order {
         target: String,
