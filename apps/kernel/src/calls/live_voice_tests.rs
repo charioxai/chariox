@@ -20,6 +20,7 @@ use super::policy::{CallAgentChoice, CallPolicy};
 use super::voice_fixture::ScriptedVoiceKit;
 use super::{BufferCallAudioSink, CallService};
 use crate::config::UserCredentialVaultConfig;
+use crate::dictation::streaming::VAD_FRAME_BYTES;
 use crate::error::DaemonError;
 use crate::local::{CallActor, CallState, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage};
 use crate::test_temp_dir::TestTempDir;
@@ -2279,6 +2280,116 @@ async fn row_1845_the_phones_voice_goes_on_when_the_service_does_not_come() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(phone.voice.spoken(), ["What can I write down?"]);
+}
+
+impl Phone {
+    /// The first words of a hand-over were heard to their end once, the caller said nothing, and the phone's own voice
+    /// went on without a word of its own. `voice_is` is what the call says of the live voice.
+    async fn first_words_then_the_phones_voice(
+        &self,
+        call_id: &str,
+        conversation: &AgentConversation,
+        voice_is: &str,
+    ) {
+        let whole = std::fs::read_dir(self._dir.path().join("calls/openings"))
+            .unwrap()
+            .flatten()
+            .find(|file| file.path().extension().is_some_and(|ext| ext == "pcm"))
+            .expect("the kept words")
+            .metadata()
+            .unwrap()
+            .len() as usize;
+        let note = || {
+            let call = self.service.open_call(call_id).unwrap();
+            call.audit.voice_fallback
+        };
+        until("the phone's own voice goes on", || note().is_some()).await;
+        assert!(note().unwrap().contains(voice_is), "{:?}", note());
+        let heard = self.voice.sink.total_bytes_written();
+        assert!(
+            heard >= whole && heard < whole + VAD_FRAME_BYTES,
+            "the first words whole: {heard} of {whole}"
+        );
+        assert!(matches!(
+            conversation.speak("", true).await.0,
+            Heard::VoiceChanged(_)
+        ));
+        assert_eq!(
+            conversation.speak("What can I write down?", false).await.0,
+            Heard::Queued
+        );
+        until("the phone's own voice talks", || {
+            !self.voice.spoken().is_empty()
+        })
+        .await;
+        assert_eq!(
+            self.voice.spoken(),
+            ["What can I write down?"],
+            "no second greeting and no apology"
+        );
+    }
+}
+
+/// The service lets the call in and refuses it at once, as an account without credit does: the caller still hears the
+/// first words whole, and no apology (row 1845).
+#[tokio::test]
+async fn row_1845_a_service_that_refuses_after_it_connected_never_cuts_the_first_words() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::NoCreditAtSetup, Duration::ZERO),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row1845-refused",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let call_id = phone.person_talks_with_words_ready().await;
+    let conversation = phone.hand_over(&call_id).await;
+    phone
+        .first_words_then_the_phones_voice(&call_id, &conversation, "credit")
+        .await;
+}
+
+/// The service takes the connection and never answers it: seconds after the first words the phone's own voice goes on,
+/// and the caller never waits for the connection's own limits (row 1845).
+#[tokio::test]
+async fn row_1845_a_service_that_never_answers_does_not_leave_the_caller_in_silence() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::Talks, Duration::from_secs(60)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row1845-never-answers",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let call_id = phone.person_talks_with_words_ready().await;
+    let pressed = Instant::now();
+    let conversation = phone.hand_over(&call_id).await;
+    phone
+        .first_words_then_the_phones_voice(&call_id, &conversation, "did not answer in time")
+        .await;
+    assert!(
+        pressed.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        pressed.elapsed()
+    );
+    until("the connection given up holds no place", || {
+        phone.service.live_voice_sessions().active_session_count() == 0
+    })
+    .await;
 }
 
 /// A live call whose opening line is over, with the person's own output beside the line.
