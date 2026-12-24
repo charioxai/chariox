@@ -23,7 +23,7 @@ await decodeWindowResources()
 
 /** The requests and answers the kernel pins for local 1052. */
 const shapes = JSON.parse(readFileSync(
-  new URL("../../../../apps/kernel/base/src/local/api/tests/protocol_shapes/person-contacts-1052.json", import.meta.url), "utf8",
+  new URL("../../../../apps/kernel/src/local/api/tests/protocol_shapes/person-contacts-1052.json", import.meta.url), "utf8",
 )) as Record<string, Record<string, unknown>>
 
 /** A client whose machine gives `answers` in their order. */

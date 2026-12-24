@@ -518,3 +518,26 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+extern "C" fn register_base_test_upper_app_bootstrap() {
+    crate::app::upper_services::register_noop_upper_app_bootstrap_for_test();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[used]
+#[link_section = ".init_array"]
+static REGISTER_BASE_TEST_UPPER_APP_BOOTSTRAP: extern "C" fn() =
+    register_base_test_upper_app_bootstrap;
+
+#[cfg(all(test, target_os = "macos"))]
+#[used]
+#[link_section = "__DATA,__mod_init_func"]
+static REGISTER_BASE_TEST_UPPER_APP_BOOTSTRAP: extern "C" fn() =
+    register_base_test_upper_app_bootstrap;
+
+#[cfg(all(test, target_os = "windows"))]
+#[used]
+#[link_section = ".CRT$XCU"]
+static REGISTER_BASE_TEST_UPPER_APP_BOOTSTRAP: extern "C" fn() =
+    register_base_test_upper_app_bootstrap;

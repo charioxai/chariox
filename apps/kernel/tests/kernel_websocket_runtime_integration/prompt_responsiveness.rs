@@ -16,6 +16,7 @@ use tokio::time::sleep;
 
 #[test]
 fn kernel_websocket_prompt_submit_acks_while_history_read_is_slow() {
+    chariox_kernel::register_upper_app_bootstrap();
     crate::run_kernel_websocket_runtime_test(async {
         let workspace = ExecutionWorkspace::new();
         let mut config = DaemonConfig::for_tests();
@@ -217,6 +218,7 @@ fn opencode_catalog_temp_cleanup_removes_only_fixture_created_directory() {
 
 #[test]
 fn kernel_websocket_prompt_submit_acks_while_provider_catalog_is_slow() {
+    chariox_kernel::register_upper_app_bootstrap();
     crate::run_kernel_websocket_runtime_test(async {
         let _opencode_temp_cleanup = OpenCodeCatalogTempCleanup::for_root(&std::env::temp_dir());
         let workspace = ExecutionWorkspace::new();
@@ -352,6 +354,7 @@ fn kernel_websocket_prompt_submit_acks_while_provider_catalog_is_slow() {
 
 #[test]
 fn kernel_websocket_prompt_submit_acks_while_provider_process_list_is_slow() {
+    chariox_kernel::register_upper_app_bootstrap();
     crate::run_kernel_websocket_runtime_test(async {
         let workspace = ExecutionWorkspace::new();
         let mut config = DaemonConfig::for_tests();
@@ -488,6 +491,7 @@ fn kernel_websocket_prompt_submit_acks_while_provider_process_list_is_slow() {
 
 #[test]
 fn kernel_websocket_prompt_submit_acks_while_provider_launch_is_initializing() {
+    chariox_kernel::register_upper_app_bootstrap();
     crate::run_kernel_websocket_runtime_test_with_paused_clock(async {
         let paused_at = tokio::time::Instant::now();
         let workspace = ExecutionWorkspace::new();
@@ -670,6 +674,7 @@ fn kernel_websocket_prompt_submit_acks_while_provider_launch_is_initializing() {
 
 #[test]
 fn kernel_websocket_prompt_submit_acks_while_shell_capability_is_slow() {
+    chariox_kernel::register_upper_app_bootstrap();
     crate::run_kernel_websocket_runtime_test(async {
         let workspace = ExecutionWorkspace::new();
         let mut config = DaemonConfig::for_tests();

@@ -82,12 +82,12 @@
   {
     "path": "apps/kernel/base/src/room_terminal/store.rs",
     "method": "wait",
-    "context": "pub(super) fn new(root: PathBuf) -> Result<Self, DaemonError> { let writer = writer::Writer::new(root.clone())?; Ok(Self { root, writer }) } pub(super) fn enqueue_save( &self, record: &TerminalRecord, ) -> Result<PendingWrite, DaemonError> { let body = serde_json::to_vec(record).map_err(|error| DaemonError::LocalTransport { operation: , message: error.to_string(), })?; self.writer.submit( writer::Operation::Save { id: record.terminal_id.clone(), body, }, false, ) } pub(super) fn save(&self, record: &TerminalRecord) -> Result<(), DaemonError> { self.enqueue_save(record)?"
+    "context": "TerminalStore { pub fn new(root: PathBuf) -> Result<Self, DaemonError> { let writer = writer::Writer::new(root.clone())?; Ok(Self { root, writer }) } pub fn enqueue_save(&self, record: &TerminalRecord) -> Result<PendingWrite, DaemonError> { let body = serde_json::to_vec(record).map_err(|error| DaemonError::LocalTransport { operation: , message: error.to_string(), })?; self.writer.submit( writer::Operation::Save { id: record.terminal_id.clone(), body, }, false, ) } pub fn save(&self, record: &TerminalRecord) -> Result<(), DaemonError> { self.enqueue_save(record)?"
   },
   {
     "path": "apps/kernel/base/src/room_terminal/store.rs",
     "method": "wait",
-    "context": "fn enqueue_save( &self, record: &TerminalRecord, ) -> Result<PendingWrite, DaemonError> { let body = serde_json::to_vec(record).map_err(|error| DaemonError::LocalTransport { operation: , message: error.to_string(), })?; self.writer.submit( writer::Operation::Save { id: record.terminal_id.clone(), body, }, false, ) } pub(super) fn save(&self, record: &TerminalRecord) -> Result<(), DaemonError> { self.enqueue_save(record)?.wait() } pub(super) fn remove(&self, terminal_id: &str) -> Result<(), DaemonError> { self.writer .submit( writer::Operation::Remove { id: terminal_id.into(), }, true, )?"
+    "context": "} pub fn enqueue_save(&self, record: &TerminalRecord) -> Result<PendingWrite, DaemonError> { let body = serde_json::to_vec(record).map_err(|error| DaemonError::LocalTransport { operation: , message: error.to_string(), })?; self.writer.submit( writer::Operation::Save { id: record.terminal_id.clone(), body, }, false, ) } pub fn save(&self, record: &TerminalRecord) -> Result<(), DaemonError> { self.enqueue_save(record)?.wait() } pub fn remove(&self, terminal_id: &str) -> Result<(), DaemonError> { self.writer .submit( writer::Operation::Remove { id: terminal_id.into(), }, true, )?"
   },
   {
     "path": "apps/kernel/base/src/room_terminal/service.rs",

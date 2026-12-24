@@ -21,6 +21,7 @@ struct RunningKernel {
 /// A kernel with its own websocket port and the runtime MCP port left at the
 /// default, which another process on the machine already listens on.
 fn start_kernel(default_runtime_mcp_port: u16) -> RunningKernel {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::new();
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();

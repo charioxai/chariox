@@ -198,17 +198,11 @@ pub use error::DaemonError;
 pub use transport::relay_client::local_browser::local_ui::run_local_ui_ticket_cli;
 pub use transport::relay_client::rtc_dial::run_cli_rtc_dial;
 
-#[cfg(target_os = "linux")]
-#[used]
-#[link_section = ".init_array"]
-static REGISTER_UPPER_APP_BOOTSTRAP: extern "C" fn() =
-    app::upper_services::register_upper_app_bootstrap_hook;
-
-#[cfg(target_os = "macos")]
-#[used]
-#[link_section = "__DATA,__mod_init_func"]
-static REGISTER_UPPER_APP_BOOTSTRAP: extern "C" fn() =
-    app::upper_services::register_upper_app_bootstrap_hook;
+/// Registers the upper kernel services (`RelayClientState`, `AppControlService`, browser host,
+/// and device/calls/voice bundles) with `chariox-kernel-base` before `DaemonApp::bootstrap`.
+pub fn register_upper_app_bootstrap() {
+    app::upper_services::register_upper_app_bootstrap();
+}
 
 /// This kernel's version: the release a release build was stamped with, else the crate's.
 pub use chariox_kernel_base::release_version;

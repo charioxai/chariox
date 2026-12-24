@@ -8,7 +8,7 @@ import { decodeTerminalOutput } from "./terminal-output-wire.js"
 // The kernel test `mp08_room_terminal_stream_1006_snapshot_and_hash` proves its stream encoder
 // writes exactly these headers, so each frame below carries what `Stream::send` puts on the wire.
 const shapes = JSON.parse(readFileSync(
-  new URL("../../../apps/kernel/base/src/local/api/tests/protocol_shapes/room-terminal-stream-1006.json", import.meta.url), "utf8",
+  new URL("../../../apps/kernel/src/local/api/tests/protocol_shapes/room-terminal-stream-1006.json", import.meta.url), "utf8",
 )) as { output_header: { next_offset: number; bytes: [number, number] }; gap_header: Record<string, unknown> }
 
 function frame(header: unknown, payload: Uint8Array) {

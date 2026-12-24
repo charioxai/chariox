@@ -1,7 +1,8 @@
 import { runtimeCardCopySource, runtimeCardTypesSource } from '../lib/runtime-card-types.mjs'
 import { productionSource } from '../lib/rust-production-source.mjs'
 
-const roots = ['apps/kernel/src/', 'apps/kernel/base/src/']
+const KERNEL_SRC_RE = /^apps\/kernel\/(?:[^/]+\/)?src\//
+const roots = ['apps/kernel/src/', 'apps/kernel/base/src/', 'apps/kernel/device/src/', 'apps/kernel/state/src/']
 const inBothRoots = rel => roots.map(r => `${r}${rel}`)
 const registrationFiles = name => inBothRoots(`runtime/state/runtime_interaction_owned_state/${name}`)
 const sessionFiles = inBothRoots('session/runtime_session.rs')
@@ -71,7 +72,7 @@ export default {
   scan(ctx) {
     const findings = registrations(ctx)
     for (const file of ctx.files) {
-      if (!roots.some(r => file.startsWith(r)) || !file.endsWith('.rs')) continue
+      if (!KERNEL_SRC_RE.test(file) || !file.endsWith('.rs')) continue
       const code = productionSource(ctx.read(file) ?? '', file)
       const constructors = cardRegistryFiles.has(file)
         ? /(?:\.with_card_type|(?:InteractionSurface|Self)\s*::\s*(?:named|Card))\s*\(/g

@@ -160,3 +160,28 @@ pub fn build_device_services(
         voice,
     }
 }
+
+#[cfg(test)]
+mod device_test_bootstrap {
+    extern "C" fn register_device_test_upper_app_bootstrap() {
+        chariox_kernel_base::app::upper_services::register_noop_upper_app_bootstrap_for_test();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[used]
+    #[link_section = ".init_array"]
+    static REGISTER_DEVICE_TEST_UPPER_APP_BOOTSTRAP: extern "C" fn() =
+        register_device_test_upper_app_bootstrap;
+
+    #[cfg(target_os = "macos")]
+    #[used]
+    #[link_section = "__DATA,__mod_init_func"]
+    static REGISTER_DEVICE_TEST_UPPER_APP_BOOTSTRAP: extern "C" fn() =
+        register_device_test_upper_app_bootstrap;
+
+    #[cfg(target_os = "windows")]
+    #[used]
+    #[link_section = ".CRT$XCU"]
+    static REGISTER_DEVICE_TEST_UPPER_APP_BOOTSTRAP: extern "C" fn() =
+        register_device_test_upper_app_bootstrap;
+}

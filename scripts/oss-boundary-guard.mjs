@@ -170,8 +170,9 @@ export function vocabularyFindings(path, text) {
 const isProductPath = path => !SELF_FILES.has(path) && !EXEMPT_PATH.test(path)
 export const isCheckedPath = (path, allowedFiles = new Set()) => isProductPath(path) && !allowedFiles.has(path)
 
+const KERNEL_CRATE_SRC = /^apps\/kernel\/(?:[^/]+\/)?src\//
 const PATH_SCAN_ROOTS = [
-  'apps/kernel/src/', 'apps/kernel/base/src/', 'apps/cli/src/', 'apps/cli/scripts/', 'packages/kernel-client/src/', 'apps/relay/src/',
+  'apps/kernel/src/', 'apps/kernel/base/src/', 'apps/kernel/device/src/', 'apps/cli/src/', 'apps/cli/scripts/', 'packages/kernel-client/src/', 'apps/relay/src/',
   'apps/server/', 'apps/setup/', 'deploy/', 'docker/', 'packages/aegs-sdk/src/', 'scripts/',
 ]
 const PATH_SCAN_EXTENSION = /\.(?:rs|tsx?|mjs|cjs|js|sh)$|(?:^|\/)Dockerfile[^/]*$/
@@ -292,7 +293,7 @@ function controlPlanePathProblems(root, files) {
     known.set(entry.path, entry)
   }
   const seen = new Map()
-  for (const path of files.filter(f => PATH_SCAN_ROOTS.some(r => f.startsWith(r)) && PATH_SCAN_EXTENSION.test(f) && isProductPath(f))) {
+  for (const path of files.filter(f => (KERNEL_CRATE_SRC.test(f) || PATH_SCAN_ROOTS.some(r => f.startsWith(r))) && PATH_SCAN_EXTENSION.test(f) && isProductPath(f))) {
     const text = readText(root, path)
     if (text === null) continue
     for (const found of controlPlanePaths(path, text)) {

@@ -169,7 +169,7 @@ test("mergeWifiNetworksInOrder keeps connected first and preserves visible order
 })
 
 const ossSnapshotPath = process.env.CHARIOX_OSS_ROOT
-  ? join(process.env.CHARIOX_OSS_ROOT, "apps/kernel/base/src/local/api/tests/protocol_shapes/device-1040.json")
+  ? join(process.env.CHARIOX_OSS_ROOT, "apps/kernel/src/local/api/tests/protocol_shapes/device-1040.json")
   : null
 
 test("OSS device-1040.json wire contract matches Wi-Fi requests, replies, and feed snapshots", { skip: !ossSnapshotPath || !existsSync(ossSnapshotPath) }, async () => {

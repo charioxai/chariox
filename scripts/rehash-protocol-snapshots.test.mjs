@@ -41,7 +41,7 @@ test('the pinned literal is replaced once, and only when it is one literal', () 
 
 test('a source file becomes the module path the test filter needs', () => {
   assert.equal(modulePath('apps/kernel/src/runtime/router/tests/m23_metaagent_runtime_tools/cross_room_cards.rs'), 'runtime::router::tests::m23_metaagent_runtime_tools::cross_room_cards')
-  assert.equal(modulePath('apps/kernel/base/src/local/api/tests.rs'), 'local::api::tests')
+  assert.equal(modulePath('apps/kernel/src/local/api/tests.rs'), 'local::api::tests')
   assert.equal(modulePath('apps/kernel/src/runtime/state/mod.rs'), 'runtime::state')
 })
 
@@ -147,7 +147,7 @@ test('the command runs cargo in a checkout whose path has a space, and records t
 // Exercise the canonical entry point with fixture Cargo output, never a compiler.
 function guardedFixture(t, { pinsText = '{"local":7,"relayPeer":3}', local = 8, scenario = 'success', sameFile = false } = {}) {
   const aliased = scenario.startsWith('module-alias')
-  const protocol = aliased ? 'apps/kernel/base/src/transport/room_browser_snapshot_wire.rs' : 'apps/kernel/base/src/local/api/tests/protocol_shapes/row403.rs'
+  const protocol = aliased ? 'apps/kernel/base/src/transport/room_browser_snapshot_wire.rs' : 'apps/kernel/src/local/api/tests/protocol_shapes/row403.rs'
   const unrelated = sameFile ? protocol : 'apps/kernel/src/runtime/row403_vault.rs'
   const secretPin = 'd'.repeat(64), secretComputed = 'c'.repeat(64)
   let protocolBody = `${scenario === 'wrapped' ? '' : '#[test]'}\nfn protocol_hash() {\n let wire = serde_json::json!({"local": LOCAL_DAEMON_PROTOCOL_VERSION});\n assert_eq!(format!("{:x}", Sha256::digest(serde_json::to_vec(&wire).unwrap())), "${b}");\n}\n`
@@ -159,7 +159,7 @@ function guardedFixture(t, { pinsText = '{"local":7,"relayPeer":3}', local = 8, 
   }
   if (scenario === 'string-snapshot') protocolBody = protocolBody.replace('serde_json::to_vec(&wire).unwrap()', 'serde_json::to_string(&wire).unwrap().as_bytes()')
   if (scenario.startsWith('split')) {
-    protocolBody = readFileSync(new URL('../apps/kernel/base/src/local/api/tests/protocol_shapes/person_inbox.rs', import.meta.url), 'utf8')
+    protocolBody = readFileSync(new URL('../apps/kernel/src/local/api/tests/protocol_shapes/person_inbox.rs', import.meta.url), 'utf8')
     const pins = [...protocolBody.matchAll(/"([0-9a-f]{64})"/g)]
     assert.equal(pins.length, 1, 'the actual Inbox layout must hold one digest expectation')
     protocolBody = protocolBody.replace(pins[0][1], b)
@@ -327,7 +327,7 @@ for (const [module, owner] of [
   ['session_outline_tool_images', 'mp10_session_outline_tool_image_count_1000_snapshot_and_hash'],
   ['web_bot_auth', 'web_bot_auth_project_opt_in_protocol_shape_and_hash'],
 ]) test(`the current ${module} digest retains its version and dataflow owner`, () => {
-  const file = `apps/kernel/base/src/local/api/tests/protocol_shapes/${module}.rs`
+  const file = `apps/kernel/src/local/api/tests/protocol_shapes/${module}.rs`
   const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
   const code = rustCode(source), fn = code.indexOf(`fn ${owner}(`)
   assert.ok(fn >= 0)
@@ -341,13 +341,13 @@ for (const expression of [
   'format!("{:x}", Sha256::digest(b"unrelated"))',
   'format!("{:x}", Sha256::digest(serde_json::to_vec(&serde_json::json!({"unrelated": true})).unwrap()))',
 ]) test(`a version check does not authorize unrelated bytes: ${expression}`, () => {
-  const file = 'apps/kernel/base/src/local/api/tests/protocol_shapes/unrelated.rs'
+  const file = 'apps/kernel/src/local/api/tests/protocol_shapes/unrelated.rs'
   const source = `#[test] fn unrelated() { assert_eq!(LOCAL_DAEMON_PROTOCOL_VERSION, 8); assert_eq!(${expression}, "${b}"); }`
   assert.equal(protocolExpectation(file, source, b), null)
 })
 
 test('a shadowed digest cannot borrow the earlier protocol value', () => {
-  const file = 'apps/kernel/base/src/local/api/tests/protocol_shapes/unrelated.rs'
+  const file = 'apps/kernel/src/local/api/tests/protocol_shapes/unrelated.rs'
   const source = `#[test] fn unrelated() {
     let wire = serde_json::json!({"local": LOCAL_DAEMON_PROTOCOL_VERSION});
     let hash = Sha256::digest(serde_json::to_vec(&wire).unwrap());
@@ -359,7 +359,7 @@ test('a shadowed digest cannot borrow the earlier protocol value', () => {
 
 
 test('an unused wire type does not authorize a source-file digest', () => {
-  const file = 'apps/kernel/base/src/local/api/tests/protocol_shapes/unrelated.rs'
+  const file = 'apps/kernel/src/local/api/tests/protocol_shapes/unrelated.rs'
   const source = `#[test] fn unrelated() {
     assert_eq!(LOCAL_DAEMON_PROTOCOL_VERSION, 8);
     let unused = std::any::type_name::<crate::local::GetProviderCatalogRequest>();
@@ -376,7 +376,7 @@ for (const [label, declaration] of [
   ['shadowed value', 'let value = crate::local::GetProviderCatalogRequest { provider: None, account_profiles: Default::default(), execution_location: crate::local::ProviderCatalogExecutionLocation::Local }; let value = "unrelated";'],
   ['rebound value', 'let mut value = crate::local::GetProviderCatalogRequest { provider: None, account_profiles: Default::default(), execution_location: crate::local::ProviderCatalogExecutionLocation::Local }; value = unrelated_value();'],
 ]) test(`a ${label} does not establish source digest ownership`, () => {
-  const file = 'apps/kernel/base/src/local/api/tests/protocol_shapes/unrelated.rs'
+  const file = 'apps/kernel/src/local/api/tests/protocol_shapes/unrelated.rs'
   const source = `#[test] fn unrelated() {
     assert_eq!(LOCAL_DAEMON_PROTOCOL_VERSION, 8);
     let request: LocalDaemonRequest = serde_json::from_value(serde_json::json!({"ListAgents": {}})).unwrap();

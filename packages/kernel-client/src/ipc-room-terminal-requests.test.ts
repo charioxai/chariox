@@ -18,7 +18,7 @@ import {
 import { LOCAL_DAEMON_PROTOCOL_VERSION } from "./kernel-types.js"
 
 // The kernel pins these exact wire values and hashes in
-// apps/kernel/base/src/local/api/tests/protocol_shapes/room_terminal.rs; sorted keys match serde_json.
+// apps/kernel/src/local/api/tests/protocol_shapes/room_terminal.rs; sorted keys match serde_json.
 function sorted(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sorted)
   if (value && typeof value === "object") {

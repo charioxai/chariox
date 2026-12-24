@@ -167,7 +167,7 @@ pub(crate) fn upper_app_bootstrap(
     })
 }
 
-pub(crate) extern "C" fn register_upper_app_bootstrap_hook() {
+pub fn register_upper_app_bootstrap() {
     chariox_kernel_base::app::upper_services::register_upper_app_bootstrap(upper_app_bootstrap);
 }
 

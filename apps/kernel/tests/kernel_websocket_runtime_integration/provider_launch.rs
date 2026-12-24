@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 #[test]
 fn kernel_websocket_reports_async_provider_launch_failure() {
+    chariox_kernel::register_upper_app_bootstrap();
     crate::run_kernel_websocket_runtime_test(async {
         let workspace = ExecutionWorkspace::new();
         let mut config = DaemonConfig::for_tests();
@@ -124,6 +125,7 @@ fn kernel_websocket_reports_async_provider_launch_failure() {
 
 #[test]
 fn kernel_websocket_joins_an_identical_starting_launch_and_refuses_a_different_one() {
+    chariox_kernel::register_upper_app_bootstrap();
     crate::run_kernel_websocket_runtime_test(async {
         let workspace = ExecutionWorkspace::new();
         let mut config = DaemonConfig::for_tests();

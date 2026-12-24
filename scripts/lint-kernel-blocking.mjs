@@ -67,8 +67,23 @@ export function blockingViolations(source, path) {
   return violations
 }
 
+export function kernelSourceRoots(baseDir = '.') {
+  const roots = []
+  const kernelDir = baseDir === '.' ? 'apps/kernel' : `${baseDir}/apps/kernel`
+  if (existsSync(`${kernelDir}/src`)) roots.push('apps/kernel/src')
+  if (existsSync(kernelDir)) {
+    for (const entry of readdirSync(kernelDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === 'src' || entry.name === 'tests' || entry.name === 'examples' || entry.name === 'target') continue
+      if (existsSync(`${kernelDir}/${entry.name}/src`)) {
+        roots.push(`apps/kernel/${entry.name}/src`)
+      }
+    }
+  }
+  return roots.sort()
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  const roots = ['apps/kernel/src', 'apps/kernel/base/src'].filter(dir => existsSync(dir))
+  const roots = kernelSourceRoots('.')
   const files = roots.flatMap(dir => readdirSync(dir, { recursive: true }).filter(path => path.endsWith('.rs')).map(path => `${dir}/${path}`)).sort()
   const violations = files.flatMap(path => blockingViolations(readFileSync(path, 'utf8'), path))
   for (const violation of violations) console.error(`${violation.path}:${violation.line}: ${violation.rule}`)

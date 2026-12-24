@@ -3,7 +3,7 @@
 // A listed file may keep today's count (scripts/checks/no-provider-name-list.allow.json); a new list or gate anywhere is red.
 import { isTestOnlyAttribute, rustCode } from '../lib/rust-production-source.mjs'
 
-const PRODUCTION_SOURCE = /^(apps\/kernel\/(?:base\/)?src|apps\/cli\/src|packages\/kernel-client\/src|apps\/setup|apps\/server\/src|scripts)\//
+const PRODUCTION_SOURCE = /^(apps\/kernel\/(?:[^/]+\/)?src|apps\/cli\/src|packages\/kernel-client\/src|apps\/setup|apps\/server\/src|scripts)\//
 const SOURCE_EXT = /\.(rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|py|sh)$/
 const EXCLUDED = [
   /^scripts\/checks\//,

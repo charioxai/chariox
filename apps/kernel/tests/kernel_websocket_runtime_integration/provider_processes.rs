@@ -11,6 +11,7 @@ use tokio::time::sleep;
 
 #[test]
 fn kernel_websocket_provider_process_gc_reaps_idle_managed_process() {
+    chariox_kernel::register_upper_app_bootstrap();
     crate::run_kernel_websocket_runtime_test(async {
         let workspace = ExecutionWorkspace::new();
         let mut config = DaemonConfig::for_tests();

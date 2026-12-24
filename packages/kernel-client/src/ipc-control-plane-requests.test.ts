@@ -26,7 +26,7 @@ type AccountLimitsSnapshot = {
   >
 }
 
-const snapshotPath = new URL("../../../apps/kernel/base/src/local/api/tests/protocol_shapes/account-limits-1023.json", import.meta.url)
+const snapshotPath = new URL("../../../apps/kernel/src/local/api/tests/protocol_shapes/account-limits-1023.json", import.meta.url)
 
 test("account-limits wire shapes match the kernel protocol snapshot and types", () => {
   const bytes = readFileSync(snapshotPath)

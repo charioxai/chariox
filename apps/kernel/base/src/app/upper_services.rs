@@ -73,6 +73,7 @@ pub struct UpperAppBundle {
         Box<dyn FnOnce(&SessionService, u64) -> Result<usize, DaemonError> + Send>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl UpperAppBundle {
     pub fn noop() -> Self {
         Self {
@@ -103,6 +104,11 @@ pub fn register_upper_app_bootstrap(factory: UpperAppBootstrapFn) {
     let _ = UPPER_APP_BOOTSTRAP.set(factory);
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn register_noop_upper_app_bootstrap_for_test() {
+    register_upper_app_bootstrap(|_, _, _, _, _| Ok(UpperAppBundle::noop()));
+}
+
 pub fn build_upper_app_bundle(
     config: &DaemonConfig,
     durable_state: &DurableKernelStateStore,
@@ -110,14 +116,68 @@ pub fn build_upper_app_bundle(
     dictation: &Arc<DictationService>,
     voice_replies: &Arc<ReplyListeners>,
 ) -> Result<UpperAppBundle, DaemonError> {
-    match UPPER_APP_BOOTSTRAP.get() {
-        Some(factory) => factory(
-            config,
-            durable_state,
-            config_projection,
-            dictation,
-            voice_replies,
-        ),
-        None => Ok(UpperAppBundle::noop()),
+    build_upper_app_bundle_with(
+        UPPER_APP_BOOTSTRAP.get().copied(),
+        config,
+        durable_state,
+        config_projection,
+        dictation,
+        voice_replies,
+    )
+}
+
+pub fn build_upper_app_bundle_with(
+    factory: Option<UpperAppBootstrapFn>,
+    config: &DaemonConfig,
+    durable_state: &DurableKernelStateStore,
+    config_projection: &DaemonConfigProjectionStore,
+    dictation: &Arc<DictationService>,
+    voice_replies: &Arc<ReplyListeners>,
+) -> Result<UpperAppBundle, DaemonError> {
+    let Some(factory) = factory else {
+        return Err(DaemonError::InvalidConfig {
+            field: "upper_app_bootstrap",
+            message: "upper kernel services were not registered before DaemonApp::bootstrap; call chariox_kernel::register_upper_app_bootstrap() before starting the kernel",
+        });
+    };
+    factory(
+        config,
+        durable_state,
+        config_projection,
+        dictation,
+        voice_replies,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_upper_app_bundle_fails_clearly_when_upper_services_are_not_registered() {
+        let config = DaemonConfig::for_tests();
+        let durable_state =
+            DurableKernelStateStore::open_in_memory().expect("in-memory durable state");
+        let config_projection = DaemonConfigProjectionStore::new(config.clone());
+        let dictation =
+            DictationService::new(config.private_runtime_state_root().join("dictation"));
+        let voice_replies = Arc::new(ReplyListeners::default());
+        let error = match build_upper_app_bundle_with(
+            None,
+            &config,
+            &durable_state,
+            &config_projection,
+            &dictation,
+            &voice_replies,
+        ) {
+            Ok(_) => panic!("bootstrap without registered upper services must fail clearly"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("upper kernel services were not registered before DaemonApp::bootstrap"),
+            "unexpected error: {error}"
+        );
     }
 }

@@ -300,6 +300,20 @@ jobs:
           app_kernel_failures=0
           for app_kernel_filter in \
             config::tests::runtime_identity::for_tests_resolves_temporary_aliases_before_opening_private_app_uploads \
+            runtime::app_worker:: \
+            session::runtime_interactions::subject_tests:: \
+            runtime::runtime_tool_catalog::tests:: \
+            provider::codex_client::mcp_reload::tests:: \
+            runtime::app_operation_budget:: \
+            runtime::prompt_state::dispatch_intent_tests \
+            app_bindings:: \
+            durable_state:: \
+          ; do
+            if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel-base App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel-base --lib "$app_kernel_filter" -- --test-threads=1; then
+              app_kernel_failures=1
+            fi
+          done
+          for app_kernel_filter in \
             runtime::app_control:: \
             runtime::app_publisher_control:: \
             runtime::app_install_control:: \
@@ -315,29 +329,22 @@ jobs:
             runtime::router::tests::session_actor_projection::runtime_interactions:: \
             runtime::native_interaction_bridge::tests:: \
             runtime::state::runtime_interaction_owned_state:: \
-            session::runtime_interactions::subject_tests:: \
             runtime::router::tests::app_tools:: \
             runtime::state::provider_reload::tests:: \
             runtime::state::provider_output_runtime_tests::mcp_catalog_reload:: \
             runtime::state::pending_runtime_state::pollers::tests:: \
             app::remote_lease::tests::catalog_admission:: \
-            runtime::runtime_tool_catalog::tests:: \
             transport::mcp_server::catalog_stream_tests:: \
-            provider::codex_client::mcp_reload::tests:: \
             runtime::state::remote_prompt_worker_submission_runtime::tests::native_refresh_pending_retries_only_the_exact_pre_admission_relay_error \
-            runtime::app_operation_budget:: \
             runtime::app_event_pump:: \
             app_event_pump_runtime:: \
-            runtime::prompt_state::dispatch_intent_tests \
             dispatch_recovery_tests:: \
             pump_integration_tests:: \
             concurrent_owned_workflow_launches_preserve_single_run_admission \
             failed_owned_queue_launch_releases_its_workspace_claim \
             app_bindings:: \
             app_binding_parser_preserves_meta_self_access \
-            app_upload_maximum_chunk \
             durable_state:: \
-            queued_event_prompt_derives_reply_and_context_capabilities_independently \
           ; do
             if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1; then
               app_kernel_failures=1

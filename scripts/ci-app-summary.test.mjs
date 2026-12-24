@@ -161,3 +161,49 @@ test('extractFailures names the failing leaf of an indented TAP subtest', () => 
   ].join('\n');
   assert.deepEqual(extractFailures('node-test', tap), ['leaf fails', 'suite']);
 });
+
+test('filtered cargo test runs fail loudly when 0 tests match the filter', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ci-app-summary-zero-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const summary = join(dir, 'summary.md');
+
+  const zero = spawnSync(
+    process.execPath,
+    [
+      runner,
+      '--step',
+      'Kernel App tests',
+      '--kind',
+      'cargo',
+      '--filter',
+      'provider::codex_client::mcp_reload::tests::',
+      '--',
+      process.execPath,
+      '-e',
+      'console.log("running 0 tests\\n\\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 500 filtered out")',
+    ],
+    { env: { ...process.env, GITHUB_STEP_SUMMARY: summary }, encoding: 'utf8' },
+  );
+  assert.equal(zero.status, 1, '0-matched filtered cargo test must fail');
+  assert.match(zero.stderr, /matched 0 tests/);
+  assert.match(readFileSync(summary, 'utf8'), /matched 0 tests/);
+
+  const nonzero = spawnSync(
+    process.execPath,
+    [
+      runner,
+      '--step',
+      'Kernel App tests',
+      '--kind',
+      'cargo',
+      '--filter',
+      'provider::codex_client::mcp_reload::tests::',
+      '--',
+      process.execPath,
+      '-e',
+      'console.log("running 3 tests\\n\\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 500 filtered out")',
+    ],
+    { encoding: 'utf8' },
+  );
+  assert.equal(nonzero.status, 0, 'non-zero matched filtered cargo test must pass');
+});

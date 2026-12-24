@@ -18,6 +18,7 @@ use support::runtime_integration::{
 
 #[test]
 fn mock_opencode_without_fixture_credentials_cannot_launch() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();
@@ -54,6 +55,7 @@ fn mock_opencode_without_fixture_credentials_cannot_launch() {
 
 #[test]
 fn focused_agent_prompts_route_to_distinct_opencode_runs_and_history() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();
@@ -221,6 +223,7 @@ fn focused_agent_prompts_route_to_distinct_opencode_runs_and_history() {
 
 #[test]
 fn focusing_another_agent_during_an_opencode_prompt_keeps_the_working_run_active() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();
@@ -346,6 +349,7 @@ fn focusing_another_agent_during_an_opencode_prompt_keeps_the_working_run_active
 
 #[test]
 fn prompt_for_another_agent_starts_on_its_own_run_without_switching_focus_selection() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();
@@ -521,6 +525,7 @@ fn prompt_for_another_agent_starts_on_its_own_run_without_switching_focus_select
 
 #[test]
 fn detaching_the_last_attachment_keeps_an_active_turn_available_on_rejoin() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();

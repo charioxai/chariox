@@ -7,7 +7,7 @@ import { approveAccountRequest, checkAccountApprovalsRequest, joinAccountsReques
 
 test("row 1900: the requests are the ones the kernel pins", () => {
   const pinned = JSON.parse(readFileSync(new URL(
-    "../../../apps/kernel/base/src/local/api/tests/protocol_shapes/account-join-1085.json", import.meta.url), "utf8"))
+    "../../../apps/kernel/src/local/api/tests/protocol_shapes/account-join-1085.json", import.meta.url), "utf8"))
   assert.deepEqual([
     lookAtAccountsRequest(),
     approveAccountRequest("person-earlier"),

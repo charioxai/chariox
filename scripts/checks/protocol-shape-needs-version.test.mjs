@@ -9,7 +9,7 @@ import check from './protocol-shape-needs-version.mjs'
 
 const TYPES = 'apps/kernel/base/src/local/api/types/agent.rs'
 const VERSION = 'apps/kernel/base/src/local/api/types.rs'
-const SNAPSHOT = 'apps/kernel/base/src/local/api/tests/protocol_shapes/agent-1.json'
+const SNAPSHOT = 'apps/kernel/src/local/api/tests/protocol_shapes/agent-1.json'
 const struct = fields => `#[derive(Serialize)]\npub struct Agent {\n${fields.map(f => `    pub ${f}: u32,\n`).join('')}}\n`
 const version = n => `pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = ${n};\n`
 const base = () => ({ [TYPES]: struct(['id']), [VERSION]: version(10), [SNAPSHOT]: '{"hash":"a"}\n' })
@@ -284,7 +284,7 @@ test('moving protocol files into apps/kernel/base/src and widening pub(crate) to
   const oldPeer = 'apps/kernel/src/transport/relay_peer.rs'
   const newPeer = 'apps/kernel/base/src/transport/relay_peer.rs'
   const oldSnapshot = 'apps/kernel/src/local/api/tests/protocol_shapes/agent-1.json'
-  const newSnapshot = 'apps/kernel/base/src/local/api/tests/protocol_shapes/agent-1.json'
+  const newSnapshot = 'apps/kernel/src/local/api/tests/protocol_shapes/agent-1.json'
   const oldGrant = 'apps/kernel/src/runtime/state/sudo/limit_grant.rs'
   const newGrant = 'apps/kernel/base/src/boundary_types.rs'
   const grantDecl = 'pub struct LimitGrant {\n    pub scope: LimitScope,\n    pub machines_at_once: Option<u32>,\n}\n'

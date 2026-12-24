@@ -36,7 +36,7 @@ test('Rust unit tests, test files and docs may use provider names as sample data
   assert.deepEqual(kinds('a.rs', 'fn run() {}\n#[cfg(test)]\nmod tests { const ORIGIN: &str = "https://www.hetzner.com"; }'), [])
   assert.ok(!isCheckedPath('apps/cli/src/x.test.ts'))
   assert.ok(!isCheckedPath('apps/kernel/src/runtime/tests.rs'))
-  assert.ok(!isCheckedPath('apps/kernel/base/src/local/api/tests/protocol_shapes/x.rs'))
+  assert.ok(!isCheckedPath('apps/kernel/src/local/api/tests/protocol_shapes/x.rs'))
   assert.ok(!isCheckedPath('docs/PROVIDER_ACCOUNTS.md'))
   assert.ok(isCheckedPath('deploy/managed-kernel/prepare-image.sh'))
 })
