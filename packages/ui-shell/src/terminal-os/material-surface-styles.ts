@@ -65,6 +65,11 @@ ${shell} ${cards} {
 ${shell} ${cards}:not(:hover,.active,.selected,[aria-checked="true"]) {
   background: var(--card-glass);
 }
+${shell} .window-card[data-pressed] {
+  background: var(--surface-selected);
+  border-color: var(--accent);
+  transition: none;
+}
 ${shell} ${controls} {
   border-radius: var(--button-curve);
   corner-shape: var(--cut, round);

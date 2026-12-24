@@ -14,7 +14,7 @@ import type { RoomLaunch } from "./prepared-rooms.js"
 import { overviewStyles } from "./overview-styles.js"
 import { installOverviewStyles } from "./shell-sheets.js"
 import { useCompact } from "./use-compact.js"
-import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import { markPressedAtRest, useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 
 installOverviewStyles(overviewStyles)
@@ -73,7 +73,7 @@ export const RoomWindows = memo(function RoomWindows({ state, navigator, outline
   const grid = useRef<HTMLDivElement | null>(null)
   // The pictures copy the windows as the Desk presents them; they never attach a second Room viewer.
   useWindowPreviews(grid, state, { defer: compact })
-  useFastTouchTap(grid, compact, ".window-card", ".overview-sheet")
+  useFastTouchTap(grid, compact, ".window-card", ".overview-sheet", markPressedAtRest)
   const open = useMemo(() => roomWindows(state), [state])
   const kernelNames = useOpenRoomKernelNames(navigator, open)
   const closed = useMemo(() => {

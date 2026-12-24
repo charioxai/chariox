@@ -28,6 +28,24 @@ export function markPressed(target: HTMLElement): () => void {
   return () => { delete target.dataset.pressed }
 }
 
+const REST_MS = 64
+
+/**
+ * As `markPressed`, for large cards in a list: only once the finger has rested on one for four pictures, so that moving the list neither flashes a
+ * card nor draws it again: Chromium tells of a movement only after 15 px. Counted in pictures, because it holds every timer back for the first 100 ms of
+ * a touch, longer than many taps last.
+ */
+export function markPressedAtRest(target: HTMLElement): () => void {
+  const view = target.ownerDocument.defaultView!
+  let unmark: (() => void) | undefined, first: number | undefined
+  let frame = view.requestAnimationFrame(function rest(time) {
+    first ??= time
+    if (time - first < REST_MS) frame = view.requestAnimationFrame(rest)
+    else unmark = markPressed(target)
+  })
+  return () => { view.cancelAnimationFrame(frame); unmark?.() }
+}
+
 function findTouch(list: TouchList, id: number): Touch | undefined {
   for (let i = 0; i < list.length; i++) {
     const touch = list[i]

@@ -10,7 +10,7 @@ import { Overlay } from "../overlay.js"
 import { installOverviewStyles } from "../shell-sheets.js"
 import { RoomWindow } from "../lazy-surfaces.js"
 import { useCompact } from "../use-compact.js"
-import { useFastTouchTap } from "../use-fast-touch-tap.js"
+import { markPressedAtRest, useFastTouchTap } from "../use-fast-touch-tap.js"
 import { awaitsWorkflowRoom, workflowWindows } from "./workflow-window-state.js"
 
 const noop = () => {}
@@ -51,7 +51,7 @@ export const WorkflowWindows = memo(function WorkflowWindows({ state, navigator,
   useEffect(() => { void import("../overview-styles.js").then(module => installOverviewStyles(module.overviewStyles)) }, [])
   const compact = useCompact()
   const grid = useRef<HTMLDivElement | null>(null)
-  useFastTouchTap(grid, compact, ".window-card", ".overview-sheet")
+  useFastTouchTap(grid, compact, ".window-card", ".overview-sheet", markPressedAtRest)
   const entries = useMemo(() => workflowWindows(state), [state])
   const kernelNames = useWorkflowKernelNames(navigator, entries)
   return <Overlay label="Workflows" className="overview-sheet service-overview-sheet" layer="window-list-overlay service-window-overview" deferFocus={compact ? "after-transition" : false} onClose={close}>
