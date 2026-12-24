@@ -85,6 +85,8 @@ enum Service {
     Talks,
     /// Says only what the test tells it and never marks the caller's speech, as Gemini Live once its turn is complete.
     TalksWithoutMarks,
+    /// Speaks Gemini Live's own protocol: answers guidance with a short reply and says only what the test tells it.
+    Gemini,
     /// Talks like `Talks` until the caller's first speech, then closes the connection.
     DropsOnFirstSpeech,
     /// An OpenAI account without API credit: OpenAI's error on the first response, then the connection closes.
@@ -99,6 +101,7 @@ fn no_credit() -> Value {
 }
 
 struct LoopbackVoice {
+    service: Service,
     url: String,
     frames: Arc<Mutex<Vec<Value>>>,
     send: mpsc::UnboundedSender<Value>,
@@ -111,6 +114,7 @@ impl LoopbackVoice {
 
     /// Serves one connection after the other, each after its own time to connect.
     async fn start_each(connections: &[(Service, Duration)]) -> Self {
+        let service = connections[0].0;
         let connections = connections.to_vec();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
@@ -141,6 +145,7 @@ impl LoopbackVoice {
                             let frame: Value = serde_json::from_str(&text).unwrap();
                             let kind = frame["type"].as_str().unwrap_or_default().to_owned();
                             let speech = is_speech(&frame);
+                            let gemini_turn = frame["clientContent"]["turnComplete"] == true;
                             if let Some(words) = opening_words(&frame) {
                                 opening = Some(words);
                             }
@@ -176,6 +181,7 @@ impl LoopbackVoice {
                                     turn
                                 }
                                 "response.create" => reply(opening.as_deref().unwrap_or("Okay.")),
+                                _ if gemini_turn => gemini_reply_lasting("Okay.", 200),
                                 _ => Vec::new(),
                             };
                             for reply in replies {
@@ -188,7 +194,12 @@ impl LoopbackVoice {
                 }
             }
         });
-        Self { url, frames, send }
+        Self {
+            service,
+            url,
+            frames,
+            send,
+        }
     }
 
     fn received(&self, kind: &str) -> Vec<Value> {
@@ -242,14 +253,7 @@ fn reply(text: &str) -> Vec<Value> {
 }
 
 fn reply_lasting(text: &str, ms: usize) -> Vec<Value> {
-    let samples = OPENAI_REALTIME_SAMPLE_RATE_HZ as usize * ms / 1000;
-    let mut pcm = Vec::with_capacity(samples * 2);
-    for idx in 0..samples {
-        // 1 kHz: the call's own format carries it.
-        let sample: i16 = if idx % 24 < 12 { 3_000 } else { -3_000 };
-        pcm.extend_from_slice(&sample.to_le_bytes());
-    }
-    let audio = base64::engine::general_purpose::STANDARD.encode(pcm);
+    let audio = reply_audio(ms);
     vec![
         json!({"type": "response.created"}),
         json!({"type": "response.output_audio.delta", "delta": audio}),
@@ -257,6 +261,31 @@ fn reply_lasting(text: &str, ms: usize) -> Vec<Value> {
         json!({"type": "response.output_audio_transcript.done", "transcript": text}),
         json!({"type": "response.done"}),
     ]
+}
+
+/// The same reply as Gemini Live sends it.
+fn gemini_reply_lasting(text: &str, ms: usize) -> Vec<Value> {
+    let audio = json!({"mimeType": "audio/pcm;rate=24000", "data": reply_audio(ms)});
+    [
+        json!({"modelTurn": {"parts": [{"inlineData": audio}]}}),
+        json!({"outputTranscription": {"text": text}}),
+        json!({"generationComplete": true}),
+        json!({"turnComplete": true}),
+    ]
+    .into_iter()
+    .map(|content| json!({"serverContent": content}))
+    .collect()
+}
+
+fn reply_audio(ms: usize) -> String {
+    let samples = OPENAI_REALTIME_SAMPLE_RATE_HZ as usize * ms / 1000;
+    let mut pcm = Vec::with_capacity(samples * 2);
+    for idx in 0..samples {
+        // 1 kHz: the call's own format carries it.
+        let sample: i16 = if idx % 24 < 12 { 3_000 } else { -3_000 };
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(pcm)
 }
 
 struct Phone {
@@ -2405,7 +2434,11 @@ async fn talking_with_an_ear(
     let phone = Phone::new(
         name,
         Keys {
-            saved: vec!["openai"],
+            saved: vec![if voice.service == Service::Gemini {
+                "gemini"
+            } else {
+                "openai"
+            }],
             locked: false,
         },
         &voice.url,
@@ -2432,7 +2465,12 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 impl LoopbackVoice {
     fn says(&self, text: &str, ms: usize) {
-        for frame in reply_lasting(text, ms) {
+        let frames = if self.service == Service::Gemini {
+            gemini_reply_lasting(text, ms)
+        } else {
+            reply_lasting(text, ms)
+        };
+        for frame in frames {
             self.send.send(frame).unwrap();
         }
     }
@@ -2777,6 +2815,89 @@ async fn row_1845_recognised_words_take_the_waiting_answer_away() {
     let lines = phone.agent_lines(&call_id);
     assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
     assert_eq!(lines.last().unwrap(), "Yes, with cheese.");
+}
+
+/// Gemini gives the caller's whole line only once it answers, but the recognised pieces before: the first of them takes
+/// the waiting answer away, also when the new one takes longer than the time in doubt (row 1845).
+#[tokio::test]
+async fn row_1845_words_that_gemini_recognised_take_the_waiting_answer_away_before_the_new_one() {
+    let voice = LoopbackVoice::start(Service::Gemini).await;
+    let (phone, call_id, conversation, ear) =
+        talking_with_an_ear("row1845-live-gemini-words", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let (sent, heard) = (line.total_bytes_written(), ear.total_bytes_written());
+    let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+    phone.mute(&call_id, true).await;
+    voice.says("Yes, it is hot.", 300);
+    pause().await;
+    phone.caller_speaks();
+    pause().await;
+    for piece in ["With ", "cheese?"] {
+        let frame = json!({"serverContent": {"inputTranscription": {"text": piece}}});
+        voice.send.send(frame).unwrap();
+    }
+    pause().await;
+    phone.mute(&call_id, false).await;
+    tokio::time::sleep(super::live_voice::DOUBT + Duration::from_millis(300)).await;
+    assert_eq!(line.total_bytes_written(), sent, "nothing for the caller");
+    assert_eq!(ear.total_bytes_written(), heard, "nothing for the person");
+
+    voice.says("Yes, with cheese.", 300);
+    until("the caller hears the new answer", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        about(line.total_bytes_written() - sent, 300),
+        "only the new answer: {}",
+        line.total_bytes_written() - sent
+    );
+    let lines = phone.agent_lines(&call_id);
+    assert!(!lines.contains(&"Yes, it is hot.".to_owned()), "{lines:?}");
+    assert_eq!(lines.last().unwrap(), "Yes, with cheese.");
+}
+
+/// A noise that never ends, as in a car, is no reason to keep the answer back for ever: it plays a little after the
+/// unmute, whole, while the noise goes on (row 1845).
+#[tokio::test]
+async fn row_1845_a_noise_that_goes_on_after_the_unmute_does_not_hold_the_answer() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let (phone, call_id, conversation, _ear) =
+        talking_with_an_ear("row1845-live-lasting-noise", &voice).await;
+    let line = Arc::clone(&phone.voice.sink);
+    let sent = line.total_bytes_written();
+
+    phone.mute(&call_id, true).await;
+    voice.says("Yes, it is hot.", 300);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let kit = Arc::clone(&phone.voice);
+    let noise = tokio::spawn(async move {
+        loop {
+            kit.speech(1);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    phone.mute(&call_id, false).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(line.total_bytes_written(), sent, "in doubt at first");
+
+    until("the caller hears the answer whole", || {
+        line.total_bytes_written() > sent && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(!noise.is_finished(), "the noise went on all the time");
+    noise.abort();
+    assert!(
+        about(line.total_bytes_written() - sent, 300),
+        "the whole answer: {}",
+        line.total_bytes_written() - sent
+    );
+    assert_eq!(
+        phone.agent_lines(&call_id).last().unwrap(),
+        "Yes, it is hot."
+    );
 }
 
 /// The service starts its next reply while the one before still plays, as after a look at something: the mute lets the
