@@ -104,6 +104,12 @@ ${contactAvatarStyles}
 @media (max-width: 700px) { .terminal-os .phone-control-btn .icon { width: calc(28 * var(--px)); height: calc(28 * var(--px)); } }
 .terminal-os :is(.shell dialog, dialog)[data-agent-call-fullscreen] { container: conversation / size; }
 @container conversation (max-height: 700px) { .terminal-os .phone-control-btn { width: calc(56 * var(--px)); } .terminal-os [data-agent-call-fullscreen] .incoming-call-screen-top { gap: var(--density-gap); } .terminal-os [data-agent-call-fullscreen] .incoming-call-screen-head { gap: calc(4 * var(--px)); } }
+/* Above the phone's own keyboard: the room of the picture goes to the caller's lines and the conversation. */
+@container conversation (max-height: 520px) {
+  .terminal-os dialog[data-agent-call-fullscreen][open] .contacts-avatar { display: none; }
+  .terminal-os dialog[data-agent-call-fullscreen][open] .incoming-call-screen-top { flex-basis: auto; }
+  .terminal-os dialog[data-agent-call-fullscreen][open] .phone-transcript { margin-block: var(--density-gap); }
+}
 .terminal-os .phone-incall > :is(.phone-hand-over, .call-agent-why) { width: 100%; max-width: calc(var(--px) * 360); margin-inline: auto; }
 .terminal-os [data-agent-call-fullscreen] .phone-incall-controls > [data-action="phone-speaker"] { grid-column: 3; }
 .terminal-os [data-agent-call-fullscreen] .phone-control-btn:disabled { opacity: 0.5; cursor: var(--cursor-default); }
