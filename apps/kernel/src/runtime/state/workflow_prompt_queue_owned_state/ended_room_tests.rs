@@ -185,3 +185,53 @@ fn an_entry_whose_save_has_an_unknown_outcome_still_stops_the_kernels_saving() {
     }
     drop(blocker);
 }
+
+/// An agent of the Room ends it, and the kernel is gone right after the end was
+/// stored: nothing else of the end has run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kernel_lost_right_after_an_agent_ended_the_room_starts_without_the_waiting_run() {
+    let (runtime, session, run, blocker, root) = tokio::task::block_in_place(blocked_entry);
+    let agent = runtime.owned.agent_store.get_session_agents(&session)[0].clone();
+    let end = crate::local::LocalDaemonRequest::EndSession(crate::local::EndSessionRequest {
+        session_id: session.clone(),
+    });
+    runtime
+        .authorize_room_agent_request(agent.id(), &end)
+        .expect("the owner's agent may end the Room");
+    let ended = runtime.owned.session_end_snapshot(&session).unwrap();
+    runtime
+        .append_session_durable_event("session.ended", &ended, "runtime_end_session")
+        .await
+        .unwrap();
+    let config = runtime.owned.config_projection.snapshot();
+    drop(blocker);
+    drop(runtime);
+    let runtime = tokio::task::block_in_place(|| {
+        let runtime = runtime_state_from_app(DaemonApp::bootstrap(config).unwrap());
+        let _ = runtime.fixture_app_event_pass();
+        runtime
+    });
+    assert_other_rooms_work(&runtime, &root).await;
+    assert_settled(&runtime, &run);
+}
+
+/// A save of the Room's runs that was prepared before the end and arrives after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_save_of_an_ended_room_does_not_open_its_run_again() {
+    let (runtime, session, run, blocker, root) = tokio::task::block_in_place(blocked_entry);
+    let before_the_end = runtime.owned.session_store.get_session(&session).unwrap();
+    assert_eq!(
+        before_the_end.workflow_runs()[0].status(),
+        crate::session::WorkflowRunStatus::Waiting
+    );
+    runtime.end_session(&session).await.unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .persist_workflow_runtime_transition(&before_the_end, "late_save")
+        .unwrap();
+    assert_settled(&runtime, &run);
+    let _ = tokio::task::block_in_place(|| runtime.fixture_app_event_pass());
+    assert_other_rooms_work(&runtime, &root).await;
+    drop(blocker);
+}
