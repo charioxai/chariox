@@ -28,13 +28,14 @@ const endedWithRoom = (failure: unknown): boolean => (failure as { readonly caus
 const RoomEndedRun = memo(function RoomEndedRun({ stopped, roomId, controller, run }: { readonly stopped: WorkflowRun; readonly roomId: string; readonly controller: WorkflowSession; readonly run: (action: () => Promise<unknown>) => void }) {
   const [asked, setAsked] = useState<"no" | "starting" | "waiting" | "started">("no")
   if (stopped.status?.toLowerCase() !== "stopped" || !stopped.failure_events?.some(endedWithRoom)) return null
-  const again = () => {
+  const { workflow_id: workflowId, endpoint_id: endpointId } = stopped
+  const again = workflowId && endpointId ? () => {
     setAsked("starting")
-    run(() => controller.request(invokeWorkflowEndpointRequest(roomId, stopped.workflow_id, stopped.endpoint_id, stopped.invocation_prompt, stopped.queue_ref))
+    run(() => controller.request(invokeWorkflowEndpointRequest(roomId, workflowId, endpointId, stopped.invocation_prompt, stopped.queue_ref))
       .then(answer => { setAsked("WorkflowPromptEnqueued" in answer ? "waiting" : "started") }, error => { setAsked("no"); throw error }))
-  }
+  } : null
   return <div className="workflow-trigger-row" data-room-ended-run><span role="status">{asked === "waiting" ? "Waiting to start." : asked === "started" ? "Started again." : "Stopped because the Room was ended."}</span>
-    {asked === "no" || asked === "starting" ? <span><ActionControl action="workflow.run"><button type="button" className="button-secondary button-compact" data-action="run-again" disabled={asked === "starting"} onClick={again}>Run again</button></ActionControl></span> : null}</div>
+    {again && (asked === "no" || asked === "starting") ? <span><ActionControl action="workflow.run"><button type="button" className="button-secondary button-compact" data-action="run-again" disabled={asked === "starting"} onClick={again}>Run again</button></ActionControl></span> : null}</div>
 })
 
 /** The run a stripe opened is brought into view once, when its card first appears. */
