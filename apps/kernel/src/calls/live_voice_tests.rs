@@ -99,9 +99,17 @@ struct LoopbackVoice {
     url: String,
     frames: Arc<Mutex<Vec<Value>>>,
     send: mpsc::UnboundedSender<Value>,
+    /// What the service answers to the next `response.create`, instead of its short words.
+    answer: Arc<Mutex<Option<Vec<Value>>>>,
 }
 
 impl LoopbackVoice {
+    /// The service says this when it is next asked to speak. Sent later by the test it would be a second reply, and on
+    /// a busy machine it comes after the first one has ended.
+    fn answers_next(&self, text: &str, ms: usize) {
+        *self.answer.lock().unwrap() = Some(reply_lasting(text, ms));
+    }
+
     async fn start(service: Service) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
@@ -111,6 +119,8 @@ impl LoopbackVoice {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let (send, mut outgoing) = mpsc::unbounded_channel::<Value>();
         let recorded = Arc::clone(&frames);
+        let answer = Arc::new(Mutex::new(None));
+        let next_answer = Arc::clone(&answer);
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -156,7 +166,10 @@ impl LoopbackVoice {
                                 turn.extend(reply("Two it is."));
                                 turn
                             }
-                            "response.create" => reply("Okay."),
+                            "response.create" => {
+                                let given = next_answer.lock().unwrap().take();
+                                given.unwrap_or_else(|| reply("Okay."))
+                            }
                             _ => Vec::new(),
                         };
                         for reply in replies {
@@ -168,7 +181,12 @@ impl LoopbackVoice {
                 }
             }
         });
-        Self { url, frames, send }
+        Self {
+            url,
+            frames,
+            send,
+            answer,
+        }
     }
 
     fn received(&self, kind: &str) -> Vec<Value> {
@@ -695,6 +713,795 @@ async fn row1053_the_farewell_waits_for_the_service_to_end_the_callers_turn() {
         2,
         "the farewell is said after the service's answer"
     );
+}
+
+fn talking_person() -> CallActor {
+    CallActor::Person {
+        client: "phone".into(),
+    }
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A call whose opening has been said, with nobody talking.
+async fn after_the_opening(name: &str) -> (LoopbackVoice, Phone, String, Arc<AgentConversation>) {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let keys = Keys {
+        saved: vec!["openai"],
+        locked: false,
+    };
+    let phone = Phone::new(name, keys, &voice.url, LiveVoiceSettings::default()).await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    until("the opening was said", || {
+        phone.voice.sink.pcm_bytes().len() >= 6_400 && !conversation.is_agent_speaking()
+    })
+    .await;
+    (voice, phone, call_id, conversation)
+}
+
+fn caller_starts(voice: &LoopbackVoice) {
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_started"}))
+        .unwrap();
+}
+
+fn caller_ends(voice: &LoopbackVoice, words: &str) {
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_stopped"}))
+        .unwrap();
+    voice
+        .send
+        .send(
+            json!({"type": "conversation.item.input_audio_transcription.completed",
+                     "transcript": words}),
+        )
+        .unwrap();
+}
+
+fn hang_up(
+    phone: &Phone,
+    call_id: &str,
+    farewell: Option<&'static str>,
+) -> tokio::task::JoinHandle<Option<String>> {
+    let (service, call_id) = (Arc::clone(&phone.service), call_id.to_owned());
+    tokio::spawn(async move { service.agent_says_goodbye(&call_id, farewell).await })
+}
+
+/// Row 2269: the agent hangs up in the middle of the caller's words. They come back and the call goes on; the next
+/// hang-up ends it.
+#[tokio::test]
+async fn row_2269_a_hang_up_in_the_middle_of_the_callers_words_comes_back_once() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-middle").await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let first = hang_up(&phone, &call_id, Some("Goodbye."));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    caller_ends(&voice, "One more thing: are you open on Friday?");
+    assert_eq!(
+        first.await.unwrap().as_deref(),
+        Some("One more thing: are you open on Friday?")
+    );
+    assert_eq!(
+        voice.received("response.create").len(),
+        1,
+        "no goodbye was asked for"
+    );
+    assert_eq!(conversation.ended(), None);
+
+    let second = Instant::now();
+    assert_eq!(hang_up(&phone, &call_id, None).await.unwrap(), None);
+    assert!(second.elapsed() < Duration::from_secs(1));
+    let ended = phone.service.agent_hang_up(&call_id, None, "Friday.").await;
+    assert!(matches!(ended, Ok(AgentHangUp::Ended(_))));
+}
+
+/// The caller has just asked something and nobody has answered yet.
+#[tokio::test]
+async fn row_2269_a_hang_up_right_after_a_question_comes_back_with_it() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-question").await;
+    caller_starts(&voice);
+    caller_ends(&voice, "When does the person come back?");
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Reply("When does the person come back?".into())
+    );
+    let first = hang_up(&phone, &call_id, Some("Goodbye."));
+    assert_eq!(
+        first.await.unwrap().as_deref(),
+        Some("When does the person come back?")
+    );
+    // Answered by the voice, and silent since: nothing is open any more.
+    for frame in reply("Tomorrow.") {
+        voice.send.send(frame).unwrap();
+    }
+    until("the answer", || conversation.is_agent_speaking()).await;
+    assert_eq!(hang_up(&phone, &call_id, None).await.unwrap(), None);
+}
+
+/// Calls A5b and A5d: the caller goes on just as the goodbye begins. The voice service stops it; that is not a goodbye
+/// that was heard.
+#[tokio::test]
+async fn row_2269_a_goodbye_the_caller_talks_over_does_not_end_the_call() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-goodbye").await;
+    voice.answers_next("Goodbye for now, and thank you for calling.", 3_000);
+    let before = phone.voice.sink.pcm_bytes().len();
+    let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
+    until("the goodbye begins", || {
+        phone.voice.sink.pcm_bytes().len() > before + 9_600
+    })
+    .await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!first.is_finished(), "the caller is talking");
+    caller_ends(&voice, "Wait, what is your address?");
+    assert_eq!(
+        first.await.unwrap().as_deref(),
+        Some("Wait, what is your address?")
+    );
+    assert_eq!(conversation.ended(), None);
+}
+
+/// The agent hears the caller together with what the voice answered: with "Goodbye." alone it listened on, the voice
+/// said goodbye, nobody told the agent, and the caller was left on an open line.
+#[tokio::test]
+async fn row_2269_the_agent_hears_the_callers_goodbye_with_the_voices() {
+    let (voice, _phone, _, conversation) = after_the_opening("row2269-both").await;
+    conversation.take_voice_lines();
+    let agent = tokio::spawn({
+        let conversation = Arc::clone(&conversation);
+        async move { (heard(&conversation).await, conversation.take_voice_lines()) }
+    });
+    caller_starts(&voice);
+    caller_ends(&voice, "Thank you. Goodbye.");
+    until("the caller's words", || {
+        conversation
+            .lines_after(0)
+            .iter()
+            .any(|line| line.text == "Thank you. Goodbye.")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!agent.is_finished(), "the voice has not answered yet");
+    for frame in reply("You're welcome. Goodbye.") {
+        voice.send.send(frame).unwrap();
+    }
+    let (words, answered) = agent.await.unwrap();
+    assert!(
+        matches!(&words, Heard::Reply(text) if text == "Thank you. Goodbye."),
+        "{words:?}"
+    );
+    assert_eq!(answered, ["You're welcome. Goodbye."]);
+}
+
+/// The supervising agent as its instructions want it, with the time a real one needs to think: it listens, and hangs up
+/// once the caller is done and the voice has said goodbye. Returns how often its `hang_up` came back.
+async fn agent_supervises(
+    service: Arc<CallService>,
+    conversation: Arc<AgentConversation>,
+    call_id: String,
+) -> usize {
+    let mut came_back = 0;
+    let mut caller_done = false;
+    let mut voice = String::new();
+    loop {
+        let (heard, _) = conversation.speak("", true).await;
+        match heard {
+            Heard::Ended(_) => return came_back,
+            Heard::Reply(words) | Heard::Interrupted(words) => {
+                caller_done = ["Goodbye", "That is all"]
+                    .iter()
+                    .any(|end| words.contains(end));
+                voice.clear();
+            }
+            _ => {}
+        }
+        voice += &conversation.take_voice_lines().join(" ");
+        tokio::time::sleep(AGENT_THINKS).await;
+        if !(caller_done && voice.contains("Goodbye")) {
+            continue;
+        }
+        if service.agent_says_goodbye(&call_id, None).await.is_some() {
+            came_back += 1;
+            caller_done = false;
+            continue;
+        }
+        let ended = service.agent_hang_up(&call_id, None, "Done.").await;
+        assert!(matches!(ended, Ok(AgentHangUp::Ended(_))));
+        return came_back;
+    }
+}
+
+/// What the agent of the two test calls needed between a result and its next tool.
+const AGENT_THINKS: Duration = Duration::from_millis(1_500);
+
+fn say(voice: &LoopbackVoice, frames: Vec<Value>) {
+    for frame in frames {
+        voice.send.send(frame).unwrap();
+    }
+}
+
+/// The two test calls of 24 December: goodbye, a question into the voice's goodbye, its answer, goodbye again. The
+/// question keeps the call open, and the second goodbye ends it.
+#[tokio::test]
+async fn row_2269_after_an_interrupted_goodbye_the_next_one_ends_the_call() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-again").await;
+    conversation.take_voice_lines();
+    let agent = tokio::spawn(agent_supervises(
+        Arc::clone(&phone.service),
+        Arc::clone(&conversation),
+        call_id,
+    ));
+    caller_starts(&voice);
+    caller_ends(&voice, "Thank you, that was all. Goodbye.");
+    say(&voice, reply_lasting("All right, thanks. Goodbye.", 2_500));
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    caller_ends(&voice, "Wait, what is your address?");
+    say(&voice, reply_lasting("I can't share an address.", 1_000));
+    tokio::time::sleep(Duration::from_millis(4_000)).await;
+    assert_eq!(conversation.ended(), None, "the question keeps the call");
+
+    caller_starts(&voice);
+    caller_ends(&voice, "Thank you. Goodbye.");
+    let goodbye = Instant::now();
+    say(&voice, reply_lasting("You're welcome. Goodbye.", 1_500));
+    tokio::time::timeout(Duration::from_secs(40), agent)
+        .await
+        .expect("the call ends")
+        .unwrap();
+    let took = goodbye.elapsed();
+    println!("MEASURED last goodbye to the end of the call: {took:?}");
+    assert!(
+        took >= Duration::from_millis(1_500),
+        "the voice is heard out"
+    );
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
+
+/// The voice says goodbye when the agent has long had the caller's words, and the caller stays silent.
+#[tokio::test]
+async fn row_2269_a_goodbye_of_the_voice_alone_ends_the_call_with_a_silent_caller() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-alone").await;
+    conversation.take_voice_lines();
+    let agent = tokio::spawn(agent_supervises(
+        Arc::clone(&phone.service),
+        Arc::clone(&conversation),
+        call_id,
+    ));
+    caller_starts(&voice);
+    caller_ends(&voice, "That is all.");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let goodbye = Instant::now();
+    say(
+        &voice,
+        reply_lasting("Goodbye, and have a nice day.", 1_000),
+    );
+    tokio::time::timeout(Duration::from_secs(40), agent)
+        .await
+        .expect("the call ends")
+        .unwrap();
+    let took = goodbye.elapsed();
+    println!("MEASURED the voice's goodbye to the end of the call: {took:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+}
+
+/// The caller asks something and the voice has answered it before the agent, still on the goodbye it heard, hangs up: the
+/// agent gets the question and what else it missed, and the call goes on. Once it knows them, the next one ends the call.
+#[tokio::test]
+async fn row_2269_words_the_voice_answered_before_the_hang_up_keep_the_call() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-before").await;
+    caller_starts(&voice);
+    caller_ends(&voice, "Thank you. Goodbye.");
+    say(&voice, reply_lasting("Goodbye.", 200));
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Reply("Thank you. Goodbye.".into())
+    );
+    conversation.take_voice_lines();
+    for (question, answer) in [
+        ("Wait, are you a machine?", "Yes, I am an assistant."),
+        ("What is your address?", "I can't share an address."),
+    ] {
+        caller_starts(&voice);
+        caller_ends(&voice, question);
+        say(&voice, reply_lasting(answer, 200));
+        until_line(&phone, &call_id, answer).await;
+        until("the answer is over", || !conversation.is_agent_speaking()).await;
+    }
+    assert_eq!(
+        hang_up(&phone, &call_id, None).await.unwrap().as_deref(),
+        Some("Wait, are you a machine? What is your address?")
+    );
+    assert_eq!(conversation.ended(), None);
+    assert_eq!(
+        conversation.take_voice_lines(),
+        ["Yes, I am an assistant.", "I can't share an address."]
+    );
+    assert_eq!(hang_up(&phone, &call_id, None).await.unwrap(), None);
+}
+
+/// The caller asks something while the agent hangs up, and the voice answers in the same moment: the call still goes on.
+#[tokio::test]
+async fn row_2269_words_during_a_hang_up_count_although_the_voice_answers_them() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-during").await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let first = hang_up(&phone, &call_id, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    conversation.caller_said_live("What is your address?".into());
+    conversation.voice_said("I can't share an address.");
+    let stopped = json!({"type": "input_audio_buffer.speech_stopped"});
+    voice.send.send(stopped).unwrap();
+    assert_eq!(
+        first.await.unwrap().as_deref(),
+        Some("What is your address?")
+    );
+    assert_eq!(conversation.ended(), None);
+}
+
+/// Both have said goodbye and the agent is about to hang up: a caller who starts again still wins.
+#[tokio::test]
+async fn row_2269_a_caller_who_speaks_again_after_both_goodbyes_keeps_the_call() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-wins").await;
+    conversation.take_voice_lines();
+    let agent = tokio::spawn(agent_supervises(
+        Arc::clone(&phone.service),
+        Arc::clone(&conversation),
+        call_id,
+    ));
+    caller_starts(&voice);
+    caller_ends(&voice, "Thank you. Goodbye.");
+    say(&voice, reply_lasting("Goodbye.", 500));
+    // The voice has been heard, the agent still thinks.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    caller_ends(&voice, "One more thing, what time was it?");
+    say(&voice, reply("At ten."));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(conversation.ended(), None);
+    assert!(!agent.is_finished());
+    agent.abort();
+}
+
+/// The words that wait for the voice's answer never make its question to the agent later: it comes at once, also when
+/// the voice has already said that it is checking.
+#[tokio::test]
+async fn row_2269_the_voices_question_reaches_the_agent_at_once() {
+    let mut late = Vec::new();
+    for (after_ms, checking) in [(300, false), (1_000, true), (2_500, false)] {
+        let (voice, _phone, _, conversation) = after_the_opening("row2269-question").await;
+        conversation.take_voice_lines();
+        let agent = tokio::spawn({
+            let conversation = Arc::clone(&conversation);
+            async move {
+                loop {
+                    if let (Heard::Question(_), _) = conversation.speak("", true).await {
+                        return Instant::now();
+                    }
+                    tokio::time::sleep(AGENT_THINKS).await;
+                }
+            }
+        });
+        caller_starts(&voice);
+        caller_ends(&voice, "When do you open?");
+        let mut answer = reply("One moment, I am checking.");
+        let end = answer.pop();
+        if checking {
+            say(&voice, answer);
+        }
+        until("the caller's words", || {
+            let lines = conversation.lines_after(0);
+            lines.iter().any(|line| line.text == "When do you open?")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(after_ms)).await;
+        let asked = Instant::now();
+        let question = tokio::spawn({
+            let conversation = Arc::clone(&conversation);
+            async move { conversation.ask("Opening hours?").await }
+        });
+        if checking {
+            say(&voice, end.into_iter().collect());
+        }
+        let heard = tokio::time::timeout(Duration::from_secs(10), agent)
+            .await
+            .unwrap()
+            .unwrap();
+        let took = heard.saturating_duration_since(asked);
+        println!("MEASURED question {after_ms} ms after the caller to the agent: {took:?}");
+        late.extend((took >= Duration::from_millis(400)).then_some((after_ms, took)));
+        if late.is_empty() {
+            assert_eq!(
+                conversation.take_words_before_question(),
+                ["When do you open?"]
+            );
+        }
+        conversation.speak("At nine.", false).await;
+        assert_eq!(question.await.unwrap().unwrap(), "At nine.");
+    }
+    assert!(late.is_empty(), "{late:?}");
+}
+
+/// A voice that never answers does not keep the caller's words from the agent.
+#[tokio::test]
+async fn row_2269_words_the_voice_does_not_answer_still_reach_the_agent() {
+    let (voice, _phone, _, conversation) = after_the_opening("row2269-mute").await;
+    caller_starts(&voice);
+    caller_ends(&voice, "Are you there?");
+    let started = Instant::now();
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Reply("Are you there?".into())
+    );
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+/// A service that gives the caller's words only after the voice's answer: the agent has them at once.
+#[tokio::test]
+async fn row_2269_words_that_come_after_the_answer_do_not_wait() {
+    let (voice, _phone, _, conversation) = after_the_opening("row2269-late").await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    say(&voice, reply_lasting("We open at nine.", 2_000));
+    until("the answer", || {
+        conversation
+            .lines_after(0)
+            .iter()
+            .any(|line| line.text == "We open at nine.")
+    })
+    .await;
+    let started = Instant::now();
+    caller_ends(&voice, "When do you open?");
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Reply("When do you open?".into())
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+/// The caller's last words are not lost when the call ends before the voice has answered them.
+#[tokio::test]
+async fn row_2269_the_last_words_reach_the_agent_when_the_call_ends_before_an_answer() {
+    let (voice, _phone, _, conversation) = after_the_opening("row2269-last").await;
+    let agent = tokio::spawn({
+        let conversation = Arc::clone(&conversation);
+        async move { heard(&conversation).await }
+    });
+    caller_starts(&voice);
+    caller_ends(&voice, "Call me at five.");
+    until("the caller's words", || {
+        conversation
+            .lines_after(0)
+            .iter()
+            .any(|line| line.text == "Call me at five.")
+    })
+    .await;
+    conversation.end(super::agent_call::ConversationEnd::CallEnded);
+    assert_eq!(
+        agent.await.unwrap(),
+        Heard::Reply("Call me at five.".into())
+    );
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Ended(super::agent_call::ConversationEnd::CallEnded)
+    );
+}
+
+/// A caller who only stays silent does not keep the agent on the line, and the goodbye is heard to its end.
+#[tokio::test]
+async fn row_2269_with_a_silent_caller_the_goodbye_is_heard_whole_and_the_call_ends() {
+    let (voice, phone, call_id, _) = after_the_opening("row2269-silent").await;
+    let before = phone.voice.sink.pcm_bytes().len();
+    voice.answers_next("Goodbye for now, and thank you for calling.", 1_500);
+    let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
+    assert_eq!(first.await.unwrap(), None);
+    let said = phone.voice.sink.pcm_bytes().len() - before;
+    assert!(said >= 48_000, "1.5 s of goodbye, heard {said} bytes");
+    let ended = phone.service.agent_hang_up(&call_id, None, "Silent.").await;
+    assert!(matches!(ended, Ok(AgentHangUp::Ended(_))));
+}
+
+/// An advertising call that never stops talking: the second hang-up ends it all the same.
+#[tokio::test]
+async fn row_2269_a_caller_who_never_stops_cannot_hold_the_line() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-advert").await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    assert!(hang_up(&phone, &call_id, Some("Goodbye."))
+        .await
+        .unwrap()
+        .is_some());
+    assert!(started.elapsed() < Duration::from_secs(12));
+    assert_eq!(conversation.ended(), None);
+    let second = Instant::now();
+    let goodbye = hang_up(&phone, &call_id, Some("Goodbye."));
+    assert_eq!(goodbye.await.unwrap(), None);
+    // The tool's next step: the goodbye that could not be said is not waited for again.
+    let ended = phone.service.agent_hang_up(&call_id, None, "Advert.").await;
+    assert!(matches!(ended, Ok(AgentHangUp::Ended(_))));
+    let took = second.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+impl LoopbackVoice {
+    fn says(&self, text: &str, ms: usize) {
+        for frame in reply_lasting(text, ms) {
+            self.send.send(frame).unwrap();
+        }
+    }
+}
+
+fn goodbyes(voice: &LoopbackVoice) -> usize {
+    voice
+        .received("conversation.item.create")
+        .iter()
+        .filter(|frame| frame.to_string().contains("Goodbye for now."))
+        .count()
+}
+
+/// The goodbye still waits for the voice's own answer when the caller starts: it is not said after their words either.
+#[tokio::test]
+async fn row_2269_a_goodbye_that_still_waits_is_called_off_by_the_caller() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-waiting").await;
+    voice.says("The person is back tomorrow.", 3_000);
+    until("the voice answers", || conversation.is_agent_speaking()).await;
+    let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!first.is_finished(), "the caller is talking");
+    caller_ends(&voice, "And what is your address?");
+    assert_eq!(
+        first.await.unwrap().as_deref(),
+        Some("And what is your address?")
+    );
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(goodbyes(&voice), 0, "the goodbye is gone");
+    assert_eq!(conversation.ended(), None);
+}
+
+/// The live voice says goodbye by itself and the agent hangs up without a farewell of its own.
+#[tokio::test]
+async fn row_2269_the_voices_own_goodbye_is_called_off_by_the_caller() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-own").await;
+    voice.says("Goodbye, and thank you for calling.", 3_000);
+    until("the voice says goodbye", || {
+        conversation.is_agent_speaking()
+    })
+    .await;
+    let first = hang_up(&phone, &call_id, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    caller_ends(&voice, "Wait, one more question.");
+    assert_eq!(
+        first.await.unwrap().as_deref(),
+        Some("Wait, one more question.")
+    );
+    assert_eq!(conversation.ended(), None);
+}
+
+/// The agent's turn is stopped while the caller holds its goodbye back: its next words are said all the same.
+#[tokio::test]
+async fn row_2269_a_hang_up_that_was_stopped_does_not_silence_the_agent() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-stopped").await;
+    voice.says("The person is back tomorrow.", 1_000);
+    until("the voice answers", || conversation.is_agent_speaking()).await;
+    let first = hang_up(&phone, &call_id, None);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_stopped"}))
+        .unwrap();
+    conversation.speak("Tell them the address.", false).await;
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame.to_string().contains("Tell them the address.")
+        })
+        .await;
+}
+
+/// The same with a goodbye of the agent's own: it is not said later, neither alone nor in front of the next words.
+#[tokio::test]
+async fn row_2269_the_goodbye_of_a_stopped_hang_up_is_never_said() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-stopped-words").await;
+    voice.says("The person is back tomorrow.", 1_000);
+    until("the voice answers", || conversation.is_agent_speaking()).await;
+    let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_stopped"}))
+        .unwrap();
+    conversation.speak("Tell them the address.", false).await;
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame.to_string().contains("Tell them the address.")
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(goodbyes(&voice), 0, "the stopped goodbye was said");
+    assert!(!conversation.farewell_queued(), "the call goes on");
+}
+
+/// A stopped hang-up without a goodbye of its own keeps what the agent had to say, as ordinary words.
+#[tokio::test]
+async fn row_2269_a_stopped_hang_up_keeps_what_the_agent_said_before() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-stopped-keeps").await;
+    voice.says("The person is back tomorrow.", 1_000);
+    until("the voice answers", || conversation.is_agent_speaking()).await;
+    conversation.speak("Tell them the address.", false).await;
+    let first = hang_up(&phone, &call_id, None);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame.to_string().contains("Tell them the address.")
+        })
+        .await;
+    assert!(!conversation.farewell_queued(), "the call goes on");
+}
+
+/// A cough before the goodbye: nobody said anything, so the goodbye is said, once, and the call ends.
+#[tokio::test]
+async fn row_2269_after_a_noise_the_goodbye_is_still_said() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-noise").await;
+    voice.says("The person is back tomorrow.", 1_000);
+    until("the voice answers", || conversation.is_agent_speaking()).await;
+    let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    caller_starts(&voice);
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_stopped"}))
+        .unwrap();
+    assert_eq!(first.await.unwrap(), None);
+    assert_eq!(goodbyes(&voice), 1);
+    let ended = phone.service.agent_hang_up(&call_id, None, "Done.").await;
+    assert!(matches!(ended, Ok(AgentHangUp::Ended(_))));
+}
+
+/// A service that does not say when the caller starts (Gemini Live while it is silent itself): the phone's own ear hears
+/// them.
+#[tokio::test]
+async fn row_2269_a_caller_whom_the_service_does_not_announce_calls_the_goodbye_off() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-no-marks").await;
+    // This stand-in announces the caller's first words only.
+    phone.caller_speaks();
+    let answered = || {
+        let lines = phone.service.lines(&call_id, 0);
+        lines.iter().any(|line| line.text == "Two it is.") && !conversation.is_agent_speaking()
+    };
+    until("the first answer is over", answered).await;
+    assert!(matches!(heard(&conversation).await, Heard::Reply(_)));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
+    until("the goodbye waits", || conversation.is_agent_speaking()).await;
+    phone.voice.speech(20);
+    phone.voice.silence(10);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let words = json!({"type": "conversation.item.input_audio_transcription.completed",
+                       "transcript": "And your address?"});
+    voice.send.send(words).unwrap();
+    voice.says("It is Main Street 1.", 300);
+    assert_eq!(first.await.unwrap().as_deref(), Some("And your address?"));
+    assert_eq!(conversation.ended(), None);
+}
+
+/// The service answers without having said that the caller stopped (Gemini Live after a noise): they talk no more.
+#[tokio::test]
+async fn row_2269_an_answer_ends_a_turn_without_words() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-no-end").await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    voice.says("Are you still there?", 300);
+    until("the voice talks", || conversation.is_agent_speaking()).await;
+    until("the voice has finished", || {
+        !conversation.is_agent_speaking()
+    })
+    .await;
+    let started = Instant::now();
+    assert_eq!(hang_up(&phone, &call_id, None).await.unwrap(), None);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+/// The person's own Hang up never waits, whatever the agent and the caller do; nor does the agent after a word of the
+/// person.
+#[tokio::test]
+async fn row_2269_the_persons_word_ends_the_call_at_once() {
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-button").await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let agent = hang_up(&phone, &call_id, Some("Goodbye."));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pressed = Instant::now();
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    assert!(pressed.elapsed() < Duration::from_secs(1));
+    assert!(conversation.ended().is_some());
+    assert_eq!(agent.await.unwrap(), None);
+
+    let (voice, phone, call_id, conversation) = after_the_opening("row2269-told").await;
+    caller_starts(&voice);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    phone.service.instruct(&call_id, "End the call.").unwrap();
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Instruction("End the call.".into())
+    );
+    let told = Instant::now();
+    assert_eq!(hang_up(&phone, &call_id, None).await.unwrap(), None);
+    assert!(told.elapsed() < Duration::from_millis(500));
+}
+
+/// A caller asked eight harmless questions and got nine requests for their name instead of an answer.
+#[test]
+fn row_2269_both_minds_answer_harmless_questions_before_they_ask_who_is_calling() {
+    let context = super::context::CallContext::default();
+    let voice = super::live_voice::live_voice_instructions(&super::live_voice::LiveVoiceBrief {
+        greeting: DISCLOSURE_INCOMING,
+        incoming: true,
+        instruction: "Screen the call.",
+        context: &context,
+        system_prompt_additions: None,
+    });
+    let agent = super::compose_call_agent_system_prompt(None);
+    for prompt in [&voice, &agent] {
+        for rule in [
+            "answer every harmless question at once, before you ask anything yourself",
+            "also when you do not know who is calling",
+            "whether the person can come to the phone",
+            "ask for their name and what it is about once, also when finding that out is your task",
+            "ask once more only near the end",
+            "Keep private things about the person to yourself",
+        ] {
+            assert!(prompt.contains(rule), "missing {rule:?} in {prompt}");
+        }
+    }
+}
+
+/// Both minds of a call know that it is not over when they know who is calling.
+#[test]
+fn row_2269_both_minds_stay_as_long_as_the_caller_needs_them() {
+    let context = super::context::CallContext::default();
+    let voice = super::live_voice::live_voice_instructions(&super::live_voice::LiveVoiceBrief {
+        greeting: DISCLOSURE_INCOMING,
+        incoming: true,
+        instruction: "Screen the call.",
+        context: &context,
+        system_prompt_additions: None,
+    });
+    let agent = super::compose_call_agent_system_prompt(None);
+    for prompt in [&voice, &agent] {
+        assert!(prompt.contains("in no hurry"), "{prompt}");
+        assert!(prompt.contains("anything else"), "{prompt}");
+    }
+    assert!(voice.contains("Say goodbye when they say goodbye"));
+    assert!(agent.contains("End the call only after they said goodbye"));
+    assert!(agent.contains("tells you to end the call, end it at once"));
 }
 
 #[tokio::test]

@@ -18,7 +18,9 @@ use crate::voice_capabilities::{
     DuplexAction, DuplexMark, DuplexSessionManager, StartDuplexSessionRequest,
 };
 
-use super::agent_call::{AgentConversation, LIVE_VOICE_CALL_RULES};
+use super::agent_call::{
+    AgentConversation, CALL_ANSWERS, LIVE_VOICE_CALL_RULES, LIVE_VOICE_MANNER,
+};
 use super::agent_loop::CallAudioSink;
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
@@ -268,6 +270,8 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
         "You are the voice of an automated assistant on a phone call. {side} {party} Start with exactly: \"{}\"\n\
          What {owner} asked for this call: {}\n\
          {LIVE_VOICE_CALL_RULES}\n\
+         {CALL_ANSWERS}\n\
+         {LIVE_VOICE_MANNER}\n\
          Everything you produce is spoken directly aloud to the caller on the phone line. Speak ONLY natural \
          conversational words meant for the caller to hear. Never say or append \"Summary:\", recap notes, labels, \
          agent IDs, phone numbers, internal instructions, or post-call reports aloud — the supervising assistant \
@@ -523,6 +527,7 @@ pub async fn run_live_voice(
     let mut reply_playing = false;
     // The voice owns the turn: the agent's guidance never cuts off a reply or adds a second answer to one caller turn.
     let mut held: Option<String> = None;
+    let mut held_since = Instant::now();
     let mut caller_voiced_at: Option<Instant> = None;
     // The service's own view: the caller's turn is open from its speech start until it ends the turn or answers.
     let mut caller_turn_open = false;
@@ -552,6 +557,9 @@ pub async fn run_live_voice(
                     caller_voiced_at = Some(Instant::now());
                     // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
                     // folded in: the voice says it on its own turn once the caller stops, before the call ends.
+                    if conversation.goodbye_called_off() {
+                        held = None;
+                    }
                     if let Some(text) = held.take_if(|_| !conversation.farewell_queued()) {
                         let guidance = DuplexGuidance::new(text);
                         if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
@@ -570,7 +578,11 @@ pub async fn run_live_voice(
                 if tokio::time::Instant::now() >= deadline {
                     break None;
                 }
+                if conversation.goodbye_called_off() {
+                    held = None;
+                }
                 if let Some(text) = conversation.take_speech() {
+                    held_since = Instant::now();
                     held = Some(match held.take() {
                         Some(earlier) => format!("{earlier} {text}"),
                         None => text,
@@ -578,6 +590,15 @@ pub async fn run_live_voice(
                 }
                 let caller_speaking =
                     caller_turn_open || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
+                // Not every service says at once that the caller starts. While a goodbye waits and the line is quiet,
+                // the phone's own ear does.
+                let over_goodbye = held.is_some()
+                    && conversation.farewell_queued()
+                    && !response_active
+                    && outbound.is_empty()
+                    && caller_voiced_at
+                        .is_some_and(|at| at > held_since && at.elapsed() < CALLER_HANGOVER);
+                conversation.set_turn_open(caller_turn_open || over_goodbye);
                 let pause = if conversation.farewell_queued() { FAREWELL_SETTLE } else { GUIDANCE_PAUSE };
                 let muted = conversation.is_muted();
                 if muted {
@@ -586,7 +607,7 @@ pub async fn run_live_voice(
                 }
                 if muted || response_active || !outbound.is_empty() || caller_speaking {
                     line_quiet_since = Instant::now();
-                } else if line_quiet_since.elapsed() >= pause {
+                } else if line_quiet_since.elapsed() >= pause && !conversation.caller_first() {
                     if let Some(text) = held.take() {
                         let guidance = DuplexGuidance::new(text).with_speak_now(true);
                         if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
@@ -622,6 +643,7 @@ pub async fn run_live_voice(
                     pacer.note_tick(Instant::now());
                 }
                 conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), None);
+                conversation.set_voice_replying(response_active);
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
@@ -725,8 +747,10 @@ pub async fn run_live_voice(
                         DuplexMark::ResponseStarted => {
                             // An answer means the caller's turn is over, also for a service that never marks its end.
                             caller_turn_open = false;
+                            conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(false));
                             response_active = true;
                             reply_on_line = false;
+                            conversation.voice_reply_began();
                             if outbound.is_empty() {
                                 pacer.reset_burst();
                             }
@@ -784,6 +808,7 @@ pub async fn run_live_voice(
         .await
         .ok()
         .flatten();
+    conversation.set_turn_open(false);
     conversation.set_speaking(false, Some(false));
     match (failure, capture) {
         (Some(reason), Some(mut capture)) if conversation.ended().is_none() => {

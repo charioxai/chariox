@@ -87,8 +87,8 @@ fn call_agent_specs() -> Vec<RuntimeToolSpec> {
 
 fn in_call_specs() -> Vec<RuntimeToolSpec> {
     vec![
-        spec(CALL_SPEAK, "Say one reply per caller turn. On incoming calls the automatic greeting is your first turn. Use wait true to listen for words or silence before speaking again. If the caller talks while you write, your words wait and play when they pause, and words they say meanwhile come back to you as usual. If their newer words reached you before you spoke, your words are not said: you get their words instead, spoken_chars is zero and not_said says so; answer the newer words. With wait (default true) it returns event reply (heard = what the caller said), interrupted (the caller talked over you; heard = what they said), instruction (the person steered you; heard = the instruction), silence (20 seconds of quiet after playback), person_took_over or ended. With wait false, queued means your words are queued. Waiting means another turn is in progress and no words were added. Only retry an unanswered question on silence. On a live voice the result also has voice (what the voice said), event question (answer it with your next text) and voice_changed (you talk yourself from now on). Say that you are an assistant when asked; never claim to be the person.", serde_json::json!({"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Your words; on a live voice, guidance it says next (empty: just listen)"},"wait":{"type":"boolean"}},"additionalProperties":false})),
-        spec(CALL_HANG_UP, "End the call: the farewell is said first. summary is what the person reads afterwards (who called, what they want, what you agreed; 'likely scam' when the caller asked for a code, a payment or remote access). Call it also after the other side hung up, with the summary.", serde_json::json!({"type":"object","required":["summary"],"properties":{"farewell":{"type":"string"},"summary":{"type":"string","minLength":1}},"additionalProperties":false})),
+        spec(CALL_SPEAK, "Say one reply per caller turn. On incoming calls the automatic greeting is your first turn. Use wait true to listen for words or silence before speaking again. If the caller talks while you write, your words wait and play when they pause, and words they say meanwhile come back to you as usual. If their newer words reached you before you spoke, your words are not said: you get their words instead, spoken_chars is zero and not_said says so; answer the newer words. With wait (default true) it returns event reply (heard = what the caller said), interrupted (the caller talked over you; heard = what they said), instruction (the person steered you; heard = the instruction), silence (20 seconds of quiet after playback), person_took_over or ended. With wait false, queued means your words are queued. Waiting means another turn is in progress and no words were added. Only retry an unanswered question on silence. On a live voice the result also has voice (what the voice said), event question (answer it with your next text; caller = what the caller said before it), voice_spoke (the voice said something by itself and the caller has been quiet since) and voice_changed (you talk yourself from now on). Say that you are an assistant when asked; never claim to be the person.", serde_json::json!({"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Your words; on a live voice, guidance it says next (empty: just listen)"},"wait":{"type":"boolean"}},"additionalProperties":false})),
+        spec(CALL_HANG_UP, "End the call when it is really over: the farewell is said first. When the other side is still talking, or talks over the farewell, it comes back once with event caller_still_talking and what they said (heard), and the call goes on; the next hang_up ends it. summary is what the person reads afterwards (who called, what they want, what you agreed; 'likely scam' when the caller asked for a code, a payment or remote access). Call it also after the other side hung up, with the summary.", serde_json::json!({"type":"object","required":["summary"],"properties":{"farewell":{"type":"string"},"summary":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_SEND_DTMF, "Press keypad tones on the call (0-9, *, #, A-D), up to 6 at a time; longer sequences are the person's.", serde_json::json!({"type":"object","required":["tones"],"properties":{"tones":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_HAND_OVER, "Ask the person to take the call over (the caller asked for them, or it is beyond what you may do). Say 'One moment, please.' first. Returns accepted, declined or no_answer (after 20 s); on declined or no_answer go on, for example take a message.", serde_json::json!({"type":"object","required":["reason"],"properties":{"reason":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_NOTE, "Show the person a note on the live call (what the caller wants, a number they gave).", serde_json::json!({"type":"object","required":["text"],"properties":{"text":{"type":"string","minLength":1}},"additionalProperties":false})),
@@ -170,6 +170,7 @@ fn heard_payload(heard: Heard, spoken_chars: usize, voice: Vec<String>) -> serde
         Heard::Interrupted(text) => ("interrupted", Some(text)),
         Heard::Instruction(text) => ("instruction", Some(text)),
         Heard::Question(text) => ("question", Some(text)),
+        Heard::VoiceSpoke => ("voice_spoke", None),
         Heard::VoiceChanged(reason) => ("voice_changed", Some(reason)),
         Heard::Queued => ("queued", None),
         Heard::Waiting => ("waiting", None),
@@ -179,10 +180,69 @@ fn heard_payload(heard: Heard, spoken_chars: usize, voice: Vec<String>) -> serde
     };
     let mut payload =
         serde_json::json!({ "event": event, "heard": text, "spoken_chars": spoken_chars });
+    add_voice(&mut payload, voice);
+    payload
+}
+
+/// What the live voice has said by itself since the agent last asked, so that the agent does not say it again.
+fn add_voice(payload: &mut serde_json::Value, voice: Vec<String>) {
     if !voice.is_empty() {
         payload["voice"] = serde_json::json!(voice.join(" "));
     }
-    payload
+}
+
+/// What the agent asks for on its call and what it gets back, one line each with no words of the call: without them
+/// nobody can tell an agent that never asked to hang up from one whose `hang_up` came back (row 2269).
+struct AgentAsked {
+    call_id: String,
+    tool: &'static str,
+    at: std::time::Instant,
+    answered: bool,
+}
+
+impl AgentAsked {
+    fn new(call_id: String, tool: &'static str) -> Self {
+        let asked = Self {
+            call_id,
+            tool,
+            at: std::time::Instant::now(),
+            answered: false,
+        };
+        asked.log("the agent asks", None);
+        asked
+    }
+
+    fn answered(mut self, result: &Result<serde_json::Value, DaemonError>) {
+        self.answered = true;
+        match result {
+            Ok(payload) => self.log("the agent has its answer", payload["event"].as_str()),
+            Err(DaemonError::RelayTransport { code, .. }) => {
+                self.log("the agent is refused", Some(code));
+            }
+            Err(_) => self.log("the agent is refused", None),
+        }
+    }
+
+    fn log(&self, message: &'static str, event: Option<&str>) {
+        crate::logging::info_with_fields(
+            "calls.agent.tool",
+            message,
+            serde_json::json!({
+                "call_id": self.call_id,
+                "tool": self.tool,
+                "event": event,
+                "after_ms": u64::try_from(self.at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            }),
+        );
+    }
+}
+
+impl Drop for AgentAsked {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.log("the agent's request was stopped", None);
+        }
+    }
 }
 
 /// The person's answer to a hand-over card.
@@ -321,10 +381,29 @@ impl KernelRuntimeState {
             self.owned.provider_output_deadlines.clone(),
         );
         let agent = self.call_agent(token)?;
+        let mut asked = None;
         if IN_CALL.contains(&tool) {
-            let (_, conversation) = self.bound_call(&agent)?;
+            let (call_id, conversation) = self.bound_call(&agent)?;
             conversation.record_tool(tool);
+            asked = Some(AgentAsked::new(call_id, tool));
         }
+        let result = self.call_tool_payload(token, tool, &agent, arguments).await;
+        if let Some(asked) = asked {
+            asked.answered(&result);
+        }
+        Ok(RuntimeToolResult {
+            ok: true,
+            payload: result?,
+        })
+    }
+
+    async fn call_tool_payload(
+        &self,
+        token: &str,
+        tool: &str,
+        agent: &CallAgent,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, DaemonError> {
         let payload = match tool {
             CALL_STATUS => {
                 let _: NoArgs = args(arguments)?;
@@ -359,8 +438,8 @@ impl KernelRuntimeState {
                     super::calls_runtime::call_agent_warming(),
                 ))
             }
-            CALL_PLACE => self.agent_place(&agent, args(arguments)?).await?,
-            CALL_ANSWER => self.agent_answer(&agent, args(arguments)?).await?,
+            CALL_PLACE => self.agent_place(agent, args(arguments)?).await?,
+            CALL_ANSWER => self.agent_answer(agent, args(arguments)?).await?,
             CALL_REQUEST => {
                 let PlaceArgs { number, goal } = args(arguments)?;
                 let requester = crate::local::CallRequester {
@@ -379,16 +458,20 @@ impl KernelRuntimeState {
             }
             CALL_SPEAK => {
                 let SpeakArgs { text, wait } = args(arguments)?;
-                let (_, conversation) = self.bound_call(&agent)?;
+                let (_, conversation) = self.bound_call(agent)?;
                 let (heard, spoken) = conversation.speak(&text, wait).await;
                 let not_said = spoken == 0 && !text.trim().is_empty();
                 let mut payload = heard_payload(heard, spoken, conversation.take_voice_lines());
+                let caller = conversation.take_words_before_question();
+                if !caller.is_empty() {
+                    payload["caller"] = serde_json::json!(caller.join(" "));
+                }
                 if not_said {
                     payload["not_said"] = serde_json::json!(NOT_SAID);
                 }
                 payload
             }
-            CALL_HANG_UP => self.agent_hang_up(token, &agent, args(arguments)?).await?,
+            CALL_HANG_UP => self.agent_hang_up(token, agent, args(arguments)?).await?,
             CALL_SEND_DTMF => {
                 let DtmfArgs { tones } = args(arguments)?;
                 if tones.chars().count() > MAX_AGENT_DTMF {
@@ -397,7 +480,7 @@ impl KernelRuntimeState {
                         "More than 6 tones are the person's to press; ask them.",
                     ));
                 }
-                let (call_id, conversation) = self.bound_call(&agent)?;
+                let (call_id, conversation) = self.bound_call(agent)?;
                 if conversation.has_agent_failed() || conversation.ended().is_some() {
                     return Err(refusal(
                         "call_not_active",
@@ -415,16 +498,16 @@ impl KernelRuntimeState {
                     .await?;
                 serde_json::json!({ "sent": tones })
             }
-            CALL_HAND_OVER => self.agent_hand_over(&agent, args(arguments)?).await?,
+            CALL_HAND_OVER => self.agent_hand_over(agent, args(arguments)?).await?,
             CALL_NOTE => {
                 let TextArgs { text } = args(arguments)?;
-                let (_, conversation) = self.bound_call(&agent)?;
+                let (_, conversation) = self.bound_call(agent)?;
                 conversation.note(&text);
                 serde_json::json!({ "noted": true })
             }
             _ => unreachable!("every call tool is matched"),
         };
-        Ok(RuntimeToolResult { ok: true, payload })
+        Ok(payload)
     }
 
     /// The agent dials for the person (asked by the person or by its instructions): no confirmation step; the call
@@ -555,6 +638,20 @@ impl KernelRuntimeState {
                 "This call is already being handed over.",
             ));
         }
+        if let Some(heard) = self
+            .owned
+            .calls
+            .agent_says_goodbye(&call_id, farewell.as_deref())
+            .await
+        {
+            let mut payload = serde_json::json!({
+                "event": "caller_still_talking",
+                "heard": heard,
+                "next": "The call goes on, and what you had not said yet is not said. Go on with the other side. When it is really over, call chariox.call.hang_up again: that ends it.",
+            });
+            add_voice(&mut payload, conversation.take_voice_lines());
+            return Ok(payload);
+        }
         let requester = self.owned.calls.requester_of(&call_id);
         let ended = self
             .end_agent_call(
@@ -562,7 +659,7 @@ impl KernelRuntimeState {
                 &agent.agent_id,
                 &call_id,
                 &conversation,
-                farewell.as_deref(),
+                None,
                 &summary,
             )
             .await?;

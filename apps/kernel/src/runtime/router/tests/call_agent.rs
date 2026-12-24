@@ -2042,6 +2042,89 @@ fn callback_details_reach_the_assigned_agent_before_any_acknowledgement() {
     }
 }
 
+/// Row 2269 through the agent's own tool: the caller starts while the goodbye waits, so the call goes on; the next
+/// `hang_up` ends it within seconds although they never stop.
+#[test]
+fn row_2269_the_hang_up_tool_goes_back_to_the_caller_once_and_then_ends_the_call() {
+    crate::test_support::isolated_env_test!();
+    let log = crate::logging::capture::start();
+    let rig = Rig::new("call-agent-goodbye");
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let state = rig.harness.runtime_state();
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("the end of the disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    let voice = state.calls().test_voice();
+    let speak = |text: &str, wait: bool| {
+        let arguments = serde_json::json!({"text": text, "wait": wait});
+        rig.finish(rig.tool("chariox.call.speak", arguments))
+            .unwrap()
+    };
+    voice.caller_says("Hello.");
+    assert_eq!(speak("", true)["heard"], "Hello.");
+    speak("They are back tomorrow. Please call again then.", false);
+    let hang_up = |farewell: &str| {
+        let arguments = serde_json::json!({"farewell": farewell, "summary": "They call again."});
+        rig.tool("chariox.call.hang_up", arguments)
+    };
+    let first = hang_up("Thank you, goodbye.");
+    rig.until("the answer", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said.contains("back tomorrow"))
+    });
+    voice.caller_interrupts("Wait, at what time?", 20);
+    let back = rig.finish(first).unwrap();
+    assert_eq!(back["event"], "caller_still_talking", "{back}");
+    assert_eq!(back["heard"], "Wait, at what time?");
+    assert_eq!(rig.open_calls().len(), 1);
+    assert!(!rig.spoken().iter().any(|said| said.contains("goodbye")));
+
+    let talking = voice.caller_talks("On and on.", Duration::from_secs(15));
+    std::thread::sleep(Duration::from_millis(300));
+    let pressed = Instant::now();
+    let ended = rig.finish(hang_up(&"Goodbye now. ".repeat(20))).unwrap();
+    let took = pressed.elapsed();
+    assert_eq!(ended["event"], "ended");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    assert!(rig.open_calls().is_empty());
+    drop(voice);
+    talking.join().unwrap();
+
+    // The log alone tells an agent that never asked from one whose `hang_up` came back, without a word of the call.
+    let records = log.records();
+    let asked: Vec<&String> = records
+        .iter()
+        .filter(|line| line.starts_with("calls.agent.tool ") && line.contains("hang_up"))
+        .collect();
+    let expected = [
+        ("the agent asks", "null"),
+        ("the agent has its answer", "\"caller_still_talking\""),
+        ("the agent asks", "null"),
+        ("the agent has its answer", "\"ended\""),
+    ];
+    assert_eq!(asked.len(), expected.len(), "{asked:?}");
+    for (line, (message, event)) in asked.iter().zip(expected) {
+        assert!(line.contains(message), "{line}");
+        assert!(line.contains(&format!("\"event\":{event}")), "{line}");
+    }
+    for line in records
+        .iter()
+        .filter(|line| line.starts_with("calls.agent.tool "))
+    {
+        for words in ["what time", "oodbye", "call again", "back tomorrow"] {
+            assert!(!line.contains(words), "{line}");
+        }
+    }
+}
+
 #[test]
 fn cell_3_incoming_call_agent_answers_speaks_hears_hangs_up_and_the_person_reads_the_summary() {
     crate::test_support::isolated_env_test!();
