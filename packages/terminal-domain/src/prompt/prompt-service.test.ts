@@ -945,6 +945,63 @@ test("row 2067 a stopped prompt that the machine put in the queue is taken out o
   await h.service.close()
 })
 
+/** The machine's answer to a Stop that did not name the turn it found, or whose list no longer fits; it cancelled nothing. */
+const scopeAnswer = (list: readonly { kind: string; label: string }[]) => ({ StopScopeChanged: { session_id: "r", agent_id: "a", stop_ends: list, active_prompt_id: "p" } })
+const waiting = (state: { session: object }) => ({ ...state, agent_activity: { a: { liveness: { stop_ends: ends } } } })
+
+test("row 2067 a start that ends before the machine comes to the Stop: with the list as approved the turn is stopped by its id, and nobody is asked again", async () => {
+  const { h, sent, release } = await startingPrompt()
+  h.emitStatus({ state: "ready", protocol: 1024 })
+  h.snapshot(waiting(idleRoom))
+  h.cancelAnswers.push(scopeAnswer([...ends].reverse()), { PromptCancelled: { cancellation: { prompt: { id: "p", target_agent_id: "a", status: "Cancelling" }, started_next: null } } })
+  const stopped = h.service.stop(agent, { turn: true, ends })
+  await settle()
+  h.snapshot(waiting(runningPrompt))
+  release()
+  assert.equal(await sent, "sent")
+  assert.deepEqual(await stopped, { startedNext: false, cancelledPromptId: "p" })
+  assert.deepEqual(cancels(h), [null, "p"])
+  await h.service.close()
+})
+
+test("row 2067 a list that changed during the start is asked about, whichever of the two Stops meets it", async () => {
+  const fewer = ends.slice(0, 1), asksAboutFewer = (error: unknown) => error instanceof StopScopeChanged && JSON.stringify(error.scope) === JSON.stringify({ turn: true, ends: fewer })
+  const first = await startingPrompt()
+  first.h.emitStatus({ state: "ready", protocol: 1024 })
+  first.h.snapshot(waiting(idleRoom))
+  first.h.cancelAnswers.push(scopeAnswer(fewer))
+  await assert.rejects(first.h.service.stop(agent, { turn: true, ends }), asksAboutFewer)
+  assert.deepEqual(cancels(first.h), [null])
+
+  const { h, release } = await startingPrompt()
+  h.emitStatus({ state: "ready", protocol: 1024 })
+  h.snapshot(waiting(idleRoom))
+  h.cancelAnswers.push(scopeAnswer(ends), scopeAnswer(fewer))
+  const stopped = assert.rejects(h.service.stop(agent, { turn: true, ends }), asksAboutFewer)
+  await settle()
+  h.snapshot(waiting(runningPrompt))
+  release()
+  await stopped
+  assert.deepEqual(cancels(h), [null, "p"])
+  await h.service.close()
+})
+
+test("row 2067 a stopped prompt whose answer was lost: a turn that runs all the same is said, none is a Stop that is through", async () => {
+  for (const runs of [true, false]) {
+    const { h, sent, release } = await startingPrompt()
+    h.cancelAnswers.push({ NothingToStop: { session_id: "r", agent_id: "a" } })
+    const stopped = h.service.stop(agent, { turn: true, ends: [] }).then(result => result, (error: Error) => error.message)
+    await settle()
+    h.failNextSubmit(new Error("Connection changed before the kernel confirmed this command."))
+    if (runs) h.snapshot(runningPrompt)
+    release()
+    assert.match(await sent, /Connection changed/)
+    if (runs) assert.match(String(await stopped), /did not confirm the stop/)
+    else assert.deepEqual(await stopped, { startedNext: false, cancelledPromptId: null })
+    await h.service.close()
+  }
+})
+
 test("row 2067 a refused Stop, and a start that fails by itself after a Stop, are still said", async () => {
   const refused = await startingPrompt()
   refused.h.refuseCancel(new KernelRefusal("Not allowed (code=forbidden retryable=false)"))
