@@ -798,17 +798,22 @@ async fn row_1936_another_agents_request_is_not_the_person_asking_until_the_pers
             });
         (agent, request)
     };
-    for (agent, words) in [(Some("reach:another-agent"), false), (None, true)] {
+    // The last but one comes with the person's login, but through an agent's seat.
+    for (agent, client, words) in [
+        (Some(ANOTHER_AGENT), Some(ANOTHER_AGENT), false),
+        (None, Some("agent:other"), false),
+        (None, None, true),
+    ] {
         let (agent, mut request) = steer(agent);
         if let LocalDaemonRequest::SteerActivePrompt(steer) = &mut request {
-            steer.attachment_id = attach(&room, agent).await;
+            steer.attachment_id = attach(&room, client).await;
         }
         send_as(&room, agent, request).await;
         let read = room.run_cmd("calls read call-1936").await;
         assert_eq!(
             read.ok && read.payload.to_string().contains("WORDS of the caller"),
             words,
-            "{agent:?}: {:?}",
+            "{agent:?} {client:?}: {:?}",
             read.payload
         );
     }

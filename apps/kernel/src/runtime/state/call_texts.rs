@@ -283,12 +283,16 @@ impl KernelRuntimeState {
         }
     }
 
-    /// Whether this client belongs to the person whose phone this is, not to a guest of a Room.
+    /// Whether the person whose phone this is writes through this client: not a guest of a Room, and not an agent's
+    /// or the kernel's own seat, which belong to the person too.
     pub(crate) fn is_the_phone_owners_client(&self, attachment_id: &str) -> bool {
         self.owned
             .attachment_store
             .get_attachment(attachment_id)
-            .is_ok_and(|client| self.acts_for_kernel_owner(client.owner_user_id()))
+            .is_ok_and(|client| {
+                self.acts_for_kernel_owner(client.owner_user_id())
+                    && !crate::session::is_not_a_persons_client(client.client_id())
+            })
     }
 
     /// Whether a guest of a Room, or an agent of theirs, writes through this client.
