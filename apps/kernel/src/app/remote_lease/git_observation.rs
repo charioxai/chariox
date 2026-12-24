@@ -440,4 +440,145 @@ mod tests {
             ["answer.txt"]
         );
     }
+
+    /// A worker with a leased agent in its own repository, one tracked turn running, and the
+    /// context of the turn after it.
+    fn worker_with_a_tracked_turn(
+        root: &std::path::Path,
+    ) -> (crate::app::DaemonApp, LeasedAgent, String) {
+        init_repo_with_file(root, "answer.txt", "before\n");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        let lease = runtime
+            .create_execution_lease("home-kernel", "home-session", "home-agent", false, "owner")
+            .unwrap();
+        let agent = runtime
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                Some(crate::config::WorkspaceLiveSyncMode::Tracked),
+                Some(root.display().to_string()),
+                None,
+            )
+            .unwrap();
+        let (run, _) = runtime
+            .submit_leased_prompt(&agent.id, "the first turn", Vec::new())
+            .unwrap();
+        runtime.observe_leased_git_before(&agent, &run, turn_context("prompt-1"));
+        (app, agent, run)
+    }
+
+    fn turn_context(prompt: &str) -> RemoteGitTurnContext {
+        RemoteGitTurnContext {
+            home_session_id: "home-session".to_string(),
+            home_agent_id: "home-agent".to_string(),
+            home_prompt_id: prompt.to_string(),
+            home_turn_id: prompt.to_string(),
+            source_attachment_id: None,
+            workspace_live_sync_mode: Some(crate::config::WorkspaceLiveSyncMode::Tracked),
+            prompt_origin: None,
+            external_provider: None,
+            external_provider_session_id: None,
+            external_provider_turn_id: None,
+            prompt_summary: prompt.to_string(),
+        }
+    }
+
+    fn after_text(change: &crate::git_observer::WorkspaceLiveSyncChange, path: &str) -> String {
+        use base64::Engine as _;
+        let file = change.file_changes.iter().find(|file| file.path == path);
+        let content = file.and_then(|file| file.after_content_base64.as_deref());
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(content.expect("the file has its content"))
+            .unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    // Row 1878: the next turn starts while the worker still looks for the files of the last one.
+    // Its first picture is where the last turn ended; nothing newer belongs to that turn.
+    #[test]
+    fn a_turn_that_changed_nothing_does_not_take_the_next_turns_files() {
+        let folder = crate::test_support::TestWorktree::new("leased-git-next-turn");
+        let root = folder.path().join("repo");
+        let (mut app, agent, run) = worker_with_a_tracked_turn(&root);
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        let looking = runtime
+            .begin_leased_git_after(&agent.id, &run)
+            .unwrap()
+            .expect("the first turn has its picture");
+        runtime.observe_leased_git_before(&agent, &run, turn_context("prompt-2"));
+        std::fs::write(root.join("a.txt"), "half").unwrap();
+        let (observations, change) = looking.observe();
+        assert!(change.is_none(), "took the next turn's file: {change:?}");
+        assert!(observations.is_empty(), "{observations:?}");
+
+        std::fs::write(root.join("a.txt"), "whole\n").unwrap();
+        let (_, change) = runtime.observe_leased_git_after(&agent.id, &run).unwrap();
+        let change = change.expect("the next turn has its own list");
+        assert_eq!(change.prompt_id, "prompt-2");
+        assert_eq!(change.changed_paths, ["a.txt"]);
+        assert_eq!(after_text(&change, "a.txt"), "whole\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_late_list_has_the_files_as_the_ended_turn_left_them() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = crate::test_support::TestWorktree::new("leased-git-late-list");
+        let root = folder.path().join("repo");
+        let (mut app, agent, run) = worker_with_a_tracked_turn(&root);
+        std::fs::write(root.join("committed.txt"), "first turn\n").unwrap();
+        run_test_git(&root, &["add", "."]);
+        run_test_git(&root, &["commit", "-m", "by the first turn"]);
+        std::fs::write(root.join("answer.txt"), "first turn\n").unwrap();
+
+        // Only the first question to the file monitor hangs, until the test allows it or 30 s.
+        let (asked, go) = (folder.path().join("asked"), folder.path().join("go"));
+        let monitor = folder.path().join("monitor.sh");
+        std::fs::write(
+            &monitor,
+            format!(
+                "#!/bin/sh\nif [ ! -e '{0}' ]; then : > '{0}'; n=0; while [ ! -e '{1}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; fi\nprintf 'x\\0/\\0'\n",
+                asked.display(),
+                go.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&monitor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run_test_git(
+            &root,
+            &["config", "core.fsmonitor", &monitor.display().to_string()],
+        );
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        let looking = runtime
+            .begin_leased_git_after(&agent.id, &run)
+            .unwrap()
+            .expect("the first turn has its picture");
+        let looking = std::thread::spawn(move || looking.observe());
+        let since = std::time::Instant::now();
+        while !asked.exists() {
+            assert!(since.elapsed().as_secs() < 20, "git asks the file monitor");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        runtime.observe_leased_git_before(&agent, &run, turn_context("prompt-2"));
+        for path in ["answer.txt", "committed.txt", "a.txt"] {
+            std::fs::write(root.join(path), "half").unwrap();
+        }
+        assert!(!looking.is_finished(), "git did not hang");
+        std::fs::write(&go, "").unwrap();
+        let (_, change) = looking.join().unwrap();
+        let change = change.expect("the first turn changed two files");
+        assert_eq!(change.prompt_id, "prompt-1");
+        assert_eq!(change.changed_paths, ["answer.txt", "committed.txt"]);
+        assert_eq!(after_text(&change, "answer.txt"), "first turn\n");
+        assert_eq!(after_text(&change, "committed.txt"), "first turn\n");
+    }
 }
