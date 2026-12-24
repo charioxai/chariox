@@ -329,7 +329,7 @@ for (const site of ["same", "other", "unknown"] as const) test(`row 1667: typing
         return { renderer: { frame: { focus() {} }, painted: true, documentId: "kept-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
       }) as any,
       display: (async () => ({
-        tabDisplay: true, viewport: { width: 910, height: 460 }, get documentId() { return document }, park: async () => {},
+        tabDisplay: true, region: {}, viewport: { width: 910, height: 460 }, get documentId() { return document }, park: async () => {},
         next: () => new Promise<boolean>(resolve => { shown.push(resolve) }),
         input: async (value: { text?: string }) => { sent.push(String(value.text)) }, close: async () => {},
       })) as any,
@@ -410,10 +410,10 @@ test("row 1667: the document the person sees is the copy's, and the video's once
 })
 
 /** A page copy that falls back to video, and videos whose input the test answers. */
-function videoView(refuse: (area: number, value: any) => boolean, pending: { action: any; page?: string; at?: { x: number; y: number } }[] = [], documents: (string | undefined)[] = []) {
+function videoView(refuse: (area: number, value: any) => boolean, pending: { action: any; page?: string; at?: { x: number; y: number } }[] = [], documents: (string | undefined)[] = [], reopenMs = 0) {
   const { container, canvas } = fakeSurface()
   Object.assign(canvas, { hidden: true, focus() {} })
-  const sent: { area: number; value: any }[] = [], errors: string[] = [], closes: number[] = [], areas: { show(): void }[] = []
+  const sent: { area: number; value: any }[] = [], errors: string[] = [], closes: number[] = [], areas: { show(): void; fail(): void }[] = []
   let handlers: any, probes = 0
   notePageSite("video-1", "https://shop.example/"); notePageSite("video-2", "https://bank.example/")
   const runtime = startBrowserPage(
@@ -430,12 +430,13 @@ function videoView(refuse: (area: number, value: any) => boolean, pending: { act
         return { renderer: { frame: { focus() {} }, painted: true, documentId: "video-1", holdPendingTyping(hold: any) { for (const { action, page, at } of pending.splice(0)) hold(action, page, undefined, at) } }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} }
       }) as any,
       display: (async () => {
+        if (reopenMs && areas.length) await new Promise(resolve => setTimeout(resolve, reopenMs))
         const area = areas.length, waiting: ((changed: boolean) => void)[] = []
-        let closed = false
-        areas.push({ show() { for (const resolve of waiting.splice(0)) resolve(true) } })
+        let closed = false, failed = false
+        areas.push({ show() { for (const resolve of waiting.splice(0)) resolve(true) }, fail() { failed = true; for (const resolve of waiting.splice(0)) resolve(true) } })
         return {
           tabDisplay: true, viewport: { width: 910, height: 460 }, get documentId() { return area < documents.length ? documents[area] : "video-1" }, park: async () => {},
-          next: () => new Promise<boolean>((resolve, reject) => { if (closed) reject(Error("closed")); else waiting.push(changed => closed ? reject(Error("closed")) : resolve(changed)) }),
+          next: () => new Promise<boolean>((resolve, reject) => { const end = () => reject(Error(failed ? "MD-DISPLAY: push pump failed" : "closed")); if (closed || failed) end(); else waiting.push(changed => closed || failed ? end() : resolve(changed)) }),
           input: async (value: any) => { if (refuse(area, value)) throw Object.assign(new Error("stale reference"), { code: "user_domain_stale_reference" }); sent.push({ area, value }) },
           close: async () => { if (!closed) { closed = true; closes.push(area) } for (const resolve of waiting.splice(0)) resolve(false) },
         }
@@ -488,6 +489,26 @@ test("row 2099: a video whose presses the kernel refuses is replaced at once, an
   assert.ok(Date.now() - pressed < 2000, `delivered after ${Date.now() - pressed} ms`)
   assert.deepEqual(view.closes, [0]); assert.equal(view.areas.length, 2); assert.deepEqual(view.errors, [])
   await view.runtime.close()
+})
+
+test("row 2099: keys typed while the video's stream breaks off arrive once and in order, however long the next video takes", async () => {
+  for (const reopenMs of [1, 7000]) {
+    let broken = false
+    const view = videoView(area => broken && area === 0, [], [], reopenMs)
+    await view.start()
+    view.runtime.input({ kind: "key", key: "a" })
+    await tick()
+    broken = true
+    // The kernel's stream is gone before the view hears of it: these are refused.
+    view.runtime.input({ kind: "key", key: "b" }); await tick()
+    view.areas[0]!.fail(); await tick()
+    view.runtime.input({ kind: "key", key: "c" })
+    await new Promise(resolve => setTimeout(resolve, 400))
+    view.runtime.input({ kind: "key", key: "d" })
+    await view.until(() => view.sent.length >= 4, 12_000)
+    assert.deepEqual(view.sent.map(entry => entry.value.key), ["a", "b", "c", "d"], `the next video after ${reopenMs} ms: ${JSON.stringify(view.errors)}`)
+    await view.runtime.close()
+  }
 })
 
 test("row 2099: a press for the page before is not repeated on the next page, and a video that keeps refusing is not replaced over and over", async () => {

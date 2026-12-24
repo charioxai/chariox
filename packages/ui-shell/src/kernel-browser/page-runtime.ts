@@ -915,7 +915,13 @@ export function startBrowserPage(options: {
       if(display!==area&&display&&videoShowsDocument()){settleRefused(true);return}
       if(!shown()||performance.now()-renewedAt<AREA_RENEW_MS){settleRefused(false);return}
       if(display===area){renewedAt=performance.now();areaRefused=true;void area.close({preserveFrame:true}).catch(()=>{});cadence.wake()}
-      setTimeout(()=>{if(active&&refusedBy===area)settleRefused(false)},AREA_RENEW_MS)
+      // A stream that broke off can take longer to come back: these wait as long as what was typed after them.
+      const from=performance.now(),giveUp=()=>{
+        if(!active||refusedBy!==area)return
+        const left=HELD_TYPING_MS-(performance.now()-from)
+        if(display!==area&&!(display&&videoShowsDocument())&&left>0)setTimeout(giveUp,Math.min(left,AREA_RENEW_MS));else settleRefused(false)
+      }
+      setTimeout(giveUp,AREA_RENEW_MS)
     },AREA_SETTLE_MS)
   }
   /** A click's place as shares of the page, so that it can be made on a view of another size or kind. */
