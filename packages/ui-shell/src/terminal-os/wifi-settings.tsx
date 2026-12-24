@@ -26,6 +26,9 @@ function securityLabel(security: WifiNetwork["security"]): string {
 
 interface ActionError {
   readonly message: string
+  readonly ssid?: string
+  readonly allowWhileConnected?: boolean
+  readonly connectedAtError?: string | null
   readonly retry?: () => void
   readonly checkStatus?: boolean
   readonly unlock?: boolean
@@ -59,6 +62,13 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
     previousOrderRef.current = merged.map(entry => entry.ssid)
     return merged
   }, [wifi.state, wifi.joiningSsid])
+
+  const connectedSsid = useMemo(
+    () => wifi.state?.networks.find(entry => entry.connected)?.ssid ?? null,
+    [wifi.state],
+  )
+  const connectedSsidRef = useRef<string | null>(connectedSsid)
+  connectedSsidRef.current = connectedSsid
 
   const [actionError, setActionError] = useState<ActionError | null>(null)
   const [detailSsid, setDetailSsid] = useState<string | null>(null)
@@ -94,11 +104,27 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
 
   useEffect(() => {
     clearPasswordInput()
+    setActionError(null)
     setPasswordTarget(null)
     setPasswordError(null)
     setSelectedId("")
     return () => clearPasswordInput()
   }, [kernelId])
+
+  useEffect(() => {
+    if (!actionError) return
+    if (actionError.ssid && (!wifi.state?.enabled || !wifi.state.radio_available)) {
+      setActionError(null)
+      return
+    }
+    if (actionError.ssid && !actionError.allowWhileConnected && connectedSsid === actionError.ssid) {
+      setActionError(null)
+      return
+    }
+    if (connectedSsid !== null && connectedSsid !== actionError.connectedAtError) {
+      setActionError(null)
+    }
+  }, [actionError, connectedSsid, wifi.state?.enabled, wifi.state?.radio_available])
 
   useEffect(() => {
     if (passwordTarget) passwordInputRef.current?.focus({ preventScroll: true })
@@ -121,7 +147,11 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
     setActionError(null)
     const outcome = await wifi.setEnabled(enabled)
     if (!outcome.ok) {
-      setActionError({ message: outcome.message, retry: () => { void handleToggle(enabled) } })
+      setActionError({
+        message: outcome.message,
+        connectedAtError: connectedSsidRef.current,
+        retry: () => { void handleToggle(enabled) },
+      })
     }
   }
 
@@ -129,14 +159,20 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
     setActionError(null)
     const outcome = await wifi.scan()
     if (!outcome.ok) {
-      setActionError({ message: outcome.message, retry: () => { void handleScan() } })
+      setActionError({
+        message: outcome.message,
+        connectedAtError: connectedSsidRef.current,
+        retry: () => { void handleScan() },
+      })
     }
   }
 
   const checkStatus = async () => {
     setActionError(null)
     const result = await wifi.refresh()
-    if (!result.ok) setActionError({ message: result.message, checkStatus: true })
+    if (!result.ok) {
+      setActionError({ message: result.message, connectedAtError: connectedSsidRef.current, checkStatus: true })
+    }
   }
 
   const join = async (ssid: string, choice?: WifiJoinChoice) => {
@@ -146,22 +182,25 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
     closePasswordForm()
     const outcome = await wifi.connect(ssid, choice)
     if (outcome.ok) return
+    const connectedAtError = connectedSsidRef.current
     const recovery = wifiRecovery(outcome.code)
     if (recovery === "choose") {
       setSelectedId("")
       setChooseSsid(ssid)
     } else if (recovery === "unlock") {
-      setActionError({ message: outcome.message, unlock: true, retry: () => { void join(ssid, choice) } })
+      setActionError({ message: outcome.message, ssid, connectedAtError, unlock: true, retry: () => { void join(ssid, choice) } })
     } else if (recovery === "correct" || outcome.code === "wifi_password_required") {
       setActionError({
         message: outcome.message,
+        ssid,
+        connectedAtError,
         correct: () => { openPasswordForm(ssid, choice?.password_ref ?? null, outcome.code === "wifi_password_wrong") },
       })
     } else if (recovery === "check") {
       // A link change can lose the join reply. Only check status until the owner acts again.
-      setActionError({ message: `Could not confirm the connection to ${ssid}.`, checkStatus: true })
+      setActionError({ message: `Could not confirm the connection to ${ssid}.`, ssid, connectedAtError, checkStatus: true })
     } else {
-      setActionError({ message: outcome.message })
+      setActionError({ message: outcome.message, ssid, connectedAtError })
     }
   }
 
@@ -188,10 +227,13 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
     setActionError(null)
     const outcome = await wifi.connectWithPassword(target.ssid, raw, replaceId)
     if (outcome.ok) return
+    const connectedAtError = connectedSsidRef.current
+    const meta = { ssid: target.ssid, allowWhileConnected: target.update === true, connectedAtError }
     const recovery = wifiRecovery(outcome.code)
     if (recovery === "unlock") {
       setActionError({
         message: outcome.message,
+        ...meta,
         unlock: true,
         retry: () => {
           if (outcome.passwordRef) void join(target.ssid, { password_ref: outcome.passwordRef })
@@ -201,13 +243,15 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
     } else if (recovery === "correct") {
       setActionError({
         message: outcome.message,
+        ...meta,
         correct: () => { openPasswordForm(target.ssid, outcome.passwordRef ?? replaceId, true) },
       })
     } else if (recovery === "check") {
-      setActionError({ message: `Could not confirm the connection to ${target.ssid}.`, checkStatus: true })
+      setActionError({ message: `Could not confirm the connection to ${target.ssid}.`, ...meta, checkStatus: true })
     } else {
       setActionError({
         message: outcome.message,
+        ...meta,
         retry: () => { openPasswordForm(target.ssid, outcome.passwordRef ?? replaceId, target.update) },
       })
     }
