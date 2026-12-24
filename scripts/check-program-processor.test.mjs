@@ -24,7 +24,13 @@ test('instructions belong to the lowest processor level that has them', () => {
   assert.equal(armLevel('sdot', 'v0.4s, v1.16b, v2.16b', true), null, 'every Apple computer has it')
   assert.equal(armLevel('smmla', 'v0.4s, v1.16b, v2.16b', true), 'i8mm')
   assert.equal(armLevel('add', 'z0.s, z1.s, z2.s', false), 'sve')
-  assert.equal(armLevel('add', 'x0, x1, x2', false), null)
+  // What a build computer of GitHub has and a Raspberry Pi 4 has not; every Apple computer has these.
+  for (const [name, operands, level] of [['ldaddal', 'w1, w2, [x0]', 'lse'], ['casal', 'x1, x2, [x0]', 'lse'], ['aese', 'v0.16b, v1.16b', 'crypto'], ['pmull', 'v0.1q, v1.1d, v2.1d', 'crypto'], ['fmla', 'v0.8h, v1.8h, v2.8h', 'fp16'], ['fcvtzs', 'w0, h0', 'fp16'], ['scvtf', 'h0, w1', 'fp16'], ['sqrdmlah', 'v0.4s, v1.4s, v2.4s', 'rdm'], ['ldapr', 'x0, [x1]', 'rcpc'], ['retaa', '', 'armv8.3']]) {
+    assert.equal(armLevel(name, operands, false), level, name)
+    assert.equal(armLevel(name, operands, true), null, `${name} on Apple`)
+  }
+  assert.equal(armLevel('fmopa', 'za0.s, p0/m, p1/m, z0.s, z1.s', true), 'sme')
+  for (const [name, operands] of [['add', 'x0, x1, x2'], ['fcvt', 'h0, s1'], ['fcvtn', 'v0.4h, v1.4s'], ['scvtf', 'd0, w1'], ['pmull', 'v0.8h, v1.8b, v2.8b'], ['fadd', 'v0.4s, v1.4s, v2.4s'], ['ldar', 'x0, [x1]'], ['paciasp', ''], ['bl', '1234 <f>'], ['br', 'x16'], ['ldr', 'q0, [x1]']]) assert.equal(armLevel(name, operands, false), null, name)
 })
 
 test('a function is let through only where the processor is asked first', () => {
@@ -37,6 +43,9 @@ test('a function is let through only where the processor is asked first', () => 
   assert.deepEqual(judge('_RNvNtNtNtNtNtCs3GpnaDyeEpO_17compiler_builtins4math9libm_math4arch3x863fma12fma_with_fma', ['avx2']), [])
   assert.deepEqual(judge('_RNvNtNtNtNtNtCs3GpnaDyeEpO_17compiler_builtins4math9libm_math4arch3x863fma14fmaf_with_fma4', ['avx2']), [])
   assert.deepEqual(judge('_RNvNtNtNtNtNtCs3GpnaDyeEpO_17compiler_builtins4math9libm_math4arch3x863fma12fma_fallback', ['avx2']), ['avx2'], 'the way out for older processors must stay plain')
+  assert.deepEqual(judge('ff_h264_idct_add_10_avx', ['avx2']), [])
+  assert.deepEqual(judge('ff_h264_idct_add_10_sse2', ['avx2']), ['avx2'], 'the name promises an older processor')
+  assert.deepEqual(judge('__aarch64_cas4_acq', ['lse']), [])
   // The speech library's own functions with such words in their names are not libyuv's.
   assert.deepEqual(judge('_Z28gemm_q4_b32_8x8_q8_0_lut_avxI14block_iq4_nlx8EviPfmPKvS3_iiDv4_x', ['avx2']), ['avx2'])
 })
@@ -65,14 +74,38 @@ test('a finished program is refused when one function needs the build computer',
   } finally { rmSync(folder, { recursive: true, force: true }) }
 })
 
-test('every release build checks all its programs before they are packed', () => {
+test('a Bun program, which has no names, must start on an emulated common processor', { skip: (!x64Linux || spawnSync('qemu-x86_64', ['--version']).error) && 'needs Linux x86-64 and qemu-user' }, () => {
+  const folder = mkdtempSync(join(tmpdir(), 'program-processor-'))
+  try {
+    const check = (name, code) => {
+      // The section that `bun build --compile` adds makes it a Bun program for the check.
+      writeFileSync(join(folder, `${name}.c`), `__attribute__((section(".bun"), used)) char code[8] = {1};\nint main(void) { ${code} return 0; }\n`)
+      execFileSync('cc', ['-o', join(folder, name), join(folder, `${name}.c`)])
+      return spawnSync(process.execPath, [script, join(folder, name)], { encoding: 'utf8' })
+    }
+    const good = check('good', '')
+    assert.equal(good.status, 0, good.stderr)
+    assert.match(good.stdout, /good: starts on an emulated common processor/)
+    const bad = check('bad', '__asm__("vpaddd %ymm1, %ymm2, %ymm0");')
+    assert.equal(bad.status, 1)
+    assert.match(bad.stderr, /does not start on a common processor \(Nehalem\)/)
+  } finally { rmSync(folder, { recursive: true, force: true }) }
+})
+
+test('every release build checks everything it hands out before it is packed', () => {
   const workflow = readFileSync(new URL('../.github/workflows/release-bundle.yml', import.meta.url), 'utf8')
-  const bins = /bins=\(([^)]+)\)/.exec(workflow)[1].split(' ')
   const at = workflow.indexOf('- name: Check the programs run on other processors than this one')
-  assert.ok(at > workflow.indexOf('- name: Build the kernel, relay and helpers') && at < workflow.indexOf('run: tar -czf unsigned-'))
+  assert.ok(at > 0 && at < workflow.indexOf('run: tar -czf unsigned-'))
+  // Nothing is put into the package after the check.
+  assert.doesNotMatch(workflow.slice(at, workflow.indexOf('run: tar -czf unsigned-')), /(cp|mv|--outfile|--output) [^\n]*unsigned\//)
   const step = workflow.slice(at, workflow.indexOf('- name:', at + 10))
   assert.doesNotMatch(step, /\bif:/, 'on every platform')
-  for (const bin of bins) assert.ok(step.includes(bin), bin)
+  assert.match(step, /files=\(unsigned\/bin\/\*\)/)
+  assert.match(step, /linux-\* \]\]; then[^]*display-codecs\/with-names\/\*/)
+  const video = readFileSync(new URL('../apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh', import.meta.url), 'utf8')
+  const handedOut = /for soname in (.+); do\n {2}cp -L/.exec(video)[1].match(/\$\w+/g)
+  const named = /mkdir -p "\$output\/with-names"\ncp ([^]*?)"\$output\/with-names\/"/.exec(video)[1]
+  for (const library of handedOut) assert.ok(named.includes(library), library)
 })
 
 test('the speech library is compiled for the common processor everywhere', () => {

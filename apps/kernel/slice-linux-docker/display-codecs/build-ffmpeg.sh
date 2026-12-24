@@ -278,6 +278,12 @@ for soname in "$avcodec_soname" "$avutil_soname" "$libva_soname" "$libva_drm_son
 done
 
 # Ship LGPL-2.1 license text, MIT VAAPI/DRM license text, and source/build notice beside the bundled libraries.
+# "make install" takes the function names out. scripts/check-program-processor.mjs needs them to see which function asks for the
+# processor first, so the same libraries with their names stand beside the ones we hand out.
+mkdir -p "$output/with-names"
+cp "$work/src/ffmpeg/libavcodec/$avcodec_soname" "$work/src/ffmpeg/libavutil/$avutil_soname" \
+  "$output/lib/$libva_soname" "$output/lib/$libva_drm_soname" "$output/lib/$libdrm_soname" "$output/with-names/"
+
 cp "$work/src/ffmpeg/COPYING.LGPLv2.1" "$output/lib/COPYING.LGPLv2.1"
 grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "$output/lib/COPYING.LGPLv2.1" \
   || { echo "build-ffmpeg: COPYING.LGPLv2.1 missing expected license header" >&2; exit 1; }

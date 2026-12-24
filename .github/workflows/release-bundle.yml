@@ -136,8 +136,6 @@ jobs:
               "$RUNNER_TEMP/display-codecs/lib/FFMPEG-NOTICE.txt" \
               unsigned/lib/chariox/display-codecs/
           fi
-      - name: Check the programs run on other processors than this one
-        run: node scripts/check-program-processor.mjs unsigned/bin/{chariox-kernel,chariox-relay,chariox-app-package,chariox-app-wasm-worker,chariox-app-node-worker}
       - name: Check the WASM App worker starts
         run: unsigned/bin/chariox-app-wasm-worker identity | grep -q "\"workerBuild\""
       - name: Check the Node App worker starts
@@ -164,6 +162,15 @@ jobs:
         run: |
           node scripts/build-chariox-setup.mjs --version "$VERSION" --public-key "$SETUP_PUBLIC_KEY" --target ${{ matrix.platform }} --output "$RUNNER_TEMP/setup"
           cp "$RUNNER_TEMP/setup/chariox-setup" unsigned/bin/
+      - name: Check the programs run on other processors than this one
+        run: |
+          files=(unsigned/bin/*)
+          if [[ "${{ matrix.platform }}" == linux-* ]]; then
+            # The video libraries are handed out without names; these are the same ones before their names were taken out.
+            files+=("$RUNNER_TEMP"/display-codecs/with-names/*)
+            sudo apt-get install -y --no-install-recommends qemu-user
+          fi
+          node scripts/check-program-processor.mjs "${files[@]}"
       - name: Check Linux release ELF portability across distros
         if: startsWith(matrix.platform, 'linux-')
         run: |

@@ -7,6 +7,8 @@
 // So every function with instructions above the common level (x86-64: nothing from AVX on; arm64: no dot products, matrix or
 // scalable-vector instructions) must be one that runs only after the processor was asked: a speech_<variant>__ function
 // (apps/kernel/speech), whose own level is checked too, or one of the libraries in ASKS_FIRST.
+// The terminal program and Setup are Bun with our code in it, and Bun has no function names. They are started on an emulated common
+// processor instead (qemu-user); that shows the start, and that the Bun for new processors was not taken.
 import { execFile, spawn } from 'node:child_process'
 import { availableParallelism } from 'node:os'
 import { basename } from 'node:path'
@@ -15,6 +17,7 @@ import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
+const objdump = process.env.OBJDUMP ?? 'objdump'
 
 /** What x86 instructions belong to: the lowest level that has them, or null for the common level. Order matters. */
 export function x86Level(name, operands) {
@@ -28,13 +31,27 @@ export function x86Level(name, operands) {
   return null
 }
 
-/** The same for arm64. macOS programs may use dot products: every Apple computer with this architecture has them. */
+/**
+ * The same for arm64. The common level is ARMv8.0 on Linux (Raspberry Pi 4) and the M1 on macOS. Order matters.
+ * Unlike x86, code for a newer processor can hide in ordinary atomics, so each extension of the build computer counts.
+ */
 export function armLevel(name, operands, apple) {
-  if (/^(smstart|smstop|rdsvl|zero|ldr|str)$/.test(name) && /\bza\b/.test(operands)) return 'sme'
-  if (/^(smstart|smstop)$/.test(name)) return 'sme'
-  if (/\bz\d+\.[bhsdq]\b|\bp\d+\/[mz]\b/.test(operands) || /^(ptrue|whilel|rdvl|cntb|cnth|cntw|cntd)/.test(name)) return 'sve'
-  if (/^(smmla|ummla|usmmla|usdot|sudot|bfdot|bfmmla|bfmlal|bfcvt)/.test(name)) return 'i8mm'
-  if (!apple && /^(sdot|udot)$/.test(name)) return 'dotprod'
+  if (/\bza\d*\b|\bzt0\b/.test(operands) || /^(smstart|smstop|rdsvl)$/.test(name)) return 'sme'
+  if (/\bz\d+(\.[bhsdq])?\b|\bp\d+(\/[mz]|\.[bhsd])/.test(operands) || /^(ptrue|whilel|rdvl|cnt[bhwd]$|inc[bhwd]$|dec[bhwd]$)/.test(name)) return 'sve'
+  if (/^(smmla|ummla|usmmla|usdot|sudot)$/.test(name)) return 'i8mm'
+  if (/^(bfdot|bfmmla|bfmlal[bt]?|bfcvtn?2?)$/.test(name)) return 'bf16'
+  if (/^(cpy[fpme]|set[pme]n?t?$|setg[pme])/.test(name)) return 'mops'
+  if (apple) return null
+  if (/^(sdot|udot)$/.test(name)) return 'dotprod'
+  if (/^(casp?|swp|(ld|st)(add|clr|eor|set|[su]max|[su]min))(a|l|al)?[bh]?$/.test(name)) return 'lse'
+  if (/^(aes|sha1|sha256|sha512|sm3|sm4|eor3|rax1|xar|bcax)/.test(name) || (/^pmull2?$/.test(name) && /\.1q/.test(operands))) return 'crypto'
+  if (/^sqrdml[as]h$/.test(name)) return 'rdm'
+  if (/^(fcmla|fcadd|fjcvtzs|frint(32|64)|fml[as]l2?$)/.test(name)) return 'armv8.3'
+  if (/^(ldapu?r|stlur)(s?[bhw])?$/.test(name)) return 'rcpc'
+  if (/^(retaa|retab|br?l?r?a[ab]z?|eretaa|eretab|ldra[ab]|(aut|pac)[id][ab]|(aut|pac)[id]z[ab]|pacga|xpac[id])$/.test(name) && !/^b(l|r)?$/.test(name)) return 'armv8.3'
+  if (/^(cfinv|rmif|setf(8|16)|axflag|xaflag|irg|stz?2?g|ldg|wfet|wfit)$/.test(name)) return 'armv8.4'
+  // Only the plain conversions to and from half precision are common.
+  if (/^(f|[su]cvtf$)/.test(name) && !/^fcvt([ln]2?)?$/.test(name) && /\bv\d+\.[48]?h\b|\bh\d+\b/.test(operands)) return 'fp16'
   return null
 }
 
@@ -53,6 +70,12 @@ const ASKS_FIRST = [
   /^aws_lc_\d/,
   /^L(curve25519_x25519|edwards25519_|mld_|mlk_|p(256|384|521)_|sha3_keccak4)/,
   /^(_aesni_ctr32_(ghash_)?6x|__bn_(postx4x_internal|sqrx8x_reduction)|(__)?ecp_nistz256_(ord_)?((mul|sqr)_montx|avx2_select_w\d)|mulx4x_internal|chacha20_poly1305_(open|seal)_avx2|(skip_)?iv_len_12_init_IV)$/,
+  // FFmpeg (libavcodec, libavutil): av_get_cpu_flags, then EXTERNAL_AVX(cpu_flags) and the like before each group of functions.
+  /^ff_\w+_(avx|avx2|fma3|neon_dotprod|neon_i8mm|dotprod|i8mm|armv8)$/,
+  // Its helper idct_dc_add_avx has no name of its own and stands behind this one; only ff_h264_idct_add16intra_10_avx calls it.
+  /^ff_h264_idct_add16intra_10_sse2$/,
+  // Atomics of GCC and Rust on ARM: __aarch64_have_lse_atomics is read in each of them.
+  /^__aarch64_(cas|swp|ldadd|ldclr|ldeor|ldset)\d+_\w+$/,
   // ring: cpu::features().
   /^ring_core_\d/,
   // libyuv: TestCpuFlag before each row function; the name says what the function needs.
@@ -81,14 +104,32 @@ async function functions(program) {
   return starts
 }
 
+/** `bun build --compile` puts our code into a section of its own. */
+async function isBun(program) {
+  const { stdout } = await run(objdump, ['-h', program], { maxBuffer: 2 ** 26 }).catch(() => ({ stdout: '' }))
+  return /\s(\.bun|__bun|__BUN)\s/.test(stdout)
+}
+
+/** Starts a Bun program on an emulated common processor: SSE4.2 without AVX (2008), or the Raspberry Pi 4's. */
+async function startsOnCommonProcessor(program, arch) {
+  const [emulator, cpu] = arch === 'x86_64' ? ['qemu-x86_64', 'Nehalem'] : ['qemu-aarch64', 'cortex-a72']
+  try {
+    await run(emulator, ['-cpu', cpu, program, '--version'], { timeout: 60_000 })
+    return []
+  } catch (error) {
+    if (error.code === 'ENOENT') return [`${emulator} is missing; install qemu-user`]
+    return [`does not start on a common processor (${cpu}): ${error.signal ?? `exit ${error.code}`} ${String(error.stderr ?? '').trim().slice(-200)}`]
+  }
+}
+
 /** Reads one stretch of the program and returns Map function -> Map level -> [count, first instruction]. */
 function readStretch(program, arch, apple, from, to) {
   const wide = arch === 'x86_64'
     ? '^[0-9a-f]+ <|\t(\\{?v|tile|tdp|mulx|rorx|sarx|shlx|shrx|pdep|pext|andn|bextr|bzhi|bls)|%[yz]mm'
-    : '^[0-9a-f]+ <|\t([su]dot|[su]mmla|us|su|bf|smst|rdvl|cnt|ptrue|whilel)|z[0-9]+\\.[bhsdq]|p[0-9]+/[mz]'
+    : '^[0-9a-f]+ <|\t([su]dot|[su]mmla|us|sudot|sm|bf|rdvl|rdsvl|cnt[bhwd]|inc[bhwd]|dec[bhwd]|ptrue|whilel|cpy|set|cas|swp|ld(add|clr|eor|set|[su]m|ap|ra|g)|st(add|clr|eor|set|[su]m|lur|z?2?g)|aes|sha|sm[34]|eor3|rax1|xar|bcax|pmull|sqrdml|f(cmla|cadd|jcvt|rint|ml)|ret(aa|ab)|eret|bl?ra|aut|pac|xpac|cfinv|rmif|axflag|xaflag|irg|wf[ei]t)|[^a-z]z[0-9]+|p[0-9]+[/.]|za|\t(f|[su]cvtf).*(v[0-9]+\\.[48]?h|h[0-9])'
   const found = new Map()
   return new Promise((resolve, reject) => {
-    const dump = spawn(process.env.OBJDUMP ?? 'objdump', ['-d', '--no-show-raw-insn', `--start-address=${from}`, ...(to ? [`--stop-address=${to}`] : []), program], { stdio: ['ignore', 'pipe', 'inherit'] })
+    const dump = spawn(objdump, ['-d', '--no-show-raw-insn', `--start-address=${from}`, ...(to ? [`--stop-address=${to}`] : []), program], { stdio: ['ignore', 'pipe', 'inherit'] })
     const lines = spawn('grep', ['-E', wide], { stdio: [dump.stdout, 'pipe', 'inherit'], env: { ...process.env, LC_ALL: 'C' } })
     dump.stdout.destroy()
     let current = null
@@ -116,9 +157,14 @@ export async function checkProgram(program) {
   const kind = (await run('file', ['-bL', program])).stdout
   const arch = /x86-64|x86_64/.test(kind) ? 'x86_64' : /aarch64|arm64/i.test(kind) ? 'arm64' : null
   if (!arch) return { problems: [`not a program for x86-64 or arm64: ${kind.trim()}`], functions: 0 }
+  if (await isBun(program)) {
+    // macOS has no such emulator, and Bun has one build for all of Apple's processors there.
+    if (/Mach-O/.test(kind)) return { problems: [], started: 'is Bun, which has one build for every Mac of this kind' }
+    return { problems: await startsOnCommonProcessor(program, arch), started: 'starts on an emulated common processor' }
+  }
   const starts = await functions(program)
   // Without names nobody can say which function asks first.
-  if (starts.length < 100) return { problems: ['has no function names; check it before it is stripped'], functions: 0 }
+  if (!starts.length) return { problems: ['has no function names; check it before it is stripped'], functions: 0 }
   const parts = Math.max(1, Math.min(availableParallelism(), 16))
   const cuts = [...new Set(Array.from({ length: parts }, (_, i) => starts[Math.floor(i * starts.length / parts)]))]
   const stretches = await Promise.all(cuts.map((from, i) => readStretch(program, arch, /Mach-O/.test(kind), from, cuts[i + 1])))
@@ -141,11 +187,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (!programs.length) { console.error('usage: node scripts/check-program-processor.mjs PROGRAM...'); process.exit(64) }
   let bad = 0
   for (const program of programs) {
-    const { problems, functions: seen } = await checkProgram(program)
+    const { problems, functions: seen, started } = await checkProgram(program)
+    if (!problems.length && started) { console.log(`${basename(program)}: ${started}`); continue }
     if (!problems.length) { console.log(`${basename(program)}: ${seen} functions, none needs more than the common processor without asking first`); continue }
     bad += 1
-    console.error(`${basename(program)}: ${problems.length} functions need a processor like the build computer's; the program ends there on others:`)
+    console.error(started ? `${basename(program)}:` : `${basename(program)}: ${problems.length} functions need a processor like the build computer's; the program ends there on others:`)
     for (const problem of problems.slice(0, Number(process.env.SHOW ?? 20))) console.error(`  ${problem}`)
   }
-  if (bad) { console.error('Root fix: build the library without its "native" setting (see .cargo/config.toml), or let it ask the processor first.'); process.exit(1) }
+  if (bad) { console.error('Root fix: build it for the common processor (the speech library: .cargo/config.toml; Bun: the baseline target), or let it ask the processor first.'); process.exit(1) }
 }
