@@ -364,10 +364,11 @@ export function useCallBannerActions(
     [activeClient],
   )
 
-  const resyncStatus = useCallback(async () => {
-    if (!activeClient) return
+  const resyncStatus = useCallback(async (): Promise<PhoneStatus | null> => {
+    if (!activeClient) return null
     const nextStatus = await activeClient.status()
     if (store) store.put(phoneStatusResource, kernelId, undefined, nextStatus)
+    return nextStatus
   }, [activeClient, store, kernelId])
 
   return { setAudioRoute, hangup, handToAgent, resyncStatus }

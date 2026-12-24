@@ -4,19 +4,21 @@
 // or "Let agent answer" while the call agent cannot take the call; when unlocked and a settings page
 // helps, the line opens it. Reserved slots keep the call buttons from shifting.
 import { memo, useContext } from "react"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import type { CallAgentUnavailable, KernelId } from "@chariox/terminal-domain"
 import { Icon } from "../../icon.js"
 import { LocalWifiButton } from "../../local-wifi.js"
 import { OpenCallAgentRemedyContext } from "../../pane-turn-info.js"
 import { KioskWifiContext } from "../../shell-link.js"
 
-/** Keeps the call-screen reason to one short line (row 2241) while leaving status/agent copy untouched. */
+/** Keeps the call-screen reason to one short line from the registered card copy (row 2241). */
 export function shortCallAgentReason(
   unavailable: CallAgentUnavailable,
   kind: "ringing" | "active" = "active",
 ): string {
-  if (/cuts the phone.?s internet/i.test(unavailable.reason)) {
-    return kind === "ringing" ? "On Wi-Fi your agent can answer." : "On Wi-Fi your agent can take over."
+  const copy = runtimeCardCopy.incoming_call
+  if (unavailable.reason === copy.agent_no_data || unavailable.reason === copy.agent_no_data_in_call) {
+    return kind === "ringing" ? copy.agent_no_data_short : copy.agent_no_data_in_call_short
   }
   return unavailable.reason
 }

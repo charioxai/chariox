@@ -299,8 +299,9 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
                   return await bannerActions.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker)
                 } catch (err) {
                   if (isCallMovedOn(err)) throw err
-                  await bannerActions.resyncStatus().catch(() => {})
-                  throw new Error(audioRouteFailureMessage(err, "mute", activeCall))
+                  const fresh = await bannerActions.resyncStatus().catch(() => null)
+                  const actual = fresh?.open_calls.find(call => call.call_id === activeCall.call_id) ?? activeCall
+                  throw new Error(audioRouteFailureMessage(err, "mute", actual))
                 }
               })
             }}
@@ -320,8 +321,9 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
                   return await bannerActions.setAudioRoute(activeCall.call_id, activeCall.muted, !activeCall.speaker)
                 } catch (err) {
                   if (isCallMovedOn(err)) throw err
-                  await bannerActions.resyncStatus().catch(() => {})
-                  throw new Error(audioRouteFailureMessage(err, "speaker", activeCall))
+                  const fresh = await bannerActions.resyncStatus().catch(() => null)
+                  const actual = fresh?.open_calls.find(call => call.call_id === activeCall.call_id) ?? activeCall
+                  throw new Error(audioRouteFailureMessage(err, "speaker", actual))
                 }
               })
             }}

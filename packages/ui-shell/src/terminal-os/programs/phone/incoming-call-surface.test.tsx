@@ -1237,6 +1237,44 @@ test("row 1801: the call banner on another device hands over with the optional l
   assert.deepEqual(commands, [{ op: "hand_to_agent", call_id: "call-1801", instruction: "Take a message" }], "pressing while unavailable sends no second hand_to_agent")
 })
 
+test("row 2241: compact call banner formats audio-route failure from refreshed status after resyncStatus", async t => {
+  const { kernel, doc, click } = await mount(t, { compact: false })
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1040 }))
+  const call = { ...phoneCall("call-resync-2241", "active"), number: "+358405550101", contact_name: "Ada", audio: { muted: false, speaker: false } }
+  let refreshedAudio = { muted: false, speaker: true }
+  const send = kernel.send.bind(kernel)
+  kernel.send = async <T,>(request: KernelRequest): Promise<T> => {
+    if (!("Call" in request)) return send<T>(request)
+    const { command } = request.Call as { command: { op: string } }
+    if (command.op === "status") {
+      return { Call: { result: { event: "status", status: { modem: { state: "watching", modem_id: "0" }, open_calls: [{ call: { ...call, audio: refreshedAudio }, lines: [] }] } } } } as T
+    }
+    if (command.op === "history") return { Call: { result: { event: "history", calls: [] } } } as T
+    if (command.op === "set_audio_route") {
+      throw new Error("The phone could not confirm the microphone or speaker change. Try again.")
+    }
+    return { Call: { result: { event: "call", call, lines: [], next_seq: 0 } } } as T
+  }
+  await act(async () => publishCalls(kernel, [call]))
+  await settle()
+  const banner = "[data-person-call-banner='call-resync-2241']"
+  await click(`${banner} [data-action='phone-speaker']`)
+  await settle()
+  assert.equal(
+    doc.querySelector(`${banner} .person-call-banner-error`)?.textContent?.trim(),
+    "Speaker didn’t switch. Still on.",
+    "compact call banner uses refreshed speaker=true from resyncStatus rather than stale pre-click speaker=false",
+  )
+  refreshedAudio = { muted: true, speaker: true }
+  await click(`${banner} [data-action='phone-mute']`)
+  await settle()
+  assert.equal(
+    doc.querySelector(`${banner} .person-call-banner-error`)?.textContent?.trim(),
+    "Microphone didn’t switch. Still muted.",
+    "compact call banner uses refreshed muted=true from resyncStatus rather than stale pre-click muted=false",
+  )
+})
+
 test("Row 1268: desktop active phone call renders compact banner with origin phone and expands to PhoneInCall only on click", async t => {
   const { kernel, doc, click } = await mount(t, { compact: false })
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1040 }))

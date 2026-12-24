@@ -562,7 +562,6 @@ export const PhoneWindow = memo(function PhoneWindow({
                 return outcome
               })
             }}
-            onOpenVoiceSettings={onOpenVoiceSettings ? () => onOpenVoiceSettings(client.kernelId) : undefined}
           />
         ) : tab === "keypad" ? (
           <PhoneDialpad

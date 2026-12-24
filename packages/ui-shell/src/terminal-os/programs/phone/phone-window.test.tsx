@@ -1508,6 +1508,53 @@ test("row 2241: calls_audio_not_restored stays visible past 5 s so the person kn
   }
 })
 
+test("row 2241: PhoneWindow renders Answer and Decline failures visibly on ringing_in calls", async t => {
+  const client = new FakePhoneClient()
+  client.openCalls = [{
+    call_id: "ring-fail-1", direction: "inbound", number: "+358405550101", state: "ringing_in",
+    handler: { kind: "person" }, voice_mode: "none", muted: false, speaker: false,
+    started_at_ms: 1_000, missed: false,
+  }]
+  client.answer = async () => { throw new Error("Could not answer the call. Try again.") }
+  const { host, click } = await mountPhone(t, client)
+  await click("[data-action='phone-answer']")
+  assert.equal(
+    host.querySelector("[data-phone-error] .phone-error-text")?.textContent,
+    "Could not answer the call. Try again.",
+    "ringing_in Answer failure renders inline in PhoneInCall",
+  )
+})
+
+test("row 2241: PhoneInCall keeps notice slot mounted across locked handover and mid-call Wi-Fi recovery", async t => {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+  const active: CallSnapshot = {
+    call_id: "stable-slot-1", direction: "inbound", number: "+358405550101", state: "active",
+    handler: { kind: "person" }, voice_mode: "none", muted: false, speaker: false,
+    started_at_ms: 1_000, answered_at_ms: 2_000, missed: false,
+  }
+  const baseProps = {
+    call: active, contactName: "Ada", photo: null, lines: [] as const, nowMs: 5_000, busy: false,
+    onToggleMute: () => {}, onToggleSpeaker: () => {}, onSendDtmf: () => {},
+    onAnswer: () => {}, onDecline: () => {}, onHangup: () => {}, onTakeOver: () => {},
+    onHandToAgent: async () => true, kernelId: "phone-slot" as KernelId,
+  }
+  // Locked phone: toggling handingOver keeps exactly one .phone-call-notice-slot mounted.
+  await act(async () => { root.render(<PhoneInCall {...baseProps} locked handOverUnavailable={null} handingOver={false} />) })
+  assert.equal(host.querySelectorAll(".phone-call-notice-slot").length, 1)
+  await act(async () => { root.render(<PhoneInCall {...baseProps} locked handOverUnavailable={null} handingOver={true} />) })
+  assert.equal(host.querySelectorAll(".phone-call-notice-slot").length, 1)
+  // Unlocked phone: mid-call Wi-Fi recovery (handOverUnavailable -> null) keeps exactly one .phone-call-notice-slot mounted.
+  await act(async () => {
+    root.render(<PhoneInCall {...baseProps} locked={false} handOverUnavailable={{ reason: "On Wi-Fi your agent can take over.", remedy: "wifi" }} />)
+  })
+  assert.equal(host.querySelectorAll(".phone-call-notice-slot").length, 1)
+  await act(async () => { root.render(<PhoneInCall {...baseProps} locked={false} handOverUnavailable={null} />) })
+  assert.equal(host.querySelectorAll(".phone-call-notice-slot").length, 1)
+})
+
 test("row 1802: while the agent connects the person talks on, and a start that fails gives the button back with the words", async t => {
   const client = new FakePhoneClient()
   client.policy = { call_agent: { provider: "openai", model: "demo-model", account_id: null } }

@@ -695,15 +695,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
     bannerRemoteCalls.push(entry)
   }
 
-  const [minimizedAgentCallId, setMinimizedAgentCallId] = useState<string | null>(null)
   const [minimizedPersonCallId, setMinimizedPersonCallId] = useState<string | null>(null)
-  const activeAgentCallIdsKey = agentCalls.map(entry => entry.call.call_id).join("\n")
-  useEffect(() => {
-    if (!minimizedAgentCallId) return
-    if (!activeAgentCallIdsKey.split("\n").includes(minimizedAgentCallId)) {
-      setMinimizedAgentCallId(null)
-    }
-  }, [minimizedAgentCallId, activeAgentCallIdsKey])
   // A ringing call whose reason led to a settings page rings on as a banner above it.
   const [minimizedIncomingKey, setMinimizedIncomingKey] = useState<string | null>(null)
   const [revealedWhyKeys, setRevealedWhyKeys] = useState<ReadonlySet<string>>(() => new Set())
@@ -738,7 +730,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   const fullScreenAgentCalls: ActiveAgentCallEntry[] = []
   const bannerAgentCalls: ActiveAgentCallEntry[] = []
   for (const entry of agentCalls) {
-    if (onThisDevice(entry.kernel) && minimizedAgentCallId !== entry.call.call_id) {
+    if (onThisDevice(entry.kernel)) {
       fullScreenAgentCalls.push(entry)
     } else if (!seenBannerCallIds.has(entry.call.call_id)) {
       seenBannerCallIds.add(entry.call.call_id)
@@ -1116,10 +1108,6 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                 </span>
                 {handoverCard(entry, localCall)}
                 <div data-call-actions>
-                  {localCall ? (
-                    <button type="button" className="button-secondary" data-action="expand-agent-call"
-                      disabled={pending} onClick={() => setMinimizedAgentCallId(null)}>Full screen</button>
-                  ) : null}
                   {canTakeOver && <button type="button" className="button-inverted" data-choice-id="take_over"
                     disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "take_over", localCall)}>Take over</button>}
                   <button type="button" className="button-danger" data-solid="true" data-choice-id="hangup"

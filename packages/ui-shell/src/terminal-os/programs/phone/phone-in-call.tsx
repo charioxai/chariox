@@ -71,7 +71,6 @@ export const PhoneInCall = memo(function PhoneInCall({
   readonly kernelId?: KernelId | undefined
   readonly onLeaveCall?: (() => void) | undefined
   readonly onHandToAgent?: ((instruction: string) => Promise<boolean>) | undefined
-  readonly onOpenVoiceSettings?: (() => void) | undefined
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
   useFastTouchTap(containerRef, true, "button:not(:disabled):not(.phone-key)")
@@ -86,7 +85,6 @@ export const PhoneInCall = memo(function PhoneInCall({
   const personTalks = call.state === "active" && call.handler.kind === "person" && Boolean(onHandToAgent)
   const canHandOver = personTalks && handOverUnavailable === null
   const showsInstruction = canHandOver && !handingOver && !locked
-  const shareSlotForError = personTalks && !showsInstruction && !(canHandOver && handingOver)
 
   useEffect(() => {
     if (!handOverUnavailable) setShowHandOverWhy(false)
@@ -166,13 +164,17 @@ export const PhoneInCall = memo(function PhoneInCall({
         </div>
       ) : null}
 
-      {shareSlotForError && actionError ? (
-        <div className="phone-hand-over phone-call-notice-slot">
-          <p className="phone-call-notice" role="alert" data-phone-error>
-            <span className="phone-error-text">{actionError}</span>
-          </p>
+      {!isRingingIn || actionError ? (
+        <div className="phone-call-notice-slot">
+          {actionError ? (
+            <p className="phone-call-notice" role="alert" data-phone-error>
+              <span className="phone-error-text">{actionError}</span>
+            </p>
+          ) : null}
         </div>
-      ) : personTalks && showHandOverWhy && handOverUnavailable && kernelId ? (
+      ) : null}
+
+      {personTalks && showHandOverWhy && handOverUnavailable && kernelId ? (
         <CallAgentWhy unavailable={handOverUnavailable} kind="active" kernelId={kernelId} onLeave={onLeaveCall} />
       ) : canHandOver && handingOver ? (
         <CallAgentConnecting />
@@ -184,16 +186,6 @@ export const PhoneInCall = memo(function PhoneInCall({
         </form>
       ) : personTalks ? (
         <div className="phone-hand-over" aria-hidden="true" />
-      ) : null}
-
-      {!isRingingIn && !shareSlotForError ? (
-        <div className="phone-call-notice-slot">
-          {actionError ? (
-            <p className="phone-call-notice" role="alert" data-phone-error>
-              <span className="phone-error-text">{actionError}</span>
-            </p>
-          ) : null}
-        </div>
       ) : null}
 
       <div className={isRingingIn ? "phone-incall-primary" : "phone-incall-primary phone-conversation-actions"}>
