@@ -931,6 +931,20 @@ test("row 2067 a Stop with no answer in time holds until the start is over", asy
   await h.service.close()
 })
 
+test("row 2067 a stopped prompt that the machine put in the queue is taken out of it", async () => {
+  const { h, sent, release } = await startingPrompt()
+  h.cancelAnswers.push({ NothingToStop: { session_id: "r", agent_id: "a" } })
+  const stopped = h.service.stop(agent, { turn: true, ends: [] })
+  await settle()
+  h.answer({ PromptSubmitted: { session_id: "r", outcome: { Queued: { prompt: { id: "q" } } } }, QueuedPromptCancelled: { session_id: "r", prompt: { id: "q" } } })
+  release()
+  assert.equal(await sent, "sent")
+  assert.deepEqual(await stopped, { startedNext: false, cancelledPromptId: null })
+  assert.deepEqual(h.requests.filter(request => "CancelQueuedPrompt" in request), [{ CancelQueuedPrompt: { session_id: "r", attachment_id: "view", target_agent_id: "a", prompt_id: "q" } }])
+  assert.deepEqual(cancels(h), [null], "the turn that runs before it is left alone")
+  await h.service.close()
+})
+
 test("row 2067 a refused Stop, and a start that fails by itself after a Stop, are still said", async () => {
   const refused = await startingPrompt()
   refused.h.refuseCancel(new KernelRefusal("Not allowed (code=forbidden retryable=false)"))
