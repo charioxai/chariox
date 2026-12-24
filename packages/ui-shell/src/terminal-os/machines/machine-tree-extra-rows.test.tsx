@@ -31,7 +31,8 @@ test("a connected machine whose agents cannot use this screen says so and how to
   const rows = nodes.map(node => ({ id: node.id, name: node.label, node, actions: [] }) as unknown as MachineRow)
   const props = { rows, machines: nodes, offline: [], kernels, navigator: {} as Navigator, busy: new Set<string>(), onRemove: () => {}, onRemoveKernel: () => {}, notify: () => {} }
   const drawn = (tree: React.ReactNode) => renderToStaticMarkup(<DataProvider store={createDataStore({ principal: "person", persistence: null })}>{tree}</DataProvider>)
-  const notes = (html: string) => [...html.matchAll(/data-screen-needs-update="([^"]+)">([^<]*(?:<!-- -->[^<]*)*)</g)].map(match => [match[1], match[2]!.replaceAll("<!-- -->", "")])
+  // A narrow window keeps only a row's name cell and its menu.
+  const notes = (html: string) => [...html.replaceAll(/<td[ >].*?<\/td>/g, "").matchAll(/data-screen-needs-update="([^"]+)">([^<]*(?:<!-- -->[^<]*)*)</g)].map(match => [match[1], match[2]!.replaceAll("<!-- -->", "")])
   assert.deepEqual(notes(drawn(<MachineTree {...props} onAction={() => {}} />)), [["old", "Agents on old cannot use this screen yet. Update Chariox on that machine and restart it."]])
   assert.deepEqual(notes(drawn(<MachineTable {...props} detail={() => ""} state={() => null} menu={() => null} updateAdvice={() => "Restart it from this page."} />)), [["old", "Agents on old cannot use this screen yet. Restart it from this page."]])
 })

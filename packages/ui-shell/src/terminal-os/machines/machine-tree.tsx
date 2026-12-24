@@ -232,9 +232,10 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
     return <span className="machines-state">{count > 0 ? <span className="kernel-status-dot waiting" role="img" aria-label="Waiting"/> : node.connectivity ? <KernelStatus connectivity={node.connectivity}/> : null}<span>{node.state}</span>{node.process?.state.kind === "held" && (destinations.length > 0 ? <RunOnJobMenu destinations={destinations} busy={moveJob.busy} run={kernel => runOn(node, kernel)}/> : <RunOnMenu node={node} machines={machines} available={placement.available}/>)}
     {node.launch && (!placement.available || !!node.launch.placeable_on?.length) && <RunOnMenu node={node} machines={machines} available={placement.available} disabled={!(node.target && kernels.byId[node.target.kernel]?.connectivity.state === "connected") || busy.has(node.id)} onPlace={kernel => void place(node, kernel)}/>}</span>
   }
-  // Such a machine reads Connected and works; only its agents find no screen, and they cannot say why.
-  const machineState = (row: Row) => <>{state(row, waitingCount(row.node))}{row.node.children.filter(kernel => kernel.screenNeedsUpdate).map(kernel =>
-    <div key={kernel.id} className="machines-step" data-screen-needs-update={kernel.kernelId}>Agents on {kernel.label} cannot use this screen yet. {updateAdvice?.(row) ?? machineUpdateAdvice}</div>)}</>
+  // Such a machine reads Connected and works; only its agents find no screen, and they cannot say why. The note stands with the name:
+  // a narrow window hides the state column.
+  const screenNotes = (row: Row) => row.node.children.filter(kernel => kernel.screenNeedsUpdate).map(kernel =>
+    <small key={kernel.id} data-screen-needs-update={kernel.kernelId}>Agents on {kernel.label} cannot use this screen yet. {updateAdvice?.(row) ?? machineUpdateAdvice}</small>)
   // A right-click on a row opens the row's own Actions menu, so the menu and the context menu are one list; a row without actions keeps the browser's.
   const openActions = (event: React.MouseEvent<HTMLTableRowElement>) => {
     const trigger = event.currentTarget.querySelector<HTMLButtonElement>(":scope > td:last-child > [data-row-actions]")
@@ -242,9 +243,9 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
     event.preventDefault()
     if (trigger.getAttribute("aria-expanded") !== "true") trigger.click()
   }
-  const identity = (node: MachineNode, open: boolean, onToggle: () => void, depth: number, label = node.label, detail = node.detail) => <div className="machines-identity" style={depth > 0 ? { paddingLeft: `calc(var(--px) * ${depth * 18})` } : undefined}>
+  const identity = (node: MachineNode, open: boolean, onToggle: () => void, depth: number, label = node.label, detail = node.detail, notes: React.ReactNode = null) => <div className="machines-identity" style={depth > 0 ? { paddingLeft: `calc(var(--px) * ${depth * 18})` } : undefined}>
     {node.children.length > 0 ? <ActionControl action="machine.view"><button className="window-action machines-disclosure" aria-label={`Expand or collapse ${label}`} aria-expanded={open} onClick={onToggle}><Icon name="chevron"/></button></ActionControl> : <span className="machines-leaf"/>}
-    <div data-tooltip={label} data-tooltip-overflow="span"><span>{label}</span>{detail && <small>{detail}</small>}</div>
+    <div data-tooltip={label} data-tooltip-overflow="span"><span>{label}</span>{detail && <small>{detail}</small>}{notes}</div>
   </div>
   const cpuOf = (node: MachineNode) => node.rows === null ? null : node.rows.reduce((sum, row) => sum + row.cpu_millis, 0)
   const memOf = (node: MachineNode) => node.rows === null ? null : node.rows.reduce((sum, row) => sum + row.resident_set_bytes, 0)
@@ -286,8 +287,8 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
     return <Fragment key={row.id}><tr onContextMenu={openActions} data-machine-id={row.id} data-machine-name={row.name} data-machine-status={row.status ?? undefined} data-machine-node="machine" data-node-id={row.node.id}>
       <th scope="row">{phone ? <ActionControl action="machine.view"><button className="nav-row" data-phone-machine-open onClick={event => {
         event.currentTarget.focus(); setPhonePath([row.node.id])
-      }}>{row.name}</button></ActionControl> : identity(row.node, open, () => setExpanded(before => toggle(before, row.id)), 0, row.name, detail(row))}</th>
-      <td>{machineState(row)}</td>{metrics(row.node)}
+      }}>{row.name}</button></ActionControl> : identity(row.node, open, () => setExpanded(before => toggle(before, row.id)), 0, row.name, detail(row), screenNotes(row))}</th>
+      <td>{state(row, waitingCount(row.node))}</td>{metrics(row.node)}
       <td>{menu(row)}</td>
     </tr>{open && ordered(row.node.children).map(child => render(child, 1, row))}</Fragment>
   }
@@ -302,7 +303,7 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
       phoneDetails.push(<Overlay key={current.id} label={title} className="phone-machine-detail" deferFocus="after-transition" onClose={() => setPhonePath(path => path.slice(0, depth))}>
         <strong>{title}</strong>
         <p>{depth === 0 ? detail(pathRow) : current.detail}</p>
-        {depth === 0 ? machineState(pathRow) : stateCell(current, waitingCount(current), pathRow)}
+        {depth === 0 ? <>{state(pathRow, waitingCount(current))}{screenNotes(pathRow).map(note => <p key={note.key}>{note}</p>)}</> : stateCell(current, waitingCount(current), pathRow)}
         <dl>{load(current).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
         {depth === 0 ? menu(pathRow) : actions(current)}
         {ordered(current.children).map(child => <ActionControl key={child.id} action="machine.view"><button key={child.id} className="nav-row" onClick={event => { event.currentTarget.focus(); setPhonePath(path => [...path.slice(0, depth + 1), child.id]) }}>{child.label}</button></ActionControl>)}
