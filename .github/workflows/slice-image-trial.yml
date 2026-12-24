@@ -49,22 +49,33 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/note.sh" <<'NOTE'
           # note.sh TEXT: one line with the time and the free disk, in the log and in the summary
+          echo "$(date -u +%T) $1 $(df -BG --output=avail / | tail -n 1 | tr -dc 0-9)G" >> "$RUNNER_TEMP/times.txt"
           line="$(date -u +%T) | $1 | $(df -BG --output=avail / | tail -n 1 | tr -d ' ') free"
           echo "TRIAL $line"
           echo "| $line |" >> "$GITHUB_STEP_SUMMARY"
           NOTE
           printf '### Slice image, %s\n\n%s processors, %s GB memory\n\n| Time (UTC) | Step | Disk |\n| --- | --- | --- |\n' \
             "$ARCHITECTURE" "$(nproc)" "$(free -g | awk '/^Mem:/{print $2}')" >> "$GITHUB_STEP_SUMMARY"
-          nproc; free -m; df -h; docker version; docker buildx version
+          nproc; free -m; swapon --show; df -h; docker version; docker buildx version
+          echo "::notice::$ARCHITECTURE machine: $(nproc) processors, $(free -m | awk '/^Mem:/{print $2}') MB memory, swap $(swapon --show=NAME,SIZE --noheadings | xargs), free / $(df -BG --output=avail / | tail -n 1 | tr -dc 0-9)G, /mnt $(df -BG --output=avail /mnt 2>/dev/null | tail -n 1 | tr -dc 0-9)G"
           bash "$RUNNER_TEMP/note.sh" "start"
           # Lowest free disk and memory while the build runs.
-          nohup bash -c 'while :; do echo "$(date -u +%T) $(df -BM --output=avail / | tail -n 1 | tr -dc 0-9) $(free -m | awk "/^Mem:/{print \$7}")"; sleep 10; done' \
+          nohup bash -c 'while :; do echo "$(date -u +%T) $(df -BM --output=avail / | tail -n 1 | tr -dc 0-9) $(free -m | awk "/^Mem:/{print \$7}") $(free -m | awk "/^Swap:/{print \$3}")"; sleep 10; done' \
             > "$RUNNER_TEMP/samples.txt" 2>&1 &
           echo $! > "$RUNNER_TEMP/samples.pid"
       - name: Free the disk space the image build needs
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           bash "$RUNNER_TEMP/note.sh" "disk space freed"
+      # Compiling the kernel needs more than the runner's 16 GB.
+      - name: Add swap for the kernel build
+        run: |
+          sudo fallocate -l 16G /chariox-swap
+          sudo chmod 600 /chariox-swap
+          sudo mkswap /chariox-swap
+          sudo swapon /chariox-swap
+          swapon --show
+          bash "$RUNNER_TEMP/note.sh" "swap added"
       - name: Export the slice sources the bundles carry
         run: |
           node scripts/release-bundle.mjs slice-context --source-commit "$COMMIT" --output "$RUNNER_TEMP/slice-build-context"
@@ -85,8 +96,8 @@ jobs:
           bash "$RUNNER_TEMP/note.sh" "end"
           {
             echo
-            awk 'NF == 3 { if (!d || $2 < d) { d = $2; dt = $1 } if (!m || $3 < m) { m = $3; mt = $1 } }
-              END { printf "Lowest free disk: %d MB at %s. Lowest free memory: %d MB at %s.\n\n", d, dt, m, mt }' "$RUNNER_TEMP/samples.txt"
+            awk 'NF == 4 { if ($4 > w) { w = $4; wt = $1 } if (!d || $2 < d) { d = $2; dt = $1 } if (!m || $3 < m) { m = $3; mt = $1 } }
+              END { printf "Lowest free disk: %d MB at %s. Lowest free memory: %d MB at %s. Most swap in use: %d MB at %s.\n\n", d, dt, m, mt, w, wt }' "$RUNNER_TEMP/samples.txt"
             echo 'Longest steps of the build (seconds, number of the step):'
             echo
             sed -nE 's/^#([0-9]+) DONE ([0-9.]+)s$/\2 #\1/p' "$RUNNER_TEMP/build.log" | sort -rn | head -n 12 | while read -r seconds step; do
@@ -94,6 +105,9 @@ jobs:
             done
             echo
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          # Notices can be read without signing in; the log cannot.
+          echo "::notice::$ARCHITECTURE steps: $(paste -sd ';' "$RUNNER_TEMP/times.txt")"
+          echo "::notice::$ARCHITECTURE lowest: $(awk 'NF == 4 { if ($4 > w) w = $4; if (!d || $2 < d) d = $2; if (!m || $3 < m) m = $3 } END { printf "disk %d MB, memory %d MB, most swap in use %d MB", d, m, w }' "$RUNNER_TEMP/samples.txt")"
           docker system df
           file="$RUNNER_TEMP/slice-image/chariox-slice-linux.tar.gz"
           [ -s "$file" ] || { echo "::error::There is no slice image file for $ARCHITECTURE."; exit 1; }
